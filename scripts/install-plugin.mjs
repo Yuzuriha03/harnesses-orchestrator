@@ -1,0 +1,41 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..');
+const pluginSrc = path.join(repoRoot, 'plugin');
+const serverBundle = path.join(repoRoot, 'mcp-server', 'dist', 'server.mjs');
+const uiBundle = path.join(repoRoot, 'web', 'dist', 'monitor.html');
+
+const homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir();
+const targetRoot =
+  process.env.AGY_PLUGIN_DIR ||
+  path.join(homeDir, '.gemini', 'config', 'plugins', 'harnesses-orchestrator');
+
+for (const required of [serverBundle, uiBundle]) {
+  if (!fs.existsSync(required)) {
+    throw new Error(`Missing build artifact: ${required}. Run "npm run build" first.`);
+  }
+}
+
+fs.mkdirSync(path.join(targetRoot, 'bin'), { recursive: true });
+fs.mkdirSync(path.join(targetRoot, 'ui'), { recursive: true });
+fs.mkdirSync(path.join(targetRoot, 'rules'), { recursive: true });
+fs.mkdirSync(path.join(targetRoot, 'assets'), { recursive: true });
+
+fs.copyFileSync(path.join(pluginSrc, 'plugin.json'), path.join(targetRoot, 'plugin.json'));
+fs.copyFileSync(path.join(pluginSrc, 'mcp_config.json'), path.join(targetRoot, 'mcp_config.json'));
+fs.copyFileSync(
+  path.join(pluginSrc, 'rules', 'AGENTS.md'),
+  path.join(targetRoot, 'rules', 'AGENTS.md'),
+);
+fs.copyFileSync(
+  path.join(pluginSrc, 'assets', 'logo.svg'),
+  path.join(targetRoot, 'assets', 'logo.svg'),
+);
+fs.copyFileSync(serverBundle, path.join(targetRoot, 'bin', 'server.mjs'));
+fs.copyFileSync(uiBundle, path.join(targetRoot, 'ui', 'monitor.html'));
+
+console.log(`Installed Harnesses Orchestrator plugin to: ${targetRoot}`);

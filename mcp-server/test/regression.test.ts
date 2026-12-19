@@ -1,0 +1,667 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { PassThrough } from "node:stream";
+import { OrchestratorServer, attachStdio } from "../src/server.ts";
+import { JobManager } from "../src/jobs.ts";
+import { runPreparedJob } from "../src/runner.ts";
+import { spawnProcess, terminateChild, resolveWindowsShim } from "../src/process-utils.ts";
+import { buildPiArgs } from "../src/backends/pi.ts";
+import { prepareExec } from "../src/exec.ts";
+import { CodexStreamParser } from "../src/backends/codex.ts";
+import { Semaphore } from "../src/semaphore.ts";
+import { PROTOCOL_VERSION } from "../src/config.ts";
+import { getToolDefinition } from "../src/tool-definitions.ts";
+import type { Job } from "../src/jobs.ts";
+import type { EventKind, PreparedRun, StreamSink } from "../src/types.ts";
+import type { JsonRpcResponse } from "../src/types.ts";
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function tmpDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+async function waitFor(
+  condition: () => boolean,
+  timeoutMs = 3000,
+  intervalMs = 10,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (condition()) return;
+    await delay(intervalMs);
+  }
+  throw new Error(`Timed out waiting for condition after ${timeoutMs}ms`);
+}
+
+function createRunningJob(manager: JobManager, backend: "pi" | "codex" = "pi"): Job {
+  const job = manager.createJob({
+    prompt: "test",
+    label: null,
+    backend,
+    model: backend === "pi" ? "magpie/deepseek-flash" : "gpt-6.3-astra",
+    reasoning_effort: null,
+    workdir: null,
+    worktree: null,
+  });
+  job.status = "running";
+  return job;
+}
+
+function fakePrep(
+  script: string,
+  backend: "pi" | "codex" = "pi",
+): PreparedRun {
+  return {
+    backend,
+    model: backend === "pi" ? "magpie/deepseek-flash" : "gpt-6.3-astra",
+    reasoning_effort: null,
+    prompt: "test",
+    label: null,
+    workdir: process.cwd(),
+    worktree: null,
+    cwd: process.cwd(),
+    timeoutSeconds: 10,
+    sandbox: "danger-full-access",
+    resumeSessionId: null,
+    createCommand: () => [process.execPath, "-e", script],
+  };
+}
+
+function asSingle(response: JsonRpcResponse | JsonRpcResponse[] | null): JsonRpcResponse {
+  assert.ok(response);
+  assert.ok(!Array.isArray(response));
+  return response;
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test("runner finalizes bounded pipe close when an orphan grandchild holds stdout", async () => {
+  const dir = tmpDir("harnesses-pipe-");
+  const pidFile = path.join(dir, "grandchild.pid");
+  const script = `
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+const g = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], {
+  stdio: ["ignore", 1, 2],
+  detached: true,
+  windowsHide: true,
+});
+if (g.pid) fs.writeFileSync(${JSON.stringify(pidFile)}, String(g.pid));
+g.unref();
+process.stdout.write(JSON.stringify({
+  type: "message_end",
+  message: { role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" },
+}) + "\\n");
+process.exit(0);
+`;
+  const manager = new JobManager({ env: {}, maxWorkers: 1 });
+  const job = createRunningJob(manager, "pi");
+  const started = Date.now();
+  try {
+    const outcome = await runPreparedJob(job, fakePrep(script, "pi"), {});
+    assert.equal(outcome.isError, false);
+    assert.equal(outcome.finalOutput, "done");
+    assert.ok(
+      Date.now() - started < 2500,
+      "job should resolve shortly after exit instead of waiting on orphaned pipes",
+    );
+  } finally {
+    try {
+      const pid = Number(fs.readFileSync(pidFile, "utf8"));
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid);
+    } catch {
+      // ignore cleanup
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("terminateChild terminates the spawned process tree", async () => {
+  const dir = tmpDir("harnesses-tree-");
+  const pidFile = path.join(dir, "grandchild.pid");
+  const script = `
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+const g = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+  stdio: "ignore",
+  windowsHide: true,
+});
+if (g.pid) fs.writeFileSync(${JSON.stringify(pidFile)}, String(g.pid));
+setInterval(() => {}, 1000);
+`;
+  /** @type {import("node:child_process").ChildProcess | null} */
+  let child: import("node:child_process").ChildProcess | null = null;
+  let grandchildPid = 0;
+  try {
+    child = spawnProcess([process.execPath, "-e", script], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    await waitFor(() => fs.existsSync(pidFile), 3000);
+    grandchildPid = Number(fs.readFileSync(pidFile, "utf8"));
+    assert.ok(grandchildPid > 0);
+    assert.equal(isProcessAlive(grandchildPid), true);
+    terminateChild(child);
+    await new Promise<void>((resolve) => {
+      if (child!.exitCode !== null || child!.signalCode !== null) resolve();
+      else child!.once("exit", () => resolve());
+      setTimeout(resolve, 2500).unref();
+    });
+    await waitFor(() => !isProcessAlive(grandchildPid), 2000);
+  } finally {
+    try {
+      if (grandchildPid > 0) process.kill(grandchildPid);
+    } catch {
+      // ignore cleanup
+    }
+    try {
+      child?.kill();
+    } catch {
+      // ignore cleanup
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("notifications/cancelled cancels an in-flight worker_exec job", async () => {
+  const dir = tmpDir("harnesses-cancel-");
+  const cli = path.join(dir, "fake-pi.mjs");
+  fs.writeFileSync(cli, "setInterval(() => {}, 1000);\n", "utf8");
+  const env = { ...process.env, PI_CLI_JS: cli };
+  const server = new OrchestratorServer({ env });
+  try {
+    const requestPromise = server.handleMessage({
+      jsonrpc: "2.0",
+      id: 42,
+      method: "tools/call",
+      params: {
+        name: "worker_exec",
+        arguments: { prompt: "long task", model: "magpie/deepseek-flash" },
+      },
+    });
+    await waitFor(() => {
+      for (const job of server.manager.jobs.values()) {
+        if (job.child) return true;
+      }
+      return false;
+    });
+    const cancelResponse = await server.handleMessage({
+      jsonrpc: "2.0",
+      method: "notifications/cancelled",
+      params: { requestId: 42 },
+    });
+    assert.equal(cancelResponse, null);
+    const response = asSingle(
+      await Promise.race([
+        requestPromise,
+        delay(2500).then(() => {
+          throw new Error("worker_exec did not cancel promptly");
+        }),
+      ]),
+    );
+    const result = response.result as Record<string, any>;
+    assert.equal(result.structuredContent?.status, "cancelled");
+    assert.equal(result.isError, true);
+    const job = [...server.manager.jobs.values()][0];
+    assert.equal(job?.status, "cancelled");
+  } finally {
+    await server.shutdownAndWait(2500);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("notifications/cancelled detaches an in-flight worker_wait", async () => {
+  const manager = new JobManager({ env: {}, maxWorkers: 1 });
+  const server = new OrchestratorServer({ env: {}, manager });
+  try {
+    const job = createRunningJob(manager, "pi");
+    const waitPromise = server.handleMessage({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: {
+        name: "worker_wait",
+        arguments: { job_ids: [job.job_id], timeout_seconds: 30 },
+      },
+    });
+    await delay(20);
+    assert.equal(
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        method: "notifications/cancelled",
+        params: { requestId: 7 },
+      }),
+      null,
+    );
+    const started = Date.now();
+    const response = asSingle(
+      await Promise.race([
+        waitPromise,
+        delay(2000).then(() => {
+          throw new Error("worker_wait was not detached on cancellation");
+        }),
+      ]),
+    );
+    assert.ok(Date.now() - started < 1000);
+    const result = response.result as Record<string, any>;
+    assert.equal(result.structuredContent.cancelled, true);
+    assert.equal(result.structuredContent.timed_out, false);
+    assert.equal(job.status, "running");
+  } finally {
+    server.shutdown();
+  }
+});
+
+test("stdin EOF cancels running jobs and unblocks disconnected waits", async () => {
+  const manager = new JobManager({ env: {}, maxWorkers: 1 });
+  const server = new OrchestratorServer({ env: {}, manager });
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let ended = false;
+  attachStdio(server, input, output, {
+    onEnd: () => {
+      ended = true;
+    },
+  });
+  try {
+    const job = createRunningJob(manager, "pi");
+    input.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 9,
+        method: "tools/call",
+        params: {
+          name: "worker_wait",
+          arguments: { job_ids: [job.job_id], timeout_seconds: 600 },
+        },
+      })}\n`,
+    );
+    await delay(20);
+    input.end();
+    await waitFor(() => ended, 2000);
+    assert.equal(job.status, "cancelled");
+  } finally {
+    input.end();
+    server.shutdown();
+  }
+});
+
+test("Windows .cmd/.bat shims resolve npm entries and preserve quoted arguments", { skip: process.platform !== "win32" }, async () => {
+  const dir = tmpDir("harnesses-cmd-");
+  try {
+    const tool = path.join(dir, "echo-args.tool");
+    fs.writeFileSync(tool, "console.log(JSON.stringify(process.argv.slice(2)));\n", "utf8");
+    const rawShim = path.join(dir, "echo-raw.cmd");
+    fs.writeFileSync(
+      rawShim,
+      `@echo off\r\n"${process.execPath}" "%~dp0echo-args.tool" %*\r\n`,
+      "utf8",
+    );
+    assert.equal(resolveWindowsShim(rawShim, [], process.env), null);
+
+    const run = (command: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> =>
+      new Promise((resolve, reject) => {
+        const child = spawnProcess(command, {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: process.env,
+          windowsHide: true,
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout?.setEncoding("utf8");
+        child.stderr?.setEncoding("utf8");
+        child.stdout?.on("data", (chunk: string) => {
+          stdout += chunk;
+        });
+        child.stderr?.on("data", (chunk: string) => {
+          stderr += chunk;
+        });
+        child.once("error", reject);
+        child.once("close", (code) => resolve({ code, stdout, stderr }));
+      });
+
+    const rawRun = await run([rawShim, "hello world", "a&b", 'say "hi"']);
+    assert.equal(rawRun.code, 0, rawRun.stderr);
+    assert.deepEqual(JSON.parse(rawRun.stdout), ["hello world", "a&b", 'say "hi"']);
+
+    const entry = path.join(dir, "node_modules", "fake", "bin", "cli.js");
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    fs.writeFileSync(entry, "console.log(JSON.stringify(process.argv.slice(2)));\n", "utf8");
+    const npmShim = path.join(dir, "fake-npm.cmd");
+    fs.writeFileSync(
+      npmShim,
+      [
+        "@ECHO off",
+        "SET dp0=%~dp0",
+        'if exist "%dp0%\\node.exe" ( set "_prog=%dp0%\\node.exe" ) else ( set "_prog=node" )',
+        '"%_prog%" "%dp0%\\node_modules\\fake\\bin\\cli.js" %*',
+      ].join("\r\n") + "\r\n",
+      "utf8",
+    );
+    const resolved = resolveWindowsShim(npmShim, ["arg one"], process.env);
+    assert.ok(resolved);
+    assert.equal(resolved?.[1], entry);
+    assert.deepEqual(resolved?.slice(1), [entry, "arg one"]);
+
+    const npmRun = await run([npmShim, "hello world", 'say "hi"']);
+    assert.equal(npmRun.code, 0, npmRun.stderr);
+    assert.deepEqual(JSON.parse(npmRun.stdout), ["hello world", 'say "hi"']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Pi rejects workspace-write sandbox and documents the limitation", () => {
+  assert.throws(
+    () =>
+      buildPiArgs({
+        model: "magpie/deepseek-flash",
+        effort: null,
+        sandbox: "workspace-write",
+      }),
+    /workspace-write/,
+  );
+  assert.throws(
+    () =>
+      prepareExec(
+        {
+          prompt: "x",
+          model: "magpie/deepseek-flash",
+          sandbox: "workspace-write",
+        },
+        {},
+      ),
+    /workspace-write.*Codex|Pi CLI does not support sandbox 'workspace-write'/,
+  );
+  const schema = getToolDefinition("worker_exec")?.inputSchema as Record<string, any>;
+  const description = schema.properties.sandbox.description as string;
+  assert.match(description, /Pi CLI supports only 'read-only'/);
+  assert.match(description, /workspace-write.*rejected/);
+});
+
+test("runner uses LF-only JSONL framing and flushes a trailing record", async () => {
+  const script = `
+const sep = "\\u2028\\u2029";
+const line1 = JSON.stringify({
+  type: "message_update",
+  assistantMessageEvent: { type: "text_delta", delta: "hello" + sep + "world" },
+});
+const line2 = JSON.stringify({
+  type: "message_end",
+  message: {
+    role: "assistant",
+    content: [{ type: "text", text: "final" + sep + "ok" }],
+    stopReason: "stop",
+  },
+});
+process.stdout.write(line1 + "\\n" + line2);
+`;
+  const manager = new JobManager({ env: {}, maxWorkers: 1 });
+  const job = createRunningJob(manager, "pi");
+  const outcome = await runPreparedJob(job, fakePrep(script, "pi"), {});
+  assert.equal(outcome.isError, false, outcome.error ?? "");
+  assert.equal(outcome.finalOutput, "final\u2028\u2029ok");
+});
+
+test("Codex retry errors are cleared on a clean terminal turn but kept in event log", async () => {
+  class Sink implements StreamSink {
+    events: Array<{ kind: EventKind; title: string; text: string }> = [];
+    addEvent(kind: EventKind, title: string, text: string): void {
+      this.events.push({ kind, title, text });
+    }
+    updateActivity(): void {}
+    setSessionId(): void {}
+  }
+  const sink = new Sink();
+  const parser = new CodexStreamParser(sink);
+  parser.feedLine(JSON.stringify({ type: "error", message: "transient retry" }));
+  assert.equal(parser.error, "transient retry");
+  assert.ok(sink.events.some((e) => e.kind === "error" && e.text === "transient retry"));
+  parser.feedLine(
+    JSON.stringify({
+      type: "item.completed",
+      item: { id: "m1", type: "agent_message", text: "Recovered" },
+    }),
+  );
+  assert.equal(parser.finalMessage, "Recovered");
+  parser.feedLine(JSON.stringify({ type: "turn.completed" }));
+  assert.equal(parser.error, "");
+  assert.ok(sink.events.some((e) => e.kind === "error" && e.text === "transient retry"));
+
+  const script = `
+process.stdout.write(JSON.stringify({ type: "error", message: "retry warning" }) + "\\n");
+process.stdout.write(JSON.stringify({ type: "item.completed", item: { id: "m2", type: "agent_message", text: "clean final" } }) + "\\n");
+process.exit(0);
+`;
+  const manager = new JobManager({ env: {}, maxWorkers: 1 });
+  const job = createRunningJob(manager, "codex");
+  const outcome = await runPreparedJob(job, fakePrep(script, "codex"), {});
+  assert.equal(outcome.isError, false, outcome.error ?? "");
+  assert.equal(outcome.finalOutput, "clean final");
+  assert.ok(job.events.some((e) => e.kind === "error" && e.text === "retry warning"));
+});
+
+test("Semaphore aborts queued waiters immediately without leaking them", async () => {
+  const sem = new Semaphore(1);
+  const release = await sem.acquire();
+  const first = new AbortController();
+  const second = new AbortController();
+  const p1 = sem.acquire(first.signal);
+  const p2 = sem.acquire(second.signal);
+  assert.equal(sem.pending, 2);
+  second.abort();
+  assert.equal(sem.pending, 1);
+  await assert.rejects(p2, /aborted/i);
+  first.abort();
+  assert.equal(sem.pending, 0);
+  await assert.rejects(p1, /aborted/i);
+  assert.equal(sem.active, 1);
+  release();
+  assert.equal(sem.active, 0);
+  const next = await sem.acquire();
+  next();
+  assert.equal(sem.active, 0);
+});
+
+test("queued job cancellation removes semaphore waiter and defers workspace creation", async () => {
+  const manager = new JobManager({ env: {}, maxWorkers: 1 });
+  const release = await manager.semaphore.acquire();
+  try {
+    let prepareCalls = 0;
+    const prep: PreparedRun = {
+      ...fakePrep(
+        'process.stdout.write(JSON.stringify({type:"message_end",message:{role:"assistant",content:[{type:"text",text:"ok"}],stopReason:"stop"}})+"\\n");',
+        "pi",
+      ),
+      prepareWorkspace: () => {
+        prepareCalls += 1;
+        return { worktree: "/tmp/deferred-worktree", cwd: process.cwd() };
+      },
+    };
+    const queued = manager.createJob({
+      prompt: "queued",
+      label: null,
+      backend: "pi",
+      model: "magpie/deepseek-flash",
+      reasoning_effort: null,
+      workdir: null,
+      worktree: null,
+    });
+    const queuedRun = manager.startJob(queued, prep);
+    await delay(10);
+    assert.equal(manager.semaphore.pending, 1);
+    manager.cancelJob(queued);
+    assert.equal(manager.semaphore.pending, 0);
+    await queuedRun;
+    assert.equal(queued.status, "cancelled");
+    assert.equal(prepareCalls, 0);
+    assert.equal(queued.worktree, null);
+
+    release();
+    const admitted = manager.createJob({
+      prompt: "admitted",
+      label: null,
+      backend: "pi",
+      model: "magpie/deepseek-flash",
+      reasoning_effort: null,
+      workdir: null,
+      worktree: null,
+    });
+    await manager.startJob(admitted, prep);
+    assert.equal(prepareCalls, 1);
+    assert.equal(admitted.worktree, "/tmp/deferred-worktree");
+    assert.equal(admitted.status, "done");
+  } finally {
+    release();
+  }
+});
+
+test("Pi worktree add is deferred so cancelled-before-start creates no orphan", async () => {
+  const git = spawnSync("git", ["--version"], { encoding: "utf8", windowsHide: true });
+  if (git.status !== 0) return;
+  const repo = tmpDir("harnesses-wt-repo-");
+  const cliDir = tmpDir("harnesses-wt-cli-");
+  try {
+    const init = spawnSync("git", ["init"], { cwd: repo, encoding: "utf8", windowsHide: true });
+    if (init.status !== 0) return;
+    spawnSync("git", ["config", "user.email", "test@example.com"], { cwd: repo, windowsHide: true });
+    spawnSync("git", ["config", "user.name", "Test"], { cwd: repo, windowsHide: true });
+    const commit = spawnSync("git", ["commit", "--allow-empty", "-m", "init"], {
+      cwd: repo,
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    if (commit.status !== 0) return;
+    const cli = path.join(cliDir, "fake-pi.mjs");
+    fs.writeFileSync(cli, "setInterval(() => {}, 1000);\n", "utf8");
+    const env = { ...process.env, PI_CLI_JS: cli };
+    const prep = prepareExec(
+      {
+        prompt: "worktree task",
+        model: "magpie/deepseek-flash",
+        workdir: repo,
+        worktree: true,
+      },
+      env,
+    );
+    assert.equal(prep.worktree, null);
+    assert.equal(typeof prep.prepareWorkspace, "function");
+
+    const manager = new JobManager({ env: {}, maxWorkers: 1 });
+    const release = await manager.semaphore.acquire();
+    try {
+      const job = manager.createJob({
+        prompt: prep.prompt,
+        label: null,
+        backend: prep.backend,
+        model: prep.model,
+        reasoning_effort: prep.reasoning_effort,
+        workdir: prep.workdir,
+        worktree: prep.worktree,
+      });
+      const run = manager.startJob(job, prep);
+      await delay(10);
+      manager.cancelJob(job);
+      await run;
+      assert.equal(job.status, "cancelled");
+      assert.equal(job.worktree, null);
+      const wtRoot = path.join(os.tmpdir(), "harnesses-worktrees");
+      if (fs.existsSync(wtRoot)) {
+        const created = fs
+          .readdirSync(wtRoot)
+          .filter((name) => name.startsWith(`${path.basename(repo)}-`));
+        assert.deepEqual(created, []);
+      }
+    } finally {
+      release();
+    }
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(cliDir, { recursive: true, force: true });
+  }
+});
+
+test("JSON-RPC envelope validation rejects invalid jsonrpc and id types", async () => {
+  const server = new OrchestratorServer({ env: {} });
+  try {
+    const badVersion = asSingle(
+      await server.handleMessage({ jsonrpc: "1.0", id: 1, method: "ping" }),
+    );
+    assert.equal(badVersion.error?.code, -32600);
+
+    for (const badId of [true, {}, [], 1.5e0 && { nested: 1 }]) {
+      const response = asSingle(
+        await server.handleMessage({ jsonrpc: "2.0", id: badId, method: "ping" }),
+      );
+      assert.equal(response.error?.code, -32600);
+      assert.equal(response.id, null);
+    }
+    const boolId = asSingle(
+      await server.handleMessage({ jsonrpc: "2.0", id: false, method: "ping" }),
+    );
+    assert.equal(boolId.error?.code, -32600);
+
+    const valid = asSingle(
+      await server.handleMessage({ jsonrpc: "2.0", id: null, method: "ping" }),
+    );
+    assert.deepEqual(valid.result, {});
+  } finally {
+    server.shutdown();
+  }
+});
+
+test("MCP protocol version negotiation returns latest supported for unknown versions", async () => {
+  const server = new OrchestratorServer({ env: {} });
+  try {
+    const unknown = asSingle(
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "9999-99-99", capabilities: {}, clientInfo: { name: "t", version: "1" } },
+      }),
+    );
+    assert.equal(
+      (unknown.result as Record<string, unknown>).protocolVersion,
+      PROTOCOL_VERSION,
+    );
+    assert.equal(PROTOCOL_VERSION, "2025-11-25");
+
+    const known = asSingle(
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "initialize",
+        params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } },
+      }),
+    );
+    assert.equal(
+      (known.result as Record<string, unknown>).protocolVersion,
+      "2025-06-18",
+    );
+
+    const tools = asSingle(await server.handleMessage({ jsonrpc: "2.0", id: 3, method: "tools/list" }));
+    const list = (tools.result as { tools: Array<Record<string, any>> }).tools;
+    for (const name of ["app_list_jobs", "app_get_job", "app_cancel_job", "app_clear_finished"]) {
+      const tool = list.find((entry) => entry.name === name);
+      assert.ok(tool, `missing ${name}`);
+      assert.deepEqual(tool._meta.ui.visibility, ["app"]);
+    }
+  } finally {
+    server.shutdown();
+  }
+});

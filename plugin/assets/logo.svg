@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <!-- Seamless clockwise Google 4-color orbital gradients -->
+    <linearGradient id="arc-yellow-red" x1="52" y1="128" x2="128" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBC05"/>
+      <stop offset="50%" stop-color="#F57C20"/>
+      <stop offset="100%" stop-color="#EA4335"/>
+    </linearGradient>
+    <linearGradient id="arc-red-blue" x1="128" y1="52" x2="204" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EA4335"/>
+      <stop offset="50%" stop-color="#9A60EA"/>
+      <stop offset="100%" stop-color="#4285F4"/>
+    </linearGradient>
+    <linearGradient id="arc-blue-green" x1="204" y1="128" x2="128" y2="204" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4285F4"/>
+      <stop offset="50%" stop-color="#2FA0A8"/>
+      <stop offset="100%" stop-color="#34A853"/>
+    </linearGradient>
+    <linearGradient id="arc-green-yellow" x1="128" y1="204" x2="52" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34A853"/>
+      <stop offset="50%" stop-color="#98B526"/>
+      <stop offset="100%" stop-color="#FBBC05"/>
+    </linearGradient>
+
+    <!-- Silky 4-color diagonal gradient for central orchestrator spark -->
+    <linearGradient id="spark-grad" x1="84" y1="84" x2="172" y2="172" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EA4335"/>
+      <stop offset="34%" stop-color="#FBBC05"/>
+      <stop offset="68%" stop-color="#34A853"/>
+      <stop offset="100%" stop-color="#4285F4"/>
+    </linearGradient>
+
+    <!-- Soft luminous gradients for the 3 worker harness nodes -->
+    <radialGradient id="node-top" cx="40%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#FF8A7A"/>
+      <stop offset="55%" stop-color="#EA4335"/>
+      <stop offset="100%" stop-color="#C93327"/>
+    </radialGradient>
+    <radialGradient id="node-br" cx="40%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#8AB4F8"/>
+      <stop offset="55%" stop-color="#4285F4"/>
+      <stop offset="100%" stop-color="#2868D6"/>
+    </radialGradient>
+    <radialGradient id="node-bl" cx="40%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#81DF97"/>
+      <stop offset="55%" stop-color="#34A853"/>
+      <stop offset="100%" stop-color="#23883E"/>
+    </radialGradient>
+    <radialGradient id="node-left" cx="40%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#FFE17D"/>
+      <stop offset="55%" stop-color="#FBBC05"/>
+      <stop offset="100%" stop-color="#DF9A00"/>
+    </radialGradient>
+
+    <!-- Subtle soft glow for the central hub -->
+    <filter id="soft-glow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="3.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Continuous smooth Google 4-color orchestration ring (r=76, ~14% outer safe margin) -->
+  <g stroke-width="18" stroke-linecap="round">
+    <path d="M 52 128 A 76 76 0 0 1 128 52" stroke="url(#arc-yellow-red)"/>
+    <path d="M 128 52 A 76 76 0 0 1 204 128" stroke="url(#arc-red-blue)"/>
+    <path d="M 204 128 A 76 76 0 0 1 128 204" stroke="url(#arc-blue-green)"/>
+    <path d="M 128 204 A 76 76 0 0 1 52 128" stroke="url(#arc-green-yellow)"/>
+  </g>
+
+  <!-- Subtle inner orbital guide showing parallel routing lanes -->
+  <circle cx="128" cy="128" r="52" stroke="url(#spark-grad)" stroke-opacity="0.28" stroke-width="3" stroke-dasharray="10 10"/>
+
+  <!-- Central Orchestrator 4-point spark -->
+  <path
+    d="M 128 84
+       C 130.5 109.5, 146.5 125.5, 172 128
+       C 146.5 130.5, 130.5 146.5, 128 172
+       C 125.5 146.5, 109.5 130.5, 84 128
+       C 109.5 125.5, 125.5 109.5, 128 84 Z"
+    fill="url(#spark-grad)"
+    filter="url(#soft-glow)"
+  />
+  <!-- Crisp luminous core -->
+  <circle cx="128" cy="128" r="7" fill="#FFFFFF" fill-opacity="0.9"/>
+
+  <!-- Four cardinal worker harness nodes anchored smoothly on the orbit -->
+  <circle cx="128" cy="52" r="15" fill="url(#node-top)"/>
+  <circle cx="204" cy="128" r="15" fill="url(#node-br)"/>
+  <circle cx="128" cy="204" r="15" fill="url(#node-bl)"/>
+  <circle cx="52" cy="128" r="15" fill="url(#node-left)"/>
+</svg>

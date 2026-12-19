@@ -1,0 +1,336 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import type { ChildProcess } from "node:child_process";
+import type { Readable } from "node:stream";
+import type { Job } from "./jobs.ts";
+import type { PreparedRun, RunOutcome } from "./types.ts";
+import { PiStreamParser } from "./backends/pi.ts";
+import { CodexStreamParser } from "./backends/codex.ts";
+import { spawnProcess, terminateChild } from "./process-utils.ts";
+import { MAX_STDERR_TAIL_CHARS } from "./config.ts";
+import { errorMessage } from "./util.ts";
+
+const PIPE_CLOSE_GRACE_MS = 500;
+
+function cleanupTempDir(dir: string | null): void {
+  if (!dir) return;
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // ignore cleanup failures
+  }
+}
+
+interface LineReader {
+  flush(): void;
+  stop(): void;
+}
+
+/**
+ * LF-only incremental UTF-8 line framing. Node's readline also treats U+2028
+ * and U+2029 as line separators, which can corrupt valid JSON strings.
+ */
+function attachLineReader(
+  stream: Readable,
+  onLine: (line: string) => void,
+): LineReader {
+  const decoder = new StringDecoder("utf8");
+  let buffer = "";
+  let ended = false;
+
+  const emit = (raw: string): void => {
+    onLine(raw.endsWith("\r") ? raw.slice(0, -1) : raw);
+  };
+
+  const drainLines = (): void => {
+    let index = buffer.indexOf("\n");
+    while (index !== -1) {
+      const line = buffer.slice(0, index);
+      buffer = buffer.slice(index + 1);
+      emit(line);
+      index = buffer.indexOf("\n");
+    }
+  };
+
+  const flush = (): void => {
+    if (ended) return;
+    ended = true;
+    buffer += decoder.end();
+    drainLines();
+    if (buffer.length > 0) {
+      const rest = buffer;
+      buffer = "";
+      emit(rest);
+    }
+  };
+
+  const onData = (chunk: Buffer | string): void => {
+    buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
+    drainLines();
+  };
+
+  const onEnd = (): void => {
+    flush();
+  };
+
+  stream.on("data", onData);
+  stream.on("end", onEnd);
+
+  return {
+    flush,
+    stop() {
+      stream.off("data", onData);
+      stream.off("end", onEnd);
+    },
+  };
+}
+
+export function runPreparedJob(
+  job: Job,
+  prep: PreparedRun,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<RunOutcome> {
+  let outDir: string | null = null;
+  let outFile: string | null = null;
+
+  if (prep.backend === "codex") {
+    try {
+      outDir = fs.mkdtempSync(path.join(os.tmpdir(), "harnesses-codex-"));
+      outFile = path.join(outDir, "last-message.txt");
+    } catch (error) {
+      return Promise.resolve({
+        finalOutput: null,
+        error: `Failed to create Codex temp output file: ${errorMessage(error)}`,
+        isError: true,
+        exitCode: null,
+      });
+    }
+  }
+
+  let command: string[];
+  try {
+    command = prep.createCommand(outFile);
+  } catch (error) {
+    cleanupTempDir(outDir);
+    return Promise.resolve({
+      finalOutput: null,
+      error: errorMessage(error),
+      isError: true,
+      exitCode: null,
+    });
+  }
+
+  const label = prep.backend === "pi" ? "Pi" : "Codex";
+  const parser =
+    prep.backend === "pi" ? new PiStreamParser(job) : new CodexStreamParser(job);
+
+  return new Promise<RunOutcome>((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let stderrTail = "";
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let closeGraceTimer: ReturnType<typeof setTimeout> | null = null;
+    let outReader: LineReader | null = null;
+    let errReader: LineReader | null = null;
+    let child: ChildProcess | null = null;
+
+    const cleanup = (): void => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (closeGraceTimer) {
+        clearTimeout(closeGraceTimer);
+        closeGraceTimer = null;
+      }
+      outReader?.stop();
+      outReader = null;
+      errReader?.stop();
+      errReader = null;
+      try {
+        child?.stdout?.destroy();
+        child?.stderr?.destroy();
+      } catch {
+        // ignore stream teardown failures
+      }
+      cleanupTempDir(outDir);
+    };
+
+    const finish = (outcome: RunOutcome): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(outcome);
+    };
+
+    const completeFromExit = (code: number | null): void => {
+      if (settled) return;
+      if (job.status === "cancelled" || job.cancelled) {
+        finish({
+          finalOutput: job.final_output,
+          error: "Cancelled by user.",
+          isError: true,
+          exitCode: code,
+        });
+        return;
+      }
+
+      outReader?.flush();
+      errReader?.flush();
+      parser.finalize();
+
+      let fileMessage = "";
+      if (outFile) {
+        try {
+          fileMessage = fs.readFileSync(outFile, "utf8").trim();
+        } catch {
+          // -o file may not exist when Codex failed early
+        }
+      }
+
+      let finalMessage = parser.finalMessage.trim();
+      if (!finalMessage && fileMessage) {
+        finalMessage = fileMessage;
+        if (job.status === "running") {
+          job.addEvent("message", "Final message", finalMessage);
+        }
+      }
+
+      // A transient Codex retry error should not fail a clean final turn.
+      if (
+        prep.backend === "codex" &&
+        code === 0 &&
+        finalMessage &&
+        parser instanceof CodexStreamParser &&
+        parser.hasRecoverableError()
+      ) {
+        parser.clearError();
+      }
+
+      let errorDetail = "";
+      if (timedOut) {
+        errorDetail = `${label} timed out after ${prep.timeoutSeconds}s.`;
+      } else if (parser.error) {
+        errorDetail = parser.error;
+      } else if (code !== 0) {
+        errorDetail =
+          stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) ||
+          `${label} exited with code ${code ?? "unknown"}.`;
+      } else if (!finalMessage) {
+        errorDetail =
+          stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || "No final message.";
+      }
+
+      const failed =
+        timedOut || code !== 0 || Boolean(parser.error) || !finalMessage;
+
+      if (failed && job.status === "running") {
+        if (!parser.error && !timedOut) {
+          job.addEvent("error", `${label} error`, errorDetail || "Worker failed.");
+        }
+      }
+
+      finish({
+        finalOutput: finalMessage || null,
+        error: failed ? errorDetail || "Worker failed." : null,
+        isError: failed,
+        exitCode: code,
+      });
+    };
+
+    try {
+      child = spawnProcess(command, {
+        cwd: prep.cwd,
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    } catch (error) {
+      const detail = `Failed to start ${label} CLI: ${errorMessage(error)}`;
+      if (job.status === "running") {
+        job.addEvent("error", `${label} CLI error`, detail);
+      }
+      finish({
+        finalOutput: null,
+        error: detail,
+        isError: true,
+        exitCode: null,
+      });
+      return;
+    }
+
+    job.setChild(child);
+    child.stdin?.on("error", () => {
+      // Ignore EPIPE when the child exits before reading all stdin.
+    });
+    try {
+      child.stdin?.end(prep.prompt, "utf8");
+    } catch {
+      // ignore stdin write failures; close/error events will report them
+    }
+
+    timer = setTimeout(() => {
+      timedOut = true;
+      if (job.status === "running") {
+        job.addEvent(
+          "error",
+          "Timeout",
+          `${label} timed out after ${prep.timeoutSeconds}s.`,
+        );
+      }
+      if (child) terminateChild(child);
+    }, prep.timeoutSeconds * 1000);
+    timer.unref?.();
+
+    if (child.stdout) {
+      outReader = attachLineReader(child.stdout, (line) => {
+        if (job.status !== "running") return;
+        try {
+          parser.feedLine(line);
+        } catch (error) {
+          job.addEvent("error", "Parse error", errorMessage(error));
+        }
+      });
+    }
+
+    if (child.stderr) {
+      errReader = attachLineReader(child.stderr, (line) => {
+        if (!line.trim()) return;
+        stderrTail = (stderrTail + line + "\n").slice(-MAX_STDERR_TAIL_CHARS);
+        if (job.status !== "running") return;
+        job.addEvent("stderr", "stderr", line);
+      });
+    }
+
+    let observedExitCode: number | null | undefined;
+    child.once("error", (error) => {
+      const detail = `Failed to start ${label} CLI: ${error.message}`;
+      if (job.status === "running") {
+        job.addEvent("error", `${label} CLI error`, detail);
+      }
+      finish({
+        finalOutput: job.final_output,
+        error: detail,
+        isError: true,
+        exitCode: null,
+      });
+    });
+
+    child.once("exit", (code) => {
+      observedExitCode = code;
+      if (settled || closeGraceTimer) return;
+      closeGraceTimer = setTimeout(() => {
+        closeGraceTimer = null;
+        completeFromExit(observedExitCode ?? null);
+      }, PIPE_CLOSE_GRACE_MS);
+      closeGraceTimer.unref?.();
+    });
+
+    child.once("close", (code) => {
+      if (settled) return;
+      completeFromExit(code ?? observedExitCode ?? null);
+    });
+  });
+}

@@ -1,0 +1,14 @@
+{
+  "name": "harnesses-orchestrator-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency stdio MCP orchestrator for Pi CLI and Codex CLI workers with a real-time Workers Monitor MCP App.",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test"
+  }
+}

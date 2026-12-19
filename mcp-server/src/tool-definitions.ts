@@ -1,0 +1,256 @@
+import { VALID_REASONING_EFFORTS } from "./effort.ts";
+import { MONITOR_URI } from "./config.ts";
+
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
+}
+
+export const APP_ONLY_META: Record<string, unknown> = {
+  ui: {
+    visibility: ["app"],
+  },
+};
+
+export const OPEN_MONITOR_META: Record<string, unknown> = {
+  ui: {
+    resourceUri: MONITOR_URI,
+  },
+  "com.google.antigravity/ui": {
+    entrypoints: [
+      { type: "aux_pane", title: "Workers Monitor" },
+      { type: "global", title: "Workers Monitor" },
+    ],
+  },
+};
+
+const EFFORT_ENUM = [...VALID_REASONING_EFFORTS];
+const SANDBOX_ENUM = [
+  "read-only",
+  "workspace-write",
+  "danger-full-access",
+];
+
+const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  properties: {
+    prompt: {
+      type: "string",
+      description: "Clear, self-contained task instruction for the worker.",
+    },
+    label: {
+      type: "string",
+      description: "Optional short human-readable label for the job.",
+    },
+    workdir: {
+      type: "string",
+      description:
+        "Working directory for the task. Must exist. Defaults to the server current directory.",
+    },
+    model: {
+      type: "string",
+      description:
+        "Model slug. Pi CLI models: 'magpie/deepseek-flash' (aliases: 'deepseek-flash', 'pi:<model>'). Codex CLI models: 'gpt-6.3-astra', 'gpt-6.2-sol'. Defaults to HARNESSES_DEFAULT_MODEL, CODEX_DEFAULT_MODEL, or 'magpie/deepseek-flash'.",
+    },
+    reasoning_effort: {
+      type: "string",
+      enum: EFFORT_ENUM,
+      description:
+        "Reasoning depth. magpie/deepseek-flash supports low/high/max (default high); gpt-6.2-sol supports low/medium/high/xhigh/max/ultra; gpt-6.3-astra supports low/medium/high/xhigh/max/ultra/persistent (default medium).",
+    },
+    sandbox: {
+      type: "string",
+      enum: SANDBOX_ENUM,
+      default: "danger-full-access",
+      description:
+        "Sandbox policy. Codex supports read-only, workspace-write, and danger-full-access. Pi CLI supports only 'read-only' (tools restricted to read,grep,find,ls) and 'danger-full-access' (full OS permissions); requesting 'workspace-write' for Pi is rejected. Defaults to danger-full-access.",
+    },
+    worktree: {
+      type: "boolean",
+      description:
+        "Run in an isolated Git worktree (detached temp worktree for Pi CLI, --worktree for Codex CLI).",
+    },
+    skip_git_repo_check: {
+      type: "boolean",
+      default: true,
+      description: "Allow Codex to run outside a Git repository. Defaults to true.",
+    },
+    timeout_seconds: {
+      type: "integer",
+      minimum: 1,
+      description:
+        "Execution timeout in seconds. Defaults to 600, or 3600 when reasoning_effort is 'persistent'.",
+    },
+  },
+  required: ["prompt"],
+};
+
+export const TOOL_DEFINITIONS: ToolDefinition[] = [
+  {
+    name: "worker_exec",
+    description:
+      "Run a coding, debugging, or analysis task synchronously via Pi CLI (default magpie/deepseek-flash) or Codex CLI (gpt-6.3-astra, gpt-6.2-sol, etc.). Also appears live in Workers Monitor.",
+    inputSchema: WORKER_EXEC_SCHEMA,
+  },
+  {
+    name: "worker_start",
+    description:
+      "Start a Pi CLI or Codex CLI task asynchronously in the bounded background worker pool and immediately return a job summary. Use with worker_wait for parallel execution.",
+    inputSchema: WORKER_EXEC_SCHEMA,
+  },
+  {
+    name: "worker_status",
+    description:
+      "Return JSON summaries for specified tracked jobs, or all tracked jobs when job_ids is omitted.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of job ids to inspect.",
+        },
+      },
+    },
+  },
+  {
+    name: "worker_wait",
+    description:
+      "Wait up to timeout_seconds for the specified jobs to finish, then return formatted output blocks including [session_id: ...] and [worktree: ...] when present.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Job ids to wait for.",
+        },
+        timeout_seconds: {
+          type: "integer",
+          minimum: 1,
+          description: "Maximum seconds to wait. Defaults to 600.",
+        },
+      },
+      required: ["job_ids"],
+    },
+  },
+  {
+    name: "worker_resume",
+    description:
+      "Resume a previous Pi CLI session (--session <id> or --continue) or Codex CLI session (exec resume <id> or --last) with a follow-up prompt. Routes to the originally recorded backend/model when model is omitted.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: {
+          type: "string",
+          description: "Follow-up instruction for the resumed worker session.",
+        },
+        session_id: {
+          type: "string",
+          description:
+            "Session id to resume. Must not start with '-'. Omit to continue the most recent session (--continue / --last).",
+        },
+        label: {
+          type: "string",
+          description: "Optional short human-readable label for the resumed job.",
+        },
+        workdir: {
+          type: "string",
+          description: "Working directory to run in. Must exist.",
+        },
+        model: {
+          type: "string",
+          description:
+            "Optional model override. Omit to reuse the recorded backend/model for session_id.",
+        },
+        reasoning_effort: {
+          type: "string",
+          enum: EFFORT_ENUM,
+          description: "Optional reasoning depth override.",
+        },
+        timeout_seconds: {
+          type: "integer",
+          minimum: 1,
+          description:
+            "Execution timeout in seconds. Defaults to 600, or 3600 for persistent.",
+        },
+      },
+      required: ["prompt"],
+    },
+  },
+  {
+    name: "open_monitor",
+    description:
+      "Open the real-time Workers Monitor side pane showing all running and finished worker jobs.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+    _meta: OPEN_MONITOR_META,
+  },
+  {
+    name: "app_list_jobs",
+    description:
+      "App-only tool: list all tracked worker jobs newest-first for the Workers Monitor UI.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_get_job",
+    description:
+      "App-only tool: fetch a job summary, prompt, final output, error, and incremental events since since_seq.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Job id to inspect.",
+        },
+        since_seq: {
+          type: "integer",
+          minimum: 0,
+          description: "Return events with seq greater than this cursor. Defaults to 0.",
+        },
+      },
+      required: ["job_id"],
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_cancel_job",
+    description:
+      "App-only tool: cancel a queued or running worker job and terminate its child process.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Job id to cancel.",
+        },
+      },
+      required: ["job_id"],
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_clear_finished",
+    description:
+      "App-only tool: remove all finished (done/error/cancelled) jobs from the tracked job list.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+    _meta: APP_ONLY_META,
+  },
+];
+
+const TOOL_MAP = new Map(TOOL_DEFINITIONS.map((tool) => [tool.name, tool]));
+
+export function getToolDefinition(name: string): ToolDefinition | undefined {
+  return TOOL_MAP.get(name);
+}

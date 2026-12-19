@@ -1,0 +1,21 @@
+{
+  "name": "harnesses-orchestrator",
+  "displayName": "Harnesses Orchestrator",
+  "version": "0.1.0",
+  "logo": "assets/logo.svg",
+  "description": "Cross-platform TypeScript/Node.js MCP orchestrator delegating coding execution to Pi CLI (DeepSeek Flash) and selective code reviews to Codex CLI (GPT-6.3 Astra), with a real-time Workers Monitor side pane.",
+  "author": {
+    "name": "Yuzuriha03",
+    "url": "https://github.com/Yuzuriha03"
+  },
+  "homepage": "https://github.com/Yuzuriha03/harnesses-orchestrator",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Yuzuriha03/harnesses-orchestrator"
+  },
+  "suggestedPrompts": [
+    "Open the Workers Monitor side pane",
+    "Delegate a multi-module backend refactor across parallel workers",
+    "Run an independent GPT-6.3 Astra review on the current git diff"
+  ]
+}

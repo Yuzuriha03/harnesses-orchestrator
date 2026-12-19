@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "workers": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/bin/server.mjs"],
+      "env": {
+        "HARNESSES_DEFAULT_MODEL": "magpie/deepseek-flash",
+        "HARNESSES_MAX_WORKERS": "10"
+      }
+    }
+  }
+}

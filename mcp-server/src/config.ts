@@ -1,0 +1,34 @@
+export const SUPPORTED_PROTOCOL_VERSIONS = [
+  "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05",
+] as const;
+export const PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
+export const SERVER_INFO = {
+  name: "harnesses-orchestrator",
+  version: "0.1.0",
+} as const;
+
+export const MONITOR_URI = "ui://harnesses-orchestrator/monitor.html";
+export const MONITOR_MIME = "text/html;profile=mcp-app";
+export const MONITOR_NAME = "Workers Monitor";
+export const MONITOR_DESCRIPTION =
+  "Real-time side pane monitor for parallel Pi CLI and Codex CLI workers.";
+
+export const DEFAULT_TIMEOUT_SECONDS = 600;
+export const PERSISTENT_TIMEOUT_SECONDS = 3600;
+export const MAX_STORED_JOBS = 100;
+export const MAX_EVENTS_PER_JOB = 2000;
+export const MAX_EVENT_TEXT_CHARS = 8192;
+export const PROMPT_PREVIEW_CHARS = 180;
+export const MAX_SESSIONS = 500;
+export const MAX_ACTIVITY_CHARS = 240;
+export const MAX_STDERR_TAIL_CHARS = 4000;
+
+export function getMaxWorkers(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.HARNESSES_MAX_WORKERS ?? env.CODEX_MAX_WORKERS ?? "10";
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return 10;
+  return Math.max(1, parsed);
+}

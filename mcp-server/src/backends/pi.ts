@@ -1,0 +1,519 @@
+import path from "node:path";
+import os from "node:os";
+import type { EventKind, StreamSink } from "../types.ts";
+import { isFile } from "../discovery.ts";
+
+export function findPiCommand(env: NodeJS.ProcessEnv = process.env): string[] {
+  const envCli = env.PI_CLI_JS?.trim();
+  const envNode = env.PI_NODE_EXE?.trim();
+  const nodeFromEnv = envNode && isFile(envNode) ? envNode : null;
+  const processNode =
+    process.execPath && isFile(process.execPath) ? process.execPath : null;
+  const nodeExe = nodeFromEnv || processNode;
+
+  if (envCli && isFile(envCli) && nodeExe) {
+    return [nodeExe, envCli];
+  }
+
+  const prefix = env.npm_config_prefix?.trim();
+  const globalCandidates: string[] = [];
+  if (prefix) {
+    if (process.platform === "win32") {
+      globalCandidates.push(
+        path.join(
+          prefix,
+          "node_modules",
+          "@earendil-works",
+          "pi-coding-agent",
+          "dist",
+          "bundle",
+          "cli.js",
+        ),
+      );
+    } else {
+      globalCandidates.push(
+        path.join(
+          prefix,
+          "lib",
+          "node_modules",
+          "@earendil-works",
+          "pi-coding-agent",
+          "dist",
+          "bundle",
+          "cli.js",
+        ),
+      );
+    }
+  }
+
+  if (process.platform === "win32") {
+    const appdata = env.APPDATA || "";
+    const npmDir = path.join(appdata, "npm");
+    const bundled = path.join(
+      npmDir,
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "cli.js",
+    );
+    if (isFile(bundled)) {
+      const localNode = path.join(npmDir, "node.exe");
+      const resolvedNode = isFile(localNode) ? localNode : nodeExe;
+      if (resolvedNode) return [resolvedNode, bundled];
+    }
+  } else {
+    globalCandidates.push(
+      "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+      "/usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+      path.join(
+        os.homedir(),
+        ".npm-global",
+        "lib",
+        "node_modules",
+        "@earendil-works",
+        "pi-coding-agent",
+        "dist",
+        "bundle",
+        "cli.js",
+      ),
+    );
+  }
+
+  for (const candidate of globalCandidates) {
+    if (isFile(candidate) && nodeExe) {
+      return [nodeExe, candidate];
+    }
+  }
+
+  const candidateNames =
+    process.platform === "win32"
+      ? ["pi.cmd", "pi.exe", "pi.bat", "pi"]
+      : ["pi"];
+  const pathValue = env.PATH ?? env.Path ?? env.path ?? "";
+  for (const dir of pathValue.split(path.delimiter).filter(Boolean)) {
+    for (const name of candidateNames) {
+      const found = path.join(dir, name);
+      if (!isFile(found)) continue;
+      if (process.platform === "win32" && /\.(cmd|bat)$/i.test(found)) {
+        const foundDir = path.dirname(found);
+        const bundled = path.join(
+          foundDir,
+          "node_modules",
+          "@earendil-works",
+          "pi-coding-agent",
+          "dist",
+          "bundle",
+          "cli.js",
+        );
+        const localNode = path.join(foundDir, "node.exe");
+        if (isFile(bundled)) {
+          const resolvedNode = isFile(localNode) ? localNode : nodeExe;
+          if (resolvedNode) return [resolvedNode, bundled];
+        }
+      }
+      return [found];
+    }
+  }
+
+  throw new Error(
+    "Could not locate Pi CLI. Install @earendil-works/pi-coding-agent, add 'pi' to PATH, or set PI_CLI_JS.",
+  );
+}
+
+export interface PiArgsOptions {
+  model: string;
+  effort: string | null;
+  sandbox?: string;
+  resume?: boolean;
+  sessionId?: string | null;
+}
+
+export const PI_WORKSPACE_WRITE_ERROR =
+  "Pi CLI does not support sandbox 'workspace-write'. Use 'read-only' (tools limited to read,grep,find,ls) or 'danger-full-access' (workspace-write is only supported by Codex CLI).";
+
+export function buildPiArgs(options: PiArgsOptions): string[] {
+  if (options.sandbox === "workspace-write") {
+    throw new Error(PI_WORKSPACE_WRITE_ERROR);
+  }
+  const args = ["--print", "--mode", "json", "--model", options.model];
+  if (options.effort) {
+    args.push("--thinking", options.effort);
+  }
+  if (!options.resume && options.sandbox === "read-only") {
+    args.push("--tools", "read,grep,find,ls");
+  }
+  if (options.resume) {
+    if (options.sessionId) {
+      args.push("--session", options.sessionId);
+    } else {
+      args.push("--continue");
+    }
+  }
+  return args;
+}
+
+function formatToolResult(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    const texts = value
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object") {
+          const record = part as Record<string, unknown>;
+          if (typeof record.text === "string") return record.text;
+          if (typeof record.content === "string") return record.content;
+        }
+        return "";
+      })
+      .filter((part) => part.trim().length > 0);
+    if (texts.length > 0) return texts.join("\n");
+    try {
+      return JSON.stringify(value, null, 2);
+    } catch {
+      return String(value);
+    }
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    if (record.content !== undefined) {
+      const nested = formatToolResult(record.content);
+      if (nested.trim()) return nested;
+    }
+    if (typeof record.output === "string") return record.output;
+    if (typeof record.text === "string") return record.text;
+  }
+  if (value === undefined || value === null) return "";
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+interface PiContentPart {
+  type?: string;
+  text?: string;
+  thinking?: string;
+  id?: string;
+  name?: string;
+  arguments?: unknown;
+}
+
+interface PiMessage {
+  role?: string;
+  content?: PiContentPart[] | string;
+  stopReason?: string;
+  errorMessage?: string;
+  timestamp?: number | string;
+}
+
+/**
+ * Incremental parser for Pi CLI `--mode json` JSONL output.
+ */
+export class PiStreamParser {
+  sessionId: string | null = null;
+  finalMessage = "";
+  error = "";
+
+  private readonly sink: StreamSink;
+  private readonly seenToolCallIds = new Set<string>();
+  private readonly toolNames = new Map<string, string>();
+  private readonly seenMessageFingerprints = new Set<string>();
+  private streamText = "";
+  private streamThinking = "";
+
+  constructor(sink: StreamSink) {
+    this.sink = sink;
+  }
+
+  feedLine(line: string): void {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      event = parsed as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    this.feedEvent(event);
+  }
+
+  feedEvent(event: Record<string, unknown>): void {
+    const kind = typeof event.type === "string" ? event.type : "";
+
+    switch (kind) {
+      case "session": {
+        const id = typeof event.id === "string" ? event.id.trim() : "";
+        if (id) {
+          this.sessionId = id;
+          this.sink.setSessionId(id);
+          this.sink.updateActivity(`Session ${id}`);
+        }
+        break;
+      }
+      case "message_update": {
+        this.handleMessageUpdate(event);
+        break;
+      }
+      case "message_end":
+      case "turn_end": {
+        const message = event.message;
+        if (message && typeof message === "object") {
+          this.handleMessage(message as PiMessage);
+        }
+        break;
+      }
+      case "tool_execution_start": {
+        this.handleToolExecutionStart(event);
+        break;
+      }
+      case "tool_execution_end": {
+        this.handleToolExecutionEnd(event);
+        break;
+      }
+      case "error": {
+        const detail = this.extractEventError(event);
+        if (detail) this.setError(detail, true);
+        break;
+      }
+      case "agent_settled": {
+        if (event.aborted === true && !this.error) {
+          this.setError("Pi session aborted.", true);
+        }
+        this.sink.updateActivity("Pi agent settled");
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  finalize(): void {
+    if (this.streamThinking.trim()) {
+      const text = this.streamThinking.trim();
+      this.streamThinking = "";
+      this.sink.addEvent("thinking", "Thinking", text);
+    }
+    if (this.streamText.trim()) {
+      const text = this.streamText.trim();
+      this.streamText = "";
+      this.finalMessage = text;
+      this.sink.addEvent("message", "Assistant message", text);
+    }
+  }
+
+  private handleMessageUpdate(event: Record<string, unknown>): void {
+    const update = event.assistantMessageEvent;
+    if (!update || typeof update !== "object") return;
+    const record = update as Record<string, unknown>;
+    const updateType = typeof record.type === "string" ? record.type : "";
+
+    if (updateType === "text_delta" && typeof record.delta === "string") {
+      this.streamText += record.delta;
+      const preview = this.streamText.replace(/\s+/g, " ").trim().slice(0, 120);
+      this.sink.updateActivity(`Writing: ${preview}`);
+      return;
+    }
+    if (updateType === "thinking_delta" && typeof record.delta === "string") {
+      this.streamThinking += record.delta;
+      const preview = this.streamThinking.replace(/\s+/g, " ").trim().slice(0, 120);
+      this.sink.updateActivity(`Thinking: ${preview}`);
+      return;
+    }
+    if (updateType === "toolcall_start") {
+      const name =
+        typeof record.toolName === "string"
+          ? record.toolName
+          : typeof record.name === "string"
+            ? record.name
+            : "tool";
+      this.sink.updateActivity(`Calling tool: ${name}`);
+      return;
+    }
+    if (updateType === "toolcall_end") {
+      const toolCall = record.toolCall;
+      if (toolCall && typeof toolCall === "object") {
+        const tc = toolCall as PiContentPart;
+        this.emitToolCall(tc);
+      }
+      return;
+    }
+    if (updateType === "error") {
+      const detail = this.extractEventError(record);
+      if (detail) this.setError(detail, true);
+    }
+  }
+
+  private handleMessage(message: PiMessage): void {
+    if (!message || message.role !== "assistant") return;
+
+    const fingerprint = this.fingerprintMessage(message);
+    if (this.seenMessageFingerprints.has(fingerprint)) return;
+    this.seenMessageFingerprints.add(fingerprint);
+    if (this.seenMessageFingerprints.size > 200) {
+      const oldest = this.seenMessageFingerprints.values().next().value as
+        | string
+        | undefined;
+      if (oldest !== undefined) this.seenMessageFingerprints.delete(oldest);
+    }
+
+    const parts: PiContentPart[] = Array.isArray(message.content)
+      ? message.content
+      : typeof message.content === "string"
+        ? [{ type: "text", text: message.content }]
+        : [];
+
+    const thinkingParts: string[] = [];
+    const textParts: string[] = [];
+    const toolCallParts: PiContentPart[] = [];
+
+    for (const part of parts) {
+      if (!part || typeof part !== "object") continue;
+      if (part.type === "thinking" && typeof part.thinking === "string") {
+        const text = part.thinking.trim();
+        if (text) thinkingParts.push(text);
+      } else if (part.type === "text" && typeof part.text === "string") {
+        if (part.text.trim()) textParts.push(part.text);
+      } else if (part.type === "toolCall") {
+        toolCallParts.push(part);
+      }
+    }
+
+    for (const thinking of thinkingParts) {
+      this.sink.addEvent("thinking", "Thinking", thinking);
+    }
+    if (thinkingParts.length === 0 && this.streamThinking.trim()) {
+      const buffered = this.streamThinking.trim();
+      this.sink.addEvent("thinking", "Thinking", buffered);
+    }
+
+    const joinedText = textParts.join("\n").trim();
+    if (joinedText) {
+      this.finalMessage = joinedText;
+      this.sink.addEvent("message", "Assistant message", joinedText);
+    } else if (textParts.length === 0 && this.streamText.trim()) {
+      const buffered = this.streamText.trim();
+      this.finalMessage = buffered;
+      this.sink.addEvent("message", "Assistant message", buffered);
+    }
+
+    for (const tc of toolCallParts) {
+      this.emitToolCall(tc);
+    }
+
+    this.streamText = "";
+    this.streamThinking = "";
+
+    if (message.stopReason === "error" || message.errorMessage) {
+      const detail =
+        (typeof message.errorMessage === "string" && message.errorMessage.trim()) ||
+        "Pi model error";
+      this.setError(detail, true);
+    } else if (message.stopReason === "aborted") {
+      this.setError("Pi session aborted.", true);
+    } else if (message.stopReason === "length") {
+      this.setError(
+        "Response was truncated: the model reached its output token limit.",
+        true,
+      );
+    } else if (message.stopReason === "stop" || message.stopReason === "toolUse") {
+      if (!message.errorMessage) {
+        this.error = "";
+      }
+    }
+  }
+
+  private emitToolCall(tc: PiContentPart): void {
+    const id = typeof tc.id === "string" ? tc.id : "";
+    const name = typeof tc.name === "string" && tc.name ? tc.name : "tool";
+    if (id && this.seenToolCallIds.has(id)) {
+      this.toolNames.set(id, name);
+      return;
+    }
+    if (id) this.seenToolCallIds.add(id);
+    if (id) this.toolNames.set(id, name);
+    const args = tc.arguments === undefined ? {} : tc.arguments;
+    this.sink.addEvent("tool_call", `Tool call: ${name}`, formatToolResult(args));
+    this.sink.updateActivity(`Calling tool: ${name}`);
+  }
+
+  private handleToolExecutionStart(event: Record<string, unknown>): void {
+    const id = typeof event.toolCallId === "string" ? event.toolCallId : "";
+    const name =
+      typeof event.toolName === "string" && event.toolName
+        ? event.toolName
+        : "tool";
+    if (id) this.toolNames.set(id, name);
+    if (id && this.seenToolCallIds.has(id)) return;
+    if (id) this.seenToolCallIds.add(id);
+    const args = event.args === undefined ? {} : event.args;
+    this.sink.addEvent("tool_call", `Tool call: ${name}`, formatToolResult(args));
+    this.sink.updateActivity(`Calling tool: ${name}`);
+  }
+
+  private handleToolExecutionEnd(event: Record<string, unknown>): void {
+    const id = typeof event.toolCallId === "string" ? event.toolCallId : "";
+    const name =
+      (typeof event.toolName === "string" && event.toolName) ||
+      (id ? this.toolNames.get(id) : undefined) ||
+      "tool";
+    const isError = event.isError === true;
+    const resultText = formatToolResult(event.result);
+    this.sink.addEvent(
+      "tool_result",
+      `${isError ? "Tool error" : "Tool result"}: ${name}`,
+      resultText,
+    );
+    this.sink.updateActivity(
+      isError ? `Tool failed: ${name}` : `Tool finished: ${name}`,
+    );
+  }
+
+  private setError(detail: string, emit: boolean): void {
+    const normalized = detail.trim();
+    if (!normalized) return;
+    const changed = normalized !== this.error;
+    this.error = normalized;
+    if (emit && (changed || !this.error)) {
+      this.sink.addEvent("error", "Pi error", normalized);
+    }
+    this.sink.updateActivity(`Error: ${normalized}`);
+  }
+
+  private extractEventError(event: Record<string, unknown>): string {
+    const source = event.error ?? event.message ?? event;
+    if (typeof source === "string") return source.trim();
+    if (source && typeof source === "object") {
+      const record = source as Record<string, unknown>;
+      if (typeof record.message === "string" && record.message.trim()) {
+        return record.message.trim();
+      }
+      if (typeof record.errorMessage === "string" && record.errorMessage.trim()) {
+        return record.errorMessage.trim();
+      }
+      if (record.error !== undefined) {
+        return this.extractEventError(record);
+      }
+    }
+    if (typeof event.message === "string" && event.message.trim()) {
+      return event.message.trim();
+    }
+    return "";
+  }
+
+  private fingerprintMessage(message: PiMessage): string {
+    let content = "";
+    try {
+      content = JSON.stringify(message.content ?? "");
+    } catch {
+      content = String(message.content ?? "");
+    }
+    return `${message.timestamp ?? ""}|${message.stopReason ?? ""}|${content}`;
+  }
+}
+
+export type { EventKind };

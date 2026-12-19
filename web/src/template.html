@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Workers Monitor | Harnesses Orchestrator</title>
+    <style>
+/*__INLINE_CSS__*/
+    </style>
+  </head>
+  <body>
+    <div id="app" class="shell">
+      <header class="topbar">
+        <div class="topbar-title-group">
+          <h1 class="title">Workers Monitor</h1>
+          <span id="running-pill" class="count-pill" hidden>
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span id="running-count">0</span> running
+          </span>
+          <span id="total-pill" class="count-pill muted">
+            <span id="total-count">0</span> total
+          </span>
+        </div>
+        <div class="topbar-actions">
+          <div class="filter-group" role="group" aria-label="Filter workers by status">
+            <button type="button" class="filter-btn" data-filter="all" aria-pressed="true">All</button>
+            <button type="button" class="filter-btn" data-filter="active" aria-pressed="false">Active</button>
+            <button type="button" class="filter-btn" data-filter="done" aria-pressed="false">Done</button>
+            <button type="button" class="filter-btn" data-filter="error" aria-pressed="false">Error</button>
+          </div>
+          <button type="button" id="refresh-btn" class="icon-btn" aria-label="Refresh workers">Refresh</button>
+          <button type="button" id="clear-btn" class="icon-btn" aria-label="Clear finished workers">Clear</button>
+        </div>
+      </header>
+
+      <main class="workspace" id="workspace">
+        <aside class="sidebar" aria-label="Worker sessions">
+          <ul id="job-list" class="job-list" role="list"></ul>
+          <div id="empty-list" class="empty-state" hidden>
+            <p class="empty-title">No worker sessions yet</p>
+            <p class="empty-hint">Pi CLI (DeepSeek Flash) and Codex CLI (GPT-6.3 Astra) jobs will stream here automatically.</p>
+          </div>
+        </aside>
+
+        <section class="detail" aria-label="Selected worker details">
+          <div id="detail-empty" class="empty-state detail-empty">
+            <p class="empty-title">Select a worker to inspect live output</p>
+            <p class="empty-hint">Real-time thinking, tool calls, stderr logs, and final answers appear here.</p>
+          </div>
+
+          <div id="detail-body" class="detail-body" hidden>
+            <div class="detail-header">
+              <div class="detail-heading-row">
+                <span id="detail-status-badge" class="status-badge">running</span>
+                <h2 id="detail-title" class="detail-title">Worker</h2>
+                <span id="detail-elapsed" class="mono muted">0.0s</span>
+              </div>
+              <div class="detail-meta-row">
+                <span id="detail-backend" class="meta-chip">Pi CLI</span>
+                <span id="detail-model" class="meta-chip mono">magpie/deepseek-flash</span>
+                <span id="detail-effort" class="meta-chip mono">high</span>
+                <button type="button" id="copy-session-btn" class="meta-chip action-chip mono" hidden>session</button>
+                <span id="detail-worktree" class="meta-chip mono" hidden>worktree</span>
+                <button type="button" id="cancel-btn" class="danger-btn" hidden>Cancel</button>
+              </div>
+              <details id="prompt-details" class="prompt-details">
+                <summary class="prompt-summary">Prompt</summary>
+                <pre id="detail-prompt" class="prompt-text"></pre>
+              </details>
+              <div class="view-tabs" role="group" aria-label="Output view">
+                <button type="button" class="view-btn" data-view="timeline" aria-pressed="true">Live Stream</button>
+                <button type="button" class="view-btn" data-view="final" aria-pressed="false">Final Output</button>
+              </div>
+            </div>
+
+            <div class="stream-wrap">
+              <div id="timeline-pane" class="stream-pane">
+                <div id="event-stream" class="event-stream"></div>
+              </div>
+              <div id="final-pane" class="stream-pane" hidden>
+                <pre id="final-output" class="final-output"></pre>
+              </div>
+              <button type="button" id="jump-bottom-btn" class="jump-bottom" hidden>Jump to latest</button>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <div id="announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+    </div>
+
+    <script type="module">
+/*__INLINE_JS__*/
+    </script>
+  </body>
+</html>
