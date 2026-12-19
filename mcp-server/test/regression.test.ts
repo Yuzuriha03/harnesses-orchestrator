@@ -334,9 +334,12 @@ test("Windows .cmd/.bat shims resolve npm entries and preserve quoted arguments"
         child.once("close", (code) => resolve({ code, stdout, stderr }));
       });
 
-    const rawRun = await run([rawShim, "hello world", "a&b", 'say "hi"']);
-    assert.equal(rawRun.code, 0, rawRun.stderr);
-    assert.deepEqual(JSON.parse(rawRun.stdout), ["hello world", "a&b", 'say "hi"']);
+    // Unresolvable .cmd/.bat shims must not fall back to cmd.exe with
+    // caller-controlled arguments.
+    await assert.rejects(
+      () => run([rawShim, "hello world", "a&b", 'say "hi"']),
+      /Refusing to execute Windows command shim/,
+    );
 
     const entry = path.join(dir, "node_modules", "fake", "bin", "cli.js");
     fs.mkdirSync(path.dirname(entry), { recursive: true });

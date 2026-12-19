@@ -3,14 +3,24 @@ import path from "node:path";
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { isFile } from "./discovery.ts";
 
-function quoteForCmd(value: string): string {
-  if (value.length === 0) return '""';
-  if (!/[\s"&|<>^()]/.test(value)) return value;
-  // Escape embedded quotes and trailing backslashes for the Windows CRT parser.
-  const escaped = value
-    .replace(/(\\*)"/g, '$1$1\\"')
-    .replace(/(\\*)$/, "$1$1");
-  return `"${escaped}"`;
+function unresolvedWindowsShimError(file: string): Error {
+  return new Error(
+    `Refusing to execute Windows command shim '${file}': could not resolve it to a native executable or Node.js JS entrypoint. Configure the harness command to point directly at the native binary or JS entrypoint instead of a .cmd/.bat shim.`,
+  );
+}
+
+/**
+ * Reject .cmd/.bat files on Windows that cannot be resolved to a native
+ * executable or Node.js JS entrypoint (callers must not fall back to cmd.exe).
+ */
+export function assertWindowsCommandSafe(
+  file: string,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  if (process.platform !== "win32" || !/\.(cmd|bat)$/i.test(file)) return;
+  if (!resolveWindowsShim(file, [], env)) {
+    throw unresolvedWindowsShimError(file);
+  }
 }
 
 function findShimNode(shimDir: string, env: NodeJS.ProcessEnv): string {
@@ -97,15 +107,7 @@ export function spawnProcess(
       const [nodeExe, entry, ...rest] = resolvedShim;
       return spawn(nodeExe as string, [entry as string, ...rest], options);
     }
-    const comspec = env.ComSpec || process.env.ComSpec || "cmd.exe";
-    const line = [file, ...args].map(quoteForCmd).join(" ");
-    // Wrap the whole command line once for `/s /c`, with verbatim arguments so
-    // Node does not add another layer of quoting around every argument.
-    return spawn(comspec, ["/d", "/s", "/c", `"${line}"`], {
-      ...options,
-      windowsHide: true,
-      windowsVerbatimArguments: true,
-    });
+    throw unresolvedWindowsShimError(file);
   }
 
   return spawn(file, args, spawnOptions);

@@ -4,6 +4,7 @@ import { MAX_SESSIONS } from "./config.ts";
 export interface SessionRecord {
   backend: Backend;
   model: string;
+  harness_id?: string;
 }
 
 /**
@@ -21,7 +22,14 @@ export class SessionStore {
     const id = sessionId.trim();
     if (!id) return;
     if (this.records.has(id)) this.records.delete(id);
-    this.records.set(id, { backend: record.backend, model: record.model });
+    const stored: SessionRecord = {
+      backend: record.backend,
+      model: record.model,
+    };
+    if (record.harness_id && record.harness_id !== record.backend) {
+      stored.harness_id = record.harness_id;
+    }
+    this.records.set(id, stored);
     while (this.records.size > this.maxSessions) {
       const oldest = this.records.keys().next().value as string | undefined;
       if (oldest === undefined) break;

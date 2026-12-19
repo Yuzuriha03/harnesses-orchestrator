@@ -1,4 +1,12 @@
-export type Backend = "pi" | "codex";
+export type HarnessType =
+  | "pi"
+  | "codex"
+  | "claude"
+  | "gemini"
+  | "opencode"
+  | "custom";
+
+export type Backend = HarnessType;
 
 export type JobStatus = "queued" | "running" | "done" | "error" | "cancelled";
 
@@ -22,6 +30,14 @@ export type ReasoningEffort =
   | "ultra"
   | "persistent";
 
+export interface TokenUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  reasoning_tokens?: number;
+  total_tokens?: number;
+}
+
 export interface StreamEvent {
   seq: number;
   ts_ms: number;
@@ -34,6 +50,7 @@ export interface JobSummary {
   job_id: string;
   label: string | null;
   backend: Backend;
+  harness_id: string;
   model: string;
   reasoning_effort: string | null;
   status: JobStatus;
@@ -46,6 +63,8 @@ export interface JobSummary {
   elapsed_seconds: number;
   event_count: number;
   last_activity: string;
+  usage: TokenUsage | null;
+  from_history: boolean;
 }
 
 export interface JobDetail extends JobSummary {
@@ -58,6 +77,7 @@ export interface StreamSink {
   addEvent(kind: EventKind, title: string, text: string): void;
   updateActivity(text: string): void;
   setSessionId(sessionId: string): void;
+  setUsage?: (usage: TokenUsage) => void;
 }
 
 export interface ToolTextContent {
@@ -83,8 +103,13 @@ export interface JsonRpcResponse {
   };
 }
 
+export type PromptMode = "stdin" | "arg";
+export type OutputMode = "text" | "jsonl";
+
 export interface PreparedRun {
   backend: Backend;
+  harness_id: string;
+  harness_name?: string;
   model: string;
   reasoning_effort: string | null;
   prompt: string;
@@ -95,8 +120,11 @@ export interface PreparedRun {
   timeoutSeconds: number;
   sandbox: SandboxMode;
   resumeSessionId: string | null;
+  promptMode?: PromptMode;
+  outputMode?: OutputMode;
+  envOverrides?: Record<string, string>;
   createCommand: (outFile: string | null) => string[];
-  /** Optional deferred workspace setup (e.g. Pi git worktree) run after admission. */
+  /** Optional deferred workspace setup (e.g. git worktree) run after admission. */
   prepareWorkspace?: () => { worktree: string | null; cwd: string };
 }
 

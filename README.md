@@ -5,7 +5,7 @@
 <h1 align="center">Harnesses Orchestrator</h1>
 
 <p align="center">
-  <strong>Cross-platform Antigravity Plugin & MCP App for orchestrating parallel Pi CLI and Codex CLI workers with a live Workers Monitor side pane.</strong>
+  <strong>Cross-platform Antigravity Plugin & MCP App for orchestrating any CLI coding harness (Pi, Codex, Claude Code, Gemini CLI, OpenCode, or custom CLIs) with a live Workers Monitor & Settings side pane.</strong>
 </p>
 
 <p align="center">
@@ -16,12 +16,20 @@
 
 ## Overview
 
-**Harnesses Orchestrator** turns the Antigravity main model into an engineering **Orchestrator** that delegates coding, debugging, refactoring, and investigation tasks to external CLI harnesses while keeping full visibility and control:
+**Harnesses Orchestrator** turns the Antigravity main model into an engineering **Orchestrator** that delegates coding, debugging, refactoring, review, and investigation tasks across **user-configurable CLI harnesses** with real-time visibility:
 
-- **Default Execution Worker — Pi CLI (`magpie/deepseek-flash`)**: Fast, cost-effective implementation, debugging, test authoring, and multi-module parallel execution (`low` / `high` / `max` thinking levels).
-- **Selective Independent Review — Codex CLI (`gpt-6.3-astra`)**: High-value cross-model read-only reviews for high-risk/complex changes, concurrency/security audits, or architecture escalations (`low`–`xhigh` proactive; `max` / `ultra` / `persistent` user-commanded only).
-- **Real-Time Side Pane UI — Workers Monitor (MCP App)**: Inspect up to **10 concurrent workers** live inside Antigravity's side pane (`aux_pane`) or sidebar (`global`), complete with streaming thinking blocks, tool calls, stderr logs, final outputs, one-click `session_id` copy, and process-tree cancellation.
-- **Zero-Dependency Runtime Bundle**: Written in strict TypeScript and bundled with `esbuild` into a single `server.mjs` using only Node.js built-ins—runs identically across Windows, macOS, and Linux.
+- **Universal Harness Compatibility**:
+  - Built-in drivers for **Pi CLI**, **OpenAI Codex CLI**, **Claude Code CLI**, **Gemini CLI**, and **OpenCode CLI**.
+  - **Custom CLI Adapter** (`type: "custom"`): plug in any other coding CLI or local script via `command` + `argsTemplate` (`{{prompt}}`, `{{model}}`, `{{effort}}`, `{{workdir}}`, `{{session_id}}`, `{{sandbox}}`) without shell injection (`shell: false`).
+- **Execution / Advisor Role Split & Customizable Dispatch Policy**:
+  - **Orchestrator** = Antigravity Main Agent (always frames goals, verifies diffs/tests, and routes dynamically).
+  - **Execution Model (`role: "execution"`)**: User-selected worker for coding, debugging, tests, scripts, and parallel fan-out (defaults to Pi CLI `magpie/deepseek-flash`).
+  - **Advisor Model (`role: "advisor"`)**: User-selected senior model for independent code reviews, architecture consultation, and escalations (defaults to Codex CLI `gpt-6.3-astra`).
+  - **Configurable Dispatch Policy**: Tune Advisor review frequency (`off` / `selective` / `always`), Advisor default & max proactive effort, user-gated efforts (`max`/`ultra`/`persistent`), max failure retries, parallel fan-out, local-only exceptions (`skipFrontend` / `skipPureText` / `skipTrivial`), and freeform `customNotes`—all editable in **Workers Monitor → Settings** or `config.json` with instant hot reload.
+- **Real-Time Side Pane — Workers Monitor (MCP App)**:
+  - Watch up to **10+ concurrent workers** stream live inside Antigravity's side pane (`aux_pane`) or sidebar (`global`).
+  - Features search & status filters, event-kind toggles (`Thinking` / `Tools` / `Messages` / `Errors`), **token usage telemetry** (`input` / `output` / `reasoning`), one-click **Copy Session ID / Output / Export Markdown**, **Send to Chat**, **Worktree Diff & Cleanup**, process-tree cancellation, and **persistent job history** across restarts.
+- **Zero-Dependency Cross-Platform Runtime**: Written in strict TypeScript and bundled with `esbuild` into a single `server.mjs` using only Node.js built-ins—runs identically on Windows, macOS, and Linux.
 
 ---
 
@@ -30,27 +38,36 @@
 ```text
 Antigravity Main Model (Orchestrator)
   │
-  ├── MCP Tools (harnesses-orchestrator_workers)
-  │     ├── worker_start / worker_wait / worker_status  (Async 10-way parallel pool)
-  │     ├── worker_exec / worker_resume                 (Sync single-task & session resume)
+  ├── Model-Visible MCP Tools (harnesses-orchestrator_workers)
+  │     ├── worker_start / worker_wait / worker_status  (Async semaphore-bounded parallel pool)
+  │     ├── worker_exec / worker_resume                 (Sync single-task & auto-routed session resume)
+  │     ├── worker_list_harnesses                       (Live discovery of enabled harnesses & models)
   │     └── open_monitor                                (Opens Workers Monitor side pane)
   │
-  ├── Backends (Real-time LF-framed JSONL streaming)
-  │     ├── Pi CLI     -> magpie/deepseek-flash  (default execution, optional detached Git worktrees)
-  │     └── Codex CLI  -> gpt-6.3-astra / gpt-6.2-sol (selective review & frontier escalation)
+  ├── Configurable Harness Backends (Real-time LF-framed JSONL streaming)
+  │     ├── Pi CLI       (default execution: magpie/deepseek-flash, low/high/max)
+  │     ├── Codex CLI    (default review: gpt-6.3-astra, low–xhigh + user-gated max/ultra/persistent)
+  │     ├── Claude Code  (stream-json, --permission-mode plan for read-only, --resume)
+  │     ├── Gemini CLI   (stream-json, --resume, token stats)
+  │     ├── OpenCode CLI (run --format json, --session)
+  │     └── Custom CLI   (argsTemplate token substitution, stdin/arg prompt, text/jsonl output)
+  │
+  ├── Persistent Data Directory (${PLUGIN_DATA} or ~/.gemini/harnesses-orchestrator/)
+  │     ├── config.json   (Hot-reloaded harness & model configuration, 0600 permissions)
+  │     └── history.json  (Bounded & secret-redacted finished job history, 0600 permissions)
   │
   └── MCP App UI (ui://harnesses-orchestrator/monitor.html)
-        └── Single-file HTML (@modelcontextprotocol/ext-apps) polling app-only tools
-            (app_list_jobs / app_get_job / app_cancel_job / app_clear_finished)
+        └── Single-file HTML (@modelcontextprotocol/ext-apps)
+            ├── Workers Tab  (app_list_jobs / app_get_job / app_cancel_job / app_clear_finished / app_worktree_action)
+            └── Settings Tab (app_get_config / app_save_config / app_reset_config / app_probe_harnesses)
 ```
 
 ---
 
 ## Prerequisites
 
-- **Node.js `>= 24`** (uses native ESM, `node:test`, and built-in TypeScript execution for tests)
-- **Pi CLI** (`@earendil-works/pi-coding-agent`) configured with your DeepSeek Flash / Magpie provider
-- **OpenAI Codex CLI** (standalone CLI or Codex Desktop bundled `codex.exe` on Windows) configured for `gpt-6.3-astra` / `gpt-6.2-sol`
+- **Node.js `>= 24`** (native ESM, `node:test`, and built-in TypeScript execution for tests)
+- At least one supported coding CLI installed and authenticated (**Pi CLI**, **Codex CLI**, **Claude Code**, **Gemini CLI**, **OpenCode**, or your own custom CLI)
 - **Git** (required only when using `worktree: true` for isolated parallel edits)
 
 ---
@@ -67,9 +84,12 @@ npm run setup
 1. Install frontend build dependencies (`@modelcontextprotocol/ext-apps` and `esbuild`) in `web/`.
 2. Bundle the **Workers Monitor** single-file HTML (`web/dist/monitor.html`).
 3. Bundle the zero-dependency MCP server (`mcp-server/dist/server.mjs`).
-4. Install the complete 6-file plugin bundle into `~/.gemini/config/plugins/harnesses-orchestrator/` (override destination via `AGY_PLUGIN_DIR`).
+4. Install the plugin bundle into `~/.gemini/config/plugins/harnesses-orchestrator/` (override with `AGY_PLUGIN_DIR`).
 
-After installation, open **Plugins / Customizations** in Antigravity to verify **Harnesses Orchestrator** is enabled, and open **Workers Monitor** from the side pane `+` menu (or ask the agent to call `open_monitor`).
+After installation:
+1. Open **Plugins / Customizations** in Antigravity and verify **Harnesses Orchestrator** is enabled.
+2. Open **Workers Monitor** from the side pane `+` menu (or ask the agent to call `open_monitor`).
+3. Switch to the **Settings** tab and click **Probe CLIs** to detect installed harnesses, enable the ones you want, and customize model profiles.
 
 ---
 
@@ -79,48 +99,59 @@ After installation, open **Plugins / Customizations** in Antigravity to verify *
 
 | Tool | Purpose |
 | --- | --- |
-| `worker_start` | Launch an async background worker (up to 10 concurrent) and return `job_id` immediately. |
-| `worker_wait` | Wait for one or more `job_ids` with a configurable `timeout_seconds` and collect results. |
+| `worker_start` | Launch an async background worker (supports `role: "execution" | "advisor"`, `harness`, `model`, `reasoning_effort`, `sandbox`, `worktree`) and return `job_id` immediately. |
+| `worker_wait` | Wait for one or more `job_ids` with configurable `timeout_seconds` and collect results. |
 | `worker_status` | Poll current status (`queued` / `running` / `done` / `error` / `cancelled`) and elapsed time. |
-| `worker_exec` | Run a single short task synchronously while still streaming live in Workers Monitor. |
-| `worker_resume` | Resume a prior Pi CLI (`--session`) or Codex CLI (`exec resume`) session by `session_id`. |
+| `worker_exec` | Run a single fast task synchronously while still streaming live in Workers Monitor. |
+| `worker_resume` | Resume a prior session by `session_id` (auto-routes back to the original harness & model). |
+| `worker_list_harnesses` | Inspect currently enabled harnesses, model profiles, `defaultExecutionProfile` / `defaultAdvisorProfile`, live `policy`, and concurrency limits (credentials/env strictly redacted). |
 | `open_monitor` | Open or focus the **Workers Monitor** MCP App side pane (`aux_pane` & `global`). |
 
-### App-Only Tools (Hidden from Model)
+### App-Only Tools (`visibility: ["app"]`, Hidden from Model)
 
 | Tool | Purpose |
 | --- | --- |
-| `app_list_jobs` | Fetch structured summaries of all tracked jobs for the monitor sidebar. |
+| `app_list_jobs` | Fetch structured summaries (including token usage & history) for the monitor sidebar. |
 | `app_get_job` | Incrementally fetch streamed events (`since_seq`) and full detail for a selected job. |
 | `app_cancel_job` | Terminate a running worker's process tree and mark it `cancelled`. |
-| `app_clear_finished` | Remove finished (`done` / `error` / `cancelled`) jobs from the monitor list. |
+| `app_clear_finished` | Remove finished (`done` / `error` / `cancelled`) jobs from the monitor and history. |
+| `app_get_config` | Load current `UserConfig` and config file path for the Settings tab. |
+| `app_save_config` | Validate, atomically write, and hot-reload `config.json` (updates semaphore `maxWorkers` live). |
+| `app_reset_config` | Reset `config.json` back to built-in defaults. |
+| `app_probe_harnesses` | Cross-platform probe of configured CLI executables and versions. |
+| `app_worktree_action` | Safely view `git status`/`git diff` or remove a tracked detached temp worktree (`harnesses-worktrees/`). |
 
 ---
 
-## Configuration (Environment Variables)
+## Configuration
 
-Configured in `plugin/mcp_config.json`:
+Settings are persisted to `config.json` (resolution order: `HARNESSES_CONFIG_PATH` → `${HARNESSES_DATA_DIR}/config.json` → `~/.gemini/harnesses-orchestrator/config.json`) and can be edited either in **Workers Monitor → Settings** or directly on disk (auto-reloads on file change).
+
+### Environment Variables (`plugin/mcp_config.json`)
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `HARNESSES_DEFAULT_MODEL` | `magpie/deepseek-flash` | Default model when `model` is omitted. |
-| `HARNESSES_MAX_WORKERS` | `10` | Maximum concurrent background workers (semaphore bound). |
+| `HARNESSES_DATA_DIR` | `${PLUGIN_DATA}` | Persistent directory storing `config.json` and `history.json`. |
+| `HARNESSES_CONFIG_PATH` | `<data_dir>/config.json` | Optional explicit path override for `config.json`. |
+| `HARNESSES_DEFAULT_MODEL` | `magpie/deepseek-flash` | Initial fallback model when no `config.json` exists yet. |
+| `HARNESSES_MAX_WORKERS` | `10` | Initial concurrency limit when no `config.json` exists yet. |
 | `PI_CLI_JS` / `PI_NODE_EXE` | Auto-detected | Optional override for Pi CLI bundle entrypoint and Node binary. |
 | `CODEX_CLI_PATH` | Auto-detected | Optional override for Codex CLI binary path. |
 | `HARNESSES_APP_HTML` | `<plugin>/ui/monitor.html` | Optional path override for live UI iteration without rebuilding. |
 
-### Supported Thinking / Reasoning Effort Levels
+### Default Built-in Profiles
 
-- **`magpie/deepseek-flash`** (Pi CLI): `low`, `high` *(default)*, `max`
-- **`gpt-6.3-astra`** (Codex CLI): `low`, `medium` *(default)*, `high`, `xhigh`, `max`, `ultra`, `persistent` *(3600s default timeout; `max`/`ultra`/`persistent` reserved for explicit user commands in `rules/AGENTS.md`)*
-- **`gpt-6.2-sol`** (Codex CLI): `low`, `medium`, `high`, `xhigh`, `max`, `ultra`
+- **`pi-deepseek-flash`** (Pi CLI · `magpie/deepseek-flash`, default execution): `low`, `high` *(default)*, `max`
+- **`codex-astra`** (Codex CLI · `gpt-6.3-astra`, default review): `low`, `medium` *(default)*, `high`, `xhigh`, `max`, `ultra`, `persistent` *(3600s timeout; `max`/`ultra`/`persistent` user-gated in `rules/AGENTS.md`)*
+- **`codex-sol`** (Codex CLI · `gpt-6.2-sol`): `low`, `medium` *(default)*, `high`, `xhigh`, `max`, `ultra`
+- Starter templates included for **Claude Code**, **Gemini CLI**, and **OpenCode** (enable in Settings with one click once installed).
 
 ---
 
 ## Development & Testing
 
 ```bash
-# Run all 50 unit & regression tests (zero external test framework)
+# Run all unit & regression tests (Node built-in node:test)
 npm test
 
 # Rebuild UI + MCP server bundles
@@ -138,8 +169,13 @@ npm run install:plugin
 harnesses-orchestrator/
 ├── plugin/                  # Antigravity plugin manifest, MCP config, AGENTS.md rules, SVG logo
 ├── mcp-server/              # Cross-platform TypeScript MCP server (zero runtime deps) + node:test suite
-├── web/                     # Workers Monitor MCP App UI (@modelcontextprotocol/ext-apps + esbuild)
-├── scripts/                 # Cross-platform plugin installer script
+│   ├── src/backends/        # Drivers: pi, codex, claude, gemini, opencode, custom
+│   ├── src/user-config.ts   # Persistent hot-reloaded config store & schema validation
+│   ├── src/probe.ts         # Cross-platform CLI health & version prober
+│   ├── src/history.ts       # Secret-redacted, multi-instance-safe job history store
+│   └── src/usage.ts         # Unified token usage extractor across harnesses
+├── web/                     # Workers Monitor & Settings MCP App UI (@modelcontextprotocol/ext-apps + esbuild)
+├── scripts/                 # Cross-platform plugin installer
 ├── README.md                # English documentation
 ├── README.zh-CN.md          # Simplified Chinese documentation
 └── LICENSE                  # MIT License

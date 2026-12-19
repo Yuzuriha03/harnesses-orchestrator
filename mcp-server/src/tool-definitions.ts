@@ -49,10 +49,21 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
       description:
         "Working directory for the task. Must exist. Defaults to the server current directory.",
     },
+    harness: {
+      type: "string",
+      description:
+        "Optional harness id override (for example 'pi', 'codex', 'claude', 'gemini', 'opencode', or a custom harness id from config.json). Disabled harnesses must be enabled in Workers Monitor Settings or config.json first.",
+    },
     model: {
       type: "string",
       description:
-        "Model slug. Pi CLI models: 'magpie/deepseek-flash' (aliases: 'deepseek-flash', 'pi:<model>'). Codex CLI models: 'gpt-6.3-astra', 'gpt-6.2-sol'. Defaults to HARNESSES_DEFAULT_MODEL, CODEX_DEFAULT_MODEL, or 'magpie/deepseek-flash'.",
+        "Model slug or ModelProfile id/alias (for example 'pi-deepseek-flash', 'codex-astra', 'magpie/deepseek-flash', 'gpt-6.3-astra') or '<harnessId>:<model>'. Defaults to the configured defaultExecutionProfile (or defaultAdvisorProfile when role is 'advisor').",
+    },
+    role: {
+      type: "string",
+      enum: ["execution", "advisor"],
+      description:
+        "Optional dispatch role. 'execution' (or omitted) resolves defaultExecutionProfile; 'advisor' resolves defaultAdvisorProfile and defaults reasoning_effort to policy.advisorDefaultEffort. Explicit model/harness overrides win.",
     },
     reasoning_effort: {
       type: "string",
@@ -160,6 +171,11 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           type: "string",
           description: "Working directory to run in. Must exist.",
         },
+        harness: {
+          type: "string",
+          description:
+            "Optional harness id override. Omit to reuse the recorded harness for session_id.",
+        },
         model: {
           type: "string",
           description:
@@ -178,6 +194,15 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         },
       },
       required: ["prompt"],
+    },
+  },
+  {
+    name: "worker_list_harnesses",
+    description:
+      "List enabled CLI harnesses, configured model profiles (roles, aliases, supported/default/user-gated efforts), default execution/advisor profiles, dispatch policy, and maxWorkers. Never returns harness environment secrets.",
+    inputSchema: {
+      type: "object",
+      properties: {},
     },
   },
   {
@@ -244,6 +269,79 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {},
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_get_config",
+    description:
+      "App-only tool: return the active user config, config.json path, and data directory.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_save_config",
+    description:
+      "App-only tool: validate and atomically save a full user config object, applying live reload and maxWorkers changes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        config: {
+          type: "object",
+          description: "Complete UserConfig object to validate and save.",
+        },
+      },
+      required: ["config"],
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_reset_config",
+    description:
+      "App-only tool: reset config.json to the built-in defaults and apply them live.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_probe_harnesses",
+    description:
+      "App-only tool: probe configured harness binaries in parallel (resolved path plus --version with a 5s timeout).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        harness_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of harness ids to probe. Defaults to all configured harnesses.",
+        },
+      },
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_worktree_action",
+    description:
+      "App-only tool: inspect a tracked job worktree diff or safely remove it (only paths inside <tmpdir>/harnesses-worktrees/).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Job id with a tracked worktree.",
+        },
+        action: {
+          type: "string",
+          enum: ["diff", "remove"],
+          description: "Worktree action to perform.",
+        },
+      },
+      required: ["job_id", "action"],
     },
     _meta: APP_ONLY_META,
   },

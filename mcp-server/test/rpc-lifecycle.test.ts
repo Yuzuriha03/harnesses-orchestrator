@@ -48,7 +48,7 @@ test("JSON-RPC lifecycle: initialize, initialized notification, ping", async () 
     const result = init.result as Record<string, unknown>;
     assert.equal(result.protocolVersion, "2024-11-05");
     assert.equal((result.serverInfo as Record<string, unknown>).name, "harnesses-orchestrator");
-    assert.equal((result.serverInfo as Record<string, unknown>).version, "0.1.0");
+    assert.equal((result.serverInfo as Record<string, unknown>).version, "0.2.0");
     const capabilities = result.capabilities as Record<string, unknown>;
     assert.ok(capabilities.tools);
     assert.ok(capabilities.resources);

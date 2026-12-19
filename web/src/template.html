@@ -12,8 +12,18 @@
   <body>
     <div id="app" class="shell">
       <header class="topbar">
-        <div class="topbar-title-group">
+        <div class="topbar-left">
           <h1 class="title">Workers Monitor</h1>
+          <div class="main-tablist" role="tablist" aria-label="Monitor views">
+            <button type="button" id="tab-workers" class="main-tab" role="tab" aria-selected="true" tabindex="0">
+              Workers
+            </button>
+            <button type="button" id="tab-settings" class="main-tab" role="tab" aria-selected="false" tabindex="-1">
+              Settings
+            </button>
+          </div>
+        </div>
+        <div class="topbar-right">
           <span id="running-pill" class="count-pill" hidden>
             <span class="pulse-dot" aria-hidden="true"></span>
             <span id="running-count">0</span> running
@@ -21,70 +31,263 @@
           <span id="total-pill" class="count-pill muted">
             <span id="total-count">0</span> total
           </span>
-        </div>
-        <div class="topbar-actions">
-          <div class="filter-group" role="group" aria-label="Filter workers by status">
-            <button type="button" class="filter-btn" data-filter="all" aria-pressed="true">All</button>
-            <button type="button" class="filter-btn" data-filter="active" aria-pressed="false">Active</button>
-            <button type="button" class="filter-btn" data-filter="done" aria-pressed="false">Done</button>
-            <button type="button" class="filter-btn" data-filter="error" aria-pressed="false">Error</button>
-          </div>
-          <button type="button" id="refresh-btn" class="icon-btn" aria-label="Refresh workers">Refresh</button>
-          <button type="button" id="clear-btn" class="icon-btn" aria-label="Clear finished workers">Clear</button>
+          <button type="button" id="refresh-btn" class="icon-btn">Refresh</button>
+          <button type="button" id="clear-btn" class="icon-btn">Clear</button>
         </div>
       </header>
 
-      <main class="workspace" id="workspace">
-        <aside class="sidebar" aria-label="Worker sessions">
-          <ul id="job-list" class="job-list" role="list"></ul>
-          <div id="empty-list" class="empty-state" hidden>
-            <p class="empty-title">No worker sessions yet</p>
-            <p class="empty-hint">Pi CLI (DeepSeek Flash) and Codex CLI (GPT-6.3 Astra) jobs will stream here automatically.</p>
-          </div>
-        </aside>
-
-        <section class="detail" aria-label="Selected worker details">
-          <div id="detail-empty" class="empty-state detail-empty">
-            <p class="empty-title">Select a worker to inspect live output</p>
-            <p class="empty-hint">Real-time thinking, tool calls, stderr logs, and final answers appear here.</p>
-          </div>
-
-          <div id="detail-body" class="detail-body" hidden>
-            <div class="detail-header">
-              <div class="detail-heading-row">
-                <span id="detail-status-badge" class="status-badge">running</span>
-                <h2 id="detail-title" class="detail-title">Worker</h2>
-                <span id="detail-elapsed" class="mono muted">0.0s</span>
+      <main class="main-panels">
+        <!-- Workers Tab Panel -->
+        <div id="panel-workers" class="tabpanel" role="tabpanel" aria-labelledby="tab-workers">
+          <div class="workspace">
+            <aside class="sidebar" aria-label="Worker sessions">
+              <div class="sidebar-controls">
+                <search class="search-box">
+                  <label for="job-search" class="visually-hidden">Filter workers</label>
+                  <input
+                    id="job-search"
+                    name="job-search"
+                    type="search"
+                    placeholder="Filter label, model, harness..."
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                  />
+                </search>
+                <div class="filter-group" role="group" aria-label="Filter workers by status">
+                  <button type="button" class="filter-btn" data-filter="all" aria-pressed="true">All</button>
+                  <button type="button" class="filter-btn" data-filter="active" aria-pressed="false">Active</button>
+                  <button type="button" class="filter-btn" data-filter="done" aria-pressed="false">Done</button>
+                  <button type="button" class="filter-btn" data-filter="error" aria-pressed="false">Error</button>
+                </div>
               </div>
-              <div class="detail-meta-row">
-                <span id="detail-backend" class="meta-chip">Pi CLI</span>
-                <span id="detail-model" class="meta-chip mono">magpie/deepseek-flash</span>
-                <span id="detail-effort" class="meta-chip mono">high</span>
-                <button type="button" id="copy-session-btn" class="meta-chip action-chip mono" hidden>session</button>
-                <span id="detail-worktree" class="meta-chip mono" hidden>worktree</span>
-                <button type="button" id="cancel-btn" class="danger-btn" hidden>Cancel</button>
+              <ul id="job-list" class="job-list" role="list"></ul>
+              <div id="empty-list" class="empty-state" hidden>
+                <p class="empty-title">No worker sessions</p>
+                <p class="empty-hint">Configure harnesses in Settings or launch a task via the orchestrator to watch live output here.</p>
               </div>
-              <details id="prompt-details" class="prompt-details">
-                <summary class="prompt-summary">Prompt</summary>
-                <pre id="detail-prompt" class="prompt-text"></pre>
+            </aside>
+
+            <section class="detail" aria-label="Selected worker details">
+              <div id="detail-empty" class="empty-state detail-empty">
+                <p class="empty-title">Select a worker to inspect live output</p>
+                <p class="empty-hint">Real-time thinking, tool calls, token usage, worktree diffs, and final outputs appear here.</p>
+              </div>
+
+              <div id="detail-body" class="detail-body" hidden>
+                <div class="detail-header">
+                  <div class="detail-heading-row">
+                    <span id="detail-status-badge" class="status-badge">running</span>
+                    <h2 id="detail-title" class="detail-title">Worker</h2>
+                    <span id="detail-elapsed" class="mono muted">0.0s</span>
+                  </div>
+
+                  <div class="detail-meta-row">
+                    <span id="detail-backend" class="meta-chip">Pi CLI</span>
+                    <span id="detail-model" class="meta-chip mono">magpie/deepseek-flash</span>
+                    <span id="detail-effort" class="meta-chip mono">high</span>
+                    <span id="detail-usage" class="meta-chip mono" hidden>0 tok</span>
+                    <button type="button" id="copy-session-btn" class="meta-chip action-chip mono" hidden>session</button>
+                    <button type="button" id="copy-output-btn" class="meta-chip action-chip">Copy Output</button>
+                    <button type="button" id="export-md-btn" class="meta-chip action-chip">Export MD</button>
+                    <button type="button" id="send-chat-btn" class="meta-chip action-chip" hidden>Send to Chat</button>
+                    <button type="button" id="cancel-btn" class="danger-btn" hidden>Cancel</button>
+                  </div>
+
+                  <div id="worktree-bar" class="worktree-bar" hidden>
+                    <span id="detail-worktree" class="meta-chip mono worktree-path"></span>
+                    <button type="button" id="wt-diff-btn" class="icon-btn">View Diff</button>
+                    <button type="button" id="wt-remove-btn" class="danger-btn">Remove Worktree</button>
+                  </div>
+
+                  <details id="wt-diff-details" class="prompt-details" hidden>
+                    <summary class="prompt-summary">Worktree Diff</summary>
+                    <pre id="wt-diff-pre" class="prompt-text"></pre>
+                  </details>
+
+                  <details id="prompt-details" class="prompt-details">
+                    <summary class="prompt-summary">Prompt</summary>
+                    <pre id="detail-prompt" class="prompt-text"></pre>
+                  </details>
+
+                  <div class="detail-toolbar">
+                    <div class="view-tabs" role="group" aria-label="Output view">
+                      <button type="button" class="view-btn" data-view="timeline" aria-pressed="true">Live Stream</button>
+                      <button type="button" class="view-btn" data-view="final" aria-pressed="false">Final Output</button>
+                    </div>
+                    <div id="kind-filters" class="kind-filters" role="group" aria-label="Event filters">
+                      <button type="button" class="kind-chip" data-kind="thinking" aria-pressed="true">Thinking</button>
+                      <button type="button" class="kind-chip" data-kind="tools" aria-pressed="true">Tools</button>
+                      <button type="button" class="kind-chip" data-kind="message" aria-pressed="true">Messages</button>
+                      <button type="button" class="kind-chip" data-kind="error" aria-pressed="true">Errors</button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="stream-wrap">
+                  <div id="timeline-pane" class="stream-pane">
+                    <div id="event-stream" class="event-stream"></div>
+                  </div>
+                  <div id="final-pane" class="stream-pane" hidden>
+                    <pre id="final-output" class="final-output"></pre>
+                  </div>
+                  <button type="button" id="jump-bottom-btn" class="jump-bottom" hidden>Jump to latest</button>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <!-- Settings Tab Panel -->
+        <div id="panel-settings" class="tabpanel" role="tabpanel" aria-labelledby="tab-settings" hidden>
+          <div class="settings-scroll">
+            <div id="settings-banner" class="banner" role="status" hidden></div>
+
+            <form id="settings-form" class="settings-form" aria-labelledby="settings-heading">
+              <div class="settings-top-bar">
+                <div>
+                  <h2 id="settings-heading" class="section-heading">Harnesses & Models Configuration</h2>
+                  <p class="section-hint">
+                    Config file:
+                    <button type="button" id="copy-config-path-btn" class="inline-code-btn mono">loading...</button>
+                  </p>
+                </div>
+                <div class="settings-actions">
+                  <button type="button" id="probe-all-btn" class="icon-btn">Probe CLIs</button>
+                  <button type="button" id="reset-config-btn" class="icon-btn">Reset Defaults</button>
+                  <button type="submit" id="save-config-btn" class="primary-btn">Save Settings</button>
+                </div>
+              </div>
+
+              <fieldset class="card-fieldset">
+                <legend>Execution & Advisor Models</legend>
+                <div class="grid-fields">
+                  <div class="field">
+                    <label for="cfg-default-exec">Execution Model (Default Worker)</label>
+                    <select id="cfg-default-exec" name="defaultExecutionProfile"></select>
+                  </div>
+                  <div class="field">
+                    <label for="cfg-default-advisor">Advisor Model (Review & Consultation)</label>
+                    <select id="cfg-default-advisor" name="defaultAdvisorProfile"></select>
+                  </div>
+                  <div class="field">
+                    <label for="cfg-max-workers">Max Parallel Workers (1–32)</label>
+                    <input id="cfg-max-workers" name="maxWorkers" type="number" min="1" max="32" required />
+                  </div>
+                  <div class="field">
+                    <label for="cfg-timeout">Default Timeout (sec)</label>
+                    <input id="cfg-timeout" name="defaultTimeoutSeconds" type="number" min="10" max="86400" required />
+                  </div>
+                  <div class="field">
+                    <label for="cfg-persistent-timeout">Persistent Timeout (sec)</label>
+                    <input id="cfg-persistent-timeout" name="persistentTimeoutSeconds" type="number" min="60" max="86400" required />
+                  </div>
+                  <div class="field field-checkbox">
+                    <input id="cfg-persist-history" name="persistHistory" type="checkbox" />
+                    <label for="cfg-persist-history">Persist finished job history across restarts</label>
+                  </div>
+                </div>
+              </fieldset>
+
+              <fieldset class="card-fieldset">
+                <legend>Dispatch Policy (Orchestrator Rules)</legend>
+                <div class="grid-fields">
+                  <div class="field">
+                    <label for="pol-review-mode">Advisor Review Frequency</label>
+                    <select id="pol-review-mode" name="advisorReviewMode">
+                      <option value="selective">Selective (High-risk / Complex / Milestones)</option>
+                      <option value="always">Always (After every implementation)</option>
+                      <option value="off">Off (Explicit user request only)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="pol-advisor-effort">Advisor Default Effort</label>
+                    <select id="pol-advisor-effort" name="advisorDefaultEffort">
+                      <option value="low">low</option>
+                      <option value="medium">medium</option>
+                      <option value="high">high</option>
+                      <option value="xhigh">xhigh</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="pol-advisor-max-effort">Advisor Max Proactive Effort</label>
+                    <select id="pol-advisor-max-effort" name="advisorMaxProactiveEffort">
+                      <option value="low">low</option>
+                      <option value="medium">medium</option>
+                      <option value="high">high</option>
+                      <option value="xhigh">xhigh</option>
+                      <option value="max">max</option>
+                      <option value="ultra">ultra</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="pol-gated-efforts">User-Gated Efforts (CSV)</label>
+                    <input id="pol-gated-efforts" name="advisorUserGatedEfforts" type="text" placeholder="max, ultra, persistent" autocapitalize="none" spellcheck="false" />
+                  </div>
+                  <div class="field">
+                    <label for="pol-advisor-retries">Advisor Max Retries on Failure (0–3)</label>
+                    <input id="pol-advisor-retries" name="advisorMaxRetries" type="number" min="0" max="3" required />
+                  </div>
+                  <div class="field field-checkbox">
+                    <input id="pol-parallel" name="enableParallel" type="checkbox" />
+                    <label for="pol-parallel">Enable parallel subtask fan-out</label>
+                  </div>
+                  <div class="field field-checkbox">
+                    <input id="pol-skip-frontend" name="skipFrontend" type="checkbox" />
+                    <label for="pol-skip-frontend">Handle frontend / UI tasks locally in Orchestrator</label>
+                  </div>
+                  <div class="field field-checkbox">
+                    <input id="pol-skip-text" name="skipPureText" type="checkbox" />
+                    <label for="pol-skip-text">Handle pure text / docs / translations locally</label>
+                  </div>
+                  <div class="field field-checkbox">
+                    <input id="pol-skip-trivial" name="skipTrivial" type="checkbox" />
+                    <label for="pol-skip-trivial">Handle trivial Q&amp;A / 1-line tweaks locally</label>
+                  </div>
+                </div>
+                <div class="field field-spaced">
+                  <label for="pol-custom-notes">Custom Dispatch Notes (Optional instructions read by Orchestrator)</label>
+                  <textarea id="pol-custom-notes" name="customNotes" rows="3" placeholder="e.g. Always consult Advisor for Rust unsafe/FFI or DB schema migrations."></textarea>
+                </div>
+              </fieldset>
+
+              <fieldset class="card-fieldset">
+                <legend>CLI Harnesses</legend>
+                <div id="harnesses-editor" class="card-stack"></div>
+                <div class="stack-footer">
+                  <button type="button" id="add-harness-btn" class="icon-btn">+ Add Custom Harness</button>
+                </div>
+              </fieldset>
+
+              <fieldset class="card-fieldset">
+                <legend>Model Profiles</legend>
+                <div id="models-editor" class="card-stack"></div>
+                <div class="stack-footer">
+                  <button type="button" id="add-model-btn" class="icon-btn">+ Add Model Profile</button>
+                </div>
+              </fieldset>
+
+              <details class="card-fieldset raw-json-details">
+                <summary class="prompt-summary">Raw config.json Editor (Advanced)</summary>
+                <div class="field raw-json-body">
+                  <label for="raw-json-textarea">Edit raw JSON directly and click Apply JSON</label>
+                  <textarea
+                    id="raw-json-textarea"
+                    name="rawJson"
+                    rows="14"
+                    class="mono"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                  ></textarea>
+                  <div class="stack-footer">
+                    <button type="button" id="apply-raw-json-btn" class="icon-btn">Apply JSON & Save</button>
+                  </div>
+                </div>
               </details>
-              <div class="view-tabs" role="group" aria-label="Output view">
-                <button type="button" class="view-btn" data-view="timeline" aria-pressed="true">Live Stream</button>
-                <button type="button" class="view-btn" data-view="final" aria-pressed="false">Final Output</button>
-              </div>
-            </div>
-
-            <div class="stream-wrap">
-              <div id="timeline-pane" class="stream-pane">
-                <div id="event-stream" class="event-stream"></div>
-              </div>
-              <div id="final-pane" class="stream-pane" hidden>
-                <pre id="final-output" class="final-output"></pre>
-              </div>
-              <button type="button" id="jump-bottom-btn" class="jump-bottom" hidden>Jump to latest</button>
-            </div>
+            </form>
           </div>
-        </section>
+        </div>
       </main>
 
       <div id="announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>

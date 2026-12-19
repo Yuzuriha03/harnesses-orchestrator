@@ -5,7 +5,7 @@
 <h1 align="center">Harnesses Orchestrator</h1>
 
 <p align="center">
-  <strong>跨平台 Antigravity 插件与 MCP App：统一编排 Pi CLI 与 Codex CLI 并发子智能体，并提供实时流式 Workers Monitor 侧栏监控面板。</strong>
+  <strong>跨平台 Antigravity 插件与 MCP App：自由接入并并发编排各类编程 CLI（Pi、Codex、Claude Code、Gemini CLI、OpenCode 及自定义 CLI），内置实时流式 Workers Monitor 与可视化配置面板。</strong>
 </p>
 
 <p align="center">
@@ -16,12 +16,20 @@
 
 ## 项目简介
 
-**Harnesses Orchestrator** 将 Antigravity 主模型升级为工程 **Orchestrator（总控调度器）**，把编码实现、排错重构与深度代码调研自动委派给外部 CLI Harness，同时保持全程可控与实时可视化：
+**Harnesses Orchestrator** 将 Antigravity 主模型升级为工程 **Orchestrator（总控调度器）**，让你可以按需把编码、排错、重构、代码审查和深度调研委派给任意已接入的外部 CLI Harness，并全程实时掌控运行状态：
 
-- **默认执行模型 — Pi CLI（`magpie/deepseek-flash`）**：高效承担日常编码、单测、脚本、Bug 修复以及多模块并发任务（支持 `low` / `high` / `max` 三档思考深度）。
-- **按需独立审查 — Codex CLI（`gpt-6.3-astra`）**：针对安全鉴权、并发锁、`unsafe`/FFI、大型跨模块重构等高风险改动提供异构只读代码审查（主模型可主动指派 `low`–`xhigh`，常规审查默认 `medium`；`max` / `ultra` / `persistent` 仅在用户显式下令时启用）。
-- **实时侧栏面板 — Workers Monitor（MCP App）**：在 Antigravity 右侧辅助栏（`aux_pane`）或左侧全局栏（`global`）中实时查看最多 **10 路并发 Worker** 的运行状态、流式思考过程、工具调用、报错日志与最终输出，支持一键复制 `session_id` 和直接终止子进程树。
-- **跨平台零运行时依赖**：后端采用严格 TypeScript 编写，使用 `esbuild` 打包为单个 `server.mjs`（仅依赖 Node.js 内置模块），在 Windows、macOS、Linux 上开箱即用。
+- **通用多 Harness 兼容**：
+  - 原生内置 5 大驱动：**Pi CLI**、**OpenAI Codex CLI**、**Claude Code CLI**、**Gemini CLI**、**OpenCode CLI**；
+  - **自定义 CLI 适配器（`type: "custom"`）**：通过 `command` + `argsTemplate`（支持 `{{prompt}}`、`{{model}}`、`{{effort}}`、`{{workdir}}`、`{{session_id}}`、`{{sandbox}}` 占位符，全程 `shell: false` 防注入）接入任意其他编程 CLI 或本地脚本。
+- **执行模型 / 顾问模型分工 + 可定制调度策略**：
+  - **Orchestrator（编排总控）** = Antigravity 主代理（始终负责拆解边界、验收 diff 与测试，并按实时策略调度）。
+  - **执行模型（`role: "execution"`）**：由用户指定的编码主力（默认 Pi CLI `magpie/deepseek-flash`），负责功能实现、排错、单测、脚本与多路并发执行。
+  - **顾问模型（`role: "advisor"`）**：由用户指定的高阶顾问（默认 Codex CLI `gpt-6.3-astra`），负责独立代码审查、架构咨询与跨模块疑难升级。
+  - **可视化调度策略（Dispatch Policy）**：在 **Workers Monitor → Settings** 或 `config.json` 中随时调整顾问审查频率（`off` / `selective` / `always`）、顾问默认/主动最高思考深度、仅限用户指令档位（`max`/`ultra`/`persistent`）、失败最大重试次数、并发开关、本地直出例外（前端 / 纯文字 / 琐碎改动）以及自定义调度备注，保存即热生效，且支持一键 **Probe CLIs** 探测本机各 CLI 安装与版本状态。
+- **实时流式侧栏 — Workers Monitor（MCP App）**：
+  - 在 Antigravity 右侧辅助栏（`aux_pane`）或左侧栏（`global`）实时监控最多 **10+ 路并发 Worker**；
+  - 支持关键词搜索、状态筛选、事件类型开关（`Thinking` / `Tools` / `Messages` / `Errors`）、**Token 用量统计**（输入 / 输出 / 思考 token）、一键**复制 Session ID / 复制输出 / 导出 Markdown**、**发送到对话（Send to Chat）**、**Worktree Diff 查看与一键清理**、终止进程树，以及跨重启的**历史任务持久化**。
+- **跨平台零运行时依赖**：采用严格 TypeScript 编写，`esbuild` 打包为单个 `server.mjs`（仅使用 Node.js 内置模块），Windows / macOS / Linux 一致运行。
 
 ---
 
@@ -30,27 +38,36 @@
 ```text
 Antigravity 主模型（Orchestrator）
   │
-  ├── MCP 工具层（harnesses-orchestrator_workers）
-  │     ├── worker_start / worker_wait / worker_status  （异步 10 路并发任务池）
-  │     ├── worker_exec / worker_resume                 （单任务同步执行与原后端会话续接）
+  ├── 模型可见 MCP 工具（harnesses-orchestrator_workers）
+  │     ├── worker_start / worker_wait / worker_status  （信号量控制的异步并发任务池）
+  │     ├── worker_exec / worker_resume                 （单任务同步执行与按 session_id 自动路由续接）
+  │     ├── worker_list_harnesses                       （动态查询已启用 Harness 与模型清单）
   │     └── open_monitor                                （打开 Workers Monitor 侧栏面板）
   │
-  ├── 底层 CLI 适配（严格 LF 分帧的实时 JSONL 流式解析）
-  │     ├── Pi CLI     -> magpie/deepseek-flash         （默认执行引擎，支持独立 detached Git worktree 隔离）
-  │     └── Codex CLI  -> gpt-6.3-astra / gpt-6.2-sol   （选择性独立审查与前沿架构升级）
+  ├── 可配置 Harness 驱动层（严格 LF 分帧的实时 JSONL 流式解析）
+  │     ├── Pi CLI       （默认执行：magpie/deepseek-flash，low/high/max）
+  │     ├── Codex CLI    （默认审查：gpt-6.3-astra，low–xhigh + 用户指令限定 max/ultra/persistent）
+  │     ├── Claude Code  （stream-json、只读 plan 模式、--resume 续接）
+  │     ├── Gemini CLI   （stream-json、--resume、token stats）
+  │     ├── OpenCode CLI （run --format json、--session）
+  │     └── Custom CLI   （argsTemplate 模板替换、stdin/arg 传参、text/jsonl 输出）
+  │
+  ├── 持久化数据目录（${PLUGIN_DATA} 或 ~/.gemini/harnesses-orchestrator/）
+  │     ├── config.json   （热重载的 Harness 与模型配置，0600 私有权限）
+  │     └── history.json  （自动脱敏、多实例合并的近期完成任务记录，0600 私有权限）
   │
   └── MCP App 前端（ui://harnesses-orchestrator/monitor.html）
-        └── 单文件自包含 HTML（内联 @modelcontextprotocol/ext-apps SDK），轮询面板专属工具
-            （app_list_jobs / app_get_job / app_cancel_job / app_clear_finished）
+        └── 单文件自包含 HTML（内联 @modelcontextprotocol/ext-apps SDK）
+            ├── Workers 标签页  （app_list_jobs / app_get_job / app_cancel_job / app_clear_finished / app_worktree_action）
+            └── Settings 标签页 （app_get_config / app_save_config / app_reset_config / app_probe_harnesses）
 ```
 
 ---
 
 ## 环境要求
 
-- **Node.js `>= 24`**（使用原生 ESM、`node:test` 以及内置 TypeScript 执行能力）
-- **Pi CLI**（`@earendil-works/pi-coding-agent`）并已配置好 DeepSeek Flash / Magpie 模型提供商
-- **OpenAI Codex CLI**（独立 CLI 或 Windows 版 Codex Desktop 内置 `codex.exe`）并已配置 `gpt-6.3-astra` / `gpt-6.2-sol`
+- **Node.js `>= 24`**（原生 ESM、`node:test` 以及内置 TypeScript 执行能力）
+- 至少安装并登录了一个受支持的编程 CLI（**Pi CLI**、**Codex CLI**、**Claude Code**、**Gemini CLI**、**OpenCode** 或自定义 CLI）
 - **Git**（仅在并发修改同一仓库启用 `worktree: true` 时需要）
 
 ---
@@ -64,12 +81,15 @@ npm run setup
 ```
 
 执行 `npm run setup` 会自动完成：
-1. 在 `web/` 中安装前端构建依赖（`@modelcontextprotocol/ext-apps` 与 `esbuild`）。
+1. 在 `web/` 安装前端构建依赖（`@modelcontextprotocol/ext-apps` 与 `esbuild`）。
 2. 打包单文件 **Workers Monitor** 前端页面（`web/dist/monitor.html`）。
-3. 打包零依赖 MCP 服务端（`mcp-server/dist/server.mjs`）。
-4. 将完整的插件文件安装至 `~/.gemini/config/plugins/harnesses-orchestrator/`（可通过环境变量 `AGY_PLUGIN_DIR` 自定义安装目录）。
+3. 打包零运行时依赖的 MCP 服务端（`mcp-server/dist/server.mjs`）。
+4. 将完整插件安装到 `~/.gemini/config/plugins/harnesses-orchestrator/`（可通过环境变量 `AGY_PLUGIN_DIR` 自定义目标目录）。
 
-安装完成后，在 Antigravity 的 **Plugins / Customizations** 中确认 **Harnesses Orchestrator** 已启用，即可从侧栏 `+` 菜单打开 **Workers Monitor**（或直接让主模型调用 `open_monitor`）。
+安装完成后：
+1. 在 Antigravity 的 **Plugins / Customizations** 中确认 **Harnesses Orchestrator** 已启用；
+2. 从侧栏 `+` 菜单打开 **Workers Monitor**（或让主模型调用 `open_monitor`）；
+3. 切到 **Settings** 标签页点击 **Probe CLIs**，即可自动探测本机已装 CLI，勾选启用并自由增改模型配置。
 
 ---
 
@@ -79,54 +99,65 @@ npm run setup
 
 | 工具名 | 说明 |
 | --- | --- |
-| `worker_start` | 异步启动后台子任务（最多 10 并发），立即返回 `job_id`。 |
-| `worker_wait` | 批量等待一个或多个 `job_ids` 完成（支持 `timeout_seconds` 分段等待）并汇总输出。 |
+| `worker_start` | 异步启动后台子任务（支持 `role: "execution" | "advisor"`、`harness`、`model`、`reasoning_effort`、`sandbox`、`worktree`），立即返回 `job_id`。 |
+| `worker_wait` | 批量等待一个或多个 `job_ids` 完成（支持 `timeout_seconds` 分段等待）并汇总结果。 |
 | `worker_status` | 查询指定或全部任务的实时状态（`queued` / `running` / `done` / `error` / `cancelled`）与耗时。 |
-| `worker_exec` | 同步执行单个快速任务，同时接入 Workers Monitor 实时流式展示。 |
-| `worker_resume` | 按 `session_id` 自动路由回原后端续接会话（Pi `--session` 或 Codex `exec resume`）。 |
-| `open_monitor` | 打开或聚焦 **Workers Monitor** 侧栏面板（支持 `aux_pane` 与 `global` 入口）。 |
+| `worker_exec` | 同步执行单个快速任务，同时实时流式展示在 Workers Monitor 中。 |
+| `worker_resume` | 按 `session_id` 自动路由回原 Harness 与模型续接会话。 |
+| `worker_list_harnesses` | 列出当前已启用的 Harness、模型 Profile、`defaultExecutionProfile` / `defaultAdvisorProfile`、实时调度 `policy` 与并发上限（严格过滤环境变量与敏感参数）。 |
+| `open_monitor` | 打开或聚焦 **Workers Monitor** 侧栏面板（`aux_pane` 与 `global` 入口）。 |
 
-### 面板专属工具（对模型隐藏，`visibility: ["app"]`）
+### 面板专属工具（`visibility: ["app"]`，对模型隐藏）
 
 | 工具名 | 说明 |
 | --- | --- |
-| `app_list_jobs` | 拉取全部任务的摘要列表供侧栏展示。 |
-| `app_get_job` | 基于 `since_seq` 增量拉取指定任务的实时事件流与完整详情。 |
-| `app_cancel_job` | 立即终止运行中的 Worker 进程树并标记为 `cancelled`。 |
-| `app_clear_finished` | 清理已完成 / 失败 / 已取消的历史任务卡片。 |
+| `app_list_jobs` | 拉取所有任务摘要（含 Token 用量与持久化历史记录）。 |
+| `app_get_job` | 基于 `since_seq` 增量拉取指定任务的实时流式事件与完整详情。 |
+| `app_cancel_job` | 终止运行中的 Worker 进程树并标记为 `cancelled`。 |
+| `app_clear_finished` | 清理已完成 / 失败 / 已取消的任务卡片及历史记录。 |
+| `app_get_config` | 读取当前 `UserConfig` 与配置文件路径供 Settings 面板渲染。 |
+| `app_save_config` | 校验、原子写入并热重载 `config.json`（即时调整信号量 `maxWorkers`）。 |
+| `app_reset_config` | 一键恢复内置默认配置。 |
+| `app_probe_harnesses` | 跨平台探测所有配置 Harness 的安装状态、路径与版本。 |
+| `app_worktree_action` | 安全查看隔离临时 worktree（`harnesses-worktrees/`）的 `git status`/`git diff` 或一键移除。 |
 
 ---
 
-## 环境变量配置
+## 配置说明
 
-在 `plugin/mcp_config.json` 中配置：
+配置文件持久化在 `config.json`（查找顺序：`HARNESSES_CONFIG_PATH` → `${HARNESSES_DATA_DIR}/config.json` → `~/.gemini/harnesses-orchestrator/config.json`），既可在 **Workers Monitor → Settings** 界面可视化编辑，也可直接用编辑器修改（文件变动自动热重载）。
+
+### 环境变量（`plugin/mcp_config.json`）
 
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
-| `HARNESSES_DEFAULT_MODEL` | `magpie/deepseek-flash` | 未指定 `model` 时的默认执行模型。 |
-| `HARNESSES_MAX_WORKERS` | `10` | 信号量控制的最大并发 Worker 数量。 |
-| `PI_CLI_JS` / `PI_NODE_EXE` | 自动探测 | 可选覆盖 Pi CLI 脚本入口与 Node 路径。 |
-| `CODEX_CLI_PATH` | 自动探测 | 可选覆盖 Codex CLI 可执行文件路径。 |
-| `HARNESSES_APP_HTML` | `<plugin>/ui/monitor.html` | 可选覆盖 UI HTML 路径，方便不重编译直接热调面板。 |
+| `HARNESSES_DATA_DIR` | `${PLUGIN_DATA}` | 持久化目录，存放 `config.json` 与 `history.json`。 |
+| `HARNESSES_CONFIG_PATH` | `<data_dir>/config.json` | 可选显式指定 `config.json` 路径。 |
+| `HARNESSES_DEFAULT_MODEL` | `magpie/deepseek-flash` | 尚无 `config.json` 时的初始默认执行模型。 |
+| `HARNESSES_MAX_WORKERS` | `10` | 尚无 `config.json` 时的初始并发上限。 |
+| `PI_CLI_JS` / `PI_NODE_EXE` | 自动探测 | 可选覆写 Pi CLI 入口脚本与 Node 路径。 |
+| `CODEX_CLI_PATH` | 自动探测 | 可选覆写 Codex CLI 可执行文件路径。 |
+| `HARNESSES_APP_HTML` | `<plugin>/ui/monitor.html` | 可选覆写 UI HTML 路径，方便不重编译直接热调面板。 |
 
-### 支持的模型与思考深度档位
+### 内置默认 Profile
 
-- **`magpie/deepseek-flash`**（Pi CLI）：`low`、`high` *（默认）*、`max`
-- **`gpt-6.3-astra`**（Codex CLI）：`low`、`medium` *（默认）*、`high`、`xhigh`、`max`、`ultra`、`persistent` *（默认超时 3600 秒；在 `rules/AGENTS.md` 中约定 `max`/`ultra`/`persistent` 仅限用户显式指令使用）*
-- **`gpt-6.2-sol`**（Codex CLI）：`low`、`medium`、`high`、`xhigh`、`max`、`ultra`
+- **`pi-deepseek-flash`**（Pi CLI · `magpie/deepseek-flash`，默认执行）：`low`、`high` *（默认）*、`max`
+- **`codex-astra`**（Codex CLI · `gpt-6.3-astra`，默认审查）：`low`、`medium` *（默认）*、`high`、`xhigh`、`max`、`ultra`、`persistent` *（默认超时 3600 秒；`max`/`ultra`/`persistent` 在 `rules/AGENTS.md` 中约定仅由用户显式下令启用）*
+- **`codex-sol`**（Codex CLI · `gpt-6.2-sol`）：`low`、`medium` *（默认）*、`high`、`xhigh`、`max`、`ultra`
+- 同时预置了 **Claude Code**、**Gemini CLI** 与 **OpenCode** 模板，装好对应 CLI 后在 Settings 中一键启用即可使用。
 
 ---
 
 ## 本地开发与测试
 
 ```bash
-# 运行全部 50 项单元与回归测试（基于 Node 内置 node:test，零第三方测试依赖）
+# 运行全部单元与回归测试（基于 Node 内置 node:test）
 npm test
 
 # 重新打包 UI 与 MCP 服务端
 npm run build
 
-# 重新同步插件到 ~/.gemini/config/plugins/harnesses-orchestrator/
+# 重新安装同步到 ~/.gemini/config/plugins/harnesses-orchestrator/
 npm run install:plugin
 ```
 
@@ -136,10 +167,15 @@ npm run install:plugin
 
 ```text
 harnesses-orchestrator/
-├── plugin/                  # Antigravity 插件清单、MCP 配置、AGENTS.md 编排规则与 SVG Logo
+├── plugin/                  # Antigravity 插件清单、MCP 配置、AGENTS.md 规则与 SVG Logo
 ├── mcp-server/              # 跨平台 TypeScript MCP 服务端（零运行时依赖）及 node:test 测试套件
-├── web/                     # Workers Monitor MCP App 前端（@modelcontextprotocol/ext-apps + esbuild）
-├── scripts/                 # 跨平台一键安装插件脚本
+│   ├── src/backends/        # 驱动：pi、codex、claude、gemini、opencode、custom
+│   ├── src/user-config.ts   # 持久化热重载配置存储与严格校验
+│   ├── src/probe.ts         # 跨平台 CLI 安装状态与版本探测器
+│   ├── src/history.ts       # 自动脱敏、多实例安全合并的任务历史存储
+│   └── src/usage.ts         # 跨 Harness 统一的 Token 用量解析器
+├── web/                     # Workers Monitor 与 Settings MCP App 前端（@modelcontextprotocol/ext-apps + esbuild）
+├── scripts/                 # 跨平台插件一键安装脚本
 ├── README.md                # 英文文档
 ├── README.zh-CN.md          # 简体中文文档
 └── LICENSE                  # MIT 开源协议

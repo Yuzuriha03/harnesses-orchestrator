@@ -5,9 +5,23 @@ import { spawnSync } from "node:child_process";
 import type { StreamSink } from "../types.ts";
 import { isFile } from "../discovery.ts";
 import { resolveWindowsShim } from "../process-utils.ts";
+import { resolveExecutable } from "./command.ts";
+import type { TokenUsage } from "../types.ts";
+import { mergeUsage, normalizeUsage } from "../usage.ts";
 import { contentToText, extractErrorDetail, formatJsonText } from "../util.ts";
 
-export function findCodexExe(env: NodeJS.ProcessEnv = process.env): string {
+export function findCodexExe(
+  env: NodeJS.ProcessEnv = process.env,
+  commandOverride?: string,
+): string {
+  const override = commandOverride?.trim();
+  if (override) {
+    const resolved = resolveExecutable(override, "codex", env);
+    if (resolved) return resolved.resolvedPath;
+    throw new Error(
+      `Could not locate Codex CLI: configured command '${override}' was not found.`,
+    );
+  }
   const envPath = env.CODEX_CLI_PATH?.trim();
   if (envPath && isFile(envPath)) return envPath;
 
@@ -77,8 +91,11 @@ export function findCodexExe(env: NodeJS.ProcessEnv = process.env): string {
  * Resolve the Codex CLI into a spawnable argv, preferring `node <entry.js>`
  * over npm's Windows .cmd/.bat shims whenever possible.
  */
-export function findCodexCommand(env: NodeJS.ProcessEnv = process.env): string[] {
-  const exe = findCodexExe(env);
+export function findCodexCommand(
+  env: NodeJS.ProcessEnv = process.env,
+  commandOverride?: string,
+): string[] {
+  const exe = findCodexExe(env, commandOverride);
   const resolved = resolveWindowsShim(exe, [], env);
   return resolved ?? [exe];
 }
@@ -91,6 +108,7 @@ export interface CodexExecArgsOptions {
   worktree?: boolean;
   skipGitRepoCheck?: boolean;
   outFile: string;
+  extraArgs?: string[];
 }
 
 export function buildCodexExecArgs(options: CodexExecArgsOptions): string[] {
@@ -116,6 +134,9 @@ export function buildCodexExecArgs(options: CodexExecArgsOptions): string[] {
     args.push("--skip-git-repo-check");
   }
   args.push("--json", "-o", options.outFile, "-");
+  if (options.extraArgs && options.extraArgs.length > 0) {
+    args.splice(args.length - 1, 0, ...options.extraArgs);
+  }
   return args;
 }
 
@@ -125,6 +146,7 @@ export interface CodexResumeArgsOptions {
   sessionId?: string | null;
   skipGitRepoCheck?: boolean;
   outFile: string;
+  extraArgs?: string[];
 }
 
 export function buildCodexResumeArgs(
@@ -143,6 +165,9 @@ export function buildCodexResumeArgs(
     args.push("--last");
   }
   args.push("--json", "-o", options.outFile, "-");
+  if (options.extraArgs && options.extraArgs.length > 0) {
+    args.splice(args.length - 1, 0, ...options.extraArgs);
+  }
   return args;
 }
 
@@ -184,6 +209,7 @@ export class CodexStreamParser {
   sessionId: string | null = null;
   finalMessage = "";
   error = "";
+  usage: TokenUsage | null = null;
 
   private readonly sink: StreamSink;
   private readonly seenToolCallKeys = new Set<string>();
@@ -231,6 +257,7 @@ export class CodexStreamParser {
       case "turn.completed": {
         // A cleanly completed turn supersedes transient retry errors from earlier attempts.
         if (this.error) this.clearError();
+        this.ingestUsage(event.usage ?? event);
         this.sink.updateActivity("Codex turn completed");
         break;
       }
@@ -272,6 +299,13 @@ export class CodexStreamParser {
 
   finalize(): void {
     // Codex emits final agent messages through item.completed events.
+  }
+
+  private ingestUsage(raw: unknown): void {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    this.usage = mergeUsage(this.usage, normalized);
+    if (this.usage) this.sink.setUsage?.(this.usage);
   }
 
   private asItem(value: unknown): Record<string, unknown> | null {

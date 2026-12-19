@@ -5,14 +5,26 @@ import { StringDecoder } from "node:string_decoder";
 import type { ChildProcess } from "node:child_process";
 import type { Readable } from "node:stream";
 import type { Job } from "./jobs.ts";
-import type { PreparedRun, RunOutcome } from "./types.ts";
+import type { PreparedRun, RunOutcome, TokenUsage } from "./types.ts";
 import { PiStreamParser } from "./backends/pi.ts";
 import { CodexStreamParser } from "./backends/codex.ts";
+import { ClaudeStreamParser } from "./backends/claude.ts";
+import { GeminiStreamParser } from "./backends/gemini.ts";
+import { OpenCodeStreamParser } from "./backends/opencode.ts";
+import { CustomStreamParser, TextStreamParser } from "./backends/custom.ts";
 import { spawnProcess, terminateChild } from "./process-utils.ts";
 import { MAX_STDERR_TAIL_CHARS } from "./config.ts";
 import { errorMessage } from "./util.ts";
 
 const PIPE_CLOSE_GRACE_MS = 500;
+
+interface ParserLike {
+  finalMessage: string;
+  error: string;
+  usage?: TokenUsage | null;
+  feedLine(line: string): void;
+  finalize(): void;
+}
 
 function cleanupTempDir(dir: string | null): void {
   if (!dir) return;
@@ -87,6 +99,47 @@ function attachLineReader(
   };
 }
 
+function createParser(prep: PreparedRun, job: Job): ParserLike {
+  switch (prep.backend) {
+    case "pi":
+      return new PiStreamParser(job);
+    case "codex":
+      return new CodexStreamParser(job);
+    case "claude":
+      return new ClaudeStreamParser(job);
+    case "gemini":
+      return new GeminiStreamParser(job);
+    case "opencode":
+      return new OpenCodeStreamParser(job);
+    case "custom":
+      return prep.outputMode === "text"
+        ? new TextStreamParser(job)
+        : new CustomStreamParser(job);
+    default:
+      return new TextStreamParser(job);
+  }
+}
+
+function labelFor(prep: PreparedRun): string {
+  if (prep.harness_name?.trim()) return prep.harness_name.trim();
+  switch (prep.backend) {
+    case "pi":
+      return "Pi";
+    case "codex":
+      return "Codex";
+    case "claude":
+      return "Claude";
+    case "gemini":
+      return "Gemini";
+    case "opencode":
+      return "OpenCode";
+    case "custom":
+      return "Custom";
+    default:
+      return String(prep.backend);
+  }
+}
+
 export function runPreparedJob(
   job: Job,
   prep: PreparedRun,
@@ -122,9 +175,11 @@ export function runPreparedJob(
     });
   }
 
-  const label = prep.backend === "pi" ? "Pi" : "Codex";
-  const parser =
-    prep.backend === "pi" ? new PiStreamParser(job) : new CodexStreamParser(job);
+  const label = labelFor(prep);
+  const parser = createParser(prep, job);
+  const spawnEnv = prep.envOverrides
+    ? { ...env, ...prep.envOverrides }
+    : env;
 
   return new Promise<RunOutcome>((resolve) => {
     let settled = false;
@@ -180,6 +235,7 @@ export function runPreparedJob(
       outReader?.flush();
       errReader?.flush();
       parser.finalize();
+      if (parser.usage) job.setUsage(parser.usage);
 
       let fileMessage = "";
       if (outFile) {
@@ -243,7 +299,7 @@ export function runPreparedJob(
     try {
       child = spawnProcess(command, {
         cwd: prep.cwd,
-        env,
+        env: spawnEnv,
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
       });
@@ -266,7 +322,11 @@ export function runPreparedJob(
       // Ignore EPIPE when the child exits before reading all stdin.
     });
     try {
-      child.stdin?.end(prep.prompt, "utf8");
+      if (prep.promptMode === "arg") {
+        child.stdin?.end();
+      } else {
+        child.stdin?.end(prep.prompt, "utf8");
+      }
     } catch {
       // ignore stdin write failures; close/error events will report them
     }

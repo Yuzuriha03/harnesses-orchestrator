@@ -14,9 +14,10 @@ interface Waiter {
 
 /**
  * Small FIFO counting semaphore used to bound concurrent worker processes.
+ * Supports dynamic maximum adjustments via setMax().
  */
 export class Semaphore {
-  readonly max: number;
+  private _max: number;
   private activeCount = 0;
   private readonly waiters: Waiter[] = [];
 
@@ -24,7 +25,11 @@ export class Semaphore {
     if (!Number.isInteger(max) || max < 1) {
       throw new Error(`Semaphore max must be a positive integer (got ${max}).`);
     }
-    this.max = max;
+    this._max = max;
+  }
+
+  get max(): number {
+    return this._max;
   }
 
   get active(): number {
@@ -35,11 +40,23 @@ export class Semaphore {
     return this.waiters.length;
   }
 
+  /**
+   * Adjust the maximum concurrency live. Raising the limit immediately
+   * admits queued waiters; lowering it lets active work finish naturally.
+   */
+  setMax(max: number): void {
+    if (!Number.isInteger(max) || max < 1) {
+      throw new Error(`Semaphore max must be a positive integer (got ${max}).`);
+    }
+    this._max = max;
+    this.drainWaiters();
+  }
+
   acquire(signal?: AbortSignal): Promise<ReleaseFn> {
     if (signal?.aborted) {
       return Promise.reject(new SemaphoreAbortError());
     }
-    if (this.activeCount < this.max) {
+    if (this.activeCount < this._max) {
       this.activeCount += 1;
       return Promise.resolve(this.makeRelease());
     }
@@ -75,14 +92,21 @@ export class Semaphore {
     });
   }
 
+  private drainWaiters(): void {
+    while (this.activeCount < this._max && this.waiters.length > 0) {
+      const next = this.waiters.shift();
+      if (!next) break;
+      next.grant();
+    }
+  }
+
   private makeRelease(): ReleaseFn {
     let released = false;
     return () => {
       if (released) return;
       released = true;
       this.activeCount -= 1;
-      const next = this.waiters.shift();
-      if (next) next.grant();
+      this.drainWaiters();
     };
   }
 }

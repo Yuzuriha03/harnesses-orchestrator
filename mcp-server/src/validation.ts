@@ -72,6 +72,10 @@ export function validateToolArguments(
       if (minimum !== undefined && value < minimum) {
         throw new Error(`'${key}' must be >= ${minimum}.`);
       }
+    } else if (prop.type === "object") {
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        throw new Error(`'${key}' must be an object.`);
+      }
     } else if (prop.type === "array") {
       if (!Array.isArray(value)) {
         throw new Error(`'${key}' must be an array.`);

@@ -1,3 +1,7 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
 import {
   MONITOR_URI,
   PROTOCOL_VERSION,
@@ -14,6 +18,9 @@ import {
   MONITOR_RESOURCE_META,
 } from "./html.ts";
 import { errorMessage, formatJsonText } from "./util.ts";
+import { ConfigStore, collectHarnessEnvSecrets } from "./user-config.ts";
+import { HistoryStore, HISTORY_FILENAME } from "./history.ts";
+import { probeHarnesses } from "./probe.ts";
 import type {
   JobSummary,
   JsonRpcResponse,
@@ -39,6 +46,9 @@ export interface McpServerOptions {
   scriptDir?: string;
   maxWorkers?: number;
   maxStoredJobs?: number;
+  configStore?: ConfigStore;
+  historyStore?: HistoryStore;
+  disableHistory?: boolean;
 }
 
 interface JsonRpcRequestShape {
@@ -157,22 +167,174 @@ interface InflightRequest {
   cancel: () => void;
 }
 
+const WORKTREE_DIFF_LIMIT = 16 * 1024;
+
+function shouldSuppressDefaultTestHistory(
+  env: NodeJS.ProcessEnv,
+  dataDir: string,
+): boolean {
+  if (!process.env.NODE_TEST_CONTEXT) return false;
+  if (env.HARNESSES_DATA_DIR?.trim() || env.HARNESSES_CONFIG_PATH?.trim()) {
+    return false;
+  }
+  const realHome =
+    process.env.USERPROFILE?.trim() ||
+    process.env.HOME?.trim() ||
+    os.homedir();
+  const defaultDir = path.resolve(
+    path.join(realHome, ".gemini", "harnesses-orchestrator"),
+  );
+  return path.resolve(dataDir) === defaultDir;
+}
+
+export function getWorktreeRoot(): string {
+  return path.resolve(os.tmpdir(), "harnesses-worktrees");
+}
+
+export function resolveContainedWorktreePath(
+  worktreePath: string,
+  root: string = getWorktreeRoot(),
+): string | null {
+  const normalize = (value: string): string =>
+    process.platform === "win32" ? value.toLowerCase() : value;
+  let realRoot: string;
+  let realTarget: string;
+  try {
+    realRoot = fs.realpathSync(path.resolve(root));
+    realTarget = fs.realpathSync(path.resolve(worktreePath));
+  } catch {
+    // Fail closed: never fall back to lexical containment.
+    return null;
+  }
+  const rel = path.relative(normalize(realRoot), normalize(realTarget));
+  if (!rel || rel === "." || rel === "..") return null;
+  if (rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
+  return realTarget;
+}
+
+export function isWithinWorktreeRoot(
+  worktreePath: string,
+  root: string = getWorktreeRoot(),
+): boolean {
+  return resolveContainedWorktreePath(worktreePath, root) !== null;
+}
+
+function runGit(
+  args: string[],
+  options: { cwd?: string; timeoutMs?: number } = {},
+): { status: number | null; stdout: string; stderr: string; error?: string } {
+  const result = spawnSync("git", args, {
+    cwd: options.cwd,
+    encoding: "utf8",
+    timeout: options.timeoutMs ?? 15000,
+    windowsHide: true,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (result.error) {
+    return {
+      status: result.status,
+      stdout: result.stdout ?? "",
+      stderr: result.stderr ?? "",
+      error: result.error.message,
+    };
+  }
+  return {
+    status: result.status,
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
+  };
+}
+
+function findMainWorktree(worktreePath: string): string | null {
+  const listed = runGit(["-C", worktreePath, "worktree", "list", "--porcelain"]);
+  if (listed.status !== 0 || listed.error) return null;
+  for (const line of listed.stdout.split(/\r?\n/)) {
+    if (line.startsWith("worktree ")) {
+      const candidate = line.slice("worktree ".length).trim();
+      if (candidate) return candidate;
+    }
+  }
+  return null;
+}
+
 export class OrchestratorServer {
   readonly manager: JobManager;
   readonly env: NodeJS.ProcessEnv;
+  readonly configStore: ConfigStore;
+  readonly historyStore: HistoryStore | undefined;
   private readonly scriptDir: string | undefined;
   private readonly inflight = new Map<string, InflightRequest>();
+  private pinnedMaxWorkers: boolean;
 
   constructor(options: McpServerOptions = {}) {
     this.env = options.env ?? process.env;
-    this.manager =
-      options.manager ??
-      new JobManager({
-        env: this.env,
-        maxWorkers: options.maxWorkers,
-        maxStoredJobs: options.maxStoredJobs,
-      });
     this.scriptDir = options.scriptDir;
+    this.configStore = options.configStore ?? new ConfigStore({ env: this.env });
+    const config = this.configStore.getConfig();
+    this.pinnedMaxWorkers =
+      options.manager !== undefined || options.maxWorkers !== undefined;
+
+    const isHistoryEnabled = () => this.configStore.getConfig().persistHistory;
+    const historySecrets = () =>
+      collectHarnessEnvSecrets(this.configStore.getConfig());
+    const suppressHistory =
+      options.disableHistory === true ||
+      shouldSuppressDefaultTestHistory(this.env, this.configStore.dataDir);
+    const historyStore =
+      options.historyStore ??
+      (suppressHistory
+        ? undefined
+        : new HistoryStore({
+            path: path.join(this.configStore.dataDir, HISTORY_FILENAME),
+            isEnabled: isHistoryEnabled,
+            redactSecrets: historySecrets,
+          }));
+    this.historyStore = historyStore;
+    if (historyStore) {
+      historyStore.setEnabledPredicate(isHistoryEnabled);
+      historyStore.setRedactionSecretsProvider(historySecrets);
+    }
+
+    if (options.manager) {
+      this.manager = options.manager;
+      this.manager.setRedactionSecretsProvider(historySecrets);
+      if (options.historyStore) {
+        this.manager.attachHistory(options.historyStore, isHistoryEnabled);
+        if (config.persistHistory) {
+          this.manager.loadHistory(options.historyStore.load());
+        }
+      }
+    } else {
+      this.manager = new JobManager({
+        env: this.env,
+        maxWorkers: options.maxWorkers ?? config.maxWorkers,
+        maxStoredJobs: options.maxStoredJobs,
+        history: historyStore,
+        isHistoryEnabled,
+        redactSecrets: historySecrets,
+      });
+      if (historyStore && config.persistHistory) {
+        this.manager.loadHistory(historyStore.load());
+      }
+    }
+    if (!this.pinnedMaxWorkers) {
+      this.syncSemaphore(config.maxWorkers);
+    }
+  }
+
+  private syncSemaphore(maxWorkers?: number): void {
+    const target = maxWorkers ?? this.configStore.getConfig().maxWorkers;
+    if (this.manager.semaphore.max !== target) {
+      this.manager.semaphore.setMax(target);
+    }
+  }
+
+  private currentConfig() {
+    const config = this.configStore.getConfig();
+    if (!this.pinnedMaxWorkers) {
+      this.syncSemaphore(config.maxWorkers);
+    }
+    return config;
   }
 
   private requestKey(id: string | number | null): string {
@@ -226,6 +388,7 @@ export class OrchestratorServer {
 
   shutdown(): void {
     this.manager.shutdown();
+    this.manager.flushHistory();
     for (const entry of [...this.inflight.values()]) {
       entry.cancel();
     }
@@ -418,6 +581,7 @@ export class OrchestratorServer {
       prompt: prep.prompt,
       label: prep.label,
       backend: prep.backend,
+      harness_id: prep.harness_id,
       model: prep.model,
       reasoning_effort: prep.reasoning_effort,
       workdir: prep.workdir,
@@ -429,7 +593,7 @@ export class OrchestratorServer {
     args: Record<string, unknown>,
     inflight?: InflightRequest,
   ): Promise<ToolResult> {
-    const prep = prepareExec(args, this.env);
+    const prep = prepareExec(args, this.env, this.configStore);
     const job = this.createJobFromPrep(prep);
     inflight?.jobs.add(job);
     const runPromise = this.manager.startJob(job, prep);
@@ -448,7 +612,7 @@ export class OrchestratorServer {
   }
 
   private startJobAsync(args: Record<string, unknown>): ToolResult {
-    const prep = prepareExec(args, this.env);
+    const prep = prepareExec(args, this.env, this.configStore);
     const job = this.createJobFromPrep(prep);
     const summary = job.summary();
     const summaryRecord = summary as unknown as Record<string, unknown>;
@@ -467,7 +631,12 @@ export class OrchestratorServer {
     args: Record<string, unknown>,
     inflight?: InflightRequest,
   ): Promise<ToolResult> {
-    const prep = prepareResume(args, this.env, this.manager.sessions);
+    const prep = prepareResume(
+      args,
+      this.env,
+      this.manager.sessions,
+      this.configStore,
+    );
     const job = this.createJobFromPrep(prep);
     inflight?.jobs.add(job);
     const runPromise = this.manager.startJob(job, prep);
@@ -630,6 +799,181 @@ export class OrchestratorServer {
     return textResult(formatJsonText(structured), structured);
   }
 
+  private workerListHarnesses(): ToolResult {
+    const config = this.currentConfig();
+    const harnesses = Object.values(config.harnesses)
+      .filter((harness) => harness.enabled)
+      .map((harness) => ({
+        id: harness.id,
+        type: harness.type,
+        displayName: harness.displayName,
+        enabled: harness.enabled,
+      }));
+    const models = config.models.map((profile) => ({
+      id: profile.id,
+      label: profile.label,
+      harness: profile.harness,
+      model: profile.model,
+      aliases: profile.aliases ?? [],
+      role: profile.role,
+      supportedEfforts: profile.supportedEfforts ?? [],
+      defaultEffort: profile.defaultEffort ?? null,
+      userGatedEfforts: profile.userGatedEfforts ?? [],
+    }));
+    const structured: Record<string, unknown> = {
+      harnesses,
+      models,
+      defaultExecutionProfile: config.defaultExecutionProfile,
+      defaultAdvisorProfile: config.defaultAdvisorProfile,
+      policy: config.policy,
+      maxWorkers: config.maxWorkers,
+    };
+    return textResult(formatJsonText(structured), structured);
+  }
+
+  private appGetConfig(): ToolResult {
+    const config = this.currentConfig();
+    const structured: Record<string, unknown> = {
+      config,
+      config_path: this.configStore.configPath,
+      data_dir: this.configStore.dataDir,
+    };
+    return textResult(formatJsonText(structured), structured);
+  }
+
+  private appSaveConfig(args: Record<string, unknown>): ToolResult {
+    const config = this.configStore.save(args.config);
+    this.pinnedMaxWorkers = false;
+    this.syncSemaphore(config.maxWorkers);
+    const structured: Record<string, unknown> = {
+      ok: true,
+      config,
+      config_path: this.configStore.configPath,
+    };
+    return textResult(formatJsonText(structured), structured);
+  }
+
+  private appResetConfig(): ToolResult {
+    const config = this.configStore.reset();
+    this.pinnedMaxWorkers = false;
+    this.syncSemaphore(config.maxWorkers);
+    const structured: Record<string, unknown> = {
+      ok: true,
+      config,
+      config_path: this.configStore.configPath,
+    };
+    return textResult(formatJsonText(structured), structured);
+  }
+
+  private async appProbeHarnesses(
+    args: Record<string, unknown>,
+  ): Promise<ToolResult> {
+    const config = this.currentConfig();
+    const harnessIds = Array.isArray(args.harness_ids)
+      ? (args.harness_ids as string[])
+      : undefined;
+    const probes = await probeHarnesses(config, {
+      harnessIds,
+      env: this.env,
+    });
+    const structured: Record<string, unknown> = {
+      probes: probes as unknown as unknown[],
+    };
+    return textResult(formatJsonText(structured), structured);
+  }
+
+  private appWorktreeAction(args: Record<string, unknown>): ToolResult {
+    const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
+    if (!jobId) return errorResult("'job_id' is required.");
+    const action = args.action;
+    if (action !== "diff" && action !== "remove") {
+      return errorResult("'action' must be 'diff' or 'remove'.");
+    }
+    const job = this.manager.get(jobId);
+    if (!job) return errorResult(`Job not found: ${jobId}`);
+    if (!job.worktree) {
+      return errorResult(`Job ${jobId} has no tracked worktree.`);
+    }
+    const root = getWorktreeRoot();
+    const worktreePath = resolveContainedWorktreePath(job.worktree, root);
+    if (!worktreePath) {
+      return errorResult(
+        `Refusing worktree action: path is outside or cannot be resolved within ${root} (${job.worktree}).`,
+      );
+    }
+    if (!fs.existsSync(worktreePath)) {
+      return errorResult(`Tracked worktree no longer exists: ${worktreePath}`);
+    }
+
+    if (action === "diff") {
+      const status = runGit(["-C", worktreePath, "status", "--short"]);
+      const diffStat = runGit(["-C", worktreePath, "diff", "--stat"]);
+      const diff = runGit(["-C", worktreePath, "diff"]);
+      for (const result of [status, diffStat, diff]) {
+        if (result.error) {
+          return errorResult(`Failed to inspect worktree: ${result.error}`);
+        }
+        if (result.status !== 0) {
+          return errorResult(
+            `git failed in worktree: ${result.stderr.trim() || `exit ${result.status}`}`,
+          );
+        }
+      }
+      const fullDiff = diff.stdout;
+      const truncated = fullDiff.length > WORKTREE_DIFF_LIMIT;
+      const clipped = fullDiff.slice(0, WORKTREE_DIFF_LIMIT);
+      const structured: Record<string, unknown> = {
+        job_id: jobId,
+        action: "diff",
+        worktree: worktreePath,
+        status: status.stdout,
+        diff_stat: diffStat.stdout,
+        diff: clipped,
+        truncated,
+      };
+      return textResult(formatJsonText(structured), structured);
+    }
+
+    const mainWorktree = findMainWorktree(worktreePath) ?? worktreePath;
+    let removed = runGit([
+      "-C",
+      mainWorktree,
+      "worktree",
+      "remove",
+      "--force",
+      worktreePath,
+    ]);
+    if (removed.status !== 0 && mainWorktree !== worktreePath) {
+      removed = runGit([
+        "-C",
+        worktreePath,
+        "worktree",
+        "remove",
+        "--force",
+        worktreePath,
+      ]);
+    }
+    if (removed.error) {
+      return errorResult(`Failed to remove worktree: ${removed.error}`);
+    }
+    if (removed.status !== 0) {
+      return errorResult(
+        `git worktree remove failed: ${removed.stderr.trim() || removed.stdout.trim() || `exit ${removed.status}`}`,
+      );
+    }
+    job.worktree = null;
+    job.addEvent("status", "Worktree removed", `Removed worktree ${worktreePath}`);
+    job.updateActivity("Worktree removed");
+    this.manager.persistHistorySoon();
+    const structured: Record<string, unknown> = {
+      job_id: jobId,
+      action: "remove",
+      worktree: worktreePath,
+      removed: true,
+    };
+    return textResult(formatJsonText(structured), structured);
+  }
+
   async callTool(
     name: string,
     rawArgs: unknown,
@@ -648,6 +992,7 @@ export class OrchestratorServer {
     }
 
     try {
+      this.currentConfig();
       switch (name) {
         case "worker_exec":
           return await this.runJobSync(args, inflight);
@@ -659,6 +1004,8 @@ export class OrchestratorServer {
           return await this.waitForJobs(args, inflight?.controller.signal);
         case "worker_resume":
           return await this.resumeJobSync(args, inflight);
+        case "worker_list_harnesses":
+          return this.workerListHarnesses();
         case "open_monitor":
           return this.openMonitor();
         case "app_list_jobs":
@@ -669,6 +1016,16 @@ export class OrchestratorServer {
           return this.appCancelJob(args);
         case "app_clear_finished":
           return this.appClearFinished();
+        case "app_get_config":
+          return this.appGetConfig();
+        case "app_save_config":
+          return this.appSaveConfig(args);
+        case "app_reset_config":
+          return this.appResetConfig();
+        case "app_probe_harnesses":
+          return await this.appProbeHarnesses(args);
+        case "app_worktree_action":
+          return this.appWorktreeAction(args);
         default:
           throw new RpcError(-32602, `Unknown tool: ${name}`);
       }

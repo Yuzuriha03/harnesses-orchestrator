@@ -2,8 +2,22 @@ import path from "node:path";
 import os from "node:os";
 import type { EventKind, StreamSink } from "../types.ts";
 import { isFile } from "../discovery.ts";
+import { resolveExecutable } from "./command.ts";
+import type { TokenUsage } from "../types.ts";
+import { mergeUsage, normalizeUsage } from "../usage.ts";
 
-export function findPiCommand(env: NodeJS.ProcessEnv = process.env): string[] {
+export function findPiCommand(
+  env: NodeJS.ProcessEnv = process.env,
+  commandOverride?: string,
+): string[] {
+  const override = commandOverride?.trim();
+  if (override) {
+    const resolved = resolveExecutable(override, "pi", env);
+    if (resolved) return resolved.command;
+    throw new Error(
+      `Could not locate Pi CLI: configured command '${override}' was not found.`,
+    );
+  }
   const envCli = env.PI_CLI_JS?.trim();
   const envNode = env.PI_NODE_EXE?.trim();
   const nodeFromEnv = envNode && isFile(envNode) ? envNode : null;
@@ -128,6 +142,7 @@ export interface PiArgsOptions {
   sandbox?: string;
   resume?: boolean;
   sessionId?: string | null;
+  extraArgs?: string[];
 }
 
 export const PI_WORKSPACE_WRITE_ERROR =
@@ -150,6 +165,9 @@ export function buildPiArgs(options: PiArgsOptions): string[] {
     } else {
       args.push("--continue");
     }
+  }
+  if (options.extraArgs && options.extraArgs.length > 0) {
+    args.push(...options.extraArgs);
   }
   return args;
 }
@@ -216,6 +234,7 @@ export class PiStreamParser {
   sessionId: string | null = null;
   finalMessage = "";
   error = "";
+  usage: TokenUsage | null = null;
 
   private readonly sink: StreamSink;
   private readonly seenToolCallIds = new Set<string>();
@@ -261,8 +280,10 @@ export class PiStreamParser {
       }
       case "message_end":
       case "turn_end": {
+        this.ingestUsage(event.usage);
         const message = event.message;
         if (message && typeof message === "object") {
+          this.ingestUsage((message as Record<string, unknown>).usage);
           this.handleMessage(message as PiMessage);
         }
         break;
@@ -304,6 +325,13 @@ export class PiStreamParser {
       this.finalMessage = text;
       this.sink.addEvent("message", "Assistant message", text);
     }
+  }
+
+  private ingestUsage(raw: unknown): void {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    this.usage = mergeUsage(this.usage, normalized);
+    if (this.usage) this.sink.setUsage?.(this.usage);
   }
 
   private handleMessageUpdate(event: Record<string, unknown>): void {

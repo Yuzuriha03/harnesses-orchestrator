@@ -1,14 +1,21 @@
 import path from "node:path";
-import type { Backend, PreparedRun, SandboxMode } from "./types.ts";
+import type {
+  OutputMode,
+  PreparedRun,
+  PromptMode,
+  SandboxMode,
+} from "./types.ts";
 import {
+  getMaxWorkers,
   DEFAULT_TIMEOUT_SECONDS,
   PERSISTENT_TIMEOUT_SECONDS,
 } from "./config.ts";
 import {
-  backendForModel,
   canonicalPiModel,
   getDefaultModel,
-  resolveReasoningEffort,
+  MODEL_DEFAULT_EFFORT,
+  MODEL_SUPPORTED_EFFORTS,
+  VALID_REASONING_EFFORTS,
 } from "./effort.ts";
 import { isDirectory } from "./discovery.ts";
 import {
@@ -21,8 +28,31 @@ import {
   buildCodexResumeArgs,
   findCodexCommand,
 } from "./backends/codex.ts";
+import { findClaudeCommand, buildClaudeArgs } from "./backends/claude.ts";
+import {
+  assertGeminiSandbox,
+  findGeminiCommand,
+  buildGeminiArgs,
+} from "./backends/gemini.ts";
+import {
+  assertOpencodeSandbox,
+  findOpencodeCommand,
+  buildOpencodeArgs,
+} from "./backends/opencode.ts";
+import {
+  buildCustomArgs,
+  findCustomCommand,
+  resolveCustomTemplateValues,
+} from "./backends/custom.ts";
 import { createTempWorktree } from "./worktree.ts";
 import type { SessionStore } from "./sessions.ts";
+import {
+  ConfigStore,
+  defaultUserConfig,
+  type HarnessConfig,
+  type ModelProfile,
+  type UserConfig,
+} from "./user-config.ts";
 
 function optionString(args: Record<string, unknown>, key: string): string {
   const value = args[key];
@@ -47,12 +77,14 @@ function resolveWorkdir(rawArgs: Record<string, unknown>): {
 function resolveTimeout(
   args: Record<string, unknown>,
   effort: string | null,
+  config: UserConfig,
 ): number {
   const raw = args.timeout_seconds;
   if (typeof raw === "number") return raw;
-  return effort === "persistent"
-    ? PERSISTENT_TIMEOUT_SECONDS
-    : DEFAULT_TIMEOUT_SECONDS;
+  if (effort === "persistent") {
+    return config.persistentTimeoutSeconds || PERSISTENT_TIMEOUT_SECONDS;
+  }
+  return config.defaultTimeoutSeconds || DEFAULT_TIMEOUT_SECONDS;
 }
 
 function resolveLabel(args: Record<string, unknown>): string | null {
@@ -60,76 +92,391 @@ function resolveLabel(args: Record<string, unknown>): string | null {
   return value || null;
 }
 
-function resolveModelAndBackend(
-  rawModel: string,
-): { backend: Backend; model: string } {
-  const backend = backendForModel(rawModel);
-  const model = backend === "pi" ? canonicalPiModel(rawModel) : rawModel;
-  return { backend, model };
+type ConfigInput = ConfigStore | UserConfig | undefined;
+
+interface ResolvedConfigContext {
+  config: UserConfig;
+  hasFile: boolean;
+}
+
+function resolveConfigContext(
+  env: NodeJS.ProcessEnv,
+  input: ConfigInput,
+): ResolvedConfigContext {
+  if (input instanceof ConfigStore) {
+    return { config: input.getConfig(), hasFile: input.hasConfigFile() };
+  }
+  if (input && typeof input === "object" && "version" in input) {
+    return { config: input, hasFile: true };
+  }
+  const store = new ConfigStore({ env });
+  return { config: store.getConfig(), hasFile: store.hasConfigFile() };
+}
+
+function disabledHarnessError(harness: HarnessConfig): Error {
+  return new Error(
+    `Harness '${harness.id}' (${harness.displayName}) is disabled. Enable it in Workers Monitor Settings or in config.json by setting harnesses.${harness.id}.enabled = true.`,
+  );
+}
+
+function requireHarness(
+  config: UserConfig,
+  harnessId: string,
+): HarnessConfig {
+  const harness = config.harnesses[harnessId];
+  if (!harness) {
+    const available = Object.keys(config.harnesses).join(", ");
+    throw new Error(
+      `Unknown harness '${harnessId}'. Configured harnesses: ${available || "(none)"}.`,
+    );
+  }
+  if (!harness.enabled) throw disabledHarnessError(harness);
+  return harness;
+}
+
+function findProfile(
+  config: UserConfig,
+  raw: string,
+): ModelProfile | undefined {
+  const needle = raw.trim();
+  if (!needle) return undefined;
+  const lower = needle.toLowerCase();
+  return config.models.find((profile) => {
+    if (profile.id === needle || profile.id.toLowerCase() === lower) return true;
+    if (profile.model === needle || profile.model.toLowerCase() === lower) {
+      return true;
+    }
+    if (profile.aliases) {
+      for (const alias of profile.aliases) {
+        if (alias === needle || alias.toLowerCase() === lower) return true;
+      }
+    }
+    return false;
+  });
+}
+
+function defaultProfileForHarness(
+  config: UserConfig,
+  harnessId: string,
+): ModelProfile | undefined {
+  return config.models.find((profile) => profile.harness === harnessId);
+}
+
+type DispatchRole = "execution" | "advisor";
+
+function resolveDefaultProfileTarget(
+  config: UserConfig,
+  role: DispatchRole,
+): ResolvedTarget {
+  const defaultId =
+    role === "advisor"
+      ? config.defaultAdvisorProfile
+      : config.defaultExecutionProfile;
+  let profile = config.models.find((entry) => entry.id === defaultId);
+  if (!profile && role === "advisor") {
+    profile =
+      config.models.find(
+        (entry) => entry.role === "advisor" || entry.role === "both",
+      ) ?? config.models.find(
+        (entry) => entry.id === config.defaultExecutionProfile,
+      );
+  }
+  profile ??= config.models.find(
+    (entry) => entry.id === config.defaultExecutionProfile,
+  ) ?? config.models[0];
+  if (!profile) {
+    throw new Error(
+      "No model profiles are configured. Add a ModelProfile in config.json.",
+    );
+  }
+  const harness = requireHarness(config, profile.harness);
+  return { harness, model: profile.model, profile };
+}
+
+export interface ResolvedTarget {
+  harness: HarnessConfig;
+  model: string;
+  profile?: ModelProfile;
+}
+
+/**
+ * Smart model/harness resolution:
+ * explicit harness + model -> `<harnessId>:<model>` -> matching ModelProfile
+ * by id/model/alias -> configured defaultExecutionProfile (or Codex for
+ * unknown models when Codex is enabled).
+ */
+export function resolveHarnessTarget(
+  config: UserConfig,
+  explicitHarnessRaw: string,
+  rawModelRaw: string,
+  options: {
+    env?: NodeJS.ProcessEnv;
+    hasFile?: boolean;
+    role?: DispatchRole;
+  } = {},
+): ResolvedTarget {
+  const env = options.env ?? process.env;
+  const explicitHarness = explicitHarnessRaw.trim();
+  let rawModel = rawModelRaw.trim();
+  const role = options.role;
+  if (role !== undefined && role !== "execution" && role !== "advisor") {
+    throw new Error(
+      `Invalid role '${String(role)}'. Expected 'execution' or 'advisor'.`,
+    );
+  }
+
+  // An explicit harness always wins, even when no model was supplied. Resolve
+  // its first configured profile before falling back to defaultExecutionProfile.
+  if (explicitHarness) {
+    const harness = requireHarness(config, explicitHarness);
+    if (rawModel.startsWith(`${explicitHarness}:`)) {
+      rawModel = rawModel.slice(explicitHarness.length + 1).trim();
+    }
+    if (!rawModel) {
+      const profile = defaultProfileForHarness(config, harness.id);
+      if (profile) {
+        return { harness, model: profile.model, profile };
+      }
+      return { harness, model: "", profile: undefined };
+    }
+    const profile = findProfile(config, rawModel);
+    if (profile && profile.harness === harness.id) {
+      return { harness, model: profile.model, profile };
+    }
+    const model =
+      harness.type === "pi" ? canonicalPiModel(rawModel) : rawModel;
+    return { harness, model, profile };
+  }
+
+  if (!rawModel) {
+    if (role === "advisor") {
+      return resolveDefaultProfileTarget(config, "advisor");
+    }
+    if (role === "execution") {
+      return resolveDefaultProfileTarget(config, "execution");
+    }
+    if (options.hasFile === false || !options.hasFile) {
+      // Preserve legacy HARNESSES_DEFAULT_MODEL / CODEX_DEFAULT_MODEL only
+      // before a config.json exists.
+      rawModel = getDefaultModel(env);
+    }
+    if (!rawModel) {
+      return resolveDefaultProfileTarget(config, "execution");
+    }
+  }
+
+  const colonIndex = rawModel.indexOf(":");
+  if (colonIndex > 0) {
+    const prefix = rawModel.slice(0, colonIndex).trim();
+    const rest = rawModel.slice(colonIndex + 1).trim();
+    if (Object.prototype.hasOwnProperty.call(config.harnesses, prefix)) {
+      const harness = requireHarness(config, prefix);
+      if (!rest) {
+        const profile = defaultProfileForHarness(config, harness.id);
+        if (!profile) {
+          throw new Error(
+            `No model configured for harness '${harness.id}'. Add a ModelProfile in config.json.`,
+          );
+        }
+        return { harness, model: profile.model, profile };
+      }
+      const profile = findProfile(config, rest);
+      if (profile && profile.harness === harness.id) {
+        return { harness, model: profile.model, profile };
+      }
+      const model = harness.type === "pi" ? canonicalPiModel(rest) : rest;
+      return { harness, model, profile };
+    }
+  }
+
+  const matched = findProfile(config, rawModel);
+  if (matched) {
+    const harness = requireHarness(config, matched.harness);
+    return { harness, model: matched.model, profile: matched };
+  }
+
+  // Unknown model: preserve legacy Codex routing when Codex is enabled.
+  const codexHarness =
+    (config.harnesses.codex && config.harnesses.codex.enabled
+      ? config.harnesses.codex
+      : Object.values(config.harnesses).find(
+          (entry) => entry.type === "codex" && entry.enabled,
+        )) ?? null;
+  if (codexHarness && rawModel) {
+    return { harness: codexHarness, model: rawModel };
+  }
+
+  // Otherwise fall back to the configured default execution profile.
+  const fallback =
+    config.models.find((entry) => entry.id === config.defaultExecutionProfile) ??
+    config.models[0];
+  if (!fallback) {
+    throw new Error(
+      "No model profiles are configured. Add a ModelProfile in config.json.",
+    );
+  }
+  const harness = requireHarness(config, fallback.harness);
+  return { harness, model: fallback.model, profile: fallback };
+}
+
+function resolveEffortForTarget(
+  model: string,
+  profile: ModelProfile | undefined,
+  requestedRaw: string | null,
+): { effort: string | null; error?: string } {
+  const explicit = typeof requestedRaw === "string" ? requestedRaw.trim() : "";
+  const defaultEffort =
+    profile?.defaultEffort ??
+    (MODEL_DEFAULT_EFFORT[model] as string | undefined) ??
+    "";
+  const resolved = explicit || defaultEffort;
+  if (!resolved) return { effort: null };
+
+  if (!VALID_REASONING_EFFORTS.includes(resolved as never)) {
+    return {
+      effort: null,
+      error: `Error: invalid reasoning_effort '${resolved}'. Expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`,
+    };
+  }
+
+  const profileSupported =
+    profile?.supportedEfforts && profile.supportedEfforts.length > 0
+      ? profile.supportedEfforts
+      : undefined;
+  const supported =
+    profileSupported ??
+    (MODEL_SUPPORTED_EFFORTS[model] as readonly string[] | undefined);
+  if (supported) {
+    if (!supported.includes(resolved)) {
+      return {
+        effort: null,
+        error: `Error: reasoning_effort '${resolved}' is not supported on '${model}' (supported: ${supported.join(", ")}).`,
+      };
+    }
+    return { effort: resolved };
+  }
+
+  if (resolved === "persistent") {
+    return {
+      effort: null,
+      error: `Error: reasoning_effort 'persistent' is only supported on 'gpt-6.3-astra' (got '${model}').`,
+    };
+  }
+  return { effort: resolved };
+}
+
+function resolveSandbox(
+  args: Record<string, unknown>,
+  profile: ModelProfile | undefined,
+): SandboxMode {
+  const fromArgs = optionString(args, "sandbox");
+  if (fromArgs) return fromArgs as SandboxMode;
+  if (profile?.defaultSandbox) return profile.defaultSandbox;
+  return "danger-full-access";
+}
+
+function makePreparedRun(
+  params: Omit<PreparedRun, "createCommand" | "prepareWorkspace"> & {
+    useWorktree?: boolean;
+  },
+  createCommand: (self: PreparedRun, outFile: string | null) => string[],
+): PreparedRun {
+  const prepared = {
+    ...params,
+    createCommand: (outFile: string | null) => createCommand(prepared, outFile),
+  } as PreparedRun;
+  if (params.useWorktree && params.backend !== "codex") {
+    // Deferred until slot acquisition so cancelled jobs never leak worktrees.
+    prepared.prepareWorkspace = () => {
+      const worktreePath = createTempWorktree(prepared.workdir);
+      return { worktree: worktreePath, cwd: worktreePath };
+    };
+  }
+  return prepared;
+}
+
+function harnessModes(
+  harness: HarnessConfig,
+): { promptMode: PromptMode; outputMode: OutputMode } {
+  const promptMode: PromptMode = harness.promptMode ?? "stdin";
+  let outputMode: OutputMode;
+  if (harness.type === "custom") {
+    outputMode = harness.outputMode ?? "text";
+  } else {
+    outputMode = "jsonl";
+  }
+  return { promptMode, outputMode };
+}
+
+function envOverridesFor(
+  harness: HarnessConfig,
+): Record<string, string> | undefined {
+  if (!harness.env) return undefined;
+  return { ...harness.env };
 }
 
 export function prepareExec(
   args: Record<string, unknown>,
   env: NodeJS.ProcessEnv = process.env,
+  configInput?: ConfigInput,
 ): PreparedRun {
   const prompt = optionString(args, "prompt");
   if (!prompt) {
     throw new Error("'prompt' is required.");
   }
 
-  const requestedModel = optionString(args, "model") || getDefaultModel(env);
-  const { backend, model } = resolveModelAndBackend(requestedModel);
-  const effortResult = resolveReasoningEffort(
-    model,
-    optionString(args, "reasoning_effort") || null,
-  );
+  const { config, hasFile } = resolveConfigContext(env, configInput);
+  const explicitHarness = optionString(args, "harness");
+  const requestedModel = optionString(args, "model");
+  const roleArg = optionString(args, "role");
+  const role = (roleArg || undefined) as
+    | "execution"
+    | "advisor"
+    | undefined;
+  const target = resolveHarnessTarget(config, explicitHarness, requestedModel, {
+    env,
+    hasFile,
+    role,
+  });
+  const { harness, profile } = target;
+  const model =
+    harness.type === "pi" ? canonicalPiModel(target.model) : target.model;
+
+  const requestedEffort = optionString(args, "reasoning_effort");
+  const usesAdvisorRoleDefault =
+    roleArg === "advisor" && !explicitHarness && !requestedModel;
+  let effortResult: { effort: string | null; error?: string };
+  if (!requestedEffort && usesAdvisorRoleDefault) {
+    const advisorEffort = config.policy?.advisorDefaultEffort?.trim() || null;
+    effortResult = resolveEffortForTarget(model, profile, advisorEffort);
+    // Policy efforts are global, while a profile may support a narrower set.
+    // Fall back to the profile's own default effort when the policy effort is
+    // not supported by the resolved advisor model.
+    if (effortResult.error) {
+      const profileFallback = resolveEffortForTarget(model, profile, null);
+      if (!profileFallback.error) effortResult = profileFallback;
+    }
+  } else {
+    effortResult = resolveEffortForTarget(model, profile, requestedEffort || null);
+  }
   if (effortResult.error) throw new Error(effortResult.error);
   const effort = effortResult.effort;
 
   const { workdir, explicit: explicitWorkdir } = resolveWorkdir(args);
-  const sandbox: SandboxMode =
-    (optionString(args, "sandbox") as SandboxMode) || "danger-full-access";
+  const sandbox = resolveSandbox(args, profile);
   const useWorktree = args.worktree === true;
   const skipGitRepoCheck =
     args.skip_git_repo_check === undefined
       ? true
       : args.skip_git_repo_check === true;
-  const timeoutSeconds = resolveTimeout(args, effort);
-
-  if (backend === "pi") {
-    if (sandbox === "workspace-write") {
-      throw new Error(PI_WORKSPACE_WRITE_ERROR);
-    }
-    const piCommand = findPiCommand(env);
-    const piArgs = buildPiArgs({ model, effort, sandbox });
-    const prepared: PreparedRun = {
-      backend,
-      model,
-      reasoning_effort: effort,
-      prompt,
-      label: resolveLabel(args),
-      workdir,
-      worktree: null,
-      cwd: workdir,
-      timeoutSeconds,
-      sandbox,
-      resumeSessionId: null,
-      createCommand: () => [...piCommand, ...piArgs],
-    };
-    if (useWorktree) {
-      // Defer `git worktree add` until the job actually acquires a worker slot
-      // so rejected/cancelled-before-start jobs never leave orphan worktrees.
-      prepared.prepareWorkspace = () => {
-        const worktreePath = createTempWorktree(workdir);
-        return { worktree: worktreePath, cwd: worktreePath };
-      };
-    }
-    return prepared;
-  }
-
-  const codexCommand = findCodexCommand(env);
-  return {
-    backend,
+  const timeoutSeconds = resolveTimeout(args, effort, config);
+  const { promptMode, outputMode } = harnessModes(harness);
+  const extraArgs = harness.extraArgs;
+  const envOverrides = envOverridesFor(harness);
+  const base = {
+    backend: harness.type,
+    harness_id: harness.id,
+    harness_name: harness.displayName,
     model,
     reasoning_effort: effort,
     prompt,
@@ -140,30 +487,108 @@ export function prepareExec(
     timeoutSeconds,
     sandbox,
     resumeSessionId: null,
-    createCommand: (outFile) => {
-      if (!outFile) {
-        throw new Error("Codex execution requires a temporary output file.");
+    promptMode,
+    outputMode,
+    envOverrides,
+    useWorktree,
+  } as const;
+
+  switch (harness.type) {
+    case "pi": {
+      if (sandbox === "workspace-write") {
+        throw new Error(PI_WORKSPACE_WRITE_ERROR);
       }
-      return [
-        ...codexCommand,
-        ...buildCodexExecArgs({
-          model,
-          sandbox,
-          effort,
-          workdir: explicitWorkdir ? workdir : null,
-          worktree: useWorktree,
-          skipGitRepoCheck,
-          outFile,
-        }),
-      ];
-    },
-  };
+      const piCommand = findPiCommand(env, harness.command);
+      const piArgs = buildPiArgs({
+        model,
+        effort,
+        sandbox,
+        extraArgs,
+      });
+      return makePreparedRun(base, () => [...piCommand, ...piArgs]);
+    }
+    case "codex": {
+      const codexCommand = findCodexCommand(env, harness.command);
+      return makePreparedRun(base, (_self, outFile) => {
+        if (!outFile) {
+          throw new Error("Codex execution requires a temporary output file.");
+        }
+        return [
+          ...codexCommand,
+          ...buildCodexExecArgs({
+            model,
+            sandbox,
+            effort,
+            workdir: explicitWorkdir ? workdir : null,
+            worktree: useWorktree,
+            skipGitRepoCheck,
+            outFile,
+            extraArgs,
+          }),
+        ];
+      });
+    }
+    case "claude": {
+      const claudeCommand = findClaudeCommand(env, harness);
+      const claudeArgs = buildClaudeArgs({
+        model,
+        effort,
+        sandbox,
+        extraArgs,
+      });
+      return makePreparedRun(base, () => [...claudeCommand, ...claudeArgs]);
+    }
+    case "gemini": {
+      assertGeminiSandbox(sandbox);
+      const geminiCommand = findGeminiCommand(env, harness);
+      const geminiArgs = buildGeminiArgs({
+        model,
+        effort,
+        sandbox,
+        extraArgs,
+        prompt: promptMode === "arg" ? prompt : undefined,
+      });
+      return makePreparedRun(base, () => [...geminiCommand, ...geminiArgs]);
+    }
+    case "opencode": {
+      assertOpencodeSandbox(sandbox);
+      const opencodeCommand = findOpencodeCommand(env, harness);
+      const opencodeArgs = buildOpencodeArgs({
+        model,
+        effort,
+        sandbox,
+        extraArgs,
+      });
+      return makePreparedRun(base, () => [
+        ...opencodeCommand,
+        ...opencodeArgs,
+      ]);
+    }
+    case "custom": {
+      const customCommand = findCustomCommand(harness, env);
+      return makePreparedRun(base, (self) => {
+        const values = resolveCustomTemplateValues({
+          prompt: self.prompt,
+          model: self.model,
+          effort: self.reasoning_effort,
+          workdir: self.cwd,
+          sessionId: self.resumeSessionId,
+          sandbox: self.sandbox,
+        });
+        const customArgs = buildCustomArgs(harness, values, { resume: false });
+        return [...customCommand, ...customArgs];
+      });
+    }
+    default:
+      throw new Error(`Unsupported harness type: ${String(harness.type)}`);
+  }
 }
 
 export function prepareResume(
   args: Record<string, unknown>,
   env: NodeJS.ProcessEnv = process.env,
   sessions?: SessionStore,
+  configInput?: ConfigInput,
 ): PreparedRun {
   const prompt = optionString(args, "prompt");
   if (!prompt) {
@@ -178,63 +603,52 @@ export function prepareResume(
   }
   const sessionId = rawSessionId || null;
 
+  const { config, hasFile } = resolveConfigContext(env, configInput);
+  const explicitHarness = optionString(args, "harness");
   const explicitModel = optionString(args, "model");
-  let backend: Backend;
-  let model: string;
+  let target: ResolvedTarget;
 
-  if (explicitModel) {
-    const resolved = resolveModelAndBackend(explicitModel);
-    backend = resolved.backend;
-    model = resolved.model;
+  if (explicitHarness || explicitModel) {
+    target = resolveHarnessTarget(config, explicitHarness, explicitModel, {
+      env,
+      hasFile,
+    });
   } else {
     const recorded = sessionId ? sessions?.get(sessionId) : undefined;
     if (recorded) {
-      backend = recorded.backend;
-      model = recorded.model;
+      const harnessId = recorded.harness_id ?? recorded.backend;
+      const harness = requireHarness(config, harnessId);
+      const profile = findProfile(config, recorded.model);
+      target = {
+        harness,
+        model: recorded.model,
+        profile: profile && profile.harness === harness.id ? profile : profile,
+      };
     } else {
-      const resolved = resolveModelAndBackend(getDefaultModel(env));
-      backend = resolved.backend;
-      model = resolved.model;
+      target = resolveHarnessTarget(config, "", "", { env, hasFile });
     }
   }
 
-  const effortResult = resolveReasoningEffort(
+  const { harness, profile } = target;
+  const model =
+    harness.type === "pi" ? canonicalPiModel(target.model) : target.model;
+  const effortResult = resolveEffortForTarget(
     model,
+    profile,
     optionString(args, "reasoning_effort") || null,
   );
   if (effortResult.error) throw new Error(effortResult.error);
   const effort = effortResult.effort;
 
   const { workdir } = resolveWorkdir(args);
-  const timeoutSeconds = resolveTimeout(args, effort);
-
-  if (backend === "pi") {
-    const piCommand = findPiCommand(env);
-    const piArgs = buildPiArgs({
-      model,
-      effort,
-      resume: true,
-      sessionId,
-    });
-    return {
-      backend,
-      model,
-      reasoning_effort: effort,
-      prompt,
-      label: resolveLabel(args),
-      workdir,
-      worktree: null,
-      cwd: workdir,
-      timeoutSeconds,
-      sandbox: "danger-full-access",
-      resumeSessionId: sessionId,
-      createCommand: () => [...piCommand, ...piArgs],
-    };
-  }
-
-  const codexCommand = findCodexCommand(env);
-  return {
-    backend,
+  const timeoutSeconds = resolveTimeout(args, effort, config);
+  const { promptMode, outputMode } = harnessModes(harness);
+  const extraArgs = harness.extraArgs;
+  const envOverrides = envOverridesFor(harness);
+  const base = {
+    backend: harness.type,
+    harness_id: harness.id,
+    harness_name: harness.displayName,
     model,
     reasoning_effort: effort,
     prompt,
@@ -243,22 +657,108 @@ export function prepareResume(
     worktree: null,
     cwd: workdir,
     timeoutSeconds,
-    sandbox: "danger-full-access",
+    sandbox: "danger-full-access" as SandboxMode,
     resumeSessionId: sessionId,
-    createCommand: (outFile) => {
-      if (!outFile) {
-        throw new Error("Codex resume requires a temporary output file.");
-      }
-      return [
-        ...codexCommand,
-        ...buildCodexResumeArgs({
-          model,
-          effort,
-          sessionId,
-          skipGitRepoCheck: true,
-          outFile,
-        }),
-      ];
-    },
-  };
+    promptMode,
+    outputMode,
+    envOverrides,
+  } as const;
+
+  switch (harness.type) {
+    case "pi": {
+      const piCommand = findPiCommand(env, harness.command);
+      const piArgs = buildPiArgs({
+        model,
+        effort,
+        resume: true,
+        sessionId,
+        extraArgs,
+      });
+      return makePreparedRun(base, () => [...piCommand, ...piArgs]);
+    }
+    case "codex": {
+      const codexCommand = findCodexCommand(env, harness.command);
+      return makePreparedRun(base, (_self, outFile) => {
+        if (!outFile) {
+          throw new Error("Codex resume requires a temporary output file.");
+        }
+        return [
+          ...codexCommand,
+          ...buildCodexResumeArgs({
+            model,
+            effort,
+            sessionId,
+            skipGitRepoCheck: true,
+            outFile,
+            extraArgs,
+          }),
+        ];
+      });
+    }
+    case "claude": {
+      const claudeCommand = findClaudeCommand(env, harness);
+      const claudeArgs = buildClaudeArgs({
+        model,
+        effort,
+        sandbox: "danger-full-access",
+        resume: true,
+        sessionId,
+        extraArgs,
+      });
+      return makePreparedRun(base, () => [...claudeCommand, ...claudeArgs]);
+    }
+    case "gemini": {
+      const geminiCommand = findGeminiCommand(env, harness);
+      const geminiArgs = buildGeminiArgs({
+        model,
+        effort,
+        sandbox: "danger-full-access",
+        resume: true,
+        sessionId,
+        extraArgs,
+        prompt: promptMode === "arg" ? prompt : undefined,
+      });
+      return makePreparedRun(base, () => [...geminiCommand, ...geminiArgs]);
+    }
+    case "opencode": {
+      const opencodeCommand = findOpencodeCommand(env, harness);
+      const opencodeArgs = buildOpencodeArgs({
+        model,
+        effort,
+        sandbox: "danger-full-access",
+        resume: true,
+        sessionId,
+        extraArgs,
+      });
+      return makePreparedRun(base, () => [
+        ...opencodeCommand,
+        ...opencodeArgs,
+      ]);
+    }
+    case "custom": {
+      const customCommand = findCustomCommand(harness, env);
+      return makePreparedRun(base, (self) => {
+        const values = resolveCustomTemplateValues({
+          prompt: self.prompt,
+          model: self.model,
+          effort: self.reasoning_effort,
+          workdir: self.cwd,
+          sessionId: self.resumeSessionId,
+          sandbox: self.sandbox,
+        });
+        const customArgs = buildCustomArgs(harness, values, { resume: true });
+        return [...customCommand, ...customArgs];
+      });
+    }
+    default:
+      throw new Error(`Unsupported harness type: ${String(harness.type)}`);
+  }
 }
+
+export function defaultConfigForEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): UserConfig {
+  return defaultUserConfig(env);
+}
+
+export { getMaxWorkers };

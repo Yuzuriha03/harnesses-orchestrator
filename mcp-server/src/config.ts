@@ -7,7 +7,7 @@ export const SUPPORTED_PROTOCOL_VERSIONS = [
 export const PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
 export const SERVER_INFO = {
   name: "harnesses-orchestrator",
-  version: "0.1.0",
+  version: "0.2.0",
 } as const;
 
 export const MONITOR_URI = "ui://harnesses-orchestrator/monitor.html";
@@ -26,9 +26,11 @@ export const MAX_SESSIONS = 500;
 export const MAX_ACTIVITY_CHARS = 240;
 export const MAX_STDERR_TAIL_CHARS = 4000;
 
+export const MAX_WORKERS_LIMIT = 32;
+
 export function getMaxWorkers(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env.HARNESSES_MAX_WORKERS ?? env.CODEX_MAX_WORKERS ?? "10";
   const parsed = Number.parseInt(raw, 10);
   if (!Number.isFinite(parsed)) return 10;
-  return Math.max(1, parsed);
+  return Math.min(MAX_WORKERS_LIMIT, Math.max(1, parsed));
 }

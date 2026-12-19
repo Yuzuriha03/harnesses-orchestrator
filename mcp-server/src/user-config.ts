@@ -1,0 +1,1180 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import type {
+  HarnessType,
+  ReasoningEffort,
+  SandboxMode,
+} from "./types.ts";
+import { getMaxWorkers, MAX_WORKERS_LIMIT } from "./config.ts";
+import { VALID_REASONING_EFFORTS } from "./effort.ts";
+
+export type PromptMode = "stdin" | "arg";
+export type OutputMode = "text" | "jsonl";
+export type ModelRole = "execution" | "advisor" | "both";
+export type LegacyModelRole = "review";
+export type AdvisorReviewMode = "off" | "selective" | "always";
+
+export interface DispatchPolicy {
+  advisorReviewMode: AdvisorReviewMode;
+  advisorDefaultEffort: string;
+  advisorMaxProactiveEffort: string;
+  advisorUserGatedEfforts: string[];
+  advisorMaxRetries: number;
+  skipFrontend: boolean;
+  skipPureText: boolean;
+  skipTrivial: boolean;
+  enableParallel: boolean;
+  customNotes?: string;
+}
+
+export const DEFAULT_DISPATCH_POLICY: Readonly<DispatchPolicy> = {
+  advisorReviewMode: "selective",
+  advisorDefaultEffort: "medium",
+  advisorMaxProactiveEffort: "xhigh",
+  advisorUserGatedEfforts: ["max", "ultra", "persistent"],
+  advisorMaxRetries: 1,
+  skipFrontend: true,
+  skipPureText: true,
+  skipTrivial: true,
+  enableParallel: true,
+};
+
+export function defaultDispatchPolicy(): DispatchPolicy {
+  return {
+    advisorReviewMode: DEFAULT_DISPATCH_POLICY.advisorReviewMode,
+    advisorDefaultEffort: DEFAULT_DISPATCH_POLICY.advisorDefaultEffort,
+    advisorMaxProactiveEffort: DEFAULT_DISPATCH_POLICY.advisorMaxProactiveEffort,
+    advisorUserGatedEfforts: [
+      ...DEFAULT_DISPATCH_POLICY.advisorUserGatedEfforts,
+    ],
+    advisorMaxRetries: DEFAULT_DISPATCH_POLICY.advisorMaxRetries,
+    skipFrontend: DEFAULT_DISPATCH_POLICY.skipFrontend,
+    skipPureText: DEFAULT_DISPATCH_POLICY.skipPureText,
+    skipTrivial: DEFAULT_DISPATCH_POLICY.skipTrivial,
+    enableParallel: DEFAULT_DISPATCH_POLICY.enableParallel,
+  };
+}
+
+export interface HarnessConfig {
+  id: string;
+  type: HarnessType;
+  displayName: string;
+  enabled: boolean;
+  command?: string;
+  extraArgs?: string[];
+  env?: Record<string, string>;
+  argsTemplate?: string[];
+  resumeArgsTemplate?: string[];
+  promptMode?: PromptMode;
+  outputMode?: OutputMode;
+}
+
+export interface ModelProfile {
+  id: string;
+  label: string;
+  harness: string;
+  model: string;
+  aliases?: string[];
+  role: ModelRole;
+  supportedEfforts?: string[];
+  defaultEffort?: string;
+  userGatedEfforts?: string[];
+  defaultSandbox?: SandboxMode;
+}
+
+export interface UserConfig {
+  version: 1;
+  maxWorkers: number;
+  defaultTimeoutSeconds: number;
+  persistentTimeoutSeconds: number;
+  defaultExecutionProfile: string;
+  defaultAdvisorProfile: string;
+  persistHistory: boolean;
+  policy: DispatchPolicy;
+  harnesses: Record<string, HarnessConfig>;
+  models: ModelProfile[];
+}
+
+export interface ResolvedConfigPaths {
+  configPath: string;
+  dataDir: string;
+  homeDir: string;
+}
+
+export const HARNESS_TYPES: readonly HarnessType[] = [
+  "pi",
+  "codex",
+  "claude",
+  "gemini",
+  "opencode",
+  "custom",
+];
+
+export const MODEL_ROLES: readonly ModelRole[] = ["execution", "advisor", "both"];
+
+export const DEFAULT_HARNESSES: Readonly<Record<string, HarnessConfig>> = {
+  pi: {
+    id: "pi",
+    type: "pi",
+    displayName: "Pi CLI",
+    enabled: true,
+  },
+  codex: {
+    id: "codex",
+    type: "codex",
+    displayName: "Codex CLI",
+    enabled: true,
+  },
+  claude: {
+    id: "claude",
+    type: "claude",
+    displayName: "Claude Code",
+    enabled: false,
+  },
+  gemini: {
+    id: "gemini",
+    type: "gemini",
+    displayName: "Gemini CLI",
+    enabled: false,
+  },
+  opencode: {
+    id: "opencode",
+    type: "opencode",
+    displayName: "OpenCode",
+    enabled: false,
+  },
+};
+
+export const DEFAULT_MODELS: readonly ModelProfile[] = [
+  {
+    id: "pi-deepseek-flash",
+    label: "Pi · DeepSeek Flash",
+    harness: "pi",
+    model: "magpie/deepseek-flash",
+    aliases: ["magpie/deepseek-flash", "deepseek-flash"],
+    role: "execution",
+    supportedEfforts: ["low", "high", "max"],
+    defaultEffort: "high",
+  },
+  {
+    id: "codex-astra",
+    label: "Codex · GPT-6.3 Astra",
+    harness: "codex",
+    model: "gpt-6.3-astra",
+    aliases: ["gpt-6.3-astra"],
+    role: "advisor",
+    supportedEfforts: [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "ultra",
+      "persistent",
+    ],
+    defaultEffort: "medium",
+    userGatedEfforts: ["max", "ultra", "persistent"],
+  },
+  {
+    id: "codex-sol",
+    label: "Codex · GPT-6.2 Sol",
+    harness: "codex",
+    model: "gpt-6.2-sol",
+    aliases: ["gpt-6.2-sol"],
+    role: "both",
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    defaultEffort: "medium",
+  },
+  {
+    id: "claude-sonnet",
+    label: "Claude · Sonnet",
+    harness: "claude",
+    model: "sonnet",
+    aliases: ["claude-sonnet", "sonnet"],
+    role: "both",
+    supportedEfforts: ["low", "medium", "high", "max"],
+    defaultEffort: "medium",
+  },
+  {
+    id: "gemini-pro",
+    label: "Gemini · Pro",
+    harness: "gemini",
+    model: "gemini-2.5-pro",
+    aliases: ["gemini-pro", "gemini-2.5-pro"],
+    role: "both",
+    supportedEfforts: ["low", "medium", "high"],
+    defaultEffort: "high",
+  },
+  {
+    id: "opencode-default",
+    label: "OpenCode · Default",
+    harness: "opencode",
+    model: "default",
+    aliases: ["opencode-default"],
+    role: "both",
+  },
+];
+
+function cloneHarness(harness: HarnessConfig): HarnessConfig {
+  const copy: HarnessConfig = {
+    id: harness.id,
+    type: harness.type,
+    displayName: harness.displayName,
+    enabled: harness.enabled,
+  };
+  if (harness.command !== undefined) copy.command = harness.command;
+  if (harness.extraArgs !== undefined) copy.extraArgs = [...harness.extraArgs];
+  if (harness.env !== undefined) copy.env = { ...harness.env };
+  if (harness.argsTemplate !== undefined) {
+    copy.argsTemplate = [...harness.argsTemplate];
+  }
+  if (harness.resumeArgsTemplate !== undefined) {
+    copy.resumeArgsTemplate = [...harness.resumeArgsTemplate];
+  }
+  if (harness.promptMode !== undefined) copy.promptMode = harness.promptMode;
+  if (harness.outputMode !== undefined) copy.outputMode = harness.outputMode;
+  return copy;
+}
+
+function cloneModel(model: ModelProfile): ModelProfile {
+  const copy: ModelProfile = {
+    id: model.id,
+    label: model.label,
+    harness: model.harness,
+    model: model.model,
+    role: model.role,
+  };
+  if (model.aliases !== undefined) copy.aliases = [...model.aliases];
+  if (model.supportedEfforts !== undefined) {
+    copy.supportedEfforts = [...model.supportedEfforts];
+  }
+  if (model.defaultEffort !== undefined) copy.defaultEffort = model.defaultEffort;
+  if (model.userGatedEfforts !== undefined) {
+    copy.userGatedEfforts = [...model.userGatedEfforts];
+  }
+  if (model.defaultSandbox !== undefined) {
+    copy.defaultSandbox = model.defaultSandbox;
+  }
+  return copy;
+}
+
+function cloneDispatchPolicy(policy: DispatchPolicy): DispatchPolicy {
+  const copy: DispatchPolicy = {
+    advisorReviewMode: policy.advisorReviewMode,
+    advisorDefaultEffort: policy.advisorDefaultEffort,
+    advisorMaxProactiveEffort: policy.advisorMaxProactiveEffort,
+    advisorUserGatedEfforts: [...policy.advisorUserGatedEfforts],
+    advisorMaxRetries: policy.advisorMaxRetries,
+    skipFrontend: policy.skipFrontend,
+    skipPureText: policy.skipPureText,
+    skipTrivial: policy.skipTrivial,
+    enableParallel: policy.enableParallel,
+  };
+  if (policy.customNotes !== undefined) {
+    copy.customNotes = policy.customNotes;
+  }
+  return copy;
+}
+
+export function cloneUserConfig(config: UserConfig): UserConfig {
+  const harnesses: Record<string, HarnessConfig> = {};
+  for (const [id, harness] of Object.entries(config.harnesses)) {
+    harnesses[id] = cloneHarness(harness);
+  }
+  return {
+    version: 1,
+    maxWorkers: config.maxWorkers,
+    defaultTimeoutSeconds: config.defaultTimeoutSeconds,
+    persistentTimeoutSeconds: config.persistentTimeoutSeconds,
+    defaultExecutionProfile: config.defaultExecutionProfile,
+    defaultAdvisorProfile: config.defaultAdvisorProfile,
+    persistHistory: config.persistHistory,
+    policy: cloneDispatchPolicy(config.policy),
+    harnesses,
+    models: config.models.map(cloneModel),
+  };
+}
+
+export function getEffectiveHomeDir(env: NodeJS.ProcessEnv = process.env): string {
+  const userProfile = env.USERPROFILE?.trim();
+  if (userProfile) return userProfile;
+  const home = env.HOME?.trim();
+  if (home) return home;
+  if (env.HOMEDRIVE && env.HOMEPATH) {
+    return path.join(env.HOMEDRIVE, env.HOMEPATH);
+  }
+  return os.homedir();
+}
+
+export function resolveDataDir(env: NodeJS.ProcessEnv = process.env): string {
+  const explicitData = env.HARNESSES_DATA_DIR?.trim();
+  if (explicitData) return path.resolve(explicitData);
+  const explicitConfig = env.HARNESSES_CONFIG_PATH?.trim();
+  if (explicitConfig) return path.dirname(path.resolve(explicitConfig));
+  return path.join(getEffectiveHomeDir(env), ".gemini", "harnesses-orchestrator");
+}
+
+export function resolveConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+  const explicitConfig = env.HARNESSES_CONFIG_PATH?.trim();
+  if (explicitConfig) return path.resolve(explicitConfig);
+  return path.join(resolveDataDir(env), "config.json");
+}
+
+export function resolveUserConfigPaths(
+  env: NodeJS.ProcessEnv = process.env,
+): ResolvedConfigPaths {
+  return {
+    configPath: resolveConfigPath(env),
+    dataDir: resolveDataDir(env),
+    homeDir: getEffectiveHomeDir(env),
+  };
+}
+
+export function defaultUserConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): UserConfig {
+  const harnesses: Record<string, HarnessConfig> = {};
+  for (const [id, harness] of Object.entries(DEFAULT_HARNESSES)) {
+    harnesses[id] = cloneHarness(harness);
+  }
+  return {
+    version: 1,
+    maxWorkers: getMaxWorkers(env),
+    defaultTimeoutSeconds: 600,
+    persistentTimeoutSeconds: 3600,
+    defaultExecutionProfile: "pi-deepseek-flash",
+    defaultAdvisorProfile: "codex-astra",
+    persistHistory: true,
+    policy: defaultDispatchPolicy(),
+    harnesses,
+    models: DEFAULT_MODELS.map(cloneModel),
+  };
+}
+
+export const createDefaultConfig = defaultUserConfig;
+export const getDefaultConfig = defaultUserConfig;
+
+function schemaError(pathLabel: string, detail: string): never {
+  throw new Error(`Invalid user config at '${pathLabel}': ${detail}`);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function assertObject(
+  value: unknown,
+  pathLabel: string,
+): Record<string, unknown> {
+  if (!isPlainObject(value)) {
+    schemaError(pathLabel, "expected an object.");
+  }
+  return value;
+}
+
+function rejectUnknownKeys(
+  record: Record<string, unknown>,
+  allowed: readonly string[],
+  pathLabel: string,
+): void {
+  for (const key of Object.keys(record)) {
+    if (!allowed.includes(key)) {
+      schemaError(`${pathLabel}.${key}`, "unknown field.");
+    }
+  }
+}
+
+function requireString(
+  record: Record<string, unknown>,
+  key: string,
+  pathLabel: string,
+  options: { allowEmpty?: boolean } = {},
+): string {
+  const value = record[key];
+  if (typeof value !== "string") {
+    schemaError(`${pathLabel}.${key}`, "expected a string.");
+  }
+  if (!options.allowEmpty && !value.trim()) {
+    schemaError(`${pathLabel}.${key}`, "must be a non-empty string.");
+  }
+  return value;
+}
+
+function optionalString(
+  record: Record<string, unknown>,
+  key: string,
+  pathLabel: string,
+): string | undefined {
+  if (record[key] === undefined) return undefined;
+  return requireString(record, key, pathLabel);
+}
+
+function optionalStringArray(
+  record: Record<string, unknown>,
+  key: string,
+  pathLabel: string,
+): string[] | undefined {
+  if (record[key] === undefined) return undefined;
+  const value = record[key];
+  if (!Array.isArray(value)) {
+    schemaError(`${pathLabel}.${key}`, "expected an array of strings.");
+  }
+  const result: string[] = [];
+  for (let i = 0; i < value.length; i += 1) {
+    const entry = value[i];
+    if (typeof entry !== "string" || !entry.trim()) {
+      schemaError(
+        `${pathLabel}.${key}[${i}]`,
+        "expected a non-empty string.",
+      );
+    }
+    result.push(entry);
+  }
+  return result;
+}
+
+function requirePositiveInteger(
+  record: Record<string, unknown>,
+  key: string,
+  pathLabel: string,
+): number {
+  const value = record[key];
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    !Number.isSafeInteger(value) ||
+    value < 1
+  ) {
+    schemaError(`${pathLabel}.${key}`, "expected an integer >= 1.");
+  }
+  return value;
+}
+
+function validateEffortString(value: unknown, label: string): string {
+  if (typeof value !== "string" || !value.trim()) {
+    schemaError(label, "expected a non-empty string.");
+  }
+  if (!(VALID_REASONING_EFFORTS as readonly string[]).includes(value)) {
+    schemaError(
+      label,
+      `expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`,
+    );
+  }
+  return value;
+}
+
+function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy {
+  const policy = defaultDispatchPolicy();
+  if (raw === undefined) return policy;
+  const record = assertObject(raw, pathLabel);
+  rejectUnknownKeys(
+    record,
+    [
+      "advisorReviewMode",
+      "advisorDefaultEffort",
+      "advisorMaxProactiveEffort",
+      "advisorUserGatedEfforts",
+      "advisorMaxRetries",
+      "skipFrontend",
+      "skipPureText",
+      "skipTrivial",
+      "enableParallel",
+      "customNotes",
+    ],
+    pathLabel,
+  );
+
+  if (record.advisorReviewMode !== undefined) {
+    const mode = record.advisorReviewMode;
+    if (mode !== "off" && mode !== "selective" && mode !== "always") {
+      schemaError(
+        `${pathLabel}.advisorReviewMode`,
+        "expected one of: off, selective, always.",
+      );
+    }
+    policy.advisorReviewMode = mode;
+  }
+  if (record.advisorDefaultEffort !== undefined) {
+    policy.advisorDefaultEffort = validateEffortString(
+      record.advisorDefaultEffort,
+      `${pathLabel}.advisorDefaultEffort`,
+    );
+  }
+  if (record.advisorMaxProactiveEffort !== undefined) {
+    policy.advisorMaxProactiveEffort = validateEffortString(
+      record.advisorMaxProactiveEffort,
+      `${pathLabel}.advisorMaxProactiveEffort`,
+    );
+  }
+  if (record.advisorUserGatedEfforts !== undefined) {
+    if (!Array.isArray(record.advisorUserGatedEfforts)) {
+      schemaError(
+        `${pathLabel}.advisorUserGatedEfforts`,
+        "expected an array of strings.",
+      );
+    }
+    const gated: string[] = [];
+    for (let i = 0; i < record.advisorUserGatedEfforts.length; i += 1) {
+      gated.push(
+        validateEffortString(
+          record.advisorUserGatedEfforts[i],
+          `${pathLabel}.advisorUserGatedEfforts[${i}]`,
+        ),
+      );
+    }
+    policy.advisorUserGatedEfforts = gated;
+  }
+  if (record.advisorMaxRetries !== undefined) {
+    const value = record.advisorMaxRetries;
+    if (
+      typeof value !== "number" ||
+      !Number.isInteger(value) ||
+      !Number.isSafeInteger(value) ||
+      value < 0 ||
+      value > 3
+    ) {
+      schemaError(
+        `${pathLabel}.advisorMaxRetries`,
+        "expected an integer between 0 and 3.",
+      );
+    }
+    policy.advisorMaxRetries = value;
+  }
+  const booleanField = (
+    key: "skipFrontend" | "skipPureText" | "skipTrivial" | "enableParallel",
+  ): void => {
+    const value = record[key];
+    if (value === undefined) return;
+    if (typeof value !== "boolean") {
+      schemaError(`${pathLabel}.${key}`, "expected a boolean.");
+    }
+    policy[key] = value;
+  };
+  booleanField("skipFrontend");
+  booleanField("skipPureText");
+  booleanField("skipTrivial");
+  booleanField("enableParallel");
+  if (record.customNotes !== undefined) {
+    if (typeof record.customNotes !== "string") {
+      schemaError(`${pathLabel}.customNotes`, "expected a string.");
+    }
+    if (record.customNotes.length > 2000) {
+      schemaError(
+        `${pathLabel}.customNotes`,
+        "must be at most 2000 characters.",
+      );
+    }
+    policy.customNotes = record.customNotes;
+  }
+  return policy;
+}
+
+function validateHarnessConfig(
+  raw: unknown,
+  key: string,
+  pathLabel: string,
+): HarnessConfig {
+  const record = assertObject(raw, pathLabel);
+  rejectUnknownKeys(
+    record,
+    [
+      "id",
+      "type",
+      "displayName",
+      "enabled",
+      "command",
+      "extraArgs",
+      "env",
+      "argsTemplate",
+      "resumeArgsTemplate",
+      "promptMode",
+      "outputMode",
+    ],
+    pathLabel,
+  );
+
+  const id = requireString(record, "id", pathLabel);
+  if (id !== key) {
+    schemaError(`${pathLabel}.id`, `must match its key '${key}'.`);
+  }
+  const type = requireString(record, "type", pathLabel) as HarnessType;
+  if (!HARNESS_TYPES.includes(type)) {
+    schemaError(
+      `${pathLabel}.type`,
+      `expected one of: ${HARNESS_TYPES.join(", ")}.`,
+    );
+  }
+  const displayName = requireString(record, "displayName", pathLabel);
+  if (typeof record.enabled !== "boolean") {
+    schemaError(`${pathLabel}.enabled`, "expected a boolean.");
+  }
+  const harness: HarnessConfig = {
+    id,
+    type,
+    displayName,
+    enabled: record.enabled,
+  };
+
+  const command = optionalString(record, "command", pathLabel);
+  if (command !== undefined) harness.command = command;
+  const extraArgs = optionalStringArray(record, "extraArgs", pathLabel);
+  if (extraArgs !== undefined) harness.extraArgs = extraArgs;
+  const argsTemplate = optionalStringArray(record, "argsTemplate", pathLabel);
+  if (argsTemplate !== undefined) harness.argsTemplate = argsTemplate;
+  const resumeArgsTemplate = optionalStringArray(
+    record,
+    "resumeArgsTemplate",
+    pathLabel,
+  );
+  if (resumeArgsTemplate !== undefined) {
+    harness.resumeArgsTemplate = resumeArgsTemplate;
+  }
+
+  if (record.env !== undefined) {
+    const envRecord = assertObject(record.env, `${pathLabel}.env`);
+    const env: Record<string, string> = {};
+    for (const [envKey, envValue] of Object.entries(envRecord)) {
+      if (!envKey.trim()) {
+        schemaError(`${pathLabel}.env`, "environment variable names must be non-empty.");
+      }
+      if (typeof envValue !== "string") {
+        schemaError(
+          `${pathLabel}.env.${envKey}`,
+          "expected a string value.",
+        );
+      }
+      env[envKey] = envValue;
+    }
+    harness.env = env;
+  }
+
+  if (record.promptMode !== undefined) {
+    if (record.promptMode !== "stdin" && record.promptMode !== "arg") {
+      schemaError(`${pathLabel}.promptMode`, "expected 'stdin' or 'arg'.");
+    }
+    if (record.promptMode === "arg" && type !== "custom") {
+      schemaError(
+        `${pathLabel}.promptMode`,
+        `'arg' is only supported for custom harnesses; harness type '${type}' uses stdin prompt delivery.`,
+      );
+    }
+    harness.promptMode = record.promptMode;
+  }
+  if (record.outputMode !== undefined) {
+    if (record.outputMode !== "text" && record.outputMode !== "jsonl") {
+      schemaError(`${pathLabel}.outputMode`, "expected 'text' or 'jsonl'.");
+    }
+    harness.outputMode = record.outputMode;
+  }
+
+  return harness;
+}
+
+function validateModelProfile(
+  raw: unknown,
+  index: number,
+  pathLabel: string,
+  harnessIds: ReadonlySet<string>,
+): ModelProfile {
+  const record = assertObject(raw, pathLabel);
+  rejectUnknownKeys(
+    record,
+    [
+      "id",
+      "label",
+      "harness",
+      "model",
+      "aliases",
+      "role",
+      "supportedEfforts",
+      "defaultEffort",
+      "userGatedEfforts",
+      "defaultSandbox",
+    ],
+    pathLabel,
+  );
+
+  const id = requireString(record, "id", pathLabel);
+  const label = requireString(record, "label", pathLabel);
+  const harness = requireString(record, "harness", pathLabel);
+  if (!harnessIds.has(harness)) {
+    schemaError(
+      `${pathLabel}.harness`,
+      `references unknown harness '${harness}'.`,
+    );
+  }
+  const model = requireString(record, "model", pathLabel);
+  const rawRole = requireString(record, "role", pathLabel);
+  // Legacy configs used "review"; normalize it to the canonical "advisor".
+  const role = (rawRole === "review" ? "advisor" : rawRole) as ModelRole;
+  if (!MODEL_ROLES.includes(role)) {
+    schemaError(
+      `${pathLabel}.role`,
+      `expected one of: ${MODEL_ROLES.join(", ")} (legacy 'review' is accepted as 'advisor').`,
+    );
+  }
+
+  const profile: ModelProfile = { id, label, harness, model, role };
+  const aliases = optionalStringArray(record, "aliases", pathLabel);
+  if (aliases !== undefined) profile.aliases = aliases;
+
+  const validateEffort = (value: unknown, label: string): string => {
+    if (typeof value !== "string" || !value.trim()) {
+      schemaError(label, "expected a non-empty string.");
+    }
+    if (!(VALID_REASONING_EFFORTS as readonly string[]).includes(value)) {
+      schemaError(
+        label,
+        `expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`,
+      );
+    }
+    return value;
+  };
+
+  if (record.supportedEfforts !== undefined) {
+    if (!Array.isArray(record.supportedEfforts)) {
+      schemaError(`${pathLabel}.supportedEfforts`, "expected an array of strings.");
+    }
+    const efforts: string[] = [];
+    for (let i = 0; i < record.supportedEfforts.length; i += 1) {
+      efforts.push(
+        validateEffort(
+          record.supportedEfforts[i],
+          `${pathLabel}.supportedEfforts[${i}]`,
+        ),
+      );
+    }
+    profile.supportedEfforts = efforts;
+  }
+  if (record.defaultEffort !== undefined) {
+    profile.defaultEffort = validateEffort(
+      record.defaultEffort,
+      `${pathLabel}.defaultEffort`,
+    );
+    if (
+      profile.supportedEfforts &&
+      profile.supportedEfforts.length > 0 &&
+      !profile.supportedEfforts.includes(profile.defaultEffort)
+    ) {
+      schemaError(
+        `${pathLabel}.defaultEffort`,
+        `must be included in supportedEfforts.`,
+      );
+    }
+  }
+  if (record.userGatedEfforts !== undefined) {
+    if (!Array.isArray(record.userGatedEfforts)) {
+      schemaError(`${pathLabel}.userGatedEfforts`, "expected an array of strings.");
+    }
+    const gated: string[] = [];
+    for (let i = 0; i < record.userGatedEfforts.length; i += 1) {
+      const effort = validateEffort(
+        record.userGatedEfforts[i],
+        `${pathLabel}.userGatedEfforts[${i}]`,
+      );
+      if (
+        profile.supportedEfforts &&
+        profile.supportedEfforts.length > 0 &&
+        !profile.supportedEfforts.includes(effort)
+      ) {
+        schemaError(
+          `${pathLabel}.userGatedEfforts[${i}]`,
+          "must be included in supportedEfforts.",
+        );
+      }
+      gated.push(effort);
+    }
+    profile.userGatedEfforts = gated;
+  }
+  if (record.defaultSandbox !== undefined) {
+    const sandbox = requireString(record, "defaultSandbox", pathLabel);
+    if (
+      sandbox !== "read-only" &&
+      sandbox !== "workspace-write" &&
+      sandbox !== "danger-full-access"
+    ) {
+      schemaError(
+        `${pathLabel}.defaultSandbox`,
+        "expected one of: read-only, workspace-write, danger-full-access.",
+      );
+    }
+    profile.defaultSandbox = sandbox;
+  }
+
+  void index;
+  return profile;
+}
+
+/**
+ * Strictly validate an untrusted JSON value as a UserConfig.
+ */
+export function validateUserConfig(value: unknown): UserConfig {
+  const root = assertObject(value, "$");
+  rejectUnknownKeys(
+    root,
+    [
+      "version",
+      "maxWorkers",
+      "defaultTimeoutSeconds",
+      "persistentTimeoutSeconds",
+      "defaultExecutionProfile",
+      "defaultAdvisorProfile",
+      "defaultReviewProfile",
+      "persistHistory",
+      "policy",
+      "harnesses",
+      "models",
+    ],
+    "$",
+  );
+
+  if (root.version !== 1) {
+    schemaError("version", "expected 1.");
+  }
+  if (
+    typeof root.maxWorkers !== "number" ||
+    !Number.isInteger(root.maxWorkers) ||
+    root.maxWorkers < 1 ||
+    root.maxWorkers > MAX_WORKERS_LIMIT
+  ) {
+    schemaError(
+      "maxWorkers",
+      `expected an integer between 1 and ${MAX_WORKERS_LIMIT}.`,
+    );
+  }
+  const defaultTimeoutSeconds = requirePositiveInteger(
+    root,
+    "defaultTimeoutSeconds",
+    "$",
+  );
+  const persistentTimeoutSeconds = requirePositiveInteger(
+    root,
+    "persistentTimeoutSeconds",
+    "$",
+  );
+  const defaultExecutionProfile = requireString(
+    root,
+    "defaultExecutionProfile",
+    "$",
+  );
+  let defaultAdvisorProfile: string;
+  if (root.defaultAdvisorProfile !== undefined) {
+    defaultAdvisorProfile = requireString(root, "defaultAdvisorProfile", "$");
+    // Accept and validate legacy defaultReviewProfile when both are present.
+    if (root.defaultReviewProfile !== undefined) {
+      requireString(root, "defaultReviewProfile", "$");
+    }
+  } else if (root.defaultReviewProfile !== undefined) {
+    // Migrate legacy v1 configs that only had defaultReviewProfile.
+    defaultAdvisorProfile = requireString(root, "defaultReviewProfile", "$");
+  } else {
+    schemaError("defaultAdvisorProfile", "expected a string.");
+  }
+  if (typeof root.persistHistory !== "boolean") {
+    schemaError("persistHistory", "expected a boolean.");
+  }
+  const policy = validateDispatchPolicy(root.policy, "policy");
+
+  const harnessesRaw = assertObject(root.harnesses, "harnesses");
+  const harnesses: Record<string, HarnessConfig> = {};
+  for (const [key, rawHarness] of Object.entries(harnessesRaw)) {
+    if (!key.trim()) {
+      schemaError("harnesses", "harness keys must be non-empty.");
+    }
+    harnesses[key] = validateHarnessConfig(
+      rawHarness,
+      key,
+      `harnesses.${key}`,
+    );
+  }
+
+  if (!Array.isArray(root.models)) {
+    schemaError("models", "expected an array.");
+  }
+  const harnessIds = new Set(Object.keys(harnesses));
+  const models: ModelProfile[] = [];
+  const modelIds = new Set<string>();
+  for (let i = 0; i < root.models.length; i += 1) {
+    const profile = validateModelProfile(
+      root.models[i],
+      i,
+      `models[${i}]`,
+      harnessIds,
+    );
+    if (modelIds.has(profile.id)) {
+      schemaError(`models[${i}].id`, `duplicate model id '${profile.id}'.`);
+    }
+    modelIds.add(profile.id);
+    models.push(profile);
+  }
+
+  if (!modelIds.has(defaultExecutionProfile)) {
+    schemaError(
+      "defaultExecutionProfile",
+      `references unknown model profile '${defaultExecutionProfile}'.`,
+    );
+  }
+  if (!modelIds.has(defaultAdvisorProfile)) {
+    schemaError(
+      "defaultAdvisorProfile",
+      `references unknown model profile '${defaultAdvisorProfile}'.`,
+    );
+  }
+
+  return {
+    version: 1,
+    maxWorkers: root.maxWorkers,
+    defaultTimeoutSeconds,
+    persistentTimeoutSeconds,
+    defaultExecutionProfile,
+    defaultAdvisorProfile,
+    persistHistory: root.persistHistory,
+    policy,
+    harnesses,
+    models,
+  };
+}
+
+export function parseUserConfigJson(text: string): UserConfig {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`Invalid user config JSON: ${detail}`);
+  }
+  return validateUserConfig(parsed);
+}
+
+export function loadUserConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  configPathOverride?: string,
+): UserConfig {
+  const configPath = configPathOverride ?? resolveConfigPath(env);
+  if (!fs.existsSync(configPath)) {
+    return defaultUserConfig(env);
+  }
+  let text: string;
+  try {
+    text = fs.readFileSync(configPath, "utf8");
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to read user config at '${configPath}': ${detail}`);
+  }
+  return parseUserConfigJson(text);
+}
+
+export function collectHarnessEnvSecrets(config: UserConfig): string[] {
+  const secrets = new Set<string>();
+  for (const harness of Object.values(config.harnesses)) {
+    if (!harness.env) continue;
+    for (const value of Object.values(harness.env)) {
+      if (typeof value === "string" && value.length > 0) {
+        secrets.add(value);
+      }
+    }
+  }
+  return [...secrets].sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Atomically write JSON using a unique exclusive temp file next to the target,
+ * creating the data directory privately (0o700) and writing files 0o600.
+ */
+export function atomicWriteFileSync(targetPath: string, content: string): void {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    // Best-effort on platforms without POSIX permission bits.
+  }
+  const tmpPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, {
+      encoding: "utf8",
+      mode: 0o600,
+      flag: "wx",
+    });
+    try {
+      fs.chmodSync(tmpPath, 0o600);
+    } catch {
+      // Best-effort on platforms without POSIX permission bits.
+    }
+    fs.renameSync(tmpPath, targetPath);
+    try {
+      fs.chmodSync(targetPath, 0o600);
+    } catch {
+      // Best-effort on platforms without POSIX permission bits.
+    }
+  } catch (error) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    throw error;
+  }
+}
+
+export function saveUserConfig(
+  config: unknown,
+  options: {
+    env?: NodeJS.ProcessEnv;
+    configPath?: string;
+  } = {},
+): { config: UserConfig; configPath: string } {
+  const env = options.env ?? process.env;
+  const configPath = options.configPath ?? resolveConfigPath(env);
+  const validated = validateUserConfig(config);
+  atomicWriteFileSync(configPath, `${JSON.stringify(validated, null, 2)}\n`);
+  return { config: cloneUserConfig(validated), configPath };
+}
+
+export interface ConfigStoreOptions {
+  env?: NodeJS.ProcessEnv;
+  configPath?: string;
+  dataDir?: string;
+}
+
+/**
+ * Persistent config store that validates loads/saves and automatically
+ * reloads when config.json's mtime changes on disk.
+ */
+export class ConfigStore {
+  readonly env: NodeJS.ProcessEnv;
+  readonly configPath: string;
+  readonly dataDir: string;
+  private current: UserConfig;
+  private lastStamp: string | null = null;
+  private loadedFromFile = false;
+  private lastError: string | null = null;
+
+  constructor(options: ConfigStoreOptions = {}) {
+    this.env = options.env ?? process.env;
+    this.configPath = options.configPath ?? resolveConfigPath(this.env);
+    this.dataDir =
+      options.dataDir ?? resolveDataDir(this.env);
+    this.current = defaultUserConfig(this.env);
+    this.reloadFromDisk(false);
+  }
+
+  getConfig(): UserConfig {
+    this.reloadIfChanged();
+    return cloneUserConfig(this.current);
+  }
+
+  get(): UserConfig {
+    return this.getConfig();
+  }
+
+  getLastError(): string | null {
+    return this.lastError;
+  }
+
+  hasConfigFile(): boolean {
+    return this.loadedFromFile;
+  }
+
+  exists(): boolean {
+    return fs.existsSync(this.configPath);
+  }
+
+  reloadIfChanged(): boolean {
+    return this.reloadFromDisk(false);
+  }
+
+  save(config: unknown): UserConfig {
+    const validated = validateUserConfig(config);
+    atomicWriteFileSync(
+      this.configPath,
+      `${JSON.stringify(validated, null, 2)}\n`,
+    );
+    // Re-read content and stat from the same opened file snapshot so the cached
+    // config always matches the recorded mtime/size stamp even under races.
+    const snapshot = this.readSnapshot();
+    if (!snapshot) {
+      this.current = cloneUserConfig(validated);
+      this.loadedFromFile = true;
+      this.lastError = null;
+      this.lastStamp = this.readStamp();
+      return cloneUserConfig(this.current);
+    }
+    const parsed = parseUserConfigJson(snapshot.text);
+    this.current = parsed;
+    this.loadedFromFile = true;
+    this.lastError = null;
+    this.lastStamp = snapshot.stamp;
+    return cloneUserConfig(this.current);
+  }
+
+  reset(): UserConfig {
+    return this.save(defaultUserConfig(this.env));
+  }
+
+  private reloadFromDisk(throwOnError: boolean): boolean {
+    const quickStamp = this.readStamp();
+    if (quickStamp === this.lastStamp) return false;
+    const snapshot = this.readSnapshot();
+    const stamp = snapshot ? snapshot.stamp : "missing";
+    if (stamp === this.lastStamp) return false;
+    this.lastStamp = stamp;
+
+    if (!snapshot) {
+      if (this.loadedFromFile) {
+        this.current = defaultUserConfig(this.env);
+        this.loadedFromFile = false;
+        this.lastError = null;
+        return true;
+      }
+      return false;
+    }
+
+    try {
+      const parsed = parseUserConfigJson(snapshot.text);
+      this.current = parsed;
+      this.loadedFromFile = true;
+      this.lastError = null;
+      return true;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      this.lastError = detail;
+      if (throwOnError) throw error;
+      // Keep the last known-good configuration during live reload failures.
+      return false;
+    }
+  }
+
+  private readSnapshot(): { stamp: string; text: string } | null {
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(this.configPath, "r");
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) return null;
+      const text = fs.readFileSync(fd, "utf8");
+      return { stamp: `${stat.mtimeMs}:${stat.size}`, text };
+    } catch {
+      return null;
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore close failure
+        }
+      }
+    }
+  }
+
+  private readStamp(): string {
+    try {
+      const stat = fs.statSync(this.configPath);
+      if (!stat.isFile()) return "missing";
+      return `${stat.mtimeMs}:${stat.size}`;
+    } catch {
+      return "missing";
+    }
+  }
+}

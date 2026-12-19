@@ -5,11 +5,36 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 
 type JobStatus = 'queued' | 'running' | 'done' | 'error' | 'cancelled';
+type HarnessType = 'pi' | 'codex' | 'claude' | 'gemini' | 'opencode' | 'custom';
+type ModelRole = 'execution' | 'advisor' | 'both';
+type AdvisorReviewMode = 'off' | 'selective' | 'always';
+
+interface DispatchPolicy {
+  advisorReviewMode: AdvisorReviewMode;
+  advisorDefaultEffort: string;
+  advisorMaxProactiveEffort: string;
+  advisorUserGatedEfforts: string[];
+  advisorMaxRetries: number;
+  skipFrontend: boolean;
+  skipPureText: boolean;
+  skipTrivial: boolean;
+  enableParallel: boolean;
+  customNotes?: string;
+}
+
+interface JobUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  reasoning_tokens?: number;
+  total_tokens?: number;
+}
 
 interface JobSummary {
   job_id: string;
   label?: string | null;
-  backend: 'pi' | 'codex' | string;
+  backend: string;
+  harness_id?: string;
   model: string;
   reasoning_effort?: string | null;
   status: JobStatus;
@@ -22,6 +47,8 @@ interface JobSummary {
   elapsed_seconds: number;
   event_count: number;
   last_activity?: string;
+  usage?: JobUsage | null;
+  from_history?: boolean;
 }
 
 interface JobDetail extends JobSummary {
@@ -38,41 +65,103 @@ interface StreamEvent {
   text: string;
 }
 
-interface ListJobsResponse {
-  jobs?: JobSummary[];
+interface HarnessConfig {
+  id: string;
+  type: HarnessType;
+  displayName: string;
+  enabled: boolean;
+  command?: string;
+  extraArgs?: string[];
+  env?: Record<string, string>;
+  argsTemplate?: string[];
+  resumeArgsTemplate?: string[];
+  promptMode?: 'stdin' | 'arg';
+  outputMode?: 'text' | 'jsonl';
 }
 
-interface GetJobResponse {
-  job?: JobDetail;
-  events?: StreamEvent[];
-  next_seq?: number;
+interface ModelProfile {
+  id: string;
+  label: string;
+  harness: string;
+  model: string;
+  aliases?: string[];
+  role: ModelRole;
+  supportedEfforts?: string[];
+  defaultEffort?: string | null;
+  userGatedEfforts?: string[];
+  defaultSandbox?: 'read-only' | 'workspace-write' | 'danger-full-access';
+}
+
+interface UserConfig {
+  version: 1;
+  maxWorkers: number;
+  defaultTimeoutSeconds: number;
+  persistentTimeoutSeconds: number;
+  defaultExecutionProfile: string;
+  defaultAdvisorProfile: string;
+  persistHistory: boolean;
+  policy: DispatchPolicy;
+  harnesses: Record<string, HarnessConfig>;
+  models: ModelProfile[];
+}
+
+interface ProbeResult {
+  id: string;
+  type: HarnessType;
+  displayName: string;
+  enabled: boolean;
+  installed: boolean;
+  resolvedPath?: string | null;
+  version?: string | null;
+  error?: string | null;
 }
 
 type FilterMode = 'all' | 'active' | 'done' | 'error';
 type ViewMode = 'timeline' | 'final';
+type MainTab = 'workers' | 'settings';
 
 const ACTIVE_POLL_MS = 850;
 const IDLE_POLL_MS = 3000;
+const HARNESS_TYPES: HarnessType[] = ['pi', 'codex', 'claude', 'gemini', 'opencode', 'custom'];
 
-const app = new App({ name: 'Workers Monitor', version: '0.1.0' }, {});
+const app = new App({ name: 'Workers Monitor', version: '0.2.0' }, {});
 
+let activeTab: MainTab = 'workers';
 let jobs: JobSummary[] = [];
 let selectedJobId: string | null = null;
 let selectedDetail: JobDetail | null = null;
 let loadedEvents: StreamEvent[] = [];
 let nextSeq = 0;
 let filterMode: FilterMode = 'all';
+let searchQuery = '';
 let viewMode: ViewMode = 'timeline';
 let autoFollow = true;
 let pollTimer: number | null = null;
 let pollingInFlight = false;
+let canSendChat = false;
+
+const kindVisible = {
+  thinking: true,
+  tools: true,
+  message: true,
+  error: true,
+};
+
+let currentConfig: UserConfig | null = null;
+let currentConfigPath = '';
+let probesById = new Map<string, ProbeResult>();
 
 const el = {
+  tabWorkers: document.getElementById('tab-workers') as HTMLButtonElement,
+  tabSettings: document.getElementById('tab-settings') as HTMLButtonElement,
+  panelWorkers: document.getElementById('panel-workers') as HTMLDivElement,
+  panelSettings: document.getElementById('panel-settings') as HTMLDivElement,
   runningPill: document.getElementById('running-pill') as HTMLSpanElement,
   runningCount: document.getElementById('running-count') as HTMLSpanElement,
   totalCount: document.getElementById('total-count') as HTMLSpanElement,
   refreshBtn: document.getElementById('refresh-btn') as HTMLButtonElement,
   clearBtn: document.getElementById('clear-btn') as HTMLButtonElement,
+  jobSearch: document.getElementById('job-search') as HTMLInputElement,
   jobList: document.getElementById('job-list') as HTMLUListElement,
   emptyList: document.getElementById('empty-list') as HTMLDivElement,
   detailEmpty: document.getElementById('detail-empty') as HTMLDivElement,
@@ -83,15 +172,52 @@ const el = {
   detailBackend: document.getElementById('detail-backend') as HTMLSpanElement,
   detailModel: document.getElementById('detail-model') as HTMLSpanElement,
   detailEffort: document.getElementById('detail-effort') as HTMLSpanElement,
+  detailUsage: document.getElementById('detail-usage') as HTMLSpanElement,
   copySessionBtn: document.getElementById('copy-session-btn') as HTMLButtonElement,
-  detailWorktree: document.getElementById('detail-worktree') as HTMLSpanElement,
+  copyOutputBtn: document.getElementById('copy-output-btn') as HTMLButtonElement,
+  exportMdBtn: document.getElementById('export-md-btn') as HTMLButtonElement,
+  sendChatBtn: document.getElementById('send-chat-btn') as HTMLButtonElement,
   cancelBtn: document.getElementById('cancel-btn') as HTMLButtonElement,
+  worktreeBar: document.getElementById('worktree-bar') as HTMLDivElement,
+  detailWorktree: document.getElementById('detail-worktree') as HTMLSpanElement,
+  wtDiffBtn: document.getElementById('wt-diff-btn') as HTMLButtonElement,
+  wtRemoveBtn: document.getElementById('wt-remove-btn') as HTMLButtonElement,
+  wtDiffDetails: document.getElementById('wt-diff-details') as HTMLDetailsElement,
+  wtDiffPre: document.getElementById('wt-diff-pre') as HTMLPreElement,
   detailPrompt: document.getElementById('detail-prompt') as HTMLPreElement,
   timelinePane: document.getElementById('timeline-pane') as HTMLDivElement,
   finalPane: document.getElementById('final-pane') as HTMLDivElement,
   eventStream: document.getElementById('event-stream') as HTMLDivElement,
   finalOutput: document.getElementById('final-output') as HTMLPreElement,
   jumpBottomBtn: document.getElementById('jump-bottom-btn') as HTMLButtonElement,
+  settingsBanner: document.getElementById('settings-banner') as HTMLDivElement,
+  settingsForm: document.getElementById('settings-form') as HTMLFormElement,
+  copyConfigPathBtn: document.getElementById('copy-config-path-btn') as HTMLButtonElement,
+  probeAllBtn: document.getElementById('probe-all-btn') as HTMLButtonElement,
+  resetConfigBtn: document.getElementById('reset-config-btn') as HTMLButtonElement,
+  saveConfigBtn: document.getElementById('save-config-btn') as HTMLButtonElement,
+  cfgMaxWorkers: document.getElementById('cfg-max-workers') as HTMLInputElement,
+  cfgDefaultExec: document.getElementById('cfg-default-exec') as HTMLSelectElement,
+  cfgDefaultAdvisor: document.getElementById('cfg-default-advisor') as HTMLSelectElement,
+  cfgTimeout: document.getElementById('cfg-timeout') as HTMLInputElement,
+  cfgPersistentTimeout: document.getElementById('cfg-persistent-timeout') as HTMLInputElement,
+  cfgPersistHistory: document.getElementById('cfg-persist-history') as HTMLInputElement,
+  polReviewMode: document.getElementById('pol-review-mode') as HTMLSelectElement,
+  polAdvisorEffort: document.getElementById('pol-advisor-effort') as HTMLSelectElement,
+  polAdvisorMaxEffort: document.getElementById('pol-advisor-max-effort') as HTMLSelectElement,
+  polGatedEfforts: document.getElementById('pol-gated-efforts') as HTMLInputElement,
+  polAdvisorRetries: document.getElementById('pol-advisor-retries') as HTMLInputElement,
+  polParallel: document.getElementById('pol-parallel') as HTMLInputElement,
+  polSkipFrontend: document.getElementById('pol-skip-frontend') as HTMLInputElement,
+  polSkipText: document.getElementById('pol-skip-text') as HTMLInputElement,
+  polSkipTrivial: document.getElementById('pol-skip-trivial') as HTMLInputElement,
+  polCustomNotes: document.getElementById('pol-custom-notes') as HTMLTextAreaElement,
+  harnessesEditor: document.getElementById('harnesses-editor') as HTMLDivElement,
+  addHarnessBtn: document.getElementById('add-harness-btn') as HTMLButtonElement,
+  modelsEditor: document.getElementById('models-editor') as HTMLDivElement,
+  addModelBtn: document.getElementById('add-model-btn') as HTMLButtonElement,
+  rawJsonTextarea: document.getElementById('raw-json-textarea') as HTMLTextAreaElement,
+  applyRawJsonBtn: document.getElementById('apply-raw-json-btn') as HTMLButtonElement,
   announcer: document.getElementById('announcer') as HTMLDivElement,
 };
 
@@ -102,12 +228,31 @@ function announce(msg: string): void {
   });
 }
 
+function showBanner(msg: string, tone: 'success' | 'error' | 'info' = 'info'): void {
+  el.settingsBanner.textContent = msg;
+  el.settingsBanner.dataset.tone = tone;
+  el.settingsBanner.hidden = false;
+  announce(msg);
+}
+
 function formatElapsed(sec: number): string {
   if (!Number.isFinite(sec) || sec < 0) return '0.0s';
   if (sec < 60) return `${sec.toFixed(1)}s`;
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
   return `${m}m ${s}s`;
+}
+
+function formatTokens(usage?: JobUsage | null): string {
+  if (!usage) return '';
+  const total = usage.total_tokens ?? ((usage.input_tokens ?? 0) + (usage.output_tokens ?? 0));
+  if (!total) return '';
+  const fmt = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+  if (usage.input_tokens != null && usage.output_tokens != null) {
+    const r = usage.reasoning_tokens ? ` · ${fmt(usage.reasoning_tokens)}r` : '';
+    return `${fmt(usage.input_tokens)}↑ ${fmt(usage.output_tokens)}↓${r}`;
+  }
+  return `${fmt(total)} tok`;
 }
 
 function formatTime(tsMs: number): string {
@@ -123,15 +268,41 @@ function formatTime(tsMs: number): string {
 }
 
 function backendLabel(backend: string): string {
-  if (backend === 'pi') return 'Pi CLI';
-  if (backend === 'codex') return 'Codex CLI';
-  return backend;
+  const map: Record<string, string> = {
+    pi: 'Pi CLI',
+    codex: 'Codex CLI',
+    claude: 'Claude Code',
+    gemini: 'Gemini CLI',
+    opencode: 'OpenCode',
+    custom: 'Custom CLI',
+  };
+  return map[backend] || backend;
+}
+
+function eventGroupForKind(kind: string): keyof typeof kindVisible | null {
+  if (kind === 'thinking') return 'thinking';
+  if (kind === 'tool_call' || kind === 'tool_result') return 'tools';
+  if (kind === 'message') return 'message';
+  if (kind === 'error' || kind === 'stderr') return 'error';
+  return null;
+}
+
+function isEventVisible(kind: string): boolean {
+  const g = eventGroupForKind(kind);
+  return g ? kindVisible[g] : true;
 }
 
 function matchesFilter(job: JobSummary): boolean {
-  if (filterMode === 'active') return job.status === 'running' || job.status === 'queued';
-  if (filterMode === 'done') return job.status === 'done';
-  if (filterMode === 'error') return job.status === 'error' || job.status === 'cancelled';
+  if (filterMode === 'active' && job.status !== 'running' && job.status !== 'queued') return false;
+  if (filterMode === 'done' && job.status !== 'done') return false;
+  if (filterMode === 'error' && job.status !== 'error' && job.status !== 'cancelled') return false;
+  if (searchQuery) {
+    const hay = [job.label, job.job_id, job.model, job.backend, job.harness_id, job.last_activity, job.prompt_preview]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    if (!hay.includes(searchQuery)) return false;
+  }
   return true;
 }
 
@@ -143,6 +314,44 @@ function scrollToBottom(): void {
   el.timelinePane.scrollTop = el.timelinePane.scrollHeight;
   autoFollow = true;
   el.jumpBottomBtn.hidden = true;
+}
+
+async function callAppTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T | null> {
+  try {
+    const result = await app.callServerTool({ name, arguments: args });
+    if (result?.isError) {
+      const errText = result.content?.find((b) => b.type === 'text');
+      const msg = errText && 'text' in errText ? String(errText.text) : `${name} failed`;
+      if (activeTab === 'settings') showBanner(msg, 'error');
+      return null;
+    }
+    if (result?.structuredContent && typeof result.structuredContent === 'object') {
+      return result.structuredContent as T;
+    }
+    const textBlock = result?.content?.find((b) => b.type === 'text');
+    if (textBlock && 'text' in textBlock && typeof textBlock.text === 'string') {
+      return JSON.parse(textBlock.text) as T;
+    }
+    return null;
+  } catch (err) {
+    if (activeTab === 'settings') showBanner(String(err), 'error');
+    return null;
+  }
+}
+
+function switchTab(next: MainTab): void {
+  activeTab = next;
+  const isWorkers = next === 'workers';
+  el.tabWorkers.setAttribute('aria-selected', String(isWorkers));
+  el.tabWorkers.tabIndex = isWorkers ? 0 : -1;
+  el.tabSettings.setAttribute('aria-selected', String(!isWorkers));
+  el.tabSettings.tabIndex = !isWorkers ? 0 : -1;
+  el.panelWorkers.hidden = !isWorkers;
+  el.panelSettings.hidden = isWorkers;
+
+  if (!isWorkers && !currentConfig) {
+    void loadSettings();
+  }
 }
 
 function renderCounters(): void {
@@ -184,7 +393,6 @@ function renderJobList(): void {
     const title = document.createElement('span');
     title.className = 'job-card-title';
     title.textContent = job.label || job.job_id;
-
     titleWrap.append(dot, title);
 
     const elapsed = document.createElement('span');
@@ -195,8 +403,20 @@ function renderJobList(): void {
 
     const sub = document.createElement('div');
     sub.className = 'job-card-sub';
+    const modelSpan = document.createElement('span');
+    modelSpan.className = 'job-card-model';
     const effortPart = job.reasoning_effort ? ` · ${job.reasoning_effort}` : '';
-    sub.textContent = `${backendLabel(job.backend)} · ${job.model}${effortPart}`;
+    const histTag = job.from_history ? ' · saved' : '';
+    modelSpan.textContent = `${backendLabel(job.backend)} · ${job.model}${effortPart}${histTag}`;
+    sub.append(modelSpan);
+
+    const tokText = formatTokens(job.usage);
+    if (tokText) {
+      const tokSpan = document.createElement('span');
+      tokSpan.className = 'mono';
+      tokSpan.textContent = tokText;
+      sub.append(tokSpan);
+    }
 
     const activity = document.createElement('div');
     activity.className = 'job-card-activity';
@@ -221,6 +441,10 @@ function renderDetailHeader(job: JobDetail): void {
   el.detailModel.textContent = job.model;
   el.detailEffort.textContent = job.reasoning_effort || 'default';
 
+  const tokText = formatTokens(job.usage);
+  el.detailUsage.hidden = !tokText;
+  if (tokText) el.detailUsage.textContent = tokText;
+
   if (job.session_id) {
     el.copySessionBtn.hidden = false;
     el.copySessionBtn.textContent = `session: ${job.session_id.slice(0, 8)}…`;
@@ -229,11 +453,14 @@ function renderDetailHeader(job: JobDetail): void {
     el.copySessionBtn.hidden = true;
   }
 
+  el.sendChatBtn.hidden = !canSendChat;
+
   if (job.worktree) {
-    el.detailWorktree.hidden = false;
+    el.worktreeBar.hidden = false;
     el.detailWorktree.textContent = `worktree: ${job.worktree}`;
   } else {
-    el.detailWorktree.hidden = true;
+    el.worktreeBar.hidden = true;
+    el.wtDiffDetails.hidden = true;
   }
 
   const isActive = job.status === 'running' || job.status === 'queued';
@@ -251,6 +478,7 @@ function buildEventElement(ev: StreamEvent): HTMLElement {
   card.className = 'event-item';
   card.dataset.kind = ev.kind;
   card.dataset.seq = String(ev.seq);
+  card.hidden = !isEventVisible(ev.kind);
 
   if (ev.kind === 'thinking') {
     const details = document.createElement('details');
@@ -268,15 +496,12 @@ function buildEventElement(ev: StreamEvent): HTMLElement {
 
   const head = document.createElement('div');
   head.className = 'event-head';
-
   const title = document.createElement('span');
   title.className = 'event-title';
   title.textContent = ev.title || ev.kind;
-
   const ts = document.createElement('span');
   ts.className = 'mono';
   ts.textContent = formatTime(ev.ts_ms);
-
   head.append(title, ts);
   card.append(head);
 
@@ -293,8 +518,13 @@ function buildEventElement(ev: StreamEvent): HTMLElement {
       card.append(pre);
     }
   }
-
   return card;
+}
+
+function applyEventVisibility(): void {
+  for (const node of el.eventStream.querySelectorAll<HTMLElement>('.event-item')) {
+    node.hidden = !isEventVisible(node.dataset.kind || '');
+  }
 }
 
 function appendEvents(events: StreamEvent[]): void {
@@ -313,22 +543,6 @@ function appendEvents(events: StreamEvent[]): void {
   }
 }
 
-async function callAppTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T | null> {
-  try {
-    const result = await app.callServerTool({ name, arguments: args });
-    if (result?.structuredContent && typeof result.structuredContent === 'object') {
-      return result.structuredContent as T;
-    }
-    const textBlock = result?.content?.find((b) => b.type === 'text');
-    if (textBlock && 'text' in textBlock && typeof textBlock.text === 'string') {
-      return JSON.parse(textBlock.text) as T;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 async function selectJob(jobId: string): Promise<void> {
   if (selectedJobId !== jobId) {
     selectedJobId = jobId;
@@ -337,6 +551,7 @@ async function selectJob(jobId: string): Promise<void> {
     autoFollow = true;
     el.eventStream.replaceChildren();
     el.jumpBottomBtn.hidden = true;
+    el.wtDiffDetails.hidden = true;
     renderJobList();
   }
   await refreshSelectedJob();
@@ -344,7 +559,7 @@ async function selectJob(jobId: string): Promise<void> {
 
 async function refreshSelectedJob(): Promise<void> {
   if (!selectedJobId) return;
-  const data = await callAppTool<GetJobResponse>('app_get_job', {
+  const data = await callAppTool<{ job?: JobDetail; events?: StreamEvent[]; next_seq?: number }>('app_get_job', {
     job_id: selectedJobId,
     since_seq: nextSeq,
   });
@@ -356,23 +571,6 @@ async function refreshSelectedJob(): Promise<void> {
   }
   if (typeof data.next_seq === 'number') {
     nextSeq = Math.max(nextSeq, data.next_seq);
-  }
-}
-
-async function refreshAll(): Promise<void> {
-  if (pollingInFlight) return;
-  pollingInFlight = true;
-  try {
-    const data = await callAppTool<ListJobsResponse>('app_list_jobs', {});
-    if (data?.jobs) {
-      applyJobList(data.jobs);
-    }
-    if (selectedJobId) {
-      await refreshSelectedJob();
-    }
-  } finally {
-    pollingInFlight = false;
-    scheduleNextPoll();
   }
 }
 
@@ -395,6 +593,23 @@ function applyJobList(nextJobs: JobSummary[]): void {
   renderJobList();
 }
 
+async function refreshAll(): Promise<void> {
+  if (pollingInFlight) return;
+  pollingInFlight = true;
+  try {
+    const data = await callAppTool<{ jobs?: JobSummary[] }>('app_list_jobs', {});
+    if (data?.jobs) {
+      applyJobList(data.jobs);
+    }
+    if (selectedJobId && activeTab === 'workers') {
+      await refreshSelectedJob();
+    }
+  } finally {
+    pollingInFlight = false;
+    scheduleNextPoll();
+  }
+}
+
 function scheduleNextPoll(): void {
   if (pollTimer !== null) {
     window.clearTimeout(pollTimer);
@@ -407,12 +622,411 @@ function scheduleNextPoll(): void {
   }, hasActive ? ACTIVE_POLL_MS : IDLE_POLL_MS);
 }
 
-// UI event wiring
+/* ==================== Settings & Probes ==================== */
+
+function parseCsv(val: string): string[] {
+  return val
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function parseArgsText(val: string): string[] {
+  return val
+    .split(/\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function renderProfileSelects(cfg: UserConfig): void {
+  const fill = (select: HTMLSelectElement, current: string) => {
+    select.replaceChildren();
+    for (const m of cfg.models) {
+      const opt = document.createElement('option');
+      opt.value = m.id;
+      opt.textContent = `${m.label || m.id} (${m.harness} · ${m.model})`;
+      select.append(opt);
+    }
+    select.value = current;
+  };
+  fill(el.cfgDefaultExec, cfg.defaultExecutionProfile);
+  fill(el.cfgDefaultAdvisor, cfg.defaultAdvisorProfile);
+}
+
+function renderHarnessesEditor(cfg: UserConfig): void {
+  el.harnessesEditor.replaceChildren();
+  const entries = Object.values(cfg.harnesses);
+
+  for (const h of entries) {
+    const card = document.createElement('div');
+    card.className = 'sub-card';
+    card.dataset.harnessId = h.id;
+
+    const head = document.createElement('div');
+    head.className = 'sub-card-head';
+
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'sub-card-title';
+
+    const enableId = `h-en-${h.id}`;
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.id = enableId;
+    cb.checked = h.enabled;
+    cb.addEventListener('change', () => {
+      h.enabled = cb.checked;
+      syncRawJson();
+    });
+
+    const lbl = document.createElement('label');
+    lbl.htmlFor = enableId;
+    lbl.textContent = `${h.displayName} (${h.id} · ${h.type})`;
+
+    titleWrap.append(cb, lbl);
+
+    const probe = probesById.get(h.id);
+    const probeBadge = document.createElement('span');
+    probeBadge.className = 'status-badge';
+    if (probe) {
+      probeBadge.dataset.status = probe.installed ? 'installed' : 'missing';
+      probeBadge.textContent = probe.installed ? (probe.version ? `OK · ${probe.version.slice(0, 24)}` : 'Installed') : 'Not Found';
+    } else {
+      probeBadge.textContent = h.enabled ? 'Enabled' : 'Disabled';
+    }
+
+    const headRight = document.createElement('div');
+    headRight.className = 'detail-meta-row';
+    headRight.append(probeBadge);
+
+    if (h.type === 'custom') {
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'danger-btn';
+      delBtn.textContent = 'Remove';
+      delBtn.addEventListener('click', () => {
+        delete cfg.harnesses[h.id];
+        renderSettings(cfg);
+      });
+      headRight.append(delBtn);
+    }
+
+    head.append(titleWrap, headRight);
+    card.append(head);
+
+    if (probe?.resolvedPath || probe?.error) {
+      const info = document.createElement('div');
+      info.className = 'probe-info mono';
+      info.textContent = probe.installed ? `Path: ${probe.resolvedPath}` : `Probe: ${probe.error || 'Binary not found'}`;
+      card.append(info);
+    }
+
+    const grid = document.createElement('div');
+    grid.className = 'grid-fields';
+
+    const makeTextField = (
+      id: string,
+      label: string,
+      value: string,
+      placeholder: string,
+      onChange: (v: string) => void,
+    ) => {
+      const f = document.createElement('div');
+      f.className = 'field';
+      const l = document.createElement('label');
+      l.htmlFor = id;
+      l.textContent = label;
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.id = id;
+      inp.value = value;
+      inp.placeholder = placeholder;
+      inp.autocapitalize = 'none';
+      inp.spellcheck = false;
+      inp.addEventListener('input', () => {
+        onChange(inp.value);
+        syncRawJson();
+      });
+      f.append(l, inp);
+      return f;
+    };
+
+    grid.append(
+      makeTextField(`h-cmd-${h.id}`, 'Command / Executable Override', h.command || '', 'Auto-detect if blank', (v) => {
+        h.command = v.trim() || undefined;
+      }),
+      makeTextField(`h-args-${h.id}`, 'Extra Args (space-separated)', (h.extraArgs || []).join(' '), '--flag value', (v) => {
+        const parsed = parseArgsText(v);
+        h.extraArgs = parsed.length ? parsed : undefined;
+      }),
+    );
+
+    if (h.type === 'custom') {
+      grid.append(
+        makeTextField(`h-tpl-${h.id}`, 'Args Template (space-separated)', (h.argsTemplate || []).join(' '), '--model {{model}} {{prompt}}', (v) => {
+          h.argsTemplate = parseArgsText(v);
+        }),
+        makeTextField(`h-rtpl-${h.id}`, 'Resume Args Template', (h.resumeArgsTemplate || []).join(' '), '--resume {{session_id}}', (v) => {
+          const parsed = parseArgsText(v);
+          h.resumeArgsTemplate = parsed.length ? parsed : undefined;
+        }),
+      );
+
+      const modeField = document.createElement('div');
+      modeField.className = 'field';
+      const ml = document.createElement('label');
+      ml.htmlFor = `h-pmode-${h.id}`;
+      ml.textContent = 'Prompt Delivery';
+      const sel = document.createElement('select');
+      sel.id = `h-pmode-${h.id}`;
+      for (const optVal of ['stdin', 'arg'] as const) {
+        const o = document.createElement('option');
+        o.value = optVal;
+        o.textContent = optVal;
+        sel.append(o);
+      }
+      sel.value = h.promptMode || 'stdin';
+      sel.addEventListener('change', () => {
+        h.promptMode = sel.value as 'stdin' | 'arg';
+        syncRawJson();
+      });
+      modeField.append(ml, sel);
+      grid.append(modeField);
+    }
+
+    card.append(grid);
+    el.harnessesEditor.append(card);
+  }
+}
+
+function renderModelsEditor(cfg: UserConfig): void {
+  el.modelsEditor.replaceChildren();
+  const harnessIds = Object.keys(cfg.harnesses);
+
+  cfg.models.forEach((m, idx) => {
+    const card = document.createElement('div');
+    card.className = 'sub-card';
+
+    const head = document.createElement('div');
+    head.className = 'sub-card-head';
+    const title = document.createElement('div');
+    title.className = 'sub-card-title';
+    title.textContent = `${m.label || m.id} (${m.id})`;
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'danger-btn';
+    delBtn.textContent = 'Delete';
+    delBtn.addEventListener('click', () => {
+      cfg.models.splice(idx, 1);
+      renderSettings(cfg);
+    });
+
+    head.append(title, delBtn);
+    card.append(head);
+
+    const grid = document.createElement('div');
+    grid.className = 'grid-fields';
+
+    const addInput = (suffix: string, label: string, value: string, onChange: (v: string) => void) => {
+      const f = document.createElement('div');
+      f.className = 'field';
+      const l = document.createElement('label');
+      l.htmlFor = `m-${suffix}-${idx}`;
+      l.textContent = label;
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.id = `m-${suffix}-${idx}`;
+      inp.value = value;
+      inp.autocapitalize = 'none';
+      inp.spellcheck = false;
+      inp.addEventListener('input', () => {
+        onChange(inp.value);
+        syncRawJson();
+      });
+      f.append(l, inp);
+      return f;
+    };
+
+    const harnessField = document.createElement('div');
+    harnessField.className = 'field';
+    const hl = document.createElement('label');
+    hl.htmlFor = `m-harness-${idx}`;
+    hl.textContent = 'Harness';
+    const hSel = document.createElement('select');
+    hSel.id = `m-harness-${idx}`;
+    for (const hid of harnessIds) {
+      const o = document.createElement('option');
+      o.value = hid;
+      o.textContent = `${cfg.harnesses[hid].displayName} (${hid})`;
+      hSel.append(o);
+    }
+    hSel.value = m.harness;
+    hSel.addEventListener('change', () => {
+      m.harness = hSel.value;
+      syncRawJson();
+    });
+    harnessField.append(hl, hSel);
+
+    const roleField = document.createElement('div');
+    roleField.className = 'field';
+    const rl = document.createElement('label');
+    rl.htmlFor = `m-role-${idx}`;
+    rl.textContent = 'Role';
+    const rSel = document.createElement('select');
+    rSel.id = `m-role-${idx}`;
+    for (const r of ['execution', 'advisor', 'both'] as const) {
+      const o = document.createElement('option');
+      o.value = r;
+      o.textContent = r;
+      rSel.append(o);
+    }
+    rSel.value = (m.role as string) === 'review' ? 'advisor' : m.role;
+    rSel.addEventListener('change', () => {
+      m.role = rSel.value as ModelRole;
+      syncRawJson();
+    });
+    roleField.append(rl, rSel);
+
+    grid.append(
+      addInput('id', 'Profile ID', m.id, (v) => {
+        m.id = v.trim();
+        renderProfileSelects(cfg);
+      }),
+      addInput('label', 'Display Label', m.label, (v) => {
+        m.label = v;
+      }),
+      harnessField,
+      addInput('slug', 'CLI Model Slug', m.model, (v) => {
+        m.model = v.trim();
+      }),
+      roleField,
+      addInput('efforts', 'Supported Efforts (CSV)', (m.supportedEfforts || []).join(', '), (v) => {
+        const list = parseCsv(v);
+        m.supportedEfforts = list.length ? list : undefined;
+      }),
+      addInput('defeff', 'Default Effort', m.defaultEffort || '', (v) => {
+        m.defaultEffort = v.trim() || null;
+      }),
+      addInput('aliases', 'Aliases (CSV)', (m.aliases || []).join(', '), (v) => {
+        const list = parseCsv(v);
+        m.aliases = list.length ? list : undefined;
+      }),
+    );
+
+    card.append(grid);
+    el.modelsEditor.append(card);
+  });
+}
+
+function syncRawJson(): void {
+  if (!currentConfig) return;
+  el.rawJsonTextarea.value = JSON.stringify(currentConfig, null, 2);
+}
+
+function renderSettings(cfg: UserConfig): void {
+  el.copyConfigPathBtn.textContent = currentConfigPath || 'config.json';
+  el.cfgMaxWorkers.value = String(cfg.maxWorkers);
+  el.cfgTimeout.value = String(cfg.defaultTimeoutSeconds);
+  el.cfgPersistentTimeout.value = String(cfg.persistentTimeoutSeconds);
+  el.cfgPersistHistory.checked = Boolean(cfg.persistHistory);
+  const pol = cfg.policy || {
+    advisorReviewMode: 'selective',
+    advisorDefaultEffort: 'medium',
+    advisorMaxProactiveEffort: 'xhigh',
+    advisorUserGatedEfforts: ['max', 'ultra', 'persistent'],
+    advisorMaxRetries: 1,
+    skipFrontend: true,
+    skipPureText: true,
+    skipTrivial: true,
+    enableParallel: true,
+    customNotes: '',
+  };
+  cfg.policy = pol;
+  el.polReviewMode.value = pol.advisorReviewMode;
+  el.polAdvisorEffort.value = pol.advisorDefaultEffort;
+  el.polAdvisorMaxEffort.value = pol.advisorMaxProactiveEffort;
+  el.polGatedEfforts.value = (pol.advisorUserGatedEfforts || []).join(', ');
+  el.polAdvisorRetries.value = String(pol.advisorMaxRetries ?? 1);
+  el.polParallel.checked = Boolean(pol.enableParallel);
+  el.polSkipFrontend.checked = Boolean(pol.skipFrontend);
+  el.polSkipText.checked = Boolean(pol.skipPureText);
+  el.polSkipTrivial.checked = Boolean(pol.skipTrivial);
+  el.polCustomNotes.value = pol.customNotes || '';
+  renderProfileSelects(cfg);
+  renderHarnessesEditor(cfg);
+  renderModelsEditor(cfg);
+  syncRawJson();
+}
+
+async function loadSettings(): Promise<void> {
+  const data = await callAppTool<{ config?: UserConfig; config_path?: string }>('app_get_config', {});
+  if (data?.config) {
+    currentConfig = structuredClone(data.config);
+    currentConfigPath = data.config_path || '';
+    renderSettings(currentConfig);
+  }
+}
+
+async function runProbes(): Promise<void> {
+  el.probeAllBtn.disabled = true;
+  el.probeAllBtn.textContent = 'Probing...';
+  try {
+    const data = await callAppTool<{ probes?: ProbeResult[] }>('app_probe_harnesses', {});
+    if (data?.probes) {
+      probesById = new Map(data.probes.map((p) => [p.id, p]));
+      if (currentConfig) renderHarnessesEditor(currentConfig);
+      const okCount = data.probes.filter((p) => p.installed).length;
+      showBanner(`Probed ${data.probes.length} harnesses: ${okCount} installed.`, 'info');
+    }
+  } finally {
+    el.probeAllBtn.disabled = false;
+    el.probeAllBtn.textContent = 'Probe CLIs';
+  }
+}
+
+async function saveConfig(cfg: UserConfig): Promise<void> {
+  el.saveConfigBtn.disabled = true;
+  try {
+    const saved = await callAppTool<{ ok?: boolean; config?: UserConfig; config_path?: string }>('app_save_config', {
+      config: cfg,
+    });
+    if (saved?.ok && saved.config) {
+      currentConfig = structuredClone(saved.config);
+      currentConfigPath = saved.config_path || currentConfigPath;
+      renderSettings(currentConfig);
+      showBanner('Settings saved and hot-reloaded.', 'success');
+    }
+  } finally {
+    el.saveConfigBtn.disabled = false;
+  }
+}
+
+/* ==================== Event Wiring ==================== */
+
+el.tabWorkers.addEventListener('click', () => switchTab('workers'));
+el.tabSettings.addEventListener('click', () => switchTab('settings'));
+
+for (const tab of [el.tabWorkers, el.tabSettings]) {
+  tab.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      const next = activeTab === 'workers' ? 'settings' : 'workers';
+      switchTab(next);
+      (next === 'workers' ? el.tabWorkers : el.tabSettings).focus();
+    }
+  });
+}
+
+el.jobSearch.addEventListener('input', () => {
+  searchQuery = el.jobSearch.value.trim().toLowerCase();
+  renderJobList();
+});
+
 for (const btn of document.querySelectorAll<HTMLButtonElement>('.filter-btn')) {
   btn.addEventListener('click', () => {
     filterMode = (btn.dataset.filter as FilterMode) || 'all';
-    for (const sibling of document.querySelectorAll<HTMLButtonElement>('.filter-btn')) {
-      sibling.setAttribute('aria-pressed', String(sibling === btn));
+    for (const s of document.querySelectorAll<HTMLButtonElement>('.filter-btn')) {
+      s.setAttribute('aria-pressed', String(s === btn));
     }
     renderJobList();
   });
@@ -421,30 +1035,34 @@ for (const btn of document.querySelectorAll<HTMLButtonElement>('.filter-btn')) {
 for (const btn of document.querySelectorAll<HTMLButtonElement>('.view-btn')) {
   btn.addEventListener('click', () => {
     viewMode = (btn.dataset.view as ViewMode) || 'timeline';
-    for (const sibling of document.querySelectorAll<HTMLButtonElement>('.view-btn')) {
-      sibling.setAttribute('aria-pressed', String(sibling === btn));
+    for (const s of document.querySelectorAll<HTMLButtonElement>('.view-btn')) {
+      s.setAttribute('aria-pressed', String(s === btn));
     }
     el.timelinePane.hidden = viewMode !== 'timeline';
     el.finalPane.hidden = viewMode !== 'final';
-    if (viewMode === 'timeline' && autoFollow) {
-      scrollToBottom();
-    } else if (viewMode !== 'timeline') {
-      el.jumpBottomBtn.hidden = true;
-    }
+    if (viewMode === 'timeline' && autoFollow) scrollToBottom();
+    else if (viewMode !== 'timeline') el.jumpBottomBtn.hidden = true;
+  });
+}
+
+for (const btn of document.querySelectorAll<HTMLButtonElement>('.kind-chip')) {
+  btn.addEventListener('click', () => {
+    const kind = btn.dataset.kind as keyof typeof kindVisible;
+    kindVisible[kind] = !kindVisible[kind];
+    btn.setAttribute('aria-pressed', String(kindVisible[kind]));
+    applyEventVisibility();
   });
 }
 
 el.timelinePane.addEventListener('scroll', () => {
   autoFollow = isNearBottom(el.timelinePane);
-  if (autoFollow) {
-    el.jumpBottomBtn.hidden = true;
-  }
+  if (autoFollow) el.jumpBottomBtn.hidden = true;
 });
 
 el.jumpBottomBtn.addEventListener('click', scrollToBottom);
-
 el.refreshBtn.addEventListener('click', () => {
-  void refreshAll();
+  if (activeTab === 'settings') void loadSettings();
+  else void refreshAll();
 });
 
 el.clearBtn.addEventListener('click', async () => {
@@ -461,36 +1079,187 @@ el.cancelBtn.addEventListener('click', async () => {
   await refreshAll();
 });
 
-el.copySessionBtn.addEventListener('click', async () => {
-  const sid = el.copySessionBtn.dataset.sessionId;
-  if (!sid) return;
+async function copyText(text: string, btn: HTMLButtonElement, label: string): Promise<void> {
   try {
-    await navigator.clipboard.writeText(sid);
-    const prev = el.copySessionBtn.textContent;
-    el.copySessionBtn.textContent = 'Copied!';
-    announce('Session ID copied');
+    await navigator.clipboard.writeText(text);
+    const prev = btn.textContent;
+    btn.textContent = 'Copied!';
+    announce(`${label} copied`);
     window.setTimeout(() => {
-      el.copySessionBtn.textContent = prev;
+      btn.textContent = prev;
     }, 1200);
   } catch {
-    announce('Could not copy session ID');
+    announce(`Could not copy ${label}`);
+  }
+}
+
+el.copySessionBtn.addEventListener('click', () => {
+  const sid = el.copySessionBtn.dataset.sessionId;
+  if (sid) void copyText(sid, el.copySessionBtn, 'Session ID');
+});
+
+el.copyOutputBtn.addEventListener('click', () => {
+  const text = selectedDetail?.final_output || selectedDetail?.error || '';
+  if (text) void copyText(text, el.copyOutputBtn, 'Output');
+});
+
+el.exportMdBtn.addEventListener('click', () => {
+  if (!selectedDetail) return;
+  const lines = [
+    `# Worker: ${selectedDetail.label || selectedDetail.job_id}`,
+    `- Status: ${selectedDetail.status}`,
+    `- Harness: ${selectedDetail.backend} (${selectedDetail.model})`,
+    `- Effort: ${selectedDetail.reasoning_effort || 'default'}`,
+    selectedDetail.session_id ? `- Session ID: ${selectedDetail.session_id}` : '',
+    '',
+    '## Prompt',
+    selectedDetail.prompt || selectedDetail.prompt_preview || '',
+    '',
+    '## Timeline',
+    ...loadedEvents.map((e) => `### [${e.kind}] ${e.title || ''}\n\`\`\`\n${e.text}\n\`\`\``),
+    '',
+    '## Final Output',
+    selectedDetail.final_output || selectedDetail.error || '(none)',
+  ].filter(Boolean);
+  void copyText(lines.join('\n'), el.exportMdBtn, 'Markdown transcript');
+});
+
+el.sendChatBtn.addEventListener('click', async () => {
+  if (!selectedDetail || !canSendChat) return;
+  const summary = `Worker ${selectedDetail.label || selectedDetail.job_id} (${selectedDetail.model}, status=${selectedDetail.status}${selectedDetail.session_id ? `, session_id=${selectedDetail.session_id}` : ''}):\n\n${(selectedDetail.final_output || selectedDetail.error || '').slice(0, 3000)}`;
+  try {
+    await app.sendMessage({ role: 'user', content: [{ type: 'text', text: summary }] });
+    announce('Sent worker summary to conversation');
+  } catch {
+    announce('Could not send message to conversation');
+  }
+});
+
+el.wtDiffBtn.addEventListener('click', async () => {
+  if (!selectedJobId) return;
+  el.wtDiffBtn.disabled = true;
+  try {
+    const res = await callAppTool<{ status?: string; diff_stat?: string; diff?: string }>('app_worktree_action', {
+      job_id: selectedJobId,
+      action: 'diff',
+    });
+    if (res) {
+      el.wtDiffPre.textContent = [res.status, res.diff_stat, res.diff].filter(Boolean).join('\n\n') || '(Working tree clean)';
+      el.wtDiffDetails.hidden = false;
+      el.wtDiffDetails.open = true;
+    }
+  } finally {
+    el.wtDiffBtn.disabled = false;
+  }
+});
+
+el.wtRemoveBtn.addEventListener('click', async () => {
+  if (!selectedJobId) return;
+  el.wtRemoveBtn.disabled = true;
+  try {
+    await callAppTool('app_worktree_action', { job_id: selectedJobId, action: 'remove' });
+    el.wtDiffDetails.hidden = true;
+    announce('Worktree removed');
+    await refreshAll();
+  } finally {
+    el.wtRemoveBtn.disabled = false;
+  }
+});
+
+el.copyConfigPathBtn.addEventListener('click', () => {
+  if (currentConfigPath) void copyText(currentConfigPath, el.copyConfigPathBtn, 'Config path');
+});
+
+el.probeAllBtn.addEventListener('click', () => {
+  void runProbes();
+});
+
+el.resetConfigBtn.addEventListener('click', async () => {
+  const res = await callAppTool<{ ok?: boolean; config?: UserConfig; config_path?: string }>('app_reset_config', {});
+  if (res?.config) {
+    currentConfig = structuredClone(res.config);
+    currentConfigPath = res.config_path || currentConfigPath;
+    renderSettings(currentConfig);
+    showBanner('Reset to default harnesses and models.', 'success');
+  }
+});
+
+el.addHarnessBtn.addEventListener('click', () => {
+  if (!currentConfig) return;
+  const idx = Object.keys(currentConfig.harnesses).length + 1;
+  const id = `custom-${idx}`;
+  currentConfig.harnesses[id] = {
+    id,
+    type: 'custom',
+    displayName: `Custom CLI ${idx}`,
+    enabled: true,
+    command: '',
+    argsTemplate: ['--model', '{{model}}'],
+    promptMode: 'stdin',
+    outputMode: 'text',
+  };
+  renderSettings(currentConfig);
+});
+
+el.addModelBtn.addEventListener('click', () => {
+  if (!currentConfig) return;
+  const firstHarness = Object.keys(currentConfig.harnesses)[0] || 'pi';
+  const idx = currentConfig.models.length + 1;
+  currentConfig.models.push({
+    id: `model-${idx}`,
+    label: `Custom Model ${idx}`,
+    harness: firstHarness,
+    model: 'model-slug',
+    role: 'both',
+    supportedEfforts: ['low', 'medium', 'high'],
+    defaultEffort: 'medium',
+  });
+  renderSettings(currentConfig);
+});
+
+el.settingsForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  if (!currentConfig) return;
+  currentConfig.maxWorkers = Math.max(1, Math.min(32, Number(el.cfgMaxWorkers.value) || 10));
+  currentConfig.defaultTimeoutSeconds = Math.max(10, Number(el.cfgTimeout.value) || 600);
+  currentConfig.persistentTimeoutSeconds = Math.max(60, Number(el.cfgPersistentTimeout.value) || 3600);
+  currentConfig.defaultExecutionProfile = el.cfgDefaultExec.value;
+  currentConfig.defaultAdvisorProfile = el.cfgDefaultAdvisor.value;
+  currentConfig.persistHistory = el.cfgPersistHistory.checked;
+  currentConfig.policy = {
+    advisorReviewMode: (el.polReviewMode.value as AdvisorReviewMode) || 'selective',
+    advisorDefaultEffort: el.polAdvisorEffort.value || 'medium',
+    advisorMaxProactiveEffort: el.polAdvisorMaxEffort.value || 'xhigh',
+    advisorUserGatedEfforts: parseCsv(el.polGatedEfforts.value),
+    advisorMaxRetries: Math.max(0, Math.min(3, Number(el.polAdvisorRetries.value) || 0)),
+    enableParallel: el.polParallel.checked,
+    skipFrontend: el.polSkipFrontend.checked,
+    skipPureText: el.polSkipText.checked,
+    skipTrivial: el.polSkipTrivial.checked,
+    customNotes: el.polCustomNotes.value.trim() || undefined,
+  };
+  void saveConfig(currentConfig);
+});
+
+el.applyRawJsonBtn.addEventListener('click', () => {
+  try {
+    const parsed = JSON.parse(el.rawJsonTextarea.value) as UserConfig;
+    void saveConfig(parsed);
+  } catch (err) {
+    showBanner(`Invalid JSON: ${err}`, 'error');
   }
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) {
-    void refreshAll();
-  }
+  if (!document.hidden) void refreshAll();
 });
 
 // Register MCP App handlers BEFORE connect()
 app.ontoolresult = (result) => {
-  const sc = result?.structuredContent as ListJobsResponse | undefined;
+  const sc = result?.structuredContent as { jobs?: JobSummary[] } | undefined;
   if (sc?.jobs) {
     applyJobList(sc.jobs);
-    if (selectedJobId) {
-      void refreshSelectedJob();
-    }
+    if (selectedJobId) void refreshSelectedJob();
   }
 };
 
@@ -501,6 +1270,8 @@ app.onhostcontextchanged = (ctx) => {
 
 async function init(): Promise<void> {
   await app.connect();
+  const caps = app.getHostCapabilities();
+  canSendChat = Boolean(caps?.message);
   const ctx = app.getHostContext();
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);

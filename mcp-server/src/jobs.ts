@@ -11,6 +11,7 @@ import type {
   SandboxMode,
   StreamEvent,
   StreamSink,
+  TokenUsage,
 } from "./types.ts";
 import {
   getMaxWorkers,
@@ -25,6 +26,13 @@ import { SessionStore } from "./sessions.ts";
 import { terminateChild, waitForChildExit } from "./process-utils.ts";
 import { runPreparedJob } from "./runner.ts";
 import { clipText, errorMessage, singleLine } from "./util.ts";
+import {
+  MAX_HISTORY_JOBS,
+  redactSnapshotSecrets,
+  type HistoryStore,
+  type JobSnapshot,
+} from "./history.ts";
+import { mergeUsage } from "./usage.ts";
 
 export function isTerminalStatus(status: JobStatus): boolean {
   return status === "done" || status === "error" || status === "cancelled";
@@ -43,12 +51,15 @@ export interface JobParams {
   prompt: string;
   label: string | null;
   backend: Backend;
+  harness_id?: string;
   model: string;
   reasoning_effort: string | null;
   workdir: string | null;
   worktree: string | null;
   order: number;
   now: () => number;
+  started_at_ms?: number;
+  from_history?: boolean;
   onSession?: (sessionId: string) => void;
 }
 
@@ -57,6 +68,7 @@ export class Job implements StreamSink {
   readonly prompt: string;
   readonly label: string | null;
   readonly backend: Backend;
+  readonly harness_id: string;
   readonly model: string;
   readonly reasoning_effort: string | null;
   readonly workdir: string | null;
@@ -70,6 +82,8 @@ export class Job implements StreamSink {
   final_output: string | null = null;
   error: string | null = null;
   exit_code: number | null = null;
+  usage: TokenUsage | null = null;
+  from_history = false;
   events: StreamEvent[] = [];
   lastSeq = 0;
   last_activity = "queued";
@@ -87,6 +101,7 @@ export class Job implements StreamSink {
     this.prompt = params.prompt;
     this.label = params.label;
     this.backend = params.backend;
+    this.harness_id = params.harness_id ?? params.backend;
     this.model = params.model;
     this.reasoning_effort = params.reasoning_effort;
     this.workdir = params.workdir;
@@ -94,7 +109,8 @@ export class Job implements StreamSink {
     this.order = params.order;
     this.now = params.now;
     this.onSession = params.onSession;
-    this.started_at_ms = params.now();
+    this.started_at_ms = params.started_at_ms ?? params.now();
+    this.from_history = params.from_history === true;
     this.done = new Promise<void>((resolve) => {
       this.resolveDoneFn = resolve;
     });
@@ -148,6 +164,11 @@ export class Job implements StreamSink {
     this.onSession?.(id);
   }
 
+  setUsage(usage: TokenUsage | null | undefined): void {
+    if (!usage) return;
+    this.usage = mergeUsage(this.usage, usage);
+  }
+
   setChild(child: ChildProcess): void {
     this.child = child;
   }
@@ -159,6 +180,7 @@ export class Job implements StreamSink {
       job_id: this.job_id,
       label: this.label,
       backend: this.backend,
+      harness_id: this.harness_id,
       model: this.model,
       reasoning_effort: this.reasoning_effort,
       status: this.status,
@@ -171,6 +193,8 @@ export class Job implements StreamSink {
       elapsed_seconds: Math.round(elapsedSeconds * 100) / 100,
       event_count: this.events.length,
       last_activity: this.last_activity,
+      usage: this.usage ? { ...this.usage } : null,
+      from_history: this.from_history,
     };
   }
 
@@ -182,6 +206,32 @@ export class Job implements StreamSink {
       error: this.error,
     };
   }
+
+  historySnapshot(): JobSnapshot {
+    return {
+      job_id: this.job_id,
+      label: this.label,
+      backend: this.backend,
+      harness_id: this.harness_id,
+      model: this.model,
+      reasoning_effort: this.reasoning_effort,
+      status: this.status,
+      workdir: this.workdir,
+      worktree: this.worktree,
+      session_id: this.session_id,
+      prompt_preview: this.prompt.slice(0, PROMPT_PREVIEW_CHARS),
+      started_at_ms: this.started_at_ms,
+      finished_at_ms: this.finished_at_ms,
+      elapsed_seconds: this.summary().elapsed_seconds,
+      event_count: this.events.length,
+      last_activity: this.last_activity,
+      usage: this.usage ? { ...this.usage } : null,
+      prompt: this.prompt,
+      final_output: this.final_output,
+      error: this.error,
+      events: this.events.map((event) => ({ ...event })),
+    };
+  }
 }
 
 export interface JobManagerOptions {
@@ -190,12 +240,17 @@ export interface JobManagerOptions {
   sessions?: SessionStore;
   now?: () => number;
   env?: NodeJS.ProcessEnv;
+  history?: HistoryStore;
+  isHistoryEnabled?: () => boolean;
+  redactSecrets?: () => string[];
+  maxHistoryJobs?: number;
 }
 
 export interface CreateJobParams {
   prompt: string;
   label: string | null;
   backend: Backend;
+  harness_id?: string;
   model: string;
   reasoning_effort: string | null;
   workdir: string | null;
@@ -208,9 +263,13 @@ export class JobManager {
   readonly sessions: SessionStore;
   readonly maxWorkers: number;
   readonly maxStoredJobs: number;
+  history: HistoryStore | undefined;
+  readonly maxHistoryJobs: number;
 
   private readonly now: () => number;
   private readonly env: NodeJS.ProcessEnv;
+  private isHistoryEnabled: (() => boolean) | undefined;
+  private redactSecrets: (() => string[]) | undefined;
   private orderCounter = 0;
 
   constructor(options: JobManagerOptions = {}) {
@@ -220,6 +279,28 @@ export class JobManager {
     this.sessions = options.sessions ?? new SessionStore();
     this.maxStoredJobs = Math.max(1, options.maxStoredJobs ?? MAX_STORED_JOBS);
     this.now = options.now ?? (() => Date.now());
+    this.history = options.history;
+    this.isHistoryEnabled = options.isHistoryEnabled;
+    this.redactSecrets = options.redactSecrets;
+    if (this.history && this.isHistoryEnabled) {
+      this.history.setEnabledPredicate(this.isHistoryEnabled);
+    }
+    this.maxHistoryJobs = Math.max(1, options.maxHistoryJobs ?? MAX_HISTORY_JOBS);
+  }
+
+  attachHistory(
+    history: HistoryStore,
+    isEnabled?: () => boolean,
+  ): void {
+    this.history = history;
+    this.isHistoryEnabled = isEnabled;
+    if (isEnabled) {
+      history.setEnabledPredicate(isEnabled);
+    }
+  }
+
+  setRedactionSecretsProvider(fn: (() => string[]) | undefined): void {
+    this.redactSecrets = fn;
   }
 
   get size(): number {
@@ -245,6 +326,7 @@ export class JobManager {
       prompt: params.prompt,
       label: params.label,
       backend: params.backend,
+      harness_id: params.harness_id ?? params.backend,
       model: params.model,
       reasoning_effort: params.reasoning_effort,
       workdir: params.workdir,
@@ -255,6 +337,7 @@ export class JobManager {
         this.sessions.set(sessionId, {
           backend: job.backend,
           model: job.model,
+          harness_id: job.harness_id,
         });
       },
     });
@@ -266,6 +349,87 @@ export class JobManager {
     );
     this.jobs.set(jobId, job);
     return job;
+  }
+
+  loadHistory(snapshots: JobSnapshot[]): number {
+    if (snapshots.length === 0) return 0;
+    const ordered = [...snapshots].sort((a, b) => {
+      const aTime = a.finished_at_ms ?? a.started_at_ms;
+      const bTime = b.finished_at_ms ?? b.started_at_ms;
+      return aTime - bTime;
+    });
+    let loaded = 0;
+    for (const snapshot of ordered) {
+      if (this.jobs.has(snapshot.job_id)) continue;
+      if (this.jobs.size >= this.maxStoredJobs) break;
+      const job = new Job({
+        job_id: snapshot.job_id,
+        prompt: snapshot.prompt ?? "",
+        label: snapshot.label ?? null,
+        backend: snapshot.backend,
+        harness_id: snapshot.harness_id ?? snapshot.backend,
+        model: snapshot.model,
+        reasoning_effort: snapshot.reasoning_effort ?? null,
+        workdir: snapshot.workdir ?? null,
+        worktree: snapshot.worktree ?? null,
+        order: ++this.orderCounter,
+        now: this.now,
+        started_at_ms: snapshot.started_at_ms,
+        from_history: true,
+      });
+      job.status = snapshot.status;
+      job.finished_at_ms = snapshot.finished_at_ms ?? null;
+      job.final_output = snapshot.final_output ?? null;
+      job.error = snapshot.error ?? null;
+      job.session_id = snapshot.session_id ?? null;
+      job.usage = snapshot.usage ? { ...snapshot.usage } : null;
+      job.last_activity = snapshot.last_activity ?? "Restored from history";
+      if (Array.isArray(snapshot.events)) {
+        job.events = snapshot.events.map((event) => ({ ...event }));
+        job.lastSeq = job.events.reduce(
+          (max, event) => Math.max(max, event.seq ?? 0),
+          0,
+        );
+      }
+      job.resolveDone();
+      this.jobs.set(job.job_id, job);
+      if (job.session_id) {
+        this.sessions.set(job.session_id, {
+          backend: job.backend,
+          model: job.model,
+          harness_id: job.harness_id,
+        });
+      }
+      loaded += 1;
+    }
+    return loaded;
+  }
+
+  exportHistorySnapshots(limit: number = this.maxHistoryJobs): JobSnapshot[] {
+    const secrets = this.redactSecrets?.() ?? [];
+    return [...this.jobs.values()]
+      .filter((job) => isTerminalStatus(job.status))
+      .sort((a, b) => {
+        const aFinished = a.finished_at_ms ?? a.started_at_ms;
+        const bFinished = b.finished_at_ms ?? b.started_at_ms;
+        return bFinished - aFinished;
+      })
+      .slice(0, this.maxHistoryJobs)
+      .map((job) => redactSnapshotSecrets(job.historySnapshot(), secrets))
+      .slice(0, Math.max(1, limit));
+  }
+
+  persistHistorySoon(removedJobIds: string[] = []): void {
+    if (!this.history) return;
+    if (this.isHistoryEnabled && !this.isHistoryEnabled()) return;
+    this.history.schedule(
+      this.exportHistorySnapshots(),
+      removedJobIds,
+    );
+  }
+
+  flushHistory(): void {
+    this.history?.flush();
   }
 
   startJob(job: Job, prep: PreparedRun): Promise<void> {
@@ -322,18 +486,22 @@ export class JobManager {
     job.addEvent("status", "Cancelled", "Job cancelled by user.");
     const child = job.child;
     if (child) terminateChild(child);
+    this.persistHistorySoon();
     job.resolveDone();
     return { cancelled: true, status: "cancelled" };
   }
 
   clearFinished(): number {
     let removed = 0;
+    const removedIds: string[] = [];
     for (const [jobId, job] of this.jobs) {
       if (isTerminalStatus(job.status)) {
         this.jobs.delete(jobId);
+        removedIds.push(jobId);
         removed += 1;
       }
     }
+    if (removed > 0) this.persistHistorySoon(removedIds);
     return removed;
   }
 
@@ -355,6 +523,7 @@ export class JobManager {
       if (job.child) children.push(job.child);
     }
     this.shutdown();
+    this.flushHistory();
     const live = children.filter(
       (child) => child.exitCode === null && child.signalCode === null,
     );
@@ -382,6 +551,7 @@ export class JobManager {
       const elapsed = job.summary().elapsed_seconds;
       job.addEvent("status", "Completed", `Completed in ${elapsed}s.`);
     }
+    this.persistHistorySoon();
   }
 
   private pruneForNewJob(): void {
