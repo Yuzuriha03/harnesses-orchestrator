@@ -157,7 +157,7 @@ npm run setup
 
 ## 与 Antigravity 自带 Orchestrator 的兼容性
 
-**本插件与 Antigravity 自带的 Orchestrator 模式技术上完全兼容**（AGY 自带 Orchestrator 是在同一会话内由规划模型如 Gemini 4 Neon / Carbon 与轻量执行模型如 Gemini 4 Hydrogen 动态交接）。所有 MCP 工具（`worker_start`、`worker_wait`、`worker_steer`、`open_monitor` 等）、**Workers Monitor** 侧栏和插件规则都会正常加载与运行，不会冲突。
+**本插件与 Antigravity 自带的 Orchestrator 模式技术上完全兼容**（AGY 自带 Orchestrator 是在同一会话内由规划模型如 Gemini 4 Neon / Carbon 与轻量执行模型如 Gemini 4 Hydrogen / Helium 动态交接）。所有 MCP 工具（`worker_start`、`worker_wait`、`worker_steer`、`open_monitor` 等）、**Workers Monitor** 侧栏和插件规则都会正常加载与运行，不会冲突。
 
 由于两者都包含“规划 + 执行”的分工机制，同时启用属于**两层编排叠加**：
 

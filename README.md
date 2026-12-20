@@ -157,7 +157,7 @@ Settings are persisted to `config.json` (resolution order: `HARNESSES_CONFIG_PAT
 
 ## Compatibility with Antigravity's Built-in Orchestrator
 
-**Harnesses Orchestrator is fully compatible with Antigravity's built-in Orchestrator model mode** (which dynamically hands off turns between a planner model such as Gemini 4 Neon / Carbon and a faster executor model such as Gemini 4 Hydrogen). All MCP tools (`worker_start`, `worker_wait`, `worker_steer`, `open_monitor`, etc.), the **Workers Monitor** side pane, and plugin rules work normally without conflicts.
+**Harnesses Orchestrator is fully compatible with Antigravity's built-in Orchestrator model mode** (which dynamically hands off turns between a planner model such as Gemini 4 Neon / Carbon and a faster executor model such as Gemini 4 Hydrogen / Helium). All MCP tools (`worker_start`, `worker_wait`, `worker_steer`, `open_monitor`, etc.), the **Workers Monitor** side pane, and plugin rules work normally without conflicts.
 
 Because both systems coordinate planning and execution, combining them creates a **two-layer orchestration stack**:
 
