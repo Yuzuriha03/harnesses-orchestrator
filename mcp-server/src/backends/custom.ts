@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { HarnessConfig } from "../user-config.ts";
 import type { StreamSink, TokenUsage } from "../types.ts";
-import { contentToText, extractErrorDetail, formatJsonText } from "../util.ts";
+import { contentToText, extractErrorDetail, formatToolArgs } from "../util.ts";
 import { mergeUsage, normalizeUsage } from "../usage.ts";
 import { resolveExecutableOrThrow } from "./command.ts";
 import { assertWindowsCommandSafe } from "../process-utils.ts";
@@ -9,6 +9,7 @@ import { assertWindowsCommandSafe } from "../process-utils.ts";
 const TOKEN_REGEX = /\{\{\s*(prompt|model|effort|workdir|session_id|sandbox)\s*\}\}/g;
 const PLACEHOLDER_ONLY_REGEX =
   /^\s*(?:\{\{\s*(?:prompt|model|effort|workdir|session_id|sandbox)\s*\}\}\s*)+$/;
+const MAX_FALLBACK_TEXT_BYTES = 256 * 1024;
 
 export interface CustomArgsValues {
   prompt?: string;
@@ -182,6 +183,9 @@ export class CustomStreamParser {
   private readonly sink: StreamSink;
   private readonly seenToolCalls = new Set<string>();
   private readonly seenToolResults = new Set<string>();
+  private readonly toolNames = new Map<string, string>();
+  private readonly fallbackTextLines: string[] = [];
+  private fallbackTextBytes = 0;
   private streamText = "";
   private lastEmittedMessage = "";
 
@@ -195,15 +199,27 @@ export class CustomStreamParser {
     let event: Record<string, unknown>;
     try {
       const parsed: unknown = JSON.parse(trimmed);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        this.appendFallbackLine(line);
+        return;
+      }
       event = parsed as Record<string, unknown>;
     } catch {
+      this.appendFallbackLine(line);
       return;
     }
     this.feedEvent(event);
   }
 
-  feedEvent(event: Record<string, unknown>): void {
+  feedEvent(rawEvent: Record<string, unknown>): void {
+    let event = rawEvent;
+    if (
+      Boolean(event.data) &&
+      typeof event.data === "object" &&
+      !Array.isArray(event.data)
+    ) {
+      event = { ...(event.data as Record<string, unknown>), ...event };
+    }
     const kindRaw = event.type ?? event.kind ?? event.event ?? event.event_type;
     const kind = typeof kindRaw === "string" ? kindRaw.toLowerCase() : "";
 
@@ -223,6 +239,24 @@ export class CustomStreamParser {
         extractErrorDetail(event.error ?? event.message ?? event.text ?? event) ||
         "Custom harness error.";
       this.setError(detail);
+      return;
+    }
+
+    const message = event.message;
+    if (
+      message &&
+      typeof message === "object" &&
+      !Array.isArray(message) &&
+      Array.isArray((message as Record<string, unknown>).content)
+    ) {
+      const messageRecord = message as Record<string, unknown>;
+      if (messageRecord.usage !== undefined) {
+        this.ingestUsage(messageRecord.usage);
+      }
+      this.handleMessageContent(
+        messageRecord.content as unknown[],
+        event.delta === true,
+      );
       return;
     }
 
@@ -335,6 +369,108 @@ export class CustomStreamParser {
       this.finalMessage = text;
       this.emitMessage(text);
     }
+    if (!this.finalMessage && !this.error && this.fallbackTextLines.length > 0) {
+      const fallback = this.fallbackTextLines.join("\n").trim();
+      if (fallback) {
+        this.finalMessage = fallback;
+        this.emitMessage(fallback);
+      }
+    }
+  }
+
+  private appendFallbackLine(line: string): void {
+    if (!line.trim()) return;
+    let remaining = MAX_FALLBACK_TEXT_BYTES - this.fallbackTextBytes;
+    if (remaining <= 0) return;
+    if (this.fallbackTextLines.length > 0) {
+      remaining -= 1;
+      if (remaining <= 0) return;
+      this.fallbackTextBytes += 1;
+    }
+    let text = line;
+    if (Buffer.byteLength(text, "utf8") > remaining) {
+      text = text.slice(0, remaining);
+      while (text.length > 0 && Buffer.byteLength(text, "utf8") > remaining) {
+        text = text.slice(0, -1);
+      }
+    }
+    if (!text) return;
+    this.fallbackTextLines.push(text);
+    this.fallbackTextBytes += Buffer.byteLength(text, "utf8");
+  }
+
+  private handleMessageContent(content: unknown[], delta: boolean): void {
+    let pendingText = "";
+    const flushText = (): void => {
+      if (!pendingText) return;
+      const text = pendingText;
+      pendingText = "";
+      this.emitAssistantText(text, delta);
+    };
+    for (const partRaw of content) {
+      if (typeof partRaw === "string") {
+        pendingText += partRaw;
+        continue;
+      }
+      if (!partRaw || typeof partRaw !== "object" || Array.isArray(partRaw)) {
+        continue;
+      }
+      const part = partRaw as Record<string, unknown>;
+      const type = typeof part.type === "string" ? part.type.toLowerCase() : "";
+      if (type === "thinking" || type === "reasoning") {
+        flushText();
+        const text = contentToText(
+          part.thinking ?? part.text ?? part.content ?? "",
+        );
+        if (text.trim()) {
+          this.sink.addEvent("thinking", "Thinking", text.trim());
+          this.sink.updateActivity(`Thinking: ${text.trim().slice(0, 120)}`);
+        }
+        continue;
+      }
+      if (type === "tool_use" || type === "tool_call") {
+        flushText();
+        this.handleToolCall({
+          id: part.id,
+          name: part.name,
+          args: part.input ?? part.arguments ?? part.args,
+        });
+        continue;
+      }
+      if (type === "tool_result") {
+        flushText();
+        this.handleToolResult({
+          tool_call_id: part.tool_use_id ?? part.tool_call_id ?? part.id,
+          content: part.content ?? part.output ?? part.result,
+          is_error: part.is_error ?? part.isError,
+          error: part.error,
+        });
+        continue;
+      }
+      const text =
+        typeof part.text === "string"
+          ? part.text
+          : typeof part.content === "string"
+            ? part.content
+            : "";
+      if (text) pendingText += text;
+    }
+    flushText();
+  }
+
+  private emitAssistantText(text: string, delta: boolean): void {
+    if (!text) return;
+    if (delta) {
+      this.streamText += text;
+      this.sink.updateActivity(
+        `Writing: ${this.streamText.trim().slice(0, 120)}`,
+      );
+      return;
+    }
+    const combined = this.streamText ? `${this.streamText}${text}` : text;
+    this.streamText = "";
+    this.finalMessage = combined.trim();
+    this.emitMessage(this.finalMessage);
   }
 
   private extractSessionId(
@@ -390,27 +526,29 @@ export class CustomStreamParser {
       `${name}:${JSON.stringify(event.args ?? event.input ?? event.arguments ?? {})}`;
     if (this.seenToolCalls.has(id)) return;
     this.seenToolCalls.add(id);
+    this.toolNames.set(id, name);
     const args =
       event.args ?? event.input ?? event.arguments ?? event.parameters ?? {};
     this.sink.addEvent(
       "tool_call",
       `Tool call: ${name}`,
-      typeof args === "string" ? args : formatJsonText(args),
+      typeof args === "string" ? args : formatToolArgs(args),
     );
     this.sink.updateActivity(`Calling tool: ${name}`);
   }
 
   private handleToolResult(event: Record<string, unknown>): void {
-    const name =
+    const explicitName =
       (typeof event.tool === "string" && event.tool) ||
       (typeof event.name === "string" && event.name) ||
       (typeof event.tool_name === "string" && event.tool_name) ||
-      "tool";
+      "";
     const id =
       (typeof event.tool_call_id === "string" && event.tool_call_id) ||
       (typeof event.call_id === "string" && event.call_id) ||
       (typeof event.id === "string" && event.id) ||
-      `${name}:${JSON.stringify(event.output ?? event.result ?? event.content ?? "")}`;
+      `${explicitName || "tool"}:${JSON.stringify(event.output ?? event.result ?? event.content ?? "")}`;
+    const name = explicitName || this.toolNames.get(id) || "tool";
     if (this.seenToolResults.has(id)) return;
     this.seenToolResults.add(id);
     const isError =

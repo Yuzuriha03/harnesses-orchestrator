@@ -1853,6 +1853,594 @@ async function discoverOpencode(
 }
 
 // ---------------------------------------------------------------------------
+// New native CLI discovery (safe model-only local config parsers)
+// ---------------------------------------------------------------------------
+
+const JSON_MODEL_KEYS = [
+  "model",
+  "defaultModel",
+  "default_model",
+  "modelName",
+  "model_name",
+  "modelId",
+  "model_id",
+  "selectedModel",
+  "selected_model",
+  "GOOSE_MODEL",
+  "amp.model",
+  "amp.mode",
+  "amp.defaultMode",
+] as const;
+
+const JSON_MODEL_ARRAY_KEYS = [
+  "models",
+  "availableModels",
+  "available_models",
+  "customModels",
+  "custom_models",
+] as const;
+
+function modelNameFromValue(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  if (!isPlainObject(value)) return "";
+  for (const key of ["name", "model", "modelId", "model_id", "id"]) {
+    const inner = value[key];
+    if (typeof inner === "string" && inner.trim()) return inner.trim();
+  }
+  return "";
+}
+
+/**
+ * Extract ONLY explicit non-secret model identifiers from a JSON config.
+ * API keys, tokens, auth blocks, and arbitrary env fields are never read.
+ */
+function collectJsonModelNames(data: unknown): string[] {
+  if (!isPlainObject(data)) return [];
+  const names: string[] = [];
+  const add = (value: unknown): void => {
+    const name = modelNameFromValue(value);
+    if (name) names.push(name);
+  };
+  for (const key of JSON_MODEL_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(data, key)) add(data[key]);
+  }
+  for (const key of JSON_MODEL_ARRAY_KEYS) {
+    const value = data[key];
+    if (!Array.isArray(value)) continue;
+    for (const entry of value) add(entry);
+  }
+  if (isPlainObject(data.llm)) {
+    for (const key of ["model", "defaultModel", "modelName"]) {
+      if (Object.prototype.hasOwnProperty.call(data.llm, key)) {
+        add(data.llm[key]);
+      }
+    }
+  }
+  return names;
+}
+
+function simpleModelCandidate(
+  harnessLabel: string,
+  model: string,
+  source: string,
+  supportedEfforts: readonly string[] = [],
+  defaultEffort: unknown = null,
+): ParsedDiscoveryModel {
+  const efforts = filterReasoningEfforts(supportedEfforts);
+  return {
+    model,
+    label: `${harnessLabel} · ${model}`,
+    supportedEfforts: efforts,
+    defaultEffort: normalizeDefaultEffort(defaultEffort, efforts),
+    source,
+  };
+}
+
+function presetCandidate(
+  label: string,
+  model: string,
+  source: string,
+  supportedEfforts: readonly string[] = [],
+  defaultEffort: unknown = null,
+): ParsedDiscoveryModel {
+  const efforts = filterReasoningEfforts(supportedEfforts);
+  return {
+    model,
+    label,
+    supportedEfforts: efforts,
+    defaultEffort: normalizeDefaultEffort(defaultEffort, efforts),
+    source,
+  };
+}
+
+function modelsFromJsonText(
+  text: string,
+  source: string,
+  harnessLabel: string,
+  supportedEfforts: readonly string[] = [],
+  defaultEffort: unknown = null,
+): ParsedDiscoveryModel[] {
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  const names = collectJsonModelNames(data);
+  const results: ParsedDiscoveryModel[] = [];
+  const seen = new Set<string>();
+  for (const name of names) {
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    results.push(
+      simpleModelCandidate(
+        harnessLabel,
+        name,
+        source,
+        supportedEfforts,
+        defaultEffort,
+      ),
+    );
+  }
+  return results;
+}
+
+interface LocalConfigSpec {
+  filePath: string;
+  parse: (text: string, source: string) => ParsedDiscoveryModel[];
+}
+
+function readLocalConfigModels(
+  specs: readonly LocalConfigSpec[],
+  home: string,
+  sources: string[],
+  errors: string[],
+  modelsByKey: Map<string, ParsedDiscoveryModel>,
+): boolean {
+  let foundAny = false;
+  for (const spec of specs) {
+    const source = displayPath(spec.filePath, home);
+    const file = readTextFile(spec.filePath);
+    if (!file.exists || file.text === null) {
+      if (file.error) errors.push(`Failed to read ${source}: ${file.error}`);
+      continue;
+    }
+    foundAny = true;
+    sources.push(source);
+    try {
+      JSON.parse(file.text);
+    } catch (error) {
+      // Parsers may accept non-JSON formats (e.g. TOML/YAML); only report
+      // JSON parse errors for JSON-looking files.
+      if (spec.filePath.toLowerCase().endsWith(".json")) {
+        errors.push(`Failed to parse ${source}: ${errorMessage(error)}`);
+      }
+    }
+    mergeParsedModels(modelsByKey, spec.parse(file.text, source));
+  }
+  return foundAny;
+}
+
+function addDefaultPresets(
+  harness: HarnessConfig,
+  env: NodeJS.ProcessEnv,
+  configFound: boolean,
+  presetSource: string,
+  presets: readonly ParsedDiscoveryModel[],
+  sources: string[],
+  modelsByKey: Map<string, ParsedDiscoveryModel>,
+): void {
+  if (!configFound && !isHarnessInstalled(harness, env)) return;
+  for (const preset of presets) {
+    const key = preset.model.toLowerCase();
+    if (!modelsByKey.has(key)) modelsByKey.set(key, preset);
+  }
+  if (presets.length > 0) sources.push(presetSource);
+}
+
+export function parseCopilotConfigJson(
+  text: string,
+  options: { source?: string } | string = {},
+): ParsedDiscoveryModel[] {
+  const source = sourceFromOption(options, "~/.copilot/config.json");
+  return modelsFromJsonText(text, source, "Copilot");
+}
+
+export function parseCursorConfigJson(
+  text: string,
+  options: { source?: string } | string = {},
+): ParsedDiscoveryModel[] {
+  const source = sourceFromOption(options, "~/.cursor/cli-config.json");
+  return modelsFromJsonText(text, source, "Cursor");
+}
+
+export function parseQwenSettingsJson(
+  text: string,
+  options: { source?: string } | string = {},
+): ParsedDiscoveryModel[] {
+  const source = sourceFromOption(options, "~/.qwen/settings.json");
+  return modelsFromJsonText(text, source, "Qwen");
+}
+
+export function parseKimiConfigJson(
+  text: string,
+  options: { source?: string } | string = {},
+): ParsedDiscoveryModel[] {
+  const source = sourceFromOption(options, "~/.kimi/config.json");
+  return modelsFromJsonText(text, source, "Kimi");
+}
+
+export function parseKimiConfigToml(
+  text: string,
+  options: { source?: string } | string = {},
+): ParsedDiscoveryModel[] {
+  const source = sourceFromOption(options, "~/.kimi/config.toml");
+  const results: ParsedDiscoveryModel[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    if (!line) continue;
+    const match =
+      /^(?:model|default_model|model_name|defaultModel|modelName)\s*=\s*["']([^"']+)["']/.exec(
+        line,
+      );
+    const model = match?.[1]?.trim() ?? "";
+    if (!model) continue;
+    const key = model.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    results.push(simpleModelCandidate("Kimi", model, source));
+  }
+  return results;
+}
+
+export function parseDroidConfigJson(
+  text: string,
+  options: { source?: string } | string = {},
+): ParsedDiscoveryModel[] {
+  const source = sourceFromOption(options, "~/.factory/config.json");
+  return modelsFromJsonText(
+    text,
+    source,
+    "Droid",
+    ["low", "medium", "high"],
+    "medium",
+  );
+}
+
+export function parseAmpConfigJson(
+  text: string,
+  options: { source?: string } | string = {},
+): ParsedDiscoveryModel[] {
+  const source = sourceFromOption(options, "~/.amp/config.json");
+  return modelsFromJsonText(text, source, "Amp");
+}
+
+export function parseGooseConfigJson(
+  text: string,
+  options: { source?: string } | string = {},
+): ParsedDiscoveryModel[] {
+  const source = sourceFromOption(options, "~/.config/goose/config.json");
+  return modelsFromJsonText(text, source, "Goose");
+}
+
+export function parseGooseConfigYaml(
+  text: string,
+  options: { source?: string } | string = {},
+): ParsedDiscoveryModel[] {
+  const source = sourceFromOption(options, "~/.config/goose/config.yaml");
+  const results: ParsedDiscoveryModel[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const match =
+      /^\s*(?:GOOSE_MODEL|model|default_model|model_name)\s*:\s*(.*)$/.exec(
+        rawLine,
+      );
+    if (!match) continue;
+    let value = (match[1] ?? "").replace(/\s+#.*$/, "").trim();
+    if (!value || value.startsWith("!")) continue;
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1).trim();
+    }
+    if (!value) continue;
+    const key = value.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    results.push(simpleModelCandidate("Goose", value, source));
+  }
+  return results;
+}
+
+async function discoverCopilot(
+  harness: HarnessConfig,
+  env: NodeJS.ProcessEnv,
+  home: string,
+): Promise<{ models: ParsedDiscoveryModel[]; sources: string[]; errors: string[] }> {
+  const sources: string[] = [];
+  const errors: string[] = [];
+  const modelsByKey = new Map<string, ParsedDiscoveryModel>();
+  const configFound = readLocalConfigModels(
+    [
+      {
+        filePath: path.join(home, ".copilot", "config.json"),
+        parse: parseCopilotConfigJson,
+      },
+      {
+        filePath: path.join(home, ".copilot", "settings.json"),
+        parse: parseCopilotConfigJson,
+      },
+    ],
+    home,
+    sources,
+    errors,
+    modelsByKey,
+  );
+  addDefaultPresets(
+    harness,
+    env,
+    configFound,
+    "copilot presets",
+    [presetCandidate("Copilot · Default", "default", "copilot presets")],
+    sources,
+    modelsByKey,
+  );
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+
+async function discoverCursor(
+  harness: HarnessConfig,
+  env: NodeJS.ProcessEnv,
+  home: string,
+): Promise<{ models: ParsedDiscoveryModel[]; sources: string[]; errors: string[] }> {
+  const sources: string[] = [];
+  const errors: string[] = [];
+  const modelsByKey = new Map<string, ParsedDiscoveryModel>();
+  const configFound = readLocalConfigModels(
+    [
+      {
+        filePath: path.join(home, ".cursor", "cli-config.json"),
+        parse: parseCursorConfigJson,
+      },
+      {
+        filePath: path.join(home, ".cursor", "config.json"),
+        parse: parseCursorConfigJson,
+      },
+      {
+        filePath: path.join(home, ".cursor", "agent", "config.json"),
+        parse: parseCursorConfigJson,
+      },
+    ],
+    home,
+    sources,
+    errors,
+    modelsByKey,
+  );
+  addDefaultPresets(
+    harness,
+    env,
+    configFound,
+    "cursor presets",
+    [presetCandidate("Cursor · Auto", "auto", "cursor presets")],
+    sources,
+    modelsByKey,
+  );
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+
+async function discoverQwen(
+  harness: HarnessConfig,
+  env: NodeJS.ProcessEnv,
+  home: string,
+): Promise<{ models: ParsedDiscoveryModel[]; sources: string[]; errors: string[] }> {
+  const sources: string[] = [];
+  const errors: string[] = [];
+  const modelsByKey = new Map<string, ParsedDiscoveryModel>();
+  const configFound = readLocalConfigModels(
+    [
+      {
+        filePath: path.join(home, ".qwen", "settings.json"),
+        parse: parseQwenSettingsJson,
+      },
+      {
+        filePath: path.join(home, ".qwen", "config.json"),
+        parse: parseQwenSettingsJson,
+      },
+    ],
+    home,
+    sources,
+    errors,
+    modelsByKey,
+  );
+  addDefaultPresets(
+    harness,
+    env,
+    configFound,
+    "qwen presets",
+    [presetCandidate("Qwen · Coder", "default", "qwen presets")],
+    sources,
+    modelsByKey,
+  );
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+
+async function discoverKimi(
+  harness: HarnessConfig,
+  env: NodeJS.ProcessEnv,
+  home: string,
+): Promise<{ models: ParsedDiscoveryModel[]; sources: string[]; errors: string[] }> {
+  const sources: string[] = [];
+  const errors: string[] = [];
+  const modelsByKey = new Map<string, ParsedDiscoveryModel>();
+  const configFound = readLocalConfigModels(
+    [
+      {
+        filePath: path.join(home, ".kimi", "config.json"),
+        parse: parseKimiConfigJson,
+      },
+      {
+        filePath: path.join(home, ".kimi", "config.toml"),
+        parse: (text, source) => parseKimiConfigToml(text, { source }),
+      },
+    ],
+    home,
+    sources,
+    errors,
+    modelsByKey,
+  );
+  addDefaultPresets(
+    harness,
+    env,
+    configFound,
+    "kimi presets",
+    [presetCandidate("Kimi · Default", "default", "kimi presets")],
+    sources,
+    modelsByKey,
+  );
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+
+async function discoverDroid(
+  harness: HarnessConfig,
+  env: NodeJS.ProcessEnv,
+  home: string,
+): Promise<{ models: ParsedDiscoveryModel[]; sources: string[]; errors: string[] }> {
+  const sources: string[] = [];
+  const errors: string[] = [];
+  const modelsByKey = new Map<string, ParsedDiscoveryModel>();
+  const configFound = readLocalConfigModels(
+    [
+      {
+        filePath: path.join(home, ".factory", "config.json"),
+        parse: parseDroidConfigJson,
+      },
+      {
+        filePath: path.join(home, ".factory", "settings.json"),
+        parse: parseDroidConfigJson,
+      },
+    ],
+    home,
+    sources,
+    errors,
+    modelsByKey,
+  );
+  addDefaultPresets(
+    harness,
+    env,
+    configFound,
+    "droid presets",
+    [
+      presetCandidate(
+        "Droid · Default",
+        "default",
+        "droid presets",
+        ["low", "medium", "high"],
+        "medium",
+      ),
+    ],
+    sources,
+    modelsByKey,
+  );
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+
+async function discoverAmp(
+  harness: HarnessConfig,
+  env: NodeJS.ProcessEnv,
+  home: string,
+): Promise<{ models: ParsedDiscoveryModel[]; sources: string[]; errors: string[] }> {
+  const sources: string[] = [];
+  const errors: string[] = [];
+  const modelsByKey = new Map<string, ParsedDiscoveryModel>();
+  const configFound = readLocalConfigModels(
+    [
+      {
+        filePath: path.join(home, ".amp", "config.json"),
+        parse: parseAmpConfigJson,
+      },
+      {
+        filePath: path.join(home, ".amp", "settings.json"),
+        parse: parseAmpConfigJson,
+      },
+      {
+        filePath: path.join(home, ".config", "amp", "settings.json"),
+        parse: parseAmpConfigJson,
+      },
+      {
+        filePath: path.join(home, ".config", "amp", "config.json"),
+        parse: parseAmpConfigJson,
+      },
+    ],
+    home,
+    sources,
+    errors,
+    modelsByKey,
+  );
+  addDefaultPresets(
+    harness,
+    env,
+    configFound,
+    "amp presets",
+    [presetCandidate("Amp · Smart", "smart", "amp presets")],
+    sources,
+    modelsByKey,
+  );
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+
+async function discoverGoose(
+  harness: HarnessConfig,
+  env: NodeJS.ProcessEnv,
+  home: string,
+): Promise<{ models: ParsedDiscoveryModel[]; sources: string[]; errors: string[] }> {
+  const sources: string[] = [];
+  const errors: string[] = [];
+  const modelsByKey = new Map<string, ParsedDiscoveryModel>();
+  const specs: LocalConfigSpec[] = [
+    {
+      filePath: path.join(home, ".config", "goose", "config.yaml"),
+      parse: (text, source) => parseGooseConfigYaml(text, { source }),
+    },
+    {
+      filePath: path.join(home, ".config", "goose", "config.json"),
+      parse: parseGooseConfigJson,
+    },
+  ];
+  if (env.APPDATA?.trim()) {
+    specs.push({
+      filePath: path.join(
+        env.APPDATA.trim(),
+        "Block",
+        "goose",
+        "config",
+        "config.yaml",
+      ),
+      parse: (text, source) => parseGooseConfigYaml(text, { source }),
+    });
+  }
+  const configFound = readLocalConfigModels(
+    specs,
+    home,
+    sources,
+    errors,
+    modelsByKey,
+  );
+  addDefaultPresets(
+    harness,
+    env,
+    configFound,
+    "goose presets",
+    [presetCandidate("Goose · Default", "default", "goose presets")],
+    sources,
+    modelsByKey,
+  );
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+
+// ---------------------------------------------------------------------------
 // Discovery orchestration
 // ---------------------------------------------------------------------------
 
@@ -1952,6 +2540,71 @@ async function discoverHarness(
           error: errors.length > 0 ? errors.join("; ") : null,
         };
       }
+      case "copilot": {
+        const result = await discoverCopilot(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null,
+        };
+      }
+      case "cursor": {
+        const result = await discoverCursor(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null,
+        };
+      }
+      case "qwen": {
+        const result = await discoverQwen(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null,
+        };
+      }
+      case "kimi": {
+        const result = await discoverKimi(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null,
+        };
+      }
+      case "droid": {
+        const result = await discoverDroid(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null,
+        };
+      }
+      case "amp": {
+        const result = await discoverAmp(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null,
+        };
+      }
+      case "goose": {
+        const result = await discoverGoose(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null,
+        };
+      }
+      case "acp":
+        return { rawModels: [], sources: [], error: null };
       case "custom":
         return { rawModels: [], sources: [], error: null };
       default:

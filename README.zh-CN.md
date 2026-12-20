@@ -18,9 +18,10 @@
 
 **Harnesses Orchestrator** 将 Antigravity 主模型升级为工程 **Orchestrator（总控调度器）**，让你可以按需把编码、排错、重构、代码审查和深度调研委派给任意已接入的外部 CLI Harness，并全程实时掌控运行状态：
 
-- **通用多 Harness 兼容**：
-  - 原生内置 6 大驱动：**Pi CLI**、**OpenAI Codex CLI**、**DeepSeek Harness (`dsh`)**、**Claude Code CLI**、**Gemini CLI**、**OpenCode CLI**；
-  - **自定义 CLI 适配器（`type: "custom"`）**：通过 `command` + `argsTemplate`（支持 `{{prompt}}`、`{{model}}`、`{{effort}}`、`{{workdir}}`、`{{session_id}}`、`{{sandbox}}` 占位符，全程 `shell: false` 防注入）接入任意其他编程 CLI 或本地脚本。
+- **三层渐进式 Harness 兼容架构（能原生则原生，否则逐步回退）**：
+  - **Tier 1 · 13 个原生 CLI 驱动**：**Pi CLI**、**OpenAI Codex CLI**、**DeepSeek Harness (`dsh`)**、**Claude Code**、**Gemini CLI**、**OpenCode**、**GitHub Copilot CLI**、**Cursor CLI**、**Qwen Code**、**Kimi CLI**、**Factory Droid**、**Amp CLI**、**Goose CLI**；
+  - **Tier 2 · 通用 ACP 协议后端（`type: "acp"`）**：通过标准 JSON-RPC stdio 接入任意 **Agent Client Protocol** 代理（`initialize` → `session/new` / `session/load` → `session/set_model` → `session/prompt`），内置按沙箱策略强制裁决的 `session/request_permission` 与 `session/cancel` 优雅退出；
+  - **Tier 3 · 增强版自定义模板（`type: "custom"`）**：Settings 内置 **Aider**、**Continue CLI**、**Kiro CLI**、**Mistral Vibe** 等一键预设；通过 `command` + `argsTemplate` 占位符、`stdin`/`arg` 传参、`jsonl`/`text` 输出模式接入任意工具（全程 `shell: false` 防注入），且支持 JSONL 到纯文本的自动降级。
 - **执行模型 / 顾问模型分工 + 可定制调度策略**：
   - **Orchestrator（编排总控）** = Antigravity 主代理（始终负责拆解边界、验收 diff 与测试，并按实时策略调度）。
   - **执行模型（`role: "execution"`）**：由用户指定的编码主力（默认 Pi CLI `magpie/deepseek-flash`），负责功能实现、排错、单测、脚本与多路并发执行。
@@ -45,14 +46,10 @@ Antigravity 主模型（Orchestrator）
   │     ├── worker_list_harnesses                       （动态查询已启用 Harness 与模型清单）
   │     └── open_monitor                                （打开 Workers Monitor 侧栏面板）
   │
-  ├── 可配置 Harness 驱动层（严格 LF 分帧的实时 JSONL 流式解析）
-  │     ├── Pi CLI           （默认执行：magpie/deepseek-flash，low/high/max）
-  │     ├── Codex CLI        （默认顾问：gpt-6.3-astra，low–xhigh + 用户指令限定 max/ultra/persistent）
-  │     ├── DeepSeek Harness （`dsh --profile headless --json`，原生三档沙箱、--session-id、临时 --patch 覆写）
-  │     ├── Claude Code      （stream-json、只读 plan 模式、--resume 续接）
-  │     ├── Gemini CLI       （stream-json、--resume、token stats）
-  │     ├── OpenCode CLI     （run --format json、--session）
-  │     └── Custom CLI       （argsTemplate 模板替换、stdin/arg 传参、text/jsonl 输出）
+  ├── 三层 Harness 驱动层（原生 → ACP 协议 → 自定义模板，严格 LF 分帧流式解析）
+  │     ├── Tier 1 · 原生驱动 (13)  Pi、Codex、DSH、Claude、Gemini、OpenCode、Copilot、Cursor、Qwen、Kimi、Droid、Amp、Goose
+  │     ├── Tier 2 · ACP 通用协议   JSON-RPC stdio 标准接入（沙箱权限裁决、session/load 续接）
+  │     └── Tier 3 · 自定义模板     argsTemplate + stdin/arg + jsonl/text（自动纯文本降级与一键预设）
   │
   ├── 持久化数据目录（${PLUGIN_DATA} 或 ~/.gemini/harnesses-orchestrator/）
   │     ├── config.json   （热重载的 Harness 与模型配置，0600 私有权限）

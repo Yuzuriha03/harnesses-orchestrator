@@ -47,6 +47,34 @@ import {
   resolveDshWorktreeAddDir,
 } from "./backends/dsh.ts";
 import {
+  assertCopilotSandbox,
+  buildCopilotArgs,
+  findCopilotCommand,
+} from "./backends/copilot.ts";
+import { buildCursorArgs, findCursorCommand } from "./backends/cursor.ts";
+import { buildQwenArgs, findQwenCommand } from "./backends/qwen.ts";
+import {
+  assertKimiSandbox,
+  buildKimiArgs,
+  findKimiCommand,
+} from "./backends/kimi.ts";
+import {
+  DROID_RESUME_SESSION_REQUIRED_ERROR,
+  buildDroidArgs,
+  findDroidCommand,
+} from "./backends/droid.ts";
+import {
+  assertAmpSandbox,
+  buildAmpArgs,
+  findAmpCommand,
+} from "./backends/amp.ts";
+import {
+  assertGooseSandbox,
+  buildGooseArgs,
+  findGooseCommand,
+} from "./backends/goose.ts";
+import { findAcpCommand } from "./backends/acp.ts";
+import {
   buildCustomArgs,
   findCustomCommand,
   resolveCustomTemplateValues,
@@ -836,6 +864,103 @@ export function prepareExec(
         ];
       });
     }
+    case "copilot": {
+      assertCopilotSandbox(sandbox);
+      const copilotCommand = findCopilotCommand(env, harness.command);
+      const copilotArgs = buildCopilotArgs({
+        model,
+        effort,
+        sandbox,
+        prompt,
+        extraArgs,
+      });
+      return makePreparedRun(
+        { ...base, promptMode: "arg" },
+        () => [...copilotCommand, ...copilotArgs],
+      );
+    }
+    case "cursor": {
+      const cursorCommand = findCursorCommand(env, harness.command);
+      const cursorArgs = buildCursorArgs({
+        model,
+        effort,
+        sandbox,
+        extraArgs,
+      });
+      return makePreparedRun(base, () => [...cursorCommand, ...cursorArgs]);
+    }
+    case "qwen": {
+      const qwenCommand = findQwenCommand(env, harness.command);
+      const qwenArgs = buildQwenArgs({
+        model,
+        effort,
+        sandbox,
+        extraArgs,
+        prompt: promptMode === "arg" ? prompt : undefined,
+      });
+      return makePreparedRun(base, () => [...qwenCommand, ...qwenArgs]);
+    }
+    case "kimi": {
+      assertKimiSandbox(sandbox);
+      const kimiCommand = findKimiCommand(env, harness.command);
+      const kimiArgs = buildKimiArgs({
+        model,
+        effort,
+        sandbox,
+        prompt,
+        extraArgs,
+      });
+      return makePreparedRun(
+        { ...base, promptMode: "arg" },
+        () => [...kimiCommand, ...kimiArgs],
+      );
+    }
+    case "droid": {
+      const droidCommand = findDroidCommand(env, harness.command);
+      const droidArgs = buildDroidArgs({
+        model,
+        effort,
+        sandbox,
+        extraArgs,
+      });
+      return makePreparedRun(base, () => [...droidCommand, ...droidArgs]);
+    }
+    case "amp": {
+      assertAmpSandbox(sandbox);
+      const ampCommand = findAmpCommand(env, harness.command);
+      const ampArgs = buildAmpArgs({
+        model,
+        effort,
+        sandbox,
+        extraArgs,
+      });
+      return makePreparedRun(base, () => [...ampCommand, ...ampArgs]);
+    }
+    case "goose": {
+      assertGooseSandbox(sandbox);
+      const gooseCommand = findGooseCommand(env, harness.command);
+      const gooseArgs = buildGooseArgs({
+        model,
+        effort,
+        sandbox,
+        extraArgs,
+      });
+      const gooseBase = {
+        ...base,
+        envOverrides: mergeResolvedEnv({ GOOSE_MODE: "auto" }, harness.env),
+      };
+      return makePreparedRun(gooseBase, () => [
+        ...gooseCommand,
+        ...gooseArgs,
+      ]);
+    }
+    case "acp": {
+      const acpCommand = findAcpCommand(harness, env);
+      return makePreparedRun(base, () => [
+        ...acpCommand,
+        ...(extraArgs ?? []),
+      ]);
+    }
     case "custom": {
       const customCommand = findCustomCommand(harness, env);
       return makePreparedRun(base, (self) => {
@@ -1035,6 +1160,116 @@ export function prepareResume(
           }),
         ];
       });
+    }
+    case "copilot": {
+      const copilotCommand = findCopilotCommand(env, harness.command);
+      const copilotArgs = buildCopilotArgs({
+        model,
+        effort,
+        sandbox: "danger-full-access",
+        resume: true,
+        sessionId,
+        prompt,
+        extraArgs,
+      });
+      return makePreparedRun(
+        { ...base, promptMode: "arg" },
+        () => [...copilotCommand, ...copilotArgs],
+      );
+    }
+    case "cursor": {
+      const cursorCommand = findCursorCommand(env, harness.command);
+      const cursorArgs = buildCursorArgs({
+        model,
+        effort,
+        sandbox: "danger-full-access",
+        resume: true,
+        sessionId,
+        extraArgs,
+      });
+      return makePreparedRun(base, () => [...cursorCommand, ...cursorArgs]);
+    }
+    case "qwen": {
+      const qwenCommand = findQwenCommand(env, harness.command);
+      const qwenArgs = buildQwenArgs({
+        model,
+        effort,
+        sandbox: "danger-full-access",
+        resume: true,
+        sessionId,
+        extraArgs,
+        prompt: promptMode === "arg" ? prompt : undefined,
+      });
+      return makePreparedRun(base, () => [...qwenCommand, ...qwenArgs]);
+    }
+    case "kimi": {
+      const kimiCommand = findKimiCommand(env, harness.command);
+      const kimiArgs = buildKimiArgs({
+        model,
+        effort,
+        sandbox: "danger-full-access",
+        resume: true,
+        sessionId,
+        prompt,
+        extraArgs,
+      });
+      return makePreparedRun(
+        { ...base, promptMode: "arg" },
+        () => [...kimiCommand, ...kimiArgs],
+      );
+    }
+    case "droid": {
+      if (!sessionId) {
+        throw new Error(DROID_RESUME_SESSION_REQUIRED_ERROR);
+      }
+      const droidCommand = findDroidCommand(env, harness.command);
+      const droidArgs = buildDroidArgs({
+        model,
+        effort,
+        sandbox: "danger-full-access",
+        resume: true,
+        sessionId,
+        extraArgs,
+      });
+      return makePreparedRun(base, () => [...droidCommand, ...droidArgs]);
+    }
+    case "amp": {
+      const ampCommand = findAmpCommand(env, harness.command);
+      const ampArgs = buildAmpArgs({
+        model,
+        effort,
+        sandbox: "danger-full-access",
+        resume: true,
+        sessionId,
+        extraArgs,
+      });
+      return makePreparedRun(base, () => [...ampCommand, ...ampArgs]);
+    }
+    case "goose": {
+      const gooseCommand = findGooseCommand(env, harness.command);
+      const gooseArgs = buildGooseArgs({
+        model,
+        effort,
+        sandbox: "danger-full-access",
+        resume: true,
+        sessionId,
+        extraArgs,
+      });
+      const gooseBase = {
+        ...base,
+        envOverrides: mergeResolvedEnv({ GOOSE_MODE: "auto" }, harness.env),
+      };
+      return makePreparedRun(gooseBase, () => [
+        ...gooseCommand,
+        ...gooseArgs,
+      ]);
+    }
+    case "acp": {
+      const acpCommand = findAcpCommand(harness, env);
+      return makePreparedRun(base, () => [
+        ...acpCommand,
+        ...(extraArgs ?? []),
+      ]);
     }
     case "custom": {
       const customCommand = findCustomCommand(harness, env);

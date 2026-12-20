@@ -18,9 +18,10 @@
 
 **Harnesses Orchestrator** turns the Antigravity main model into an engineering **Orchestrator** that delegates coding, debugging, refactoring, review, and investigation tasks across **user-configurable CLI harnesses** with real-time visibility:
 
-- **Universal Harness Compatibility**:
-  - Built-in drivers for **Pi CLI**, **OpenAI Codex CLI**, **DeepSeek Harness (`dsh`)**, **Claude Code CLI**, **Gemini CLI**, and **OpenCode CLI**.
-  - **Custom CLI Adapter** (`type: "custom"`): plug in any other coding CLI or local script via `command` + `argsTemplate` (`{{prompt}}`, `{{model}}`, `{{effort}}`, `{{workdir}}`, `{{session_id}}`, `{{sandbox}}`) without shell injection (`shell: false`).
+- **3-Tier Progressive Harness Compatibility** (native first, graceful fallback):
+  - **Tier 1 · 13 Native CLI Backends**: **Pi CLI**, **OpenAI Codex CLI**, **DeepSeek Harness (`dsh`)**, **Claude Code**, **Gemini CLI**, **OpenCode**, **GitHub Copilot CLI**, **Cursor CLI**, **Qwen Code**, **Kimi CLI**, **Factory Droid**, **Amp CLI**, and **Goose CLI**.
+  - **Tier 2 · Universal ACP Protocol** (`type: "acp"`): connects to any **Agent Client Protocol** agent over JSON-RPC stdio (`initialize` → `session/new` / `session/load` → `session/set_model` → `session/prompt`), with sandbox-enforced `session/request_permission` handling and automatic `session/cancel` teardown.
+  - **Tier 3 · Enhanced Custom Templates** (`type: "custom"`): plug in any other coding CLI (with built-in Settings presets for **Aider**, **Continue CLI**, **Kiro CLI**, **Mistral Vibe**, or blank) via `command` + `argsTemplate` (`{{prompt}}`, `{{model}}`, `{{effort}}`, `{{workdir}}`, `{{session_id}}`, `{{sandbox}}`), `stdin`/`arg` prompt delivery, `jsonl`/`text` output mode, shell-free execution (`shell: false`), and automatic JSONL → plain-text degradation.
 - **Execution / Advisor Role Split & Customizable Dispatch Policy**:
   - **Orchestrator** = Antigravity Main Agent (always frames goals, verifies diffs/tests, and routes dynamically).
   - **Execution Model (`role: "execution"`)**: User-selected worker for coding, debugging, tests, scripts, and parallel fan-out (defaults to Pi CLI `magpie/deepseek-flash`).
@@ -45,14 +46,10 @@ Antigravity Main Model (Orchestrator)
   │     ├── worker_list_harnesses                       (Live discovery of enabled harnesses & models)
   │     └── open_monitor                                (Opens Workers Monitor side pane)
   │
-  ├── Configurable Harness Backends (Real-time LF-framed JSONL streaming)
-  │     ├── Pi CLI           (default execution: magpie/deepseek-flash, low/high/max)
-  │     ├── Codex CLI        (default advisor: gpt-6.3-astra, low–xhigh + user-gated max/ultra/persistent)
-  │     ├── DeepSeek Harness (`dsh --profile headless --json`, native 3-mode sandbox, --session-id, --patch overlay)
-  │     ├── Claude Code      (stream-json, --permission-mode plan for read-only, --resume)
-  │     ├── Gemini CLI       (stream-json, --resume, token stats)
-  │     ├── OpenCode CLI     (run --format json, --session)
-  │     └── Custom CLI       (argsTemplate token substitution, stdin/arg prompt, text/jsonl output)
+  ├── 3-Tier Harness Backends (Native → ACP → Custom, LF-framed streaming)
+  │     ├── Tier 1 · Native (13)  Pi, Codex, DSH, Claude, Gemini, OpenCode, Copilot, Cursor, Qwen, Kimi, Droid, Amp, Goose
+  │     ├── Tier 2 · ACP          Universal JSON-RPC stdio adapter (permission-gated by sandbox, session/load resume)
+  │     └── Tier 3 · Custom       argsTemplate + stdin/arg + jsonl/text (with automatic plain-text fallback & presets)
   │
   ├── Persistent Data Directory (${PLUGIN_DATA} or ~/.gemini/harnesses-orchestrator/)
   │     ├── config.json   (Hot-reloaded harness & model configuration, 0600 permissions)

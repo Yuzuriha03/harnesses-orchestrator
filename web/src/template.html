@@ -392,7 +392,11 @@
               <section class="pref-section" aria-label="CLI Harnesses">
                 <div class="pref-section-head">
                   <h3 class="pref-heading">CLI Harnesses</h3>
-                  <button type="button" id="add-harness-btn" class="ghost-btn compact-btn">+ Add custom</button>
+                  <div class="pref-head-actions">
+                    <label for="harness-preset-select" class="visually-hidden">Harness preset</label>
+                    <select id="harness-preset-select" class="compact-select" aria-label="Harness preset"></select>
+                    <button type="button" id="add-harness-btn" class="ghost-btn compact-btn">+ Add</button>
+                  </div>
                 </div>
                 <div id="harnesses-editor" class="flat-accordion-list"></div>
               </section>

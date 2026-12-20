@@ -18,11 +18,18 @@ export interface HarnessProbeResult {
   error: string | null;
 }
 
+const STUB_SHIM_VERSION_RE =
+  /was not found|run copilot in a terminal to install/i;
+
 function runVersionCommand(
   command: string[],
   env: NodeJS.ProcessEnv,
   timeoutMs: number = PROBE_TIMEOUT_MS,
-): Promise<{ version: string | null; error: string | null }> {
+): Promise<{
+  version: string | null;
+  error: string | null;
+  stubShim: boolean;
+}> {
   return new Promise((resolve) => {
     let settled = false;
     let stdout = "";
@@ -30,7 +37,11 @@ function runVersionCommand(
     let child: ChildProcess | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
-    const finish = (result: { version: string | null; error: string | null }): void => {
+    const finish = (result: {
+      version: string | null;
+      error: string | null;
+      stubShim?: boolean;
+    }): void => {
       if (settled) return;
       settled = true;
       if (timer) {
@@ -43,7 +54,11 @@ function runVersionCommand(
       } catch {
         // ignore stream teardown errors
       }
-      resolve(result);
+      resolve({
+        version: result.version,
+        error: result.error,
+        stubShim: result.stubShim === true,
+      });
     };
 
     try {
@@ -86,6 +101,7 @@ function runVersionCommand(
         error:
           combined.slice(0, 500) ||
           `--version exited with code ${code ?? "unknown"}.`,
+        stubShim: code !== 0 && STUB_SHIM_VERSION_RE.test(combined),
       });
     });
 
@@ -135,7 +151,7 @@ export async function probeHarness(
   const versionResult = await runVersionCommand(resolved.command, spawnEnv);
   return {
     ...base,
-    installed: true,
+    installed: !versionResult.stubShim,
     resolvedPath: resolved.resolvedPath,
     version: versionResult.version,
     error: versionResult.error,

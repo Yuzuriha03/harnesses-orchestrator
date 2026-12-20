@@ -52,7 +52,7 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
     harness: {
       type: "string",
       description:
-        "Optional harness id override (for example 'pi', 'codex', 'claude', 'gemini', 'opencode', 'dsh', or a custom harness id from config.json). Disabled harnesses must be enabled in Workers Monitor Settings or config.json first.",
+        "Optional harness id override. Supports three tiers: 13 native CLI harnesses ('pi', 'codex', 'claude', 'gemini', 'opencode', 'dsh', 'copilot', 'cursor', 'qwen', 'kimi', 'droid', 'amp', 'goose'), the universal 'acp' Agent Client Protocol harness (configured id with a command in config.json), or a custom harness id from config.json. Disabled harnesses must be enabled in Workers Monitor Settings or config.json first.",
     },
     model: {
       type: "string",
@@ -76,7 +76,7 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
       enum: SANDBOX_ENUM,
       default: "danger-full-access",
       description:
-        "Sandbox policy. Codex and DeepSeek Harness (dsh) support read-only, workspace-write, and danger-full-access. Pi CLI supports only 'read-only' (tools restricted to read,grep,find,ls) and 'danger-full-access' (full OS permissions); requesting 'workspace-write' for Pi is rejected. Defaults to danger-full-access.",
+        "Sandbox policy. Codex, DeepSeek Harness (dsh), Claude, Gemini, OpenCode, Cursor, Qwen, Droid, and universal ACP harnesses support read-only, workspace-write, and danger-full-access (ACP enforces permissions per tool request). Pi CLI supports only 'read-only' (tools restricted to read,grep,find,ls) and 'danger-full-access'; requesting 'workspace-write' for Pi is rejected. Copilot, Kimi, Amp, and Goose headless modes require 'danger-full-access' and reject stricter sandbox modes. Defaults to danger-full-access.",
     },
     worktree: {
       type: "boolean",
@@ -231,7 +231,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "worker_resume",
     description:
-      "Resume a previous Pi CLI session (--session <id> or --continue), Codex CLI session (exec resume <id> or --last), or DeepSeek Harness session (--session-id <id>, requiring an explicit session_id) with a follow-up prompt. Routes to the originally recorded backend/model when model is omitted.",
+      "Resume a previous worker session with a follow-up prompt across the 13 native CLI harnesses (Pi, Codex, Claude, Gemini, OpenCode, DeepSeek Harness, Copilot, Cursor, Qwen, Kimi, Droid, Amp, Goose — using each CLI's native resume flag/continue mode), the universal 'acp' harness (session/load with an explicit session_id), or custom harnesses (resumeArgsTemplate). DeepSeek Harness and Droid require an explicit session_id. Routes to the originally recorded backend/model when model is omitted.",
     inputSchema: {
       type: "object",
       properties: {

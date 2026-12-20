@@ -5,6 +5,14 @@ import { findClaudeCommand } from "./claude.ts";
 import { findGeminiCommand } from "./gemini.ts";
 import { findOpencodeCommand } from "./opencode.ts";
 import { findDshCommand } from "./dsh.ts";
+import { findCopilotCommand } from "./copilot.ts";
+import { findCursorCommand } from "./cursor.ts";
+import { findQwenCommand } from "./qwen.ts";
+import { findKimiCommand } from "./kimi.ts";
+import { findDroidCommand } from "./droid.ts";
+import { findAmpCommand } from "./amp.ts";
+import { findGooseCommand } from "./goose.ts";
+import { findAcpCommand } from "./acp.ts";
 import { findCustomCommand } from "./custom.ts";
 import type { ResolvedCommand } from "./command.ts";
 
@@ -54,6 +62,70 @@ export function resolveHarnessCommand(
     }
     case "dsh": {
       return findDshCommand(env, harness.command);
+    }
+    case "copilot": {
+      const command = findCopilotCommand(env, harness.command);
+      return {
+        command,
+        resolvedPath:
+          command.length > 1 ? command[command.length - 1]! : command[0]!,
+      };
+    }
+    case "cursor": {
+      const command = findCursorCommand(env, harness.command);
+      return {
+        command,
+        resolvedPath:
+          command.length > 1 ? command[command.length - 1]! : command[0]!,
+      };
+    }
+    case "qwen": {
+      const command = findQwenCommand(env, harness.command);
+      return {
+        command,
+        resolvedPath:
+          command.length > 1 ? command[command.length - 1]! : command[0]!,
+      };
+    }
+    case "kimi": {
+      const command = findKimiCommand(env, harness.command);
+      return {
+        command,
+        resolvedPath:
+          command.length > 1 ? command[command.length - 1]! : command[0]!,
+      };
+    }
+    case "droid": {
+      const command = findDroidCommand(env, harness.command);
+      return {
+        command,
+        resolvedPath:
+          command.length > 1 ? command[command.length - 1]! : command[0]!,
+      };
+    }
+    case "amp": {
+      const command = findAmpCommand(env, harness.command);
+      return {
+        command,
+        resolvedPath:
+          command.length > 1 ? command[command.length - 1]! : command[0]!,
+      };
+    }
+    case "goose": {
+      const command = findGooseCommand(env, harness.command);
+      return {
+        command,
+        resolvedPath:
+          command.length > 1 ? command[command.length - 1]! : command[0]!,
+      };
+    }
+    case "acp": {
+      const command = findAcpCommand(harness, env);
+      return {
+        command,
+        resolvedPath:
+          command.length > 1 ? command[command.length - 1]! : command[0]!,
+      };
     }
     case "custom": {
       const command = findCustomCommand(harness, env);

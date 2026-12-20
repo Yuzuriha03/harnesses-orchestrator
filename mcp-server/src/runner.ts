@@ -12,12 +12,24 @@ import { ClaudeStreamParser } from "./backends/claude.ts";
 import { GeminiStreamParser } from "./backends/gemini.ts";
 import { OpenCodeStreamParser } from "./backends/opencode.ts";
 import { DshStreamParser, buildDshOverlayYaml } from "./backends/dsh.ts";
+import { CopilotStreamParser } from "./backends/copilot.ts";
+import { CursorStreamParser } from "./backends/cursor.ts";
+import { QwenStreamParser } from "./backends/qwen.ts";
+import { KimiStreamParser } from "./backends/kimi.ts";
+import { DroidStreamParser } from "./backends/droid.ts";
+import { AmpStreamParser } from "./backends/amp.ts";
+import { GooseStreamParser } from "./backends/goose.ts";
+import {
+  AcpSessionDriver,
+  type AcpDriverResult,
+} from "./backends/acp.ts";
 import { CustomStreamParser, TextStreamParser } from "./backends/custom.ts";
 import { spawnProcess, terminateChild } from "./process-utils.ts";
 import { MAX_STDERR_TAIL_CHARS } from "./config.ts";
 import { errorMessage } from "./util.ts";
 
 const PIPE_CLOSE_GRACE_MS = 500;
+const ACP_DONE_GRACE_MS = 250;
 
 interface ParserLike {
   finalMessage: string;
@@ -114,6 +126,22 @@ function createParser(prep: PreparedRun, job: Job): ParserLike {
       return new OpenCodeStreamParser(job);
     case "dsh":
       return new DshStreamParser(job);
+    case "copilot":
+      return new CopilotStreamParser(job);
+    case "cursor":
+      return new CursorStreamParser(job);
+    case "qwen":
+      return new QwenStreamParser(job);
+    case "kimi":
+      return new KimiStreamParser(job);
+    case "droid":
+      return new DroidStreamParser(job);
+    case "amp":
+      return new AmpStreamParser(job);
+    case "goose":
+      return new GooseStreamParser(job);
+    case "acp":
+      return new TextStreamParser(job);
     case "custom":
       return prep.outputMode === "text"
         ? new TextStreamParser(job)
@@ -138,11 +166,501 @@ function labelFor(prep: PreparedRun): string {
       return "OpenCode";
     case "dsh":
       return "DeepSeek Harness";
+    case "copilot":
+      return "Copilot";
+    case "cursor":
+      return "Cursor";
+    case "qwen":
+      return "Qwen";
+    case "kimi":
+      return "Kimi";
+    case "droid":
+      return "Droid";
+    case "amp":
+      return "Amp";
+    case "goose":
+      return "Goose";
+    case "acp":
+      return "ACP";
     case "custom":
       return "Custom";
     default:
       return String(prep.backend);
   }
+}
+
+function runAcpJob(
+  job: Job,
+  prep: PreparedRun,
+  spawnEnv: NodeJS.ProcessEnv,
+): Promise<RunOutcome> {
+  const label = labelFor(prep);
+  let command: string[];
+  try {
+    command = prep.createCommand(null);
+  } catch (error) {
+    return Promise.resolve({
+      finalOutput: null,
+      error: errorMessage(error),
+      isError: true,
+      exitCode: null,
+    });
+  }
+
+  return new Promise<RunOutcome>((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let idleTimedOut = false;
+    let stderrTail = "";
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let graceTimer: ReturnType<typeof setTimeout> | null = null;
+    let outReader: LineReader | null = null;
+    let errReader: LineReader | null = null;
+    let child: ChildProcess | null = null;
+    let driver: AcpSessionDriver | null = null;
+    let doneResult: AcpDriverResult | null = null;
+    let stdinClosed = false;
+    let cancelling = false;
+    let abortHandler: (() => void) | null = null;
+    let observedExitCode: number | null | undefined;
+
+    const clearIdleTimer = (): void => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+
+    const cleanup = (): void => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      clearIdleTimer();
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      if (abortHandler) {
+        try {
+          job.cancelSignal.removeEventListener("abort", abortHandler);
+        } catch {
+          // ignore abort listener teardown failures
+        }
+        abortHandler = null;
+      }
+      outReader?.stop();
+      outReader = null;
+      errReader?.stop();
+      errReader = null;
+      try {
+        child?.stdin?.destroy();
+        child?.stdout?.destroy();
+        child?.stderr?.destroy();
+      } catch {
+        // ignore stream teardown failures
+      }
+    };
+
+    const finish = (outcome: RunOutcome): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(outcome);
+    };
+
+    const endStdin = (): void => {
+      if (stdinClosed) return;
+      stdinClosed = true;
+      const stdin = child?.stdin;
+      if (!stdin || stdin.destroyed || stdin.writableEnded) return;
+      try {
+        stdin.end();
+      } catch {
+        // ignore stdin teardown failures
+      }
+    };
+
+    const sendMessage = (msg: Record<string, unknown>): void => {
+      const stdin = child?.stdin;
+      if (!stdin || stdinClosed || stdin.destroyed || stdin.writableEnded) {
+        return;
+      }
+      try {
+        stdin.write(`${JSON.stringify(msg)}\n`);
+      } catch {
+        // Ignore EPIPE and write failures when the ACP server exits early.
+      }
+    };
+
+    const finishCancelled = (exitCode: number | null): void => {
+      if (settled || cancelling) return;
+      cancelling = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      clearIdleTimer();
+      try {
+        driver?.cancel();
+      } catch {
+        // ignore cancel write failures
+      }
+      endStdin();
+      const complete = (): void => {
+        if (settled) return;
+        if (child) terminateChild(child);
+        const finalMessage =
+          driver?.finalMessage.trim() || job.final_output || null;
+        finish({
+          finalOutput: finalMessage,
+          error: job.error ?? "Cancelled.",
+          isError: true,
+          exitCode: exitCode ?? child?.exitCode ?? null,
+        });
+      };
+      if (
+        child &&
+        child.exitCode === null &&
+        child.signalCode === null
+      ) {
+        // Give the ACP server a brief moment to receive session/cancel before
+        // terminating the process tree, while still finishing promptly.
+        const cancelTimer = setTimeout(() => {
+          if (graceTimer === cancelTimer) graceTimer = null;
+          complete();
+        }, 30);
+        cancelTimer.unref?.();
+        graceTimer = cancelTimer;
+        child.once("exit", () => {
+          if (graceTimer === cancelTimer) {
+            clearTimeout(cancelTimer);
+            graceTimer = null;
+          }
+          complete();
+        });
+        return;
+      }
+      complete();
+    };
+
+    const finishFromDone = (exitCode: number | null): void => {
+      if (settled || !doneResult) return;
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      clearIdleTimer();
+      if (doneResult.usage) job.setUsage(doneResult.usage);
+      const finalMessage = (doneResult.finalMessage ?? "").trim();
+      let errorDetail = "";
+      if (doneResult.error && doneResult.error.trim()) {
+        errorDetail = doneResult.error.trim();
+      } else if (!finalMessage) {
+        errorDetail =
+          stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || "No final message.";
+      }
+      const failed = Boolean(errorDetail);
+      if (
+        failed &&
+        job.status === "running" &&
+        !(doneResult.error && doneResult.error.trim())
+      ) {
+        job.addEvent("error", `${label} error`, errorDetail);
+      }
+      finish({
+        finalOutput: finalMessage || job.final_output || null,
+        error: failed ? errorDetail : null,
+        isError: failed,
+        exitCode,
+      });
+    };
+
+    const completeFromExit = (code: number | null): void => {
+      if (settled) return;
+      outReader?.flush();
+      errReader?.flush();
+      if (settled) return;
+      if (doneResult) {
+        if (job.status === "cancelled" || job.cancelled || cancelling) {
+          finishCancelled(code);
+        } else {
+          finishFromDone(code);
+        }
+        return;
+      }
+      if (job.status === "cancelled" || job.cancelled || cancelling) {
+        finishCancelled(code);
+        return;
+      }
+      driver?.finalize();
+      const finalMessage = (driver?.finalMessage ?? "").trim();
+      const driverError = (driver?.error ?? "").trim();
+      let errorDetail = "";
+      if (idleTimedOut) {
+        errorDetail = `${label} stalled with no output for ${prep.idleTimeoutSeconds}s.`;
+      } else if (timedOut) {
+        errorDetail = `${label} timed out after ${prep.timeoutSeconds}s.`;
+      } else if (driverError) {
+        errorDetail = driverError;
+      } else if (code !== 0) {
+        errorDetail =
+          stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) ||
+          `${label} exited with code ${code ?? "unknown"}.`;
+      } else if (!finalMessage) {
+        errorDetail =
+          stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || "No final message.";
+      }
+      const failed = Boolean(errorDetail);
+      if (failed && job.status === "running" && !driverError && !timedOut) {
+        job.addEvent("error", `${label} error`, errorDetail);
+      }
+      finish({
+        finalOutput: finalMessage || null,
+        error: failed ? errorDetail : null,
+        isError: failed,
+        exitCode: code,
+      });
+    };
+
+    const handleDone = (result: AcpDriverResult): void => {
+      if (settled || doneResult) return;
+      doneResult = result;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      clearIdleTimer();
+      endStdin();
+      if (
+        job.status === "cancelled" ||
+        job.cancelled ||
+        cancelling
+      ) {
+        finishCancelled(child?.exitCode ?? null);
+        return;
+      }
+      if (
+        child &&
+        (child.exitCode !== null || child.signalCode !== null)
+      ) {
+        completeFromExit(child.exitCode);
+        return;
+      }
+      graceTimer = setTimeout(() => {
+        graceTimer = null;
+        if (settled) return;
+        if (child) terminateChild(child);
+        // Wait briefly for the terminated server to exit before resolving.
+        graceTimer = setTimeout(() => {
+          graceTimer = null;
+          finishFromDone(child?.exitCode ?? null);
+        }, PIPE_CLOSE_GRACE_MS);
+        graceTimer.unref?.();
+      }, ACP_DONE_GRACE_MS);
+      graceTimer.unref?.();
+    };
+
+    const resetIdleTimer = (): void => {
+      if (settled || doneResult) return;
+      if (!prep.idleTimeoutSeconds || prep.idleTimeoutSeconds <= 0) return;
+      clearIdleTimer();
+      idleTimer = setTimeout(() => {
+        idleTimer = null;
+        if (settled || doneResult) return;
+        if (job.status === "cancelled" || job.cancelled) {
+          finishCancelled(child?.exitCode ?? null);
+          return;
+        }
+        try {
+          driver?.cancel();
+        } catch {
+          // ignore cancel write failures
+        }
+        endStdin();
+        if (child) terminateChild(child);
+        idleTimedOut = true;
+        const message = `${label} stalled with no output for ${prep.idleTimeoutSeconds}s.`;
+        if (job.status === "running") {
+          job.addEvent("error", "Idle timeout", message);
+        }
+        finish({
+          finalOutput: driver?.finalMessage.trim() || job.final_output || null,
+          error: message,
+          isError: true,
+          exitCode: child?.exitCode ?? null,
+        });
+      }, prep.idleTimeoutSeconds * 1000);
+      idleTimer.unref?.();
+    };
+
+    try {
+      child = spawnProcess(command, {
+        cwd: prep.cwd,
+        env: spawnEnv,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    } catch (error) {
+      const detail = `Failed to start ${label} CLI: ${errorMessage(error)}`;
+      if (job.status === "running") {
+        job.addEvent("error", `${label} CLI error`, detail);
+      }
+      finish({
+        finalOutput: null,
+        error: detail,
+        isError: true,
+        exitCode: null,
+      });
+      return;
+    }
+
+    job.setChild(child);
+    child.stdin?.on("error", () => {
+      // Ignore EPIPE when the ACP server exits before reading all stdin.
+    });
+
+    driver = new AcpSessionDriver({
+      sink: job,
+      prompt: prep.prompt,
+      cwd: prep.cwd,
+      sandbox: prep.sandbox,
+      model: prep.model,
+      resumeSessionId: prep.resumeSessionId,
+      sendMessage,
+      onDone: handleDone,
+    });
+
+    if (child.stdout) {
+      child.stdout.on("data", resetIdleTimer);
+      outReader = attachLineReader(child.stdout, (line) => {
+        if (settled) return;
+        if (job.status === "cancelled" || job.cancelled) {
+          finishCancelled(child?.exitCode ?? null);
+          return;
+        }
+        try {
+          driver?.feedLine(line);
+        } catch (error) {
+          job.addEvent("error", "Parse error", errorMessage(error));
+        }
+      });
+    }
+
+    if (child.stderr) {
+      child.stderr.on("data", resetIdleTimer);
+      errReader = attachLineReader(child.stderr, (line) => {
+        if (!line.trim()) return;
+        stderrTail = (stderrTail + line + "\n").slice(-MAX_STDERR_TAIL_CHARS);
+        if (job.status !== "running") return;
+        job.addEvent("stderr", "stderr", line);
+      });
+    }
+
+    timer = setTimeout(() => {
+      timer = null;
+      if (settled || doneResult) return;
+      if (job.status === "cancelled" || job.cancelled) {
+        finishCancelled(child?.exitCode ?? null);
+        return;
+      }
+      try {
+        driver?.cancel();
+      } catch {
+        // ignore cancel write failures
+      }
+      endStdin();
+      if (child) terminateChild(child);
+      timedOut = true;
+      const message = `${label} timed out after ${prep.timeoutSeconds}s.`;
+      if (job.status === "running") {
+        job.addEvent("error", "Timeout", message);
+      }
+      finish({
+        finalOutput: driver?.finalMessage.trim() || job.final_output || null,
+        error: message,
+        isError: true,
+        exitCode: child?.exitCode ?? null,
+      });
+    }, prep.timeoutSeconds * 1000);
+    timer.unref?.();
+
+    resetIdleTimer();
+
+    abortHandler = (): void => {
+      finishCancelled(child?.exitCode ?? null);
+    };
+    try {
+      job.cancelSignal.addEventListener("abort", abortHandler, { once: true });
+    } catch {
+      // ignore abort listener registration failures
+    }
+
+    child.once("error", (error) => {
+      const detail = `Failed to start ${label} CLI: ${error.message}`;
+      if (job.status === "running") {
+        job.addEvent("error", `${label} CLI error`, detail);
+      }
+      finish({
+        finalOutput: job.final_output,
+        error: detail,
+        isError: true,
+        exitCode: null,
+      });
+    });
+
+    child.once("exit", (code) => {
+      observedExitCode = code;
+      if (settled) return;
+      if (doneResult) {
+        completeFromExit(code);
+        return;
+      }
+      if (job.status === "cancelled" || job.cancelled || cancelling) {
+        finishCancelled(code);
+        return;
+      }
+      if (!graceTimer) {
+        graceTimer = setTimeout(() => {
+          graceTimer = null;
+          completeFromExit(observedExitCode ?? null);
+        }, PIPE_CLOSE_GRACE_MS);
+        graceTimer.unref?.();
+      }
+    });
+
+    child.once("close", (code) => {
+      if (settled) return;
+      completeFromExit(code ?? observedExitCode ?? null);
+    });
+
+    if (job.cancelSignal.aborted) {
+      finishCancelled(child.exitCode);
+      return;
+    }
+
+    try {
+      driver.start();
+    } catch (error) {
+      const detail = `Failed to start ${label} ACP session: ${errorMessage(error)}`;
+      if (job.status === "running") {
+        job.addEvent("error", `${label} ACP error`, detail);
+      }
+      endStdin();
+      terminateChild(child);
+      finish({
+        finalOutput: null,
+        error: detail,
+        isError: true,
+        exitCode: null,
+      });
+    }
+  });
 }
 
 export function runPreparedJob(
@@ -155,6 +673,10 @@ export function runPreparedJob(
   const spawnEnv = prep.envOverrides
     ? { ...env, ...prep.envOverrides }
     : env;
+
+  if (prep.backend === "acp") {
+    return runAcpJob(job, prep, spawnEnv);
+  }
 
   if (prep.backend === "codex") {
     try {

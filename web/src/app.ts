@@ -6,7 +6,22 @@ import {
 import { summarizeCommandStep, unwrapShellCommand } from './command-summary.ts';
 
 type JobStatus = 'queued' | 'running' | 'done' | 'error' | 'cancelled';
-type HarnessType = 'pi' | 'codex' | 'claude' | 'gemini' | 'opencode' | 'dsh' | 'custom';
+type HarnessType =
+  | 'pi'
+  | 'codex'
+  | 'claude'
+  | 'gemini'
+  | 'opencode'
+  | 'dsh'
+  | 'copilot'
+  | 'cursor'
+  | 'qwen'
+  | 'kimi'
+  | 'droid'
+  | 'amp'
+  | 'goose'
+  | 'acp'
+  | 'custom';
 type ModelRole = 'execution' | 'advisor' | 'both';
 type AdvisorReviewMode = 'off' | 'selective' | 'always';
 
@@ -177,6 +192,7 @@ let canSendChat = false;
 let promptExpanded = false;
 let currentCleanPrompt = '';
 let lastRenderedSignature = '';
+let lastPromptChromeKey = '';
 
 let currentConfig: UserConfig | null = null;
 let currentConfigPath = '';
@@ -295,6 +311,7 @@ const el = {
   polSkipTrivial: document.getElementById('pol-skip-trivial') as HTMLInputElement,
   polCustomNotes: document.getElementById('pol-custom-notes') as HTMLTextAreaElement,
   harnessesEditor: document.getElementById('harnesses-editor') as HTMLDivElement,
+  harnessPresetSelect: document.getElementById('harness-preset-select') as HTMLSelectElement,
   addHarnessBtn: document.getElementById('add-harness-btn') as HTMLButtonElement,
   modelsEditor: document.getElementById('models-editor') as HTMLDivElement,
   addModelBtn: document.getElementById('add-model-btn') as HTMLButtonElement,
@@ -381,6 +398,14 @@ function backendLabel(backend: string): string {
     gemini: 'Gemini',
     opencode: 'OpenCode',
     dsh: 'DSH',
+    copilot: 'Copilot',
+    cursor: 'Cursor',
+    qwen: 'Qwen',
+    kimi: 'Kimi',
+    droid: 'Droid',
+    amp: 'Amp',
+    goose: 'Goose',
+    acp: 'ACP',
     custom: 'Custom',
   };
   return map[backend] || backend;
@@ -1024,12 +1049,21 @@ function buildCollapsible(opts: CollapsibleOptions): HTMLElement {
     updateFadeMasks(content);
   });
 
+  content.addEventListener('animationend', () => {
+    content.classList.remove('is-opening');
+  });
+
   trigger.addEventListener('click', () => {
     isOpen = !isOpen;
     collapsibleState.set(opts.key, isOpen);
     wrap.dataset.open = String(isOpen);
     trigger.setAttribute('aria-expanded', String(isOpen));
     content.hidden = !isOpen;
+    if (isOpen) {
+      content.classList.add('is-opening');
+    } else {
+      content.classList.remove('is-opening');
+    }
     if (typeof opts.triggerContent === 'function') renderTrigger(isOpen);
     opts.onToggle?.(isOpen, content);
     if (isOpen) {
@@ -1421,6 +1455,10 @@ function buildStepRowElement(step: AgyStep, isNew = false): HTMLElement {
     updateFadeMasks(body);
   });
 
+  body.addEventListener('animationend', () => {
+    body.classList.remove('is-opening');
+  });
+
   const toggle = () => {
     isOpen = !isOpen;
     if (isOpen) openSteps.add(step.key);
@@ -1429,10 +1467,13 @@ function buildStepRowElement(step: AgyStep, isNew = false): HTMLElement {
     head.setAttribute('aria-expanded', String(isOpen));
     body.hidden = !isOpen;
     if (isOpen) {
+      body.classList.add('is-opening');
       requestAnimationFrame(() => {
         if (step.pending) body.scrollTop = body.scrollHeight;
         updateFadeMasks(body);
       });
+    } else {
+      body.classList.remove('is-opening');
     }
   };
 
@@ -1514,6 +1555,7 @@ function buildToolGroupElement(
         nodes.push(createShimmer(liveLabelText, !open));
         const timer = document.createElement('span');
         timer.className = 'agy-group-timer';
+        timer.dataset.startMs = String(block.startMs);
         timer.textContent = formatGroupTimer(timerMs);
         nodes.push(timer);
       } else {
@@ -1667,11 +1709,49 @@ function renderChangesBar(job: JobDetail, blocks: ThreadBlock[]): void {
     : 'Check for conflicts and apply worktree changes to main workspace';
 }
 
+function updateLiveTimers(job: JobDetail): void {
+  const isActive = job.status === 'running' || job.status === 'queued';
+  const now = Date.now();
+  const groupTimers = el.eventStream.querySelectorAll<HTMLElement>('.agy-group-timer[data-start-ms]');
+  for (const timer of groupTimers) {
+    const startMs = Number(timer.dataset.startMs);
+    if (Number.isFinite(startMs) && startMs > 0) {
+      const next = formatGroupTimer(Math.max(0, now - startMs));
+      if (timer.textContent !== next) timer.textContent = next;
+    }
+  }
+  const thinkingEl = el.eventStream.querySelector<HTMLElement>('[data-thinking-status]');
+  if (thinkingEl) {
+    const elapsedStr = formatLiveDuration(job.elapsed_seconds);
+    const next =
+      job.status === 'queued'
+        ? `Waiting for a worker slot · ${elapsedStr}`
+        : `Thinking for ${elapsedStr}`;
+    const inner = thinkingEl.querySelector<HTMLElement>('.shimmer-text-content') || thinkingEl;
+    if (inner.textContent !== next) inner.textContent = next;
+  }
+  if (!isActive) {
+    const finishTs = job.finished_at_ms ?? job.started_at_ms + job.elapsed_seconds * 1000;
+    const tok = formatTokens(job.usage);
+    const metaTail = [
+      job.model || null,
+      tok || null,
+      formatRelativeTime(finishTs),
+    ].filter(Boolean);
+    const nextMeta = metaTail.join(' · ');
+    if (el.responseMetaTail.textContent !== nextMeta) {
+      el.responseMetaTail.textContent = nextMeta;
+    }
+  }
+}
+
 function renderThread(job: JobDetail, force = false): void {
   const isActive = job.status === 'running' || job.status === 'queued';
-  const minuteBucket = Math.floor(Date.now() / 60000);
-  const sig = `${job.job_id}:${job.status}:${loadedEvents.length}:${Math.floor(job.elapsed_seconds)}:${job.final_output?.length ?? 0}:${job.error ?? ''}:${minuteBucket}`;
-  if (!force && sig === lastRenderedSignature) return;
+  const sig = `${job.job_id}:${job.status}:${loadedEvents.length}:${job.final_output?.length ?? 0}:${job.error ?? ''}`;
+  if (!force && sig === lastRenderedSignature) {
+    updateLiveTimers(job);
+    return;
+  }
   lastRenderedSignature = sig;
 
   const shouldStick = autoFollow;
@@ -1705,6 +1785,7 @@ function renderThread(job: JobDetail, force = false): void {
     if (blocks.length === 0) {
       const line = document.createElement('div');
       line.className = 'agy-thinking';
+      line.dataset.thinkingStatus = job.status === 'queued' ? 'queued' : 'running';
       const elapsedStr = formatLiveDuration(job.elapsed_seconds);
       line.append(
         createShimmer(
@@ -1782,18 +1863,25 @@ function renderThread(job: JobDetail, force = false): void {
   }
 
   el.eventStream.replaceChildren(frag);
+  // Synchronously restore live group scroll position & fade masks to prevent 1-frame jump/flicker
+  const liveContent = el.eventStream.querySelector<HTMLElement>('.agy-tool-group.is-live > .agy-collapsible-content');
+  if (liveContent && !liveContent.hidden) {
+    const hasOverflow = liveContent.scrollHeight > liveContent.clientHeight + 2;
+    if (hasOverflow) {
+      if (liveScroll.pinned) {
+        liveContent.scrollTop = liveContent.scrollHeight;
+        liveScroll.top = liveContent.scrollTop;
+      } else {
+        liveContent.scrollTop = liveScroll.top;
+      }
+    }
+    updateFadeMasks(liveContent);
+  }
   renderChangesBar(job, blocks);
 
   // Quiet AGY message action bar below finished response (hidden while still running)
   el.responseActions.hidden = isActive || (!hasMessage && !hasError);
-  const finishTs = job.finished_at_ms ?? job.started_at_ms + job.elapsed_seconds * 1000;
-  const tok = formatTokens(job.usage);
-  const metaTail = [
-    job.model || null,
-    tok || null,
-    formatRelativeTime(finishTs),
-  ].filter(Boolean);
-  el.responseMetaTail.textContent = metaTail.join(' · ');
+  updateLiveTimers(job);
 
   if (shouldStick) {
     scrollToBottom();
@@ -2078,55 +2166,60 @@ function renderDetailChrome(job: JobDetail): void {
   currentCleanPrompt = cleanPrompt;
   const ctxFiles = Array.isArray(job.context_files) ? job.context_files : [];
   el.promptBubble.hidden = !cleanPrompt && ctxFiles.length === 0;
-  el.detailPromptText.textContent = cleanPrompt;
   el.promptTime.textContent = formatRelativeTime(job.started_at_ms);
 
-  const bubbleEl = el.promptBubble.querySelector('.user-bubble') as HTMLElement | null;
-  if (promptExpanded) {
-    el.detailPromptText.classList.remove('clamped');
-    el.detailPromptText.classList.add('expanded');
-    if (bubbleEl) {
-      bubbleEl.setAttribute('data-expandable', 'true');
-      bubbleEl.setAttribute('role', 'button');
-      bubbleEl.setAttribute('tabindex', '0');
-      bubbleEl.setAttribute('aria-expanded', 'true');
-    }
-  } else {
-    el.detailPromptText.classList.remove('expanded');
-    el.detailPromptText.classList.add('clamped');
-    requestAnimationFrame(() => {
-      if (promptExpanded) return;
-      const overflows = el.detailPromptText.scrollHeight > el.detailPromptText.clientHeight + 2;
-      if (overflows) {
-        el.detailPromptText.classList.add('clamped');
-        if (bubbleEl) {
-          bubbleEl.setAttribute('data-expandable', 'true');
-          bubbleEl.setAttribute('role', 'button');
-          bubbleEl.setAttribute('tabindex', '0');
-          bubbleEl.setAttribute('aria-expanded', 'false');
-        }
-      } else {
-        el.detailPromptText.classList.remove('clamped');
-        if (bubbleEl) {
-          bubbleEl.removeAttribute('data-expandable');
-          bubbleEl.removeAttribute('role');
-          bubbleEl.removeAttribute('tabindex');
-          bubbleEl.removeAttribute('aria-expanded');
-        }
-      }
-    });
-  }
+  const promptChromeKey = `${job.job_id}:${cleanPrompt}:${ctxFiles.join('\0')}:${promptExpanded}`;
+  if (promptChromeKey !== lastPromptChromeKey) {
+    lastPromptChromeKey = promptChromeKey;
+    el.detailPromptText.textContent = cleanPrompt;
 
-  el.contextFilesBar.hidden = ctxFiles.length === 0;
-  el.contextFilesBar.replaceChildren();
-  for (const f of ctxFiles) {
-    const pill = document.createElement('span');
-    pill.className = 'file-pill';
-    pill.textContent = baseName(f);
-    pill.title = f;
-    el.contextFilesBar.append(pill);
+    const bubbleEl = el.promptBubble.querySelector('.user-bubble') as HTMLElement | null;
+    if (promptExpanded) {
+      el.detailPromptText.classList.remove('clamped');
+      el.detailPromptText.classList.add('expanded');
+      if (bubbleEl) {
+        bubbleEl.setAttribute('data-expandable', 'true');
+        bubbleEl.setAttribute('role', 'button');
+        bubbleEl.setAttribute('tabindex', '0');
+        bubbleEl.setAttribute('aria-expanded', 'true');
+      }
+    } else {
+      el.detailPromptText.classList.remove('expanded');
+      el.detailPromptText.classList.add('clamped');
+      requestAnimationFrame(() => {
+        if (promptExpanded) return;
+        const overflows = el.detailPromptText.scrollHeight > el.detailPromptText.clientHeight + 2;
+        if (overflows) {
+          el.detailPromptText.classList.add('clamped');
+          if (bubbleEl) {
+            bubbleEl.setAttribute('data-expandable', 'true');
+            bubbleEl.setAttribute('role', 'button');
+            bubbleEl.setAttribute('tabindex', '0');
+            bubbleEl.setAttribute('aria-expanded', 'false');
+          }
+        } else {
+          el.detailPromptText.classList.remove('clamped');
+          if (bubbleEl) {
+            bubbleEl.removeAttribute('data-expandable');
+            bubbleEl.removeAttribute('role');
+            bubbleEl.removeAttribute('tabindex');
+            bubbleEl.removeAttribute('aria-expanded');
+          }
+        }
+      });
+    }
+
+    el.contextFilesBar.hidden = ctxFiles.length === 0;
+    el.contextFilesBar.replaceChildren();
+    for (const f of ctxFiles) {
+      const pill = document.createElement('span');
+      pill.className = 'file-pill';
+      pill.textContent = baseName(f);
+      pill.title = f;
+      el.contextFilesBar.append(pill);
+    }
+    el.promptBubbleFoot.hidden = ctxFiles.length === 0;
   }
-  el.promptBubbleFoot.hidden = ctxFiles.length === 0;
 
   // Composer footer model indicator
   const modelPillParts = [
@@ -2146,6 +2239,7 @@ async function selectJob(jobId: string): Promise<void> {
     autoFollow = true;
     promptExpanded = false;
     lastRenderedSignature = '';
+    lastPromptChromeKey = '';
     collapsibleState.clear();
     openSteps.clear();
     renderedStepKeys.clear();
@@ -2280,6 +2374,254 @@ function renderProfileSelects(cfg: UserConfig): void {
   fill(el.cfgFallbackAdvisor, cfg.fallbackAdvisorProfile || '', true);
 }
 
+interface HarnessPreset {
+  key: string;
+  tier: 'native' | 'acp' | 'custom';
+  label: string;
+  idBase: string;
+  harness: Omit<HarnessConfig, 'id'>;
+  model?: Omit<ModelProfile, 'harness'>;
+}
+
+const NATIVE_HARNESS_PRESETS: readonly HarnessPreset[] = [
+  {
+    key: 'native:pi',
+    tier: 'native',
+    label: 'Pi CLI',
+    idBase: 'pi',
+    harness: { type: 'pi', displayName: 'Pi CLI', enabled: true },
+    model: { id: 'pi-deepseek-flash', label: 'Pi · DeepSeek Flash', model: 'magpie/deepseek-flash', aliases: ['magpie/deepseek-flash', 'deepseek-flash'], role: 'execution', supportedEfforts: ['low', 'high', 'max'], defaultEffort: 'high' },
+  },
+  {
+    key: 'native:codex',
+    tier: 'native',
+    label: 'Codex CLI',
+    idBase: 'codex',
+    harness: { type: 'codex', displayName: 'Codex CLI', enabled: true },
+    model: { id: 'codex-sol', label: 'Codex · GPT-6.2 Sol', model: 'gpt-6.2-sol', aliases: ['gpt-6.2-sol'], role: 'both', supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'medium' },
+  },
+  {
+    key: 'native:claude',
+    tier: 'native',
+    label: 'Claude Code',
+    idBase: 'claude',
+    harness: { type: 'claude', displayName: 'Claude Code', enabled: true },
+    model: { id: 'claude-sonnet', label: 'Claude · Sonnet', model: 'sonnet', aliases: ['claude-sonnet', 'sonnet'], role: 'both', supportedEfforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'medium' },
+  },
+  {
+    key: 'native:gemini',
+    tier: 'native',
+    label: 'Gemini CLI',
+    idBase: 'gemini',
+    harness: { type: 'gemini', displayName: 'Gemini CLI', enabled: true },
+    model: { id: 'gemini-pro', label: 'Gemini · Pro', model: 'gemini-2.5-pro', aliases: ['gemini-pro', 'gemini-2.5-pro'], role: 'both', supportedEfforts: ['low', 'medium', 'high'], defaultEffort: 'high' },
+  },
+  {
+    key: 'native:opencode',
+    tier: 'native',
+    label: 'OpenCode',
+    idBase: 'opencode',
+    harness: { type: 'opencode', displayName: 'OpenCode', enabled: true },
+    model: { id: 'opencode-default', label: 'OpenCode · Default', model: 'default', aliases: ['opencode-default'], role: 'both' },
+  },
+  {
+    key: 'native:dsh',
+    tier: 'native',
+    label: 'DeepSeek Harness',
+    idBase: 'dsh',
+    harness: { type: 'dsh', displayName: 'DeepSeek Harness', enabled: true },
+    model: { id: 'dsh-deepseek-flash', label: 'DSH · DeepSeek Flash', model: 'deepseek-official/deepseek-flash', aliases: ['dsh-flash'], role: 'both', supportedEfforts: ['low', 'high', 'max'], defaultEffort: 'high' },
+  },
+  {
+    key: 'native:copilot',
+    tier: 'native',
+    label: 'GitHub Copilot CLI',
+    idBase: 'copilot',
+    harness: { type: 'copilot', displayName: 'GitHub Copilot CLI', enabled: true },
+    model: { id: 'copilot-default', label: 'Copilot · Default', model: 'default', aliases: ['copilot-default'], role: 'both' },
+  },
+  {
+    key: 'native:cursor',
+    tier: 'native',
+    label: 'Cursor CLI',
+    idBase: 'cursor',
+    harness: { type: 'cursor', displayName: 'Cursor CLI', enabled: true },
+    model: { id: 'cursor-auto', label: 'Cursor · Auto', model: 'auto', aliases: ['cursor-auto'], role: 'both' },
+  },
+  {
+    key: 'native:qwen',
+    tier: 'native',
+    label: 'Qwen Code',
+    idBase: 'qwen',
+    harness: { type: 'qwen', displayName: 'Qwen Code', enabled: true },
+    model: { id: 'qwen-coder', label: 'Qwen · Coder', model: 'default', aliases: ['qwen-coder'], role: 'both' },
+  },
+  {
+    key: 'native:kimi',
+    tier: 'native',
+    label: 'Kimi CLI',
+    idBase: 'kimi',
+    harness: { type: 'kimi', displayName: 'Kimi CLI', enabled: true },
+    model: { id: 'kimi-default', label: 'Kimi · Default', model: 'default', aliases: ['kimi-default'], role: 'both' },
+  },
+  {
+    key: 'native:droid',
+    tier: 'native',
+    label: 'Factory Droid',
+    idBase: 'droid',
+    harness: { type: 'droid', displayName: 'Factory Droid', enabled: true },
+    model: { id: 'droid-default', label: 'Droid · Default', model: 'default', aliases: ['droid-default'], role: 'both', supportedEfforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+  },
+  {
+    key: 'native:amp',
+    tier: 'native',
+    label: 'Amp CLI',
+    idBase: 'amp',
+    harness: { type: 'amp', displayName: 'Amp CLI', enabled: true },
+    model: { id: 'amp-smart', label: 'Amp · Smart', model: 'smart', aliases: ['amp-smart'], role: 'both' },
+  },
+  {
+    key: 'native:goose',
+    tier: 'native',
+    label: 'Goose CLI',
+    idBase: 'goose',
+    harness: { type: 'goose', displayName: 'Goose CLI', enabled: true },
+    model: { id: 'goose-default', label: 'Goose · Default', model: 'default', aliases: ['goose-default'], role: 'both' },
+  },
+];
+
+const FALLBACK_HARNESS_PRESETS: readonly HarnessPreset[] = [
+  {
+    key: 'acp:custom',
+    tier: 'acp',
+    label: 'ACP Agent (Custom)',
+    idBase: 'acp',
+    harness: { type: 'acp', displayName: 'ACP Agent', enabled: true, command: '', extraArgs: [] },
+    model: { id: 'acp-default', label: 'ACP · Default', model: 'default', role: 'both' },
+  },
+  {
+    key: 'acp:gemini',
+    tier: 'acp',
+    label: 'Gemini CLI (ACP)',
+    idBase: 'gemini-acp',
+    harness: { type: 'acp', displayName: 'Gemini CLI (ACP)', enabled: true, command: 'gemini', extraArgs: ['--acp'] },
+    model: { id: 'gemini-acp-default', label: 'Gemini ACP · Default', model: 'default', role: 'both' },
+  },
+  {
+    key: 'acp:opencode',
+    tier: 'acp',
+    label: 'OpenCode (ACP)',
+    idBase: 'opencode-acp',
+    harness: { type: 'acp', displayName: 'OpenCode (ACP)', enabled: true, command: 'opencode', extraArgs: ['acp'] },
+    model: { id: 'opencode-acp-default', label: 'OpenCode ACP · Default', model: 'default', role: 'both' },
+  },
+  {
+    key: 'acp:goose',
+    tier: 'acp',
+    label: 'Goose (ACP)',
+    idBase: 'goose-acp',
+    harness: { type: 'acp', displayName: 'Goose (ACP)', enabled: true, command: 'goose', extraArgs: ['acp'] },
+    model: { id: 'goose-acp-default', label: 'Goose ACP · Default', model: 'default', role: 'both' },
+  },
+  {
+    key: 'acp:kimi',
+    tier: 'acp',
+    label: 'Kimi CLI (ACP)',
+    idBase: 'kimi-acp',
+    harness: { type: 'acp', displayName: 'Kimi CLI (ACP)', enabled: true, command: 'kimi', extraArgs: ['acp'] },
+    model: { id: 'kimi-acp-default', label: 'Kimi ACP · Default', model: 'default', role: 'both' },
+  },
+  {
+    key: 'custom:aider',
+    tier: 'custom',
+    label: 'Aider',
+    idBase: 'aider',
+    harness: { type: 'custom', displayName: 'Aider', enabled: true, command: 'aider', argsTemplate: ['--model', '{{model}}', '--message', '{{prompt}}', '--yes-always', '--no-auto-commits'], promptMode: 'arg', outputMode: 'text' },
+    model: { id: 'aider-default', label: 'Aider · Default', model: 'default', role: 'both' },
+  },
+  {
+    key: 'custom:continue',
+    tier: 'custom',
+    label: 'Continue CLI (cn)',
+    idBase: 'continue',
+    harness: { type: 'custom', displayName: 'Continue CLI', enabled: true, command: 'cn', argsTemplate: ['-p', '--format', 'json', '--silent', '--model', '{{model}}'], resumeArgsTemplate: ['-p', '--resume', '--format', 'json', '--silent'], promptMode: 'stdin', outputMode: 'jsonl' },
+    model: { id: 'continue-default', label: 'Continue · Default', model: 'default', role: 'both' },
+  },
+  {
+    key: 'custom:kiro',
+    tier: 'custom',
+    label: 'Kiro CLI',
+    idBase: 'kiro',
+    harness: { type: 'custom', displayName: 'Kiro CLI', enabled: true, command: 'kiro-cli', argsTemplate: ['chat', '--no-interactive', '--trust-all-tools'], promptMode: 'stdin', outputMode: 'text' },
+    model: { id: 'kiro-default', label: 'Kiro · Default', model: 'default', role: 'both' },
+  },
+  {
+    key: 'custom:vibe',
+    tier: 'custom',
+    label: 'Mistral Vibe',
+    idBase: 'vibe',
+    harness: { type: 'custom', displayName: 'Mistral Vibe', enabled: true, command: 'vibe', argsTemplate: ['-p', '{{prompt}}', '--output', 'streaming', '--auto-approve'], promptMode: 'arg', outputMode: 'jsonl' },
+    model: { id: 'vibe-default', label: 'Vibe · Default', model: 'default', role: 'both' },
+  },
+  {
+    key: 'custom:blank',
+    tier: 'custom',
+    label: 'Custom CLI (Blank)',
+    idBase: 'custom',
+    harness: { type: 'custom', displayName: 'Custom CLI', enabled: true, command: '', argsTemplate: ['--model', '{{model}}'], promptMode: 'stdin', outputMode: 'jsonl' },
+  },
+];
+
+function allHarnessPresets(cfg: UserConfig): HarnessPreset[] {
+  const missingNative = NATIVE_HARNESS_PRESETS.filter((p) => !(p.idBase in cfg.harnesses));
+  return [...missingNative, ...FALLBACK_HARNESS_PRESETS];
+}
+
+function renderHarnessPresetSelect(cfg: UserConfig): void {
+  const sel = el.harnessPresetSelect;
+  if (!sel) return;
+  const prev = sel.value;
+  sel.replaceChildren();
+
+  const missingNative = NATIVE_HARNESS_PRESETS.filter((p) => !(p.idBase in cfg.harnesses));
+  const acpPresets = FALLBACK_HARNESS_PRESETS.filter((p) => p.tier === 'acp');
+  const customPresets = FALLBACK_HARNESS_PRESETS.filter((p) => p.tier === 'custom');
+
+  const addGroup = (title: string, items: readonly HarnessPreset[]) => {
+    if (items.length === 0) return;
+    const og = document.createElement('optgroup');
+    og.label = title;
+    for (const item of items) {
+      const opt = document.createElement('option');
+      opt.value = item.key;
+      opt.textContent = item.label;
+      og.append(opt);
+    }
+    sel.append(og);
+  };
+
+  addGroup('Tier 1 · Native CLIs', missingNative);
+  addGroup('Tier 2 · ACP Protocol (Fallback)', acpPresets);
+  addGroup('Tier 3 · Custom Templates', customPresets);
+
+  if (prev && [...sel.options].some((o) => o.value === prev)) {
+    sel.value = prev;
+  }
+}
+
+function uniqueHarnessId(cfg: UserConfig, base: string): string {
+  if (!(base in cfg.harnesses)) return base;
+  let i = 2;
+  while (`${base}-${i}` in cfg.harnesses) i += 1;
+  return `${base}-${i}`;
+}
+
+function harnessTierLabel(type: HarnessType): string {
+  if (type === 'acp') return 'acp';
+  if (type === 'custom') return 'custom';
+  return 'native';
+}
+
 function renderHarnessesEditor(cfg: UserConfig): void {
   el.harnessesEditor.replaceChildren();
   const entries = Object.values(cfg.harnesses);
@@ -2307,7 +2649,13 @@ function renderHarnessesEditor(cfg: UserConfig): void {
     titleSpan.textContent = h.displayName;
     const subSpan = document.createElement('span');
     subSpan.className = 'accordion-sub mono';
-    subSpan.textContent = h.id === h.type ? h.id : `${h.id} · ${h.type}`;
+    const tier = harnessTierLabel(h.type);
+    subSpan.textContent =
+      h.type === 'custom' || h.type === 'acp'
+        ? `${h.id} · ${tier}`
+        : h.id === h.type
+          ? `${h.id} · native`
+          : `${h.id} · ${h.type} · native`;
     titleStack.append(titleSpan, subSpan);
     left.append(titleStack);
 
@@ -2387,11 +2735,16 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       return f;
     };
 
+    const cmdPlaceholder =
+      h.type === 'acp' ? 'e.g. gemini, opencode, or ACP binary' : 'Auto-detect if blank';
+    const argsPlaceholder =
+      h.type === 'acp' ? 'e.g. --acp or acp' : '--flag value';
+
     grid.append(
-      makeTextField(`h-cmd-${h.id}`, 'Command override', h.command || '', 'Auto-detect if blank', (v) => {
+      makeTextField(`h-cmd-${h.id}`, 'Command override', h.command || '', cmdPlaceholder, (v) => {
         h.command = v.trim() || undefined;
       }),
-      makeTextField(`h-args-${h.id}`, 'Extra args', (h.extraArgs || []).join(' '), '--flag value', (v) => {
+      makeTextField(`h-args-${h.id}`, 'Extra args', (h.extraArgs || []).join(' '), argsPlaceholder, (v) => {
         const parsed = parseArgsText(v);
         h.extraArgs = parsed.length ? parsed : undefined;
       }),
@@ -2427,12 +2780,33 @@ function renderHarnessesEditor(cfg: UserConfig): void {
         syncRawJson();
       });
       modeField.append(ml, sel);
-      grid.append(modeField);
+
+      const outField = document.createElement('div');
+      outField.className = 'field';
+      const ol = document.createElement('label');
+      ol.htmlFor = `h-omode-${h.id}`;
+      ol.textContent = 'Output mode';
+      const oSel = document.createElement('select');
+      oSel.id = `h-omode-${h.id}`;
+      for (const optVal of ['jsonl', 'text'] as const) {
+        const o = document.createElement('option');
+        o.value = optVal;
+        o.textContent = optVal;
+        oSel.append(o);
+      }
+      oSel.value = h.outputMode || 'text';
+      oSel.addEventListener('change', () => {
+        h.outputMode = oSel.value as 'jsonl' | 'text';
+        syncRawJson();
+      });
+      outField.append(ol, oSel);
+
+      grid.append(modeField, outField);
     }
 
     body.append(grid);
 
-    if (h.type === 'custom') {
+    if (h.type === 'custom' || h.type === 'acp') {
       const foot = document.createElement('div');
       foot.className = 'accordion-body-footer';
       const delBtn = document.createElement('button');
@@ -2652,6 +3026,7 @@ function renderSettings(cfg: UserConfig): void {
   el.polSkipTrivial.checked = Boolean(pol.skipTrivial);
   el.polCustomNotes.value = pol.customNotes || '';
   renderProfileSelects(cfg);
+  renderHarnessPresetSelect(cfg);
   renderHarnessesEditor(cfg);
   renderModelsEditor(cfg);
   syncRawJson();
@@ -3404,20 +3779,27 @@ el.resetConfigBtn.addEventListener('click', async () => {
 
 el.addHarnessBtn.addEventListener('click', () => {
   if (!currentConfig) return;
-  const idx = Object.keys(currentConfig.harnesses).length + 1;
-  const id = `custom-${idx}`;
+  const presets = allHarnessPresets(currentConfig);
+  const selectedKey = el.harnessPresetSelect?.value || '';
+  const preset =
+    presets.find((p) => p.key === selectedKey) ||
+    FALLBACK_HARNESS_PRESETS[FALLBACK_HARNESS_PRESETS.length - 1];
+  const id = uniqueHarnessId(currentConfig, preset.idBase);
   currentConfig.harnesses[id] = {
     id,
-    type: 'custom',
-    displayName: `Custom CLI ${idx}`,
-    enabled: true,
-    command: '',
-    argsTemplate: ['--model', '{{model}}'],
-    promptMode: 'stdin',
-    outputMode: 'text',
+    ...structuredClone(preset.harness),
   };
+  if (preset.model) {
+    const profileId = uniqueProfileId(currentConfig, preset.model.id);
+    currentConfig.models.push({
+      ...structuredClone(preset.model),
+      id: profileId,
+      harness: id,
+    });
+  }
   openHarnessIds.add(id);
   renderSettings(currentConfig);
+  showBanner(`Added ${preset.label} (${id}). Click Save to persist.`, 'info');
 });
 
 el.addModelBtn.addEventListener('click', () => {

@@ -1,0 +1,875 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { HarnessConfig } from "../user-config.ts";
+import type { SandboxMode, StreamSink, TokenUsage } from "../types.ts";
+import { contentToText, extractErrorDetail, formatToolArgs } from "../util.ts";
+import { mergeUsage, normalizeUsage } from "../usage.ts";
+import { resolveExecutableOrThrow } from "./command.ts";
+import { assertWindowsCommandSafe } from "../process-utils.ts";
+
+const MAX_THOUGHT_BUFFER_BYTES = 64 * 1024;
+const MAX_STREAM_BUFFER_BYTES = 2 * 1024 * 1024;
+const MAX_TRACKED_TOOLS = 2000;
+
+function sliceToByteLimit(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (Buffer.byteLength(text.slice(0, mid), "utf8") <= maxBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return text.slice(0, low);
+}
+
+function appendBoundedText(
+  current: string,
+  addition: string,
+  maxBytes: number,
+): { value: string; truncated: boolean } {
+  if (!addition) return { value: current, truncated: false };
+  const currentBytes = Buffer.byteLength(current, "utf8");
+  if (currentBytes >= maxBytes) {
+    return { value: current, truncated: true };
+  }
+  const remaining = maxBytes - currentBytes;
+  if (Buffer.byteLength(addition, "utf8") <= remaining) {
+    return { value: current + addition, truncated: false };
+  }
+  return {
+    value: current + sliceToByteLimit(addition, remaining),
+    truncated: true,
+  };
+}
+
+export function findAcpCommand(
+  harness: Pick<HarnessConfig, "command" | "displayName" | "id">,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const command = harness.command?.trim();
+  if (!command) {
+    throw new Error(
+      `Harness '${harness.id}' (acp) requires a 'command' override in config.json.`,
+    );
+  }
+  const resolved = resolveExecutableOrThrow(
+    command,
+    command,
+    env,
+    harness.displayName || harness.id,
+  ).command;
+  if (resolved.length === 1) {
+    assertWindowsCommandSafe(resolved[0]!, env);
+  }
+  return resolved;
+}
+
+export type AcpPermissionDecision =
+  | { outcome: "selected"; optionId: string }
+  | { outcome: "cancelled" };
+
+interface AcpPermissionOption {
+  optionId: string;
+  kind?: string;
+  name?: string;
+}
+
+interface AcpToolCallInfo {
+  kind?: string;
+  title?: string;
+  locations?: Array<{ path?: string } | string>;
+  rawInput?: unknown;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function extractOptions(params: Record<string, unknown>): AcpPermissionOption[] {
+  const raw = params.options;
+  if (!Array.isArray(raw)) return [];
+  const options: AcpPermissionOption[] = [];
+  for (const entry of raw) {
+    if (typeof entry === "string") {
+      if (entry.trim()) options.push({ optionId: entry });
+      continue;
+    }
+    if (!isPlainObject(entry)) continue;
+    const id =
+      (typeof entry.optionId === "string" && entry.optionId.trim()
+        ? entry.optionId
+        : undefined) ??
+      (typeof entry.id === "string" && entry.id.trim() ? entry.id : undefined);
+    if (!id) continue;
+    options.push({
+      optionId: id,
+      kind: typeof entry.kind === "string" ? entry.kind : undefined,
+      name: typeof entry.name === "string" ? entry.name : undefined,
+    });
+  }
+  return options;
+}
+
+function pickAllow(
+  options: readonly AcpPermissionOption[],
+): AcpPermissionOption | null {
+  const exact = options.find((option) => {
+    const kind = option.kind?.toLowerCase();
+    return kind === "allow_always" || kind === "allow_once";
+  });
+  if (exact) return exact;
+  return options.find((option) => /allow/i.test(option.optionId)) ?? null;
+}
+
+function pickReject(
+  options: readonly AcpPermissionOption[],
+): AcpPermissionOption | null {
+  const exact = options.find((option) => {
+    const kind = option.kind?.toLowerCase();
+    return kind === "reject_once" || kind === "reject_always";
+  });
+  if (exact) return exact;
+  return (
+    options.find((option) => /reject|deny/i.test(option.optionId)) ?? null
+  );
+}
+
+function allowDecision(
+  options: readonly AcpPermissionOption[],
+): AcpPermissionDecision {
+  const option = pickAllow(options);
+  return option
+    ? { outcome: "selected", optionId: option.optionId }
+    : { outcome: "cancelled" };
+}
+
+function rejectDecision(
+  options: readonly AcpPermissionOption[],
+): AcpPermissionDecision {
+  const option = pickReject(options);
+  return option
+    ? { outcome: "selected", optionId: option.optionId }
+    : { outcome: "cancelled" };
+}
+
+function realpathOrResolve(target: string): string {
+  const resolved = path.resolve(target);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function resolveRealTarget(candidate: string, cwd: string): string | null {
+  const absolute = path.resolve(cwd, candidate);
+  const suffix: string[] = [];
+  let current = absolute;
+  for (;;) {
+    try {
+      const real = fs.realpathSync(current);
+      return suffix.length > 0
+        ? path.join(real, ...suffix.reverse())
+        : real;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return null;
+      suffix.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function isPathInsideRealCwd(realCwd: string, resolvedTarget: string): boolean {
+  const from = process.platform === "win32" ? realCwd.toLowerCase() : realCwd;
+  const to =
+    process.platform === "win32"
+      ? resolvedTarget.toLowerCase()
+      : resolvedTarget;
+  const relative = path.relative(from, to);
+  if (!relative) return true;
+  if (path.isAbsolute(relative)) return false;
+  if (relative === "..") return false;
+  if (relative.startsWith(`..${path.sep}`)) return false;
+  if (relative.startsWith("../") || relative.startsWith("..\\")) {
+    return false;
+  }
+  return true;
+}
+
+function extractLocationPaths(toolCall: AcpToolCallInfo): string[] {
+  const paths: string[] = [];
+  if (Array.isArray(toolCall.locations)) {
+    for (const location of toolCall.locations) {
+      if (typeof location === "string") {
+        if (location.trim()) paths.push(location);
+        continue;
+      }
+      if (isPlainObject(location)) {
+        if (typeof location.path === "string" && location.path.trim()) {
+          paths.push(location.path);
+        }
+      }
+    }
+  }
+  if (isPlainObject(toolCall.rawInput)) {
+    for (const key of ["path", "file_path", "filePath", "Path"]) {
+      const value = toolCall.rawInput[key];
+      if (typeof value === "string" && value.trim()) paths.push(value);
+    }
+  }
+  return paths;
+}
+
+export function chooseAcpPermissionOption(
+  params: Record<string, unknown>,
+  sandbox: SandboxMode,
+  cwd: string,
+): AcpPermissionDecision {
+  const options = extractOptions(params);
+  const rawToolCall = isPlainObject(params.toolCall) ? params.toolCall : {};
+  const toolCall: AcpToolCallInfo = {
+    kind:
+      typeof rawToolCall.kind === "string" ? rawToolCall.kind : undefined,
+    title:
+      typeof rawToolCall.title === "string" ? rawToolCall.title : undefined,
+    locations: Array.isArray(rawToolCall.locations)
+      ? (rawToolCall.locations as Array<{ path?: string } | string>)
+      : undefined,
+    rawInput: rawToolCall.rawInput,
+  };
+  const kind = toolCall.kind?.toLowerCase() ?? "";
+
+  if (sandbox === "danger-full-access") {
+    return allowDecision(options);
+  }
+
+  const readKinds = new Set(["read", "search", "think"]);
+  if (sandbox === "read-only") {
+    if (readKinds.has(kind)) {
+      const allow = pickAllow(options);
+      if (allow) return { outcome: "selected", optionId: allow.optionId };
+      return rejectDecision(options);
+    }
+    return rejectDecision(options);
+  }
+
+  // workspace-write
+  if (readKinds.has(kind)) {
+    const allow = pickAllow(options);
+    if (allow) return { outcome: "selected", optionId: allow.optionId };
+    return rejectDecision(options);
+  }
+
+  if (kind === "execute") {
+    // Arbitrary shell commands cannot be safely confined by ACP permission
+    // prompts alone; only danger-full-access may auto-approve execute.
+    return rejectDecision(options);
+  }
+
+  const writeKinds = new Set(["edit", "delete", "move"]);
+  if (writeKinds.has(kind)) {
+    const locationPaths = extractLocationPaths(toolCall);
+    if (locationPaths.length === 0) {
+      return rejectDecision(options);
+    }
+    const realCwd = realpathOrResolve(cwd);
+    for (const locationPath of locationPaths) {
+      const resolvedTarget = resolveRealTarget(locationPath, cwd);
+      if (
+        !resolvedTarget ||
+        !isPathInsideRealCwd(realCwd, resolvedTarget)
+      ) {
+        return rejectDecision(options);
+      }
+    }
+    const allow = pickAllow(options);
+    if (allow) return { outcome: "selected", optionId: allow.optionId };
+    return rejectDecision(options);
+  }
+
+  // fetch, missing kind, or unknown kinds fail closed.
+  return rejectDecision(options);
+}
+
+export interface AcpDriverResult {
+  finalMessage: string;
+  error: string;
+  usage: TokenUsage | null;
+  stopReason?: string;
+}
+
+export interface AcpSessionDriverOptions {
+  sink: StreamSink;
+  prompt: string;
+  cwd: string;
+  sandbox: SandboxMode;
+  model?: string;
+  resumeSessionId?: string | null;
+  sendMessage: (msg: Record<string, unknown>) => void;
+  onDone: (result: AcpDriverResult) => void;
+}
+
+function chunkText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value === undefined || value === null) return "";
+  return contentToText(value);
+}
+
+function toolOutputText(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return contentToText(value);
+  if (isPlainObject(value)) {
+    if (
+      value.text !== undefined ||
+      value.content !== undefined ||
+      value.output !== undefined
+    ) {
+      return contentToText(value);
+    }
+    return formatToolArgs(value);
+  }
+  return contentToText(value);
+}
+
+export class AcpSessionDriver {
+  sessionId: string | null = null;
+  finalMessage = "";
+  error = "";
+  usage: TokenUsage | null = null;
+
+  private readonly sink: StreamSink;
+  private readonly prompt: string;
+  private readonly cwd: string;
+  private readonly sandbox: SandboxMode;
+  private readonly model: string;
+  private readonly resumeSessionId: string | null;
+  private readonly sendMessage: (msg: Record<string, unknown>) => void;
+  private readonly onDone: (result: AcpDriverResult) => void;
+
+  private readonly initId = 1;
+  private readonly sessionIdReqId = 2;
+  private readonly setModelId = 3;
+  private readonly promptId = 4;
+
+  private done = false;
+  private thoughtBuffer = "";
+  private streamText = "";
+  private fullText = "";
+  private bufferTruncationNotified = false;
+  private lastEmittedMessage = "";
+  private toolCallSeq = 0;
+  private readonly toolNames = new Map<string, string>();
+  private readonly seenToolResults = new Set<string>();
+
+  constructor(options: AcpSessionDriverOptions) {
+    this.sink = options.sink;
+    this.prompt = options.prompt;
+    this.cwd = options.cwd;
+    this.sandbox = options.sandbox;
+    this.model = typeof options.model === "string" ? options.model : "";
+    this.resumeSessionId =
+      typeof options.resumeSessionId === "string" &&
+      options.resumeSessionId.trim()
+        ? options.resumeSessionId
+        : null;
+    this.sendMessage = options.sendMessage;
+    this.onDone = options.onDone;
+  }
+
+  start(): void {
+    this.sendMessage({
+      jsonrpc: "2.0",
+      id: this.initId,
+      method: "initialize",
+      params: {
+        protocolVersion: 1,
+        clientInfo: {
+          name: "harnesses-orchestrator",
+          version: "0.7.0",
+        },
+        clientCapabilities: {},
+      },
+    });
+  }
+
+  feedLine(line: string): void {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (!isPlainObject(parsed)) return;
+    this.feedMessage(parsed);
+  }
+
+  feedMessage(msg: Record<string, unknown>): void {
+    const hasId = msg.id !== undefined && msg.id !== null;
+    const method = typeof msg.method === "string" ? msg.method : "";
+
+    if (method && hasId) {
+      this.handleReverseRequest(msg, method);
+      return;
+    }
+
+    if (hasId && this.matchesRequestId(msg.id, this.initId)) {
+      this.handleInitializeResponse(msg);
+      return;
+    }
+    if (hasId && this.matchesRequestId(msg.id, this.sessionIdReqId)) {
+      this.handleSessionResponse(msg);
+      return;
+    }
+    if (hasId && this.matchesRequestId(msg.id, this.setModelId)) {
+      this.handleSetModelResponse(msg);
+      return;
+    }
+    if (hasId && this.matchesRequestId(msg.id, this.promptId)) {
+      this.handlePromptResponse(msg);
+      return;
+    }
+
+    if (method === "session/update") {
+      this.handleSessionUpdate(msg.params);
+    }
+  }
+
+  cancel(): void {
+    if (!this.sessionId || this.done) return;
+    this.sendMessage({
+      jsonrpc: "2.0",
+      method: "session/cancel",
+      params: { sessionId: this.sessionId },
+    });
+  }
+
+  finalize(): void {
+    this.flushThought();
+    this.flushMessage();
+    const text = this.fullText.trim();
+    if (text && !this.finalMessage) this.finalMessage = text;
+  }
+
+  private matchesRequestId(id: unknown, expected: number): boolean {
+    return id === expected || String(id) === String(expected);
+  }
+
+  private handleInitializeResponse(msg: Record<string, unknown>): void {
+    if (msg.error !== undefined && msg.error !== null) {
+      this.fail(
+        extractErrorDetail(msg.error) || "ACP initialize failed.",
+      );
+      return;
+    }
+    const result = isPlainObject(msg.result) ? msg.result : {};
+    const agentCapabilities = isPlainObject(result.agentCapabilities)
+      ? result.agentCapabilities
+      : {};
+    const loadSession = agentCapabilities.loadSession;
+
+    if (this.resumeSessionId) {
+      if (loadSession === false) {
+        this.fail("ACP agent does not advertise session/load capability.");
+        return;
+      }
+      this.sendMessage({
+        jsonrpc: "2.0",
+        id: this.sessionIdReqId,
+        method: "session/load",
+        params: {
+          sessionId: this.resumeSessionId,
+          cwd: this.cwd,
+          mcpServers: [],
+        },
+      });
+      return;
+    }
+
+    this.sendMessage({
+      jsonrpc: "2.0",
+      id: this.sessionIdReqId,
+      method: "session/new",
+      params: {
+        cwd: this.cwd,
+        mcpServers: [],
+      },
+    });
+  }
+
+  private handleSessionResponse(msg: Record<string, unknown>): void {
+    if (msg.error !== undefined && msg.error !== null) {
+      this.fail(
+        extractErrorDetail(msg.error) || "ACP session setup failed.",
+      );
+      return;
+    }
+    const result = isPlainObject(msg.result) ? msg.result : {};
+    const candidate =
+      typeof result.sessionId === "string" && result.sessionId.trim()
+        ? result.sessionId
+        : this.resumeSessionId;
+    if (!candidate) {
+      this.fail("ACP session did not return a sessionId.");
+      return;
+    }
+    this.sessionId = candidate;
+    this.sink.setSessionId(candidate);
+    this.sink.updateActivity(`Session ${candidate}`);
+
+    const model = this.model.trim();
+    if (model && model.toLowerCase() !== "default") {
+      this.sendMessage({
+        jsonrpc: "2.0",
+        id: this.setModelId,
+        method: "session/set_model",
+        params: {
+          sessionId: candidate,
+          modelId: model,
+        },
+      });
+      return;
+    }
+    this.sendPrompt();
+  }
+
+  private handleSetModelResponse(msg: Record<string, unknown>): void {
+    if (msg.error !== undefined && msg.error !== null) {
+      const errorRecord = isPlainObject(msg.error) ? msg.error : {};
+      if (
+        errorRecord.code === -32601 ||
+        errorRecord.code === "-32601"
+      ) {
+        const detail =
+          "ACP agent does not support session/set_model (-32601); using the agent default model.";
+        this.sink.addEvent("status", "ACP model selection", detail);
+        this.sink.updateActivity(detail);
+        this.sendPrompt();
+        return;
+      }
+      this.fail(
+        extractErrorDetail(msg.error) || "ACP session/set_model failed.",
+      );
+      return;
+    }
+    this.sendPrompt();
+  }
+
+  private sendPrompt(): void {
+    if (!this.sessionId || this.done) return;
+    this.sendMessage({
+      jsonrpc: "2.0",
+      id: this.promptId,
+      method: "session/prompt",
+      params: {
+        sessionId: this.sessionId,
+        prompt: [{ type: "text", text: this.prompt }],
+      },
+    });
+  }
+
+  private handlePromptResponse(msg: Record<string, unknown>): void {
+    const result = isPlainObject(msg.result) ? msg.result : {};
+    if (result.usage !== undefined) {
+      this.ingestUsage(result.usage);
+    }
+    this.flushThought();
+    this.flushMessage();
+    const text = this.fullText.trim();
+    if (text) this.finalMessage = text;
+
+    if (msg.error !== undefined && msg.error !== null) {
+      const detail =
+        extractErrorDetail(msg.error) || "ACP prompt failed.";
+      this.setError(detail);
+      this.finish();
+      return;
+    }
+
+    const stopReason =
+      typeof result.stopReason === "string" ? result.stopReason : undefined;
+    if (stopReason === "refusal") {
+      this.setError("ACP agent refused the request.");
+    } else if (stopReason === "cancelled") {
+      this.setError("ACP prompt cancelled.");
+    }
+    this.finish(stopReason);
+  }
+
+  private handleReverseRequest(
+    msg: Record<string, unknown>,
+    method: string,
+  ): void {
+    if (method === "session/request_permission") {
+      const params = isPlainObject(msg.params) ? msg.params : {};
+      const decision = chooseAcpPermissionOption(
+        params,
+        this.sandbox,
+        this.cwd,
+      );
+      this.sendMessage({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { outcome: decision },
+      });
+      return;
+    }
+    this.sendMessage({
+      jsonrpc: "2.0",
+      id: msg.id,
+      error: {
+        code: -32601,
+        message: "Method not supported by client",
+      },
+    });
+  }
+
+  private handleSessionUpdate(rawParams: unknown): void {
+    const params = isPlainObject(rawParams) ? rawParams : {};
+    const update = isPlainObject(params.update) ? params.update : params;
+    const kindRaw = update.sessionUpdate ?? update.type ?? "";
+    const kind = typeof kindRaw === "string" ? kindRaw : "";
+
+    if (isPlainObject(update.usage)) {
+      this.ingestUsage(update.usage);
+    }
+
+    if (kind === "agent_thought_chunk" || kind === "thought") {
+      const text = chunkText(update.content ?? update.text);
+      if (text) {
+        const appended = appendBoundedText(
+          this.thoughtBuffer,
+          text,
+          MAX_THOUGHT_BUFFER_BYTES,
+        );
+        this.thoughtBuffer = appended.value;
+        if (appended.truncated) this.notifyBufferTruncation();
+        this.sink.updateActivity("Thinking...");
+      }
+      return;
+    }
+
+    if (kind === "agent_message_chunk" || kind === "textDelta") {
+      const text = chunkText(update.content ?? update.text);
+      if (!text) return;
+      this.flushThought();
+      const streamAppended = appendBoundedText(
+        this.streamText,
+        text,
+        MAX_STREAM_BUFFER_BYTES,
+      );
+      this.streamText = streamAppended.value;
+      const fullAppended = appendBoundedText(
+        this.fullText,
+        text,
+        MAX_STREAM_BUFFER_BYTES,
+      );
+      this.fullText = fullAppended.value;
+      if (streamAppended.truncated || fullAppended.truncated) {
+        this.notifyBufferTruncation();
+      }
+      this.sink.updateActivity(
+        `Writing: ${this.streamText.trim().slice(0, 120)}`,
+      );
+      return;
+    }
+
+    if (kind === "tool_call") {
+      this.handleToolCallUpdate(update);
+      return;
+    }
+
+    if (kind === "tool_call_update") {
+      this.handleToolCallStatusUpdate(update);
+      return;
+    }
+
+    if (kind === "usage_update") {
+      this.ingestUsage(update.usage ?? update.tokens ?? update);
+      return;
+    }
+  }
+
+  private handleToolCallUpdate(update: Record<string, unknown>): void {
+    this.flushThought();
+    this.flushMessage();
+
+    const rawName =
+      update.kind ?? update.name ?? update.title ?? "tool";
+    const name =
+      typeof rawName === "string" && rawName.trim() ? rawName : "tool";
+    const rawId =
+      update.toolCallId ?? update.tool_call_id ?? update.id ?? update.callId;
+    const id =
+      typeof rawId === "string" && rawId.trim()
+        ? rawId
+        : String(rawId ?? `tool-${++this.toolCallSeq}`);
+    this.setToolName(id, name);
+
+    let payload: Record<string, unknown> = {};
+    if (typeof update.title === "string" && update.title.trim()) {
+      payload.title = update.title;
+    }
+    const rawInput = update.rawInput;
+    if (isPlainObject(rawInput)) {
+      payload = { ...payload, ...rawInput };
+    } else if (rawInput !== undefined) {
+      payload = { ...payload, input: rawInput };
+    }
+
+    this.sink.addEvent(
+      "tool_call",
+      `Tool call: ${name}`,
+      formatToolArgs(payload),
+    );
+    this.sink.updateActivity(`Calling tool: ${name}`);
+  }
+
+  private handleToolCallStatusUpdate(update: Record<string, unknown>): void {
+    const statusRaw = update.status;
+    const status = typeof statusRaw === "string" ? statusRaw.toLowerCase() : "";
+    const terminal =
+      status === "completed" || status === "failed" || status === "error";
+    const rawOutput =
+      update.rawOutput ?? update.content ?? update.output ?? update.result;
+
+    if (!terminal && (rawOutput === undefined || status === "in_progress")) {
+      return;
+    }
+    if (!terminal && rawOutput === undefined) return;
+
+    const rawId =
+      update.toolCallId ?? update.tool_call_id ?? update.id ?? update.callId;
+    const id =
+      typeof rawId === "string" && rawId.trim()
+        ? rawId
+        : rawId !== undefined && rawId !== null
+          ? String(rawId)
+          : "";
+    const mappedName = id ? this.toolNames.get(id) : undefined;
+    const fallbackName =
+      (typeof update.kind === "string" && update.kind) ||
+      (typeof update.name === "string" && update.name) ||
+      (typeof update.title === "string" && update.title) ||
+      "tool";
+    const resolvedName = mappedName || fallbackName;
+
+    const dedupeKey = id || resolvedName;
+    if (!this.markToolResultSeen(dedupeKey)) return;
+
+    const isError = status === "failed" || status === "error";
+    const explicitError =
+      update.error !== undefined ? contentToText(update.error) : "";
+    const text =
+      toolOutputText(rawOutput) ||
+      explicitError ||
+      (isError ? "Tool returned an error." : "Tool completed.");
+
+    this.sink.addEvent(
+      "tool_result",
+      `${isError ? "Tool error" : "Tool result"}: ${resolvedName}`,
+      text,
+    );
+    this.sink.updateActivity(
+      isError
+        ? `Tool failed: ${resolvedName}`
+        : `Tool finished: ${resolvedName}`,
+    );
+  }
+
+  private notifyBufferTruncation(): void {
+    if (this.bufferTruncationNotified) return;
+    this.bufferTruncationNotified = true;
+    const detail =
+      "ACP output exceeded buffer limits; further text was truncated.";
+    this.sink.addEvent("status", "ACP output truncated", detail);
+    this.sink.updateActivity(detail);
+  }
+
+  private setToolName(id: string, name: string): void {
+    if (
+      !this.toolNames.has(id) &&
+      this.toolNames.size >= MAX_TRACKED_TOOLS
+    ) {
+      const oldest = this.toolNames.keys().next().value as
+        | string
+        | undefined;
+      if (oldest !== undefined) this.toolNames.delete(oldest);
+    }
+    this.toolNames.set(id, name);
+  }
+
+  private markToolResultSeen(key: string): boolean {
+    if (this.seenToolResults.has(key)) return false;
+    if (this.seenToolResults.size >= MAX_TRACKED_TOOLS) {
+      const oldest = this.seenToolResults.values().next().value as
+        | string
+        | undefined;
+      if (oldest !== undefined) this.seenToolResults.delete(oldest);
+    }
+    this.seenToolResults.add(key);
+    return true;
+  }
+
+  private flushThought(): void {
+    const text = this.thoughtBuffer.trim();
+    this.thoughtBuffer = "";
+    if (!text) return;
+    this.sink.addEvent("thinking", "Thinking", text);
+    this.sink.updateActivity(`Thinking: ${text.slice(0, 120)}`);
+  }
+
+  private flushMessage(): void {
+    const text = this.streamText.trim();
+    this.streamText = "";
+    if (!text || text === this.lastEmittedMessage) return;
+    this.lastEmittedMessage = text;
+    this.sink.addEvent("message", "Assistant message", text);
+    this.sink.updateActivity(`Message: ${text.slice(0, 120)}`);
+  }
+
+  private ingestUsage(raw: unknown): void {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    this.usage = mergeUsage(this.usage, normalized);
+    if (this.usage) this.sink.setUsage?.(this.usage);
+  }
+
+  private setError(detail: string): void {
+    const normalized = detail.trim();
+    if (!normalized || normalized === this.error) return;
+    this.error = normalized;
+    this.sink.addEvent("error", "ACP error", normalized);
+    this.sink.updateActivity(`Error: ${normalized}`);
+  }
+
+  private fail(detail: string): void {
+    const normalized = detail.trim() || "ACP agent error.";
+    this.setError(normalized);
+    this.finish();
+  }
+
+  private finish(stopReason?: string): void {
+    if (this.done) return;
+    this.done = true;
+    this.flushThought();
+    this.flushMessage();
+    const text = this.fullText.trim();
+    if (text) this.finalMessage = text;
+    const result: AcpDriverResult = {
+      finalMessage: this.finalMessage,
+      error: this.error,
+      usage: this.usage,
+    };
+    if (typeof stopReason === "string") result.stopReason = stopReason;
+    this.onDone(result);
+  }
+}

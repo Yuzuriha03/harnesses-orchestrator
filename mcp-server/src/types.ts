@@ -5,6 +5,14 @@ export type HarnessType =
   | "gemini"
   | "opencode"
   | "dsh"
+  | "copilot"
+  | "cursor"
+  | "qwen"
+  | "kimi"
+  | "droid"
+  | "amp"
+  | "goose"
+  | "acp"
   | "custom";
 
 export type Backend = HarnessType;
