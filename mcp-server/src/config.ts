@@ -22,6 +22,8 @@ export const WORKER_CARD_DESCRIPTION =
 
 export const DEFAULT_TIMEOUT_SECONDS = 600;
 export const PERSISTENT_TIMEOUT_SECONDS = 3600;
+/** Timer-safe ceiling (24h, well below Node's 32-bit signed setTimeout ms limit). */
+export const MAX_TIMEOUT_SECONDS = 86400;
 export const MAX_STORED_JOBS = 100;
 export const MAX_EVENTS_PER_JOB = 2000;
 export const MAX_EVENT_TEXT_CHARS = 8192;

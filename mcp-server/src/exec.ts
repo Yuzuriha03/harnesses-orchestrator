@@ -9,10 +9,12 @@ import type {
 import {
   getMaxWorkers,
   DEFAULT_TIMEOUT_SECONDS,
+  MAX_TIMEOUT_SECONDS,
   PERSISTENT_TIMEOUT_SECONDS,
 } from "./config.ts";
 import {
   canonicalPiModel,
+  compareEffort,
   getDefaultModel,
   MODEL_DEFAULT_EFFORT,
   MODEL_SUPPORTED_EFFORTS,
@@ -210,12 +212,26 @@ function resolveIdleTimeoutSeconds(
   config: UserConfig,
 ): number {
   const raw = args.idle_timeout_seconds;
-  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return raw;
+  if (raw !== undefined && raw !== null) {
+    if (
+      typeof raw !== "number" ||
+      !Number.isInteger(raw) ||
+      !Number.isSafeInteger(raw) ||
+      raw < 0 ||
+      raw > MAX_TIMEOUT_SECONDS
+    ) {
+      throw new Error(
+        `Invalid idle_timeout_seconds '${String(raw)}': expected an integer between 0 and ${MAX_TIMEOUT_SECONDS}.`,
+      );
+    }
+    return raw;
+  }
   const configured = config.defaultIdleTimeoutSeconds;
   if (
     typeof configured === "number" &&
-    Number.isFinite(configured) &&
-    configured >= 0
+    Number.isInteger(configured) &&
+    configured >= 0 &&
+    configured <= MAX_TIMEOUT_SECONDS
   ) {
     return configured;
   }
@@ -248,6 +264,10 @@ function buildFallbackPrep(params: {
     role === "advisor"
       ? config.fallbackAdvisorProfile
       : config.fallbackExecutionProfile;
+  // Honor advisorMaxRetries: 0 disables automatic advisor retries/fallback.
+  if (role === "advisor" && (config.policy?.advisorMaxRetries ?? 1) <= 0) {
+    return undefined;
+  }
   const fallbackId = rawFallbackId?.trim();
   if (!fallbackId) return undefined;
   const fbProfile = config.models.find((profile) => profile.id === fallbackId);
@@ -260,8 +280,14 @@ function buildFallbackPrep(params: {
   ) {
     return undefined;
   }
-  return (existingWorktree?: string | null) =>
-    prepareExec(
+  const requestedWorktree = args.worktree === true;
+  return (existingWorktree?: string | null) => {
+    // Never fall back into the main workspace when worktree isolation was
+    // requested but no isolated worktree path is available (H3).
+    if (requestedWorktree && !existingWorktree) {
+      return null;
+    }
+    return prepareExec(
       {
         ...args,
         harness: fbProfile.harness,
@@ -281,6 +307,7 @@ function buildFallbackPrep(params: {
         fallbackContextFiles: contextFiles,
       },
     );
+  };
 }
 
 function resolveWorkdir(rawArgs: Record<string, unknown>): {
@@ -304,15 +331,34 @@ function resolveTimeout(
   config: UserConfig,
 ): number {
   const raw = args.timeout_seconds;
-  if (typeof raw === "number") return raw;
-  if (effort === "persistent") {
-    return config.persistentTimeoutSeconds || PERSISTENT_TIMEOUT_SECONDS;
+  if (raw !== undefined && raw !== null) {
+    if (
+      typeof raw !== "number" ||
+      !Number.isInteger(raw) ||
+      !Number.isSafeInteger(raw) ||
+      raw < 1 ||
+      raw > MAX_TIMEOUT_SECONDS
+    ) {
+      throw new Error(
+        `Invalid timeout_seconds '${String(raw)}': expected an integer between 1 and ${MAX_TIMEOUT_SECONDS}.`,
+      );
+    }
+    return raw;
   }
-  return config.defaultTimeoutSeconds || DEFAULT_TIMEOUT_SECONDS;
+  const fallback =
+    effort === "persistent"
+      ? config.persistentTimeoutSeconds || PERSISTENT_TIMEOUT_SECONDS
+      : config.defaultTimeoutSeconds || DEFAULT_TIMEOUT_SECONDS;
+  return Math.min(MAX_TIMEOUT_SECONDS, Math.max(1, fallback));
 }
 
 function resolveLabel(args: Record<string, unknown>): string | null {
   const value = optionString(args, "label");
+  return value || null;
+}
+
+function resolveRequestedAgentName(args: Record<string, unknown>): string | null {
+  const value = optionString(args, "agent_name");
   return value || null;
 }
 
@@ -392,6 +438,8 @@ function resolveDefaultProfileTarget(
   config: UserConfig,
   role: DispatchRole,
 ): ResolvedTarget {
+  const isHarnessEnabled = (entry: ModelProfile): boolean =>
+    Boolean(config.harnesses[entry.harness]?.enabled);
   const defaultId =
     role === "advisor"
       ? config.defaultAdvisorProfile
@@ -400,14 +448,22 @@ function resolveDefaultProfileTarget(
   if (!profile && role === "advisor") {
     profile =
       config.models.find(
-        (entry) => entry.role === "advisor" || entry.role === "both",
-      ) ?? config.models.find(
-        (entry) => entry.id === config.defaultExecutionProfile,
+        (entry) =>
+          isHarnessEnabled(entry) &&
+          (entry.role === "advisor" || entry.role === "both"),
+      ) ??
+      config.models.find(
+        (entry) =>
+          entry.id === config.defaultExecutionProfile && isHarnessEnabled(entry),
       );
   }
-  profile ??= config.models.find(
-    (entry) => entry.id === config.defaultExecutionProfile,
-  ) ?? config.models[0];
+  profile ??=
+    config.models.find(
+      (entry) =>
+        entry.id === config.defaultExecutionProfile && isHarnessEnabled(entry),
+    ) ??
+    config.models.find(isHarnessEnabled) ??
+    config.models[0];
   if (!profile) {
     throw new Error(
       "No model profiles are configured. Add a ModelProfile in config.json.",
@@ -609,8 +665,9 @@ function makePreparedRun(
     ...params,
     createCommand: (outFile: string | null) => createCommand(prepared, outFile),
   } as PreparedRun;
-  if (params.useWorktree && params.backend !== "codex") {
+  if (params.useWorktree && !params.worktree) {
     // Deferred until slot acquisition so cancelled jobs never leak worktrees.
+    // Tracked for ALL backends including Codex so fallback/resume preserve isolation (H3).
     prepared.prepareWorkspace = () => {
       const worktreePath = createTempWorktree(prepared.workdir);
       return { worktree: worktreePath, cwd: worktreePath };
@@ -699,6 +756,27 @@ export function prepareExec(
   if (effortResult.error) throw new Error(effortResult.error);
   const effort = effortResult.effort;
 
+  // Enforce Advisor proactive effort ceiling & user-gated efforts (H7).
+  const allowUserGatedEffort = args.allow_user_gated_effort === true;
+  if (role === "advisor" && effort && !allowUserGatedEffort) {
+    const policy = config.policy;
+    const gatedSet = new Set<string>([
+      ...(policy?.advisorUserGatedEfforts ?? []),
+      ...(profile?.userGatedEfforts ?? []),
+    ]);
+    if (gatedSet.has(effort)) {
+      throw new Error(
+        `Advisor reasoning_effort '${effort}' is user-gated by policy (advisorUserGatedEfforts). Only use it when explicitly requested by the user with allow_user_gated_effort: true.`,
+      );
+    }
+    const maxProactive = policy?.advisorMaxProactiveEffort?.trim();
+    if (maxProactive && compareEffort(effort, maxProactive) > 0) {
+      throw new Error(
+        `Advisor reasoning_effort '${effort}' exceeds policy.advisorMaxProactiveEffort ('${maxProactive}'). Lower reasoning_effort or set allow_user_gated_effort: true only when explicitly requested by the user.`,
+      );
+    }
+  }
+
   const { workdir, explicit: explicitWorkdir } = resolveWorkdir(args);
   const sandbox = resolveSandbox(args, profile);
   const useWorktree = args.worktree === true;
@@ -747,6 +825,7 @@ export function prepareExec(
     reasoning_effort: effort,
     prompt,
     label: resolveLabel(args),
+    agent_name: resolveRequestedAgentName(args),
     workdir,
     worktree: existingWorktree,
     cwd: existingWorktree ?? workdir,
@@ -792,7 +871,7 @@ export function prepareExec(
             effort,
             workdir:
               explicitWorkdir || Boolean(self.worktree) ? self.cwd : null,
-            worktree: useWorktree,
+            worktree: false,
             skipGitRepoCheck,
             outFile,
             extraArgs,
@@ -1038,6 +1117,38 @@ export function prepareResume(
   const effort = effortResult.effort;
 
   const { workdir } = resolveWorkdir(args);
+  const recorded = sessionId ? sessions?.get(sessionId) : undefined;
+  const allowUserGatedEffort = args.allow_user_gated_effort === true;
+  if (
+    recorded?.role === "advisor" &&
+    optionString(args, "reasoning_effort") &&
+    effort &&
+    !allowUserGatedEffort
+  ) {
+    const policy = config.policy;
+    const gatedSet = new Set<string>([
+      ...(policy?.advisorUserGatedEfforts ?? []),
+      ...(profile?.userGatedEfforts ?? []),
+    ]);
+    if (gatedSet.has(effort)) {
+      throw new Error(
+        `Advisor reasoning_effort '${effort}' is user-gated by policy (advisorUserGatedEfforts). Only use it when explicitly requested by the user with allow_user_gated_effort: true.`,
+      );
+    }
+    const maxProactive = policy?.advisorMaxProactiveEffort?.trim();
+    if (maxProactive && compareEffort(effort, maxProactive) > 0) {
+      throw new Error(
+        `Advisor reasoning_effort '${effort}' exceeds policy.advisorMaxProactiveEffort ('${maxProactive}'). Lower reasoning_effort or set allow_user_gated_effort: true only when explicitly requested by the user.`,
+      );
+    }
+  }
+  const requestedSandbox = optionString(args, "sandbox");
+  const sandbox: SandboxMode = (
+    requestedSandbox ||
+    recorded?.sandbox ||
+    profile?.defaultSandbox ||
+    "danger-full-access"
+  ) as SandboxMode;
   const timeoutSeconds = resolveTimeout(args, effort, config);
   const idleTimeoutSeconds = resolveIdleTimeoutSeconds(args, config);
   const { promptMode, outputMode } = harnessModes(harness);
@@ -1051,12 +1162,13 @@ export function prepareResume(
     reasoning_effort: effort,
     prompt,
     label: resolveLabel(args),
+    agent_name: resolveRequestedAgentName(args) ?? recorded?.agent_name ?? null,
     workdir,
-    worktree: null,
+    worktree: recorded?.worktree ?? null,
     cwd: workdir,
     timeoutSeconds,
     idleTimeoutSeconds,
-    sandbox: "danger-full-access" as SandboxMode,
+    sandbox,
     resumeSessionId: sessionId,
     promptMode,
     outputMode,
@@ -1065,10 +1177,14 @@ export function prepareResume(
 
   switch (harness.type) {
     case "pi": {
+      if (sandbox === "workspace-write") {
+        throw new Error(PI_WORKSPACE_WRITE_ERROR);
+      }
       const piCommand = findPiCommand(env, harness.command);
       const piArgs = buildPiArgs({
         model,
         effort,
+        sandbox,
         resume: true,
         sessionId,
         extraArgs,
@@ -1099,7 +1215,7 @@ export function prepareResume(
       const claudeArgs = buildClaudeArgs({
         model,
         effort,
-        sandbox: "danger-full-access",
+        sandbox,
         resume: true,
         sessionId,
         extraArgs,
@@ -1107,11 +1223,12 @@ export function prepareResume(
       return makePreparedRun(base, () => [...claudeCommand, ...claudeArgs]);
     }
     case "gemini": {
+      assertGeminiSandbox(sandbox);
       const geminiCommand = findGeminiCommand(env, harness);
       const geminiArgs = buildGeminiArgs({
         model,
         effort,
-        sandbox: "danger-full-access",
+        sandbox,
         resume: true,
         sessionId,
         extraArgs,
@@ -1120,11 +1237,12 @@ export function prepareResume(
       return makePreparedRun(base, () => [...geminiCommand, ...geminiArgs]);
     }
     case "opencode": {
+      assertOpencodeSandbox(sandbox);
       const opencodeCommand = findOpencodeCommand(env, harness);
       const opencodeArgs = buildOpencodeArgs({
         model,
         effort,
-        sandbox: "danger-full-access",
+        sandbox,
         resume: true,
         sessionId,
         extraArgs,
@@ -1143,17 +1261,23 @@ export function prepareResume(
         ...base,
         envOverrides: mergeResolvedEnv(resolved.env, harness.env),
       };
-      return makePreparedRun(dshBase, (_self, patchFile) => {
+      return makePreparedRun(dshBase, (self, patchFile) => {
         if (!patchFile) {
           throw new Error(
             "DeepSeek Harness (dsh) resume requires a temporary patch overlay file.",
           );
         }
+        const addDirs: string[] = [];
+        if (Boolean(self.worktree) && sandbox !== "read-only") {
+          const commonGitDir = resolveDshWorktreeAddDir(self.cwd);
+          if (commonGitDir) addDirs.push(commonGitDir);
+        }
         return [
           ...resolved.command,
           ...buildDshArgs({
             patchFile,
-            sandbox: "danger-full-access",
+            sandbox,
+            addDirs,
             resume: true,
             sessionId,
             extraArgs,
@@ -1162,11 +1286,12 @@ export function prepareResume(
       });
     }
     case "copilot": {
+      assertCopilotSandbox(sandbox);
       const copilotCommand = findCopilotCommand(env, harness.command);
       const copilotArgs = buildCopilotArgs({
         model,
         effort,
-        sandbox: "danger-full-access",
+        sandbox,
         resume: true,
         sessionId,
         prompt,
@@ -1182,7 +1307,7 @@ export function prepareResume(
       const cursorArgs = buildCursorArgs({
         model,
         effort,
-        sandbox: "danger-full-access",
+        sandbox,
         resume: true,
         sessionId,
         extraArgs,
@@ -1194,7 +1319,7 @@ export function prepareResume(
       const qwenArgs = buildQwenArgs({
         model,
         effort,
-        sandbox: "danger-full-access",
+        sandbox,
         resume: true,
         sessionId,
         extraArgs,
@@ -1203,11 +1328,12 @@ export function prepareResume(
       return makePreparedRun(base, () => [...qwenCommand, ...qwenArgs]);
     }
     case "kimi": {
+      assertKimiSandbox(sandbox);
       const kimiCommand = findKimiCommand(env, harness.command);
       const kimiArgs = buildKimiArgs({
         model,
         effort,
-        sandbox: "danger-full-access",
+        sandbox,
         resume: true,
         sessionId,
         prompt,
@@ -1226,7 +1352,7 @@ export function prepareResume(
       const droidArgs = buildDroidArgs({
         model,
         effort,
-        sandbox: "danger-full-access",
+        sandbox,
         resume: true,
         sessionId,
         extraArgs,
@@ -1234,11 +1360,12 @@ export function prepareResume(
       return makePreparedRun(base, () => [...droidCommand, ...droidArgs]);
     }
     case "amp": {
+      assertAmpSandbox(sandbox);
       const ampCommand = findAmpCommand(env, harness.command);
       const ampArgs = buildAmpArgs({
         model,
         effort,
-        sandbox: "danger-full-access",
+        sandbox,
         resume: true,
         sessionId,
         extraArgs,
@@ -1246,11 +1373,12 @@ export function prepareResume(
       return makePreparedRun(base, () => [...ampCommand, ...ampArgs]);
     }
     case "goose": {
+      assertGooseSandbox(sandbox);
       const gooseCommand = findGooseCommand(env, harness.command);
       const gooseArgs = buildGooseArgs({
         model,
         effort,
-        sandbox: "danger-full-access",
+        sandbox,
         resume: true,
         sessionId,
         extraArgs,

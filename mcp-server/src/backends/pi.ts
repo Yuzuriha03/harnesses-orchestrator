@@ -157,7 +157,7 @@ export function buildPiArgs(options: PiArgsOptions): string[] {
   if (options.effort) {
     args.push("--thinking", options.effort);
   }
-  if (!options.resume && options.sandbox === "read-only") {
+  if (options.sandbox === "read-only") {
     args.push("--tools", "read,grep,find,ls");
   }
   if (options.resume) {

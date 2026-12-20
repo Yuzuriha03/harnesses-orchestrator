@@ -22,6 +22,16 @@
         </div>
       </div>
 
+      <!-- Compact AGY-style single-line row for WaitTasks / CheckTasks / SteerTask / CancelTask -->
+      <button type="button" id="action-row" class="action-row" hidden aria-label="Focus subagent in Workers Monitor">
+        <span id="action-icon" class="action-icon" aria-hidden="true" hidden></span>
+        <span id="action-verb" class="action-verb">WaitTasks</span>
+        <span class="action-dot" aria-hidden="true">·</span>
+        <span id="action-target" class="action-target">…</span>
+        <span id="action-meta" class="action-meta" hidden></span>
+        <span class="action-chevron" aria-hidden="true">›</span>
+      </button>
+
       <!-- Inline fallback drawer (used only if host cannot open Workers Monitor side pane) -->
       <div id="inline-drawer" class="inline-drawer" hidden>
         <div class="drawer-head">

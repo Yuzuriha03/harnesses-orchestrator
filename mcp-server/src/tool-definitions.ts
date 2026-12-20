@@ -1,5 +1,5 @@
 import { VALID_REASONING_EFFORTS } from "./effort.ts";
-import { MONITOR_URI, WORKER_CARD_URI } from "./config.ts";
+import { MAX_TIMEOUT_SECONDS, MONITOR_URI, WORKER_CARD_URI } from "./config.ts";
 
 export interface ToolDefinition {
   name: string;
@@ -58,6 +58,11 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
       type: "string",
       description: "Optional short human-readable label for the job.",
     },
+    agent_name: {
+      type: "string",
+      description:
+        "Optional Antigravity-style 2-4 word job-title role for this worker (for example 'Dispatch Auditor', 'Auth Refactorer', 'Test Engineer'). Derived automatically from label/prompt if omitted and preserved across resumed/steered turns.",
+    },
     workdir: {
       type: "string",
       description:
@@ -85,6 +90,12 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
       description:
         "Reasoning depth. magpie/deepseek-flash supports low/high/max (default high); gpt-6.2-sol supports low/medium/high/xhigh/max/ultra; gpt-6.3-astra supports low/medium/high/xhigh/max/ultra/persistent (default medium).",
     },
+    allow_user_gated_effort: {
+      type: "boolean",
+      default: false,
+      description:
+        "Set to true ONLY when the user explicitly requested an advisor reasoning_effort listed in policy.advisorUserGatedEfforts or above policy.advisorMaxProactiveEffort.",
+    },
     sandbox: {
       type: "string",
       enum: SANDBOX_ENUM,
@@ -95,7 +106,7 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
     worktree: {
       type: "boolean",
       description:
-        "Run in an isolated Git worktree (detached temp worktree for Pi CLI, DeepSeek Harness, and universal harnesses, --worktree for Codex CLI).",
+        "Run in an isolated detached Git worktree tracked by the orchestrator across all backends (including Codex, Pi, DeepSeek Harness, and universal harnesses).",
     },
     skip_git_repo_check: {
       type: "boolean",
@@ -105,14 +116,16 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
     timeout_seconds: {
       type: "integer",
       minimum: 1,
+      maximum: MAX_TIMEOUT_SECONDS,
       description:
-        "Execution timeout in seconds. Defaults to 600, or 3600 when reasoning_effort is 'persistent'.",
+        "Execution timeout in seconds (1-86400). Defaults to 600, or 3600 when reasoning_effort is 'persistent'.",
     },
     idle_timeout_seconds: {
       type: "integer",
       minimum: 0,
+      maximum: MAX_TIMEOUT_SECONDS,
       description:
-        "Idle output watchdog in seconds. 0 disables the watchdog (default unless configured). When non-zero, a worker that emits no stdout/stderr output for this many seconds is terminated.",
+        "Idle output watchdog in seconds (0-86400). 0 disables the watchdog (default unless configured). When non-zero, a worker that emits no stdout/stderr output for this many seconds is terminated.",
     },
     context_files: {
       type: "array",
@@ -207,6 +220,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         },
       },
     },
+    _meta: WORKER_CARD_META,
   },
   {
     name: "WaitTasks",
@@ -225,7 +239,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         timeout_seconds: {
           type: "integer",
           minimum: 1,
-          description: "Maximum seconds to wait. Defaults to 600.",
+          maximum: MAX_TIMEOUT_SECONDS,
+          description: "Maximum seconds to wait (1-86400). Defaults to 600.",
         },
         mode: {
           type: "string",
@@ -237,13 +252,14 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       },
       required: ["job_ids"],
     },
+    _meta: WORKER_CARD_META,
   },
   {
     name: "CancelTask",
     title: "Cancel task",
     annotations: { title: "Cancel task", destructiveHint: true },
     description:
-      "Cancel one or more queued or running worker jobs (terminating child process trees, clearing queued follow-ups, and releasing worker pool slots immediately).",
+      "Cancel one or more queued or running worker jobs (terminating child process trees, clearing queued follow-ups, and releasing worker pool slots once child processes settle).",
     inputSchema: {
       type: "object",
       properties: {
@@ -263,6 +279,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         },
       },
     },
+    _meta: WORKER_CARD_META,
   },
   {
     name: "ResumeTask",
@@ -286,6 +303,17 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           type: "string",
           description: "Optional short human-readable label for the resumed job.",
         },
+        agent_name: {
+          type: "string",
+          description:
+            "Optional Antigravity-style subagent role name override. Automatically inherited from the resumed session if omitted.",
+        },
+        sandbox: {
+          type: "string",
+          enum: SANDBOX_ENUM,
+          description:
+            "Optional sandbox override. Omit to inherit the original session's sandbox policy without silently escalating permissions.",
+        },
         workdir: {
           type: "string",
           description: "Working directory to run in. Must exist.",
@@ -308,14 +336,16 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         timeout_seconds: {
           type: "integer",
           minimum: 1,
+          maximum: MAX_TIMEOUT_SECONDS,
           description:
-            "Execution timeout in seconds. Defaults to 600, or 3600 for persistent.",
+            "Execution timeout in seconds (1-86400). Defaults to 600, or 3600 for persistent.",
         },
         idle_timeout_seconds: {
           type: "integer",
           minimum: 0,
+          maximum: MAX_TIMEOUT_SECONDS,
           description:
-            "Idle output watchdog in seconds. 0 disables the watchdog (default unless configured).",
+            "Idle output watchdog in seconds (0-86400). 0 disables the watchdog (default unless configured).",
         },
         async: {
           type: "boolean",
@@ -345,13 +375,14 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     description:
       "Steer a running, queued, or finished worker session. Use mode='followup' (default) to queue a follow-up instruction that automatically resumes the same session once the current turn finishes without interrupting active edits, or mode='interrupt' to immediately stop the current turn and resume the session with the new instruction (requires an already-emitted session_id for running jobs). The Orchestrator decides which mode fits best.",
     inputSchema: WORKER_STEER_SCHEMA,
+    _meta: WORKER_CARD_META,
   },
   {
     name: "ListHarnesses",
     title: "List harnesses & policy",
     annotations: { title: "List harnesses & policy", readOnlyHint: true },
     description:
-      "List enabled CLI harnesses, configured model profiles (roles, aliases, supported/default/user-gated efforts), default execution/advisor profiles, dispatch policy, and maxWorkers. Never returns harness environment secrets.",
+      "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supported/default/user-gated efforts), active default/fallback profiles, maxWorkers, and dispatch policy (runtime-enforced enableParallel & advisor effort limits, plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
     inputSchema: {
       type: "object",
       properties: {},

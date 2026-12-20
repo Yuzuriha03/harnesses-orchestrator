@@ -3,12 +3,14 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import {
+  MAX_TIMEOUT_SECONDS,
   MONITOR_URI,
   PROTOCOL_VERSION,
   SERVER_INFO,
   SUPPORTED_PROTOCOL_VERSIONS,
   WORKER_CARD_URI,
 } from "./config.ts";
+import { assignAgentName } from "./agent-names.ts";
 import { TOOL_DEFINITIONS, getToolDefinition } from "./tool-definitions.ts";
 import { validateToolArguments } from "./validation.ts";
 import {
@@ -93,8 +95,25 @@ function errorResult(text: string): ToolResult {
   };
 }
 
+function displayJobTitle(job: Job): string {
+  return job.agent_name || job.label || job.job_id;
+}
+
+function summarizeTargetJob(job: Job): Record<string, unknown> {
+  return {
+    job_id: job.job_id,
+    agent_name: job.agent_name ?? job.label ?? job.job_id,
+    label: job.label,
+    status: job.status,
+    backend: job.backend,
+    model: job.model,
+    elapsed_seconds: job.summary().elapsed_seconds,
+  };
+}
+
 function formatJobBlock(job: Job): string {
-  const title = job.label ? `${job.label} (${job.job_id})` : job.job_id;
+  const name = displayJobTitle(job);
+  const title = name !== job.job_id ? `${name} (${job.job_id})` : job.job_id;
   const effort = job.reasoning_effort ? ` · effort: ${job.reasoning_effort}` : "";
   const lines: string[] = [
     `Job ${title} [${job.status}]`,
@@ -381,6 +400,7 @@ export class OrchestratorServer {
   private readonly scriptDir: string | undefined;
   private readonly inflight = new Map<string, InflightRequest>();
   private readonly steeringJobs = new Set<string>();
+  private readonly steeringSessions = new Set<string>();
   private notificationSink: ((notification: Record<string, unknown>) => void) | null =
     null;
   private focusJobId: string | null = null;
@@ -480,9 +500,11 @@ export class OrchestratorServer {
   }
 
   private syncSemaphore(maxWorkers?: number): void {
-    const target = maxWorkers ?? this.configStore.getConfig().maxWorkers;
-    if (this.manager.semaphore.max !== target) {
-      this.manager.semaphore.setMax(target);
+    const config = this.configStore.getConfig();
+    const base = maxWorkers ?? config.maxWorkers;
+    const effective = config.policy?.enableParallel === false ? 1 : base;
+    if (this.manager.semaphore.max !== effective) {
+      this.manager.semaphore.setMax(effective);
     }
   }
 
@@ -801,6 +823,77 @@ export class OrchestratorServer {
     return best;
   }
 
+  private findActiveJobForSession(
+    sessionId?: string | null,
+    excludeJobId?: string,
+  ): Job | undefined {
+    const trimmed = sessionId?.trim();
+    if (!trimmed) return undefined;
+    for (const job of this.manager.jobs.values()) {
+      if (excludeJobId && job.job_id === excludeJobId) continue;
+      if (job.session_id !== trimmed) continue;
+      if (!isTerminalStatus(job.status) || this.manager.isJobActive(job.job_id)) {
+        return job;
+      }
+    }
+    return undefined;
+  }
+
+  private findActiveJobsUsingWorktree(worktreePath: string): Job[] {
+    const target = normalizeContainmentPath(worktreePath);
+    const active: Job[] = [];
+    for (const job of this.manager.jobs.values()) {
+      if (!job.worktree) continue;
+      if (normalizeContainmentPath(job.worktree) !== target) continue;
+      if (!isTerminalStatus(job.status) || this.manager.isJobActive(job.job_id)) {
+        active.push(job);
+      }
+    }
+    return active;
+  }
+
+  private resolveAgentNameForNewJob(
+    prep: PreparedRun,
+    meta: {
+      conversation_id?: string | null;
+      role?: "execution" | "advisor" | null;
+      agent_name?: string | null;
+    },
+    inherited?: Job,
+  ): string {
+    const explicit = prep.agent_name?.trim() || meta.agent_name?.trim() || "";
+    if (!explicit && inherited?.agent_name?.trim()) {
+      return inherited.agent_name.trim();
+    }
+    const existingNames: string[] = [];
+    for (const existing of this.manager.jobs.values()) {
+      if (!existing.agent_name) continue;
+      // Ignore turns belonging to the same session chain when deduplicating.
+      if (inherited && existing.job_id === inherited.job_id) continue;
+      if (
+        prep.resumeSessionId &&
+        existing.session_id &&
+        existing.session_id === prep.resumeSessionId
+      ) {
+        continue;
+      }
+      // Deduplicate within the same conversation (or across active jobs when unlinked).
+      const sameConv =
+        meta.conversation_id && existing.conversation_id === meta.conversation_id;
+      const bothUnlinked = !meta.conversation_id && !existing.conversation_id;
+      if (sameConv || bothUnlinked || !isTerminalStatus(existing.status)) {
+        existingNames.push(existing.agent_name);
+      }
+    }
+    return assignAgentName({
+      explicitName: explicit || null,
+      label: prep.label,
+      prompt: prep.prompt,
+      role: meta.role ?? null,
+      existingNames,
+    });
+  }
+
   private rememberConversationTitle(conversationId: string, title: string): void {
     const cleanId = conversationId.trim();
     const cleanTitle = title.trim();
@@ -927,24 +1020,35 @@ export class OrchestratorServer {
       conversation_id?: string | null;
       conversation_title?: string | null;
       role?: "execution" | "advisor" | null;
+      agent_name?: string | null;
     } = {},
+    options?: { inherited?: Job; protectJobIds?: Iterable<string> },
   ): Job {
-    return this.manager.createJob({
-      prompt: prep.prompt,
-      label: prep.label,
-      backend: prep.backend,
-      harness_id: prep.harness_id,
-      model: prep.model,
-      reasoning_effort: prep.reasoning_effort,
-      workdir: prep.workdir,
-      worktree: prep.worktree,
-      originSandbox: prep.sandbox,
-      originWorktreeFlag: prep.useWorktree === true,
-      context_files: prep.contextFiles,
-      conversation_id: meta.conversation_id ?? null,
-      conversation_title: meta.conversation_title ?? null,
-      role: meta.role ?? null,
-    });
+    const agentName = this.resolveAgentNameForNewJob(
+      prep,
+      meta,
+      options?.inherited,
+    );
+    return this.manager.createJob(
+      {
+        prompt: prep.prompt,
+        label: prep.label,
+        backend: prep.backend,
+        harness_id: prep.harness_id,
+        model: prep.model,
+        reasoning_effort: prep.reasoning_effort,
+        workdir: prep.workdir,
+        worktree: prep.worktree,
+        originSandbox: prep.sandbox,
+        originWorktreeFlag: prep.useWorktree === true,
+        context_files: prep.contextFiles,
+        conversation_id: meta.conversation_id ?? null,
+        conversation_title: meta.conversation_title ?? null,
+        role: meta.role ?? null,
+        agent_name: agentName,
+      },
+      options?.protectJobIds ? { protectJobIds: options.protectJobIds } : undefined,
+    );
   }
 
   private resumeFromJob(
@@ -959,12 +1063,22 @@ export class OrchestratorServer {
     if (!sessionId) {
       throw new Error(`Job ${parent.job_id} has no session_id to resume.`);
     }
+    const activeForSession = this.findActiveJobForSession(
+      sessionId,
+      parent.job_id,
+    );
+    if (activeForSession) {
+      throw new Error(
+        `Session ${sessionId} already has an active job (${activeForSession.job_id}); wait for it to finish before resuming.`,
+      );
+    }
     const prep = prepareResume(
       {
         prompt: args.prompt,
         session_id: sessionId,
         harness: parent.harness_id,
         model: parent.model,
+        sandbox: parent.originSandbox ?? "danger-full-access",
         workdir: parent.worktree ?? parent.workdir ?? undefined,
         reasoning_effort: args.reasoning_effort ?? undefined,
         label: args.label ?? undefined,
@@ -976,11 +1090,16 @@ export class OrchestratorServer {
     if (parent.worktree) {
       prep.worktree = parent.worktree;
     }
-    const nextJob = this.createJobFromPrep(prep, {
-      conversation_id: parent.conversation_id,
-      conversation_title: parent.conversation_title,
-      role: parent.role,
-    });
+    const nextJob = this.createJobFromPrep(
+      prep,
+      {
+        conversation_id: parent.conversation_id,
+        conversation_title: parent.conversation_title,
+        role: parent.role,
+        agent_name: parent.agent_name,
+      },
+      { inherited: parent, protectJobIds: [parent.job_id] },
+    );
     if (parent.worktree) {
       nextJob.worktree = parent.worktree;
     }
@@ -1060,7 +1179,14 @@ export class OrchestratorServer {
         `Job ${jobId} is already being steered; wait for steering to complete.`,
       );
     }
+    const sessionLockKey = job.session_id?.trim() || null;
+    if (sessionLockKey && this.steeringSessions.has(sessionLockKey)) {
+      return errorResult(
+        `Session ${sessionLockKey} is already being steered; wait for steering to complete.`,
+      );
+    }
     this.steeringJobs.add(jobId);
+    if (sessionLockKey) this.steeringSessions.add(sessionLockKey);
     try {
       if (mode === "followup") {
         if (job.status === "queued" || job.status === "running") {
@@ -1076,9 +1202,12 @@ export class OrchestratorServer {
           }
           this.manager.persistHistorySoon();
           const structured: Record<string, unknown> = {
+            action: "steer",
             status: "queued_followup",
             mode: "followup",
             job_id: job.job_id,
+            agent_names: [displayJobTitle(job)],
+            target_jobs: [summarizeTargetJob(job)],
             queued_count: job.pendingFollowups.length,
             job: job.summary() as unknown as Record<string, unknown>,
           };
@@ -1112,22 +1241,35 @@ export class OrchestratorServer {
               sandbox: job.originSandbox ?? "danger-full-access",
               ...(job.originWorktreeFlag ? { worktree: true } : {}),
               label: label ?? job.label ?? undefined,
+              agent_name: job.agent_name ?? undefined,
             },
             this.env,
             this.configStore,
           );
-          const nextJob = this.createJobFromPrep(prep);
+          const nextJob = this.createJobFromPrep(
+            prep,
+            {
+              conversation_id: job.conversation_id,
+              conversation_title: job.conversation_title,
+              role: job.role,
+              agent_name: job.agent_name,
+            },
+            { inherited: job, protectJobIds: [job.job_id] },
+          );
           nextJob.pendingFollowups = existing;
           job.steered_to_job_id = nextJob.job_id;
           nextJob.steered_from_job_id = job.job_id;
           this.manager.persistHistorySoon();
           this.startInBackground(nextJob, prep);
           const structured: Record<string, unknown> = {
+            action: "steer",
             status: "started",
             mode: "interrupt",
             interrupted_job_id: job.job_id,
             job_id: nextJob.job_id,
             job_ids: [nextJob.job_id],
+            agent_names: [displayJobTitle(nextJob)],
+            target_jobs: [summarizeTargetJob(nextJob)],
             job: nextJob.summary() as unknown as Record<string, unknown>,
           };
           return textResult(formatJsonText(structured), structured);
@@ -1178,6 +1320,7 @@ export class OrchestratorServer {
       });
     } finally {
       this.steeringJobs.delete(jobId);
+      if (sessionLockKey) this.steeringSessions.delete(sessionLockKey);
     }
   }
 
@@ -1213,11 +1356,14 @@ export class OrchestratorServer {
     this.manager.persistHistorySoon();
     this.startInBackground(nextJob, prep);
     const structured: Record<string, unknown> = {
+      action: "steer",
       status: options.status,
       mode: options.mode,
       parent_job_id: options.parent_job_id,
       job_id: nextJob.job_id,
       job_ids: [nextJob.job_id],
+      agent_names: [displayJobTitle(nextJob)],
+      target_jobs: [summarizeTargetJob(nextJob)],
       job: nextJob.summary() as unknown as Record<string, unknown>,
     };
     if (options.interrupted_job_id) {
@@ -1285,9 +1431,10 @@ export class OrchestratorServer {
     );
     const modelLabel = profile?.label?.trim() || job.model;
     const prefix = backendName || job.backend;
-    const workerLabel =
-      modelLabel.toLowerCase().startsWith(prefix.toLowerCase()) &&
-      modelLabel.includes("·")
+    const workerLabel = job.agent_name
+      ? `${job.agent_name} (${modelLabel})`
+      : modelLabel.toLowerCase().startsWith(prefix.toLowerCase()) &&
+          modelLabel.includes("·")
         ? modelLabel
         : `${prefix} · ${modelLabel}`;
     return `${workerLabel} — ${job.last_activity}`;
@@ -1357,27 +1504,89 @@ export class OrchestratorServer {
     });
   }
 
-  private startResumeAsync(
+  private buildResumePrepAndMeta(
     args: Record<string, unknown>,
     inflight?: InflightRequest,
-  ): ToolResult {
+  ): {
+    prep: PreparedRun;
+    meta: {
+      conversation_id: string | null;
+      conversation_title: string | null;
+      role: "execution" | "advisor" | null;
+    };
+    prior: Job | undefined;
+  } {
+    const rawSessionId =
+      typeof args.session_id === "string" && args.session_id.trim()
+        ? args.session_id.trim()
+        : null;
+    if (rawSessionId) {
+      if (this.steeringSessions.has(rawSessionId)) {
+        throw new Error(
+          `Session ${rawSessionId} is currently being steered; wait for steering to complete.`,
+        );
+      }
+      const active = this.findActiveJobForSession(rawSessionId);
+      if (active) {
+        throw new Error(
+          `Session ${rawSessionId} already has an active job (${active.job_id}); wait for it to finish or use SteerTask.`,
+        );
+      }
+    }
+    const prior = this.findLatestJobForSession(rawSessionId);
+    const enrichedArgs: Record<string, unknown> = { ...args };
+    if (prior) {
+      if (
+        (!enrichedArgs.harness || typeof enrichedArgs.harness !== "string" || !enrichedArgs.harness.trim()) &&
+        (!enrichedArgs.model || typeof enrichedArgs.model !== "string" || !enrichedArgs.model.trim())
+      ) {
+        enrichedArgs.harness = prior.harness_id;
+        enrichedArgs.model = prior.model;
+      }
+      if (
+        (!enrichedArgs.sandbox || typeof enrichedArgs.sandbox !== "string" || !enrichedArgs.sandbox.trim()) &&
+        prior.originSandbox
+      ) {
+        enrichedArgs.sandbox = prior.originSandbox;
+      }
+      if (
+        (!enrichedArgs.workdir || typeof enrichedArgs.workdir !== "string" || !enrichedArgs.workdir.trim()) &&
+        (prior.worktree || prior.workdir)
+      ) {
+        enrichedArgs.workdir = prior.worktree ?? prior.workdir ?? undefined;
+      }
+    }
     const prep = prepareResume(
-      args,
+      enrichedArgs,
       this.env,
       this.manager.sessions,
       this.configStore,
     );
-    const prior = this.findLatestJobForSession(
-      typeof args.session_id === "string" ? args.session_id : null,
-    );
+    if (prior?.worktree && !args.workdir) {
+      prep.worktree = prior.worktree;
+    }
     const meta = this.resolveJobConversationAndRole(args, inflight, prior);
-    const job = this.createJobFromPrep(prep, meta);
+    return { prep, meta, prior };
+  }
+
+  private startResumeAsync(
+    args: Record<string, unknown>,
+    inflight?: InflightRequest,
+  ): ToolResult {
+    const { prep, meta, prior } = this.buildResumePrepAndMeta(args, inflight);
+    const job = this.createJobFromPrep(prep, meta, {
+      inherited: prior,
+      protectJobIds: prior ? [prior.job_id] : undefined,
+    });
+    if (prior?.worktree && !args.workdir) {
+      job.worktree = prior.worktree;
+    }
     const summary = job.summary();
     const summaryRecord = summary as unknown as Record<string, unknown>;
     void this.manager.startJob(job, prep).catch(() => {
       // startJob already records errors on the job.
     });
-    const text = `Started resumed job ${job.job_id} (${job.backend} · ${job.model}).\n${formatJsonText(summary)}`;
+    const text = `Started resumed job ${displayJobTitle(job)} (${job.job_id} · ${job.backend} · ${job.model}).\n${formatJsonText(summary)}`;
     return textResult(text, {
       job: summaryRecord,
       job_id: job.job_id,
@@ -1389,17 +1598,14 @@ export class OrchestratorServer {
     args: Record<string, unknown>,
     inflight?: InflightRequest,
   ): Promise<ToolResult> {
-    const prep = prepareResume(
-      args,
-      this.env,
-      this.manager.sessions,
-      this.configStore,
-    );
-    const prior = this.findLatestJobForSession(
-      typeof args.session_id === "string" ? args.session_id : null,
-    );
-    const meta = this.resolveJobConversationAndRole(args, inflight, prior);
-    const job = this.createJobFromPrep(prep, meta);
+    const { prep, meta, prior } = this.buildResumePrepAndMeta(args, inflight);
+    const job = this.createJobFromPrep(prep, meta, {
+      inherited: prior,
+      protectJobIds: prior ? [prior.job_id] : undefined,
+    });
+    if (prior?.worktree && !args.workdir) {
+      job.worktree = prior.worktree;
+    }
     inflight?.jobs.add(job);
     const progressToken = inflight?.progressToken;
     const stopProgress =
@@ -1431,7 +1637,14 @@ export class OrchestratorServer {
       const latest = active
         .slice()
         .sort((a, b) => b.last_event_at_ms - a.last_event_at_ms)[0];
-      const base = `Waiting for ${total} task${total === 1 ? "" : "s"} (${doneCount}/${total} done)${missingSuffix}`;
+      const names = jobs.map((job) => displayJobTitle(job));
+      const targetLabel =
+        names.length === 1
+          ? names[0]
+          : names.length <= 3
+            ? names.join(", ")
+            : `${names.slice(0, 2).join(", ")} +${names.length - 2}`;
+      const base = `Waiting for ${targetLabel} (${doneCount}/${total} done)${missingSuffix}`;
       const message = latest ? `${base} — ${latest.last_activity}` : base;
       const signature = jobs
         .map(
@@ -1472,21 +1685,45 @@ export class OrchestratorServer {
     const jobIds = Array.isArray(args.job_ids)
       ? (args.job_ids as string[])
       : [];
-    const timeoutSeconds =
+    const rawTimeout =
       typeof args.timeout_seconds === "number"
         ? args.timeout_seconds
         : 600;
+    const timeoutSeconds = Math.min(
+      MAX_TIMEOUT_SECONDS,
+      Math.max(1, Math.floor(rawTimeout)),
+    );
     const mode: WaitMode = args.mode === "any" ? "any" : "all";
 
     const found: Job[] = [];
+    const missingIds: string[] = [];
     const blocks: string[] = [];
     for (const id of jobIds) {
       const job = this.manager.get(id);
       if (job) {
         found.push(job);
       } else {
+        missingIds.push(id);
         blocks.push(`Job ${id}: not found.`);
       }
+    }
+
+    if (jobIds.length > 0 && found.length === 0) {
+      const structured: Record<string, unknown> = {
+        action: "wait",
+        jobs: [],
+        agent_names: [],
+        target_jobs: [],
+        timed_out: false,
+        no_matches: true,
+        missing_ids: missingIds,
+        mode,
+        completed_ids: [],
+        active_ids: [],
+      };
+      const res = textResult(blocks.join("\n\n"), structured);
+      res.isError = true;
+      return res;
     }
 
     const missingCount = jobIds.length - found.length;
@@ -1541,12 +1778,16 @@ export class OrchestratorServer {
     if (blocks.length === 0) blocks.push("No jobs matched.");
 
     const structured: Record<string, unknown> = {
+      action: "wait",
       jobs: summaries as unknown as unknown[],
+      agent_names: found.map((job) => displayJobTitle(job)),
+      target_jobs: found.map((job) => summarizeTargetJob(job)),
       timed_out: timedOut,
       mode,
       completed_ids: completedIds,
       active_ids: activeIds,
     };
+    if (missingIds.length > 0) structured.missing_ids = missingIds;
     if (cancelled) structured.cancelled = true;
     return textResult(blocks.join("\n\n"), structured);
   }
@@ -1591,25 +1832,38 @@ export class OrchestratorServer {
 
     if (!ids) {
       const summaries = this.manager.listSummaries();
+      const matchedJobs: Job[] = [];
       const jobs = summaries.map((summary) => {
         const job = this.manager.get(summary.job_id);
+        if (job) matchedJobs.push(job);
         return job ? withRecentEvents(job, summary) : summary;
       });
       return textResult(formatJsonText(jobs), {
+        action: "check",
         jobs: jobs as unknown as unknown[],
+        agent_names: matchedJobs.slice(0, 6).map((job) => displayJobTitle(job)),
+        target_jobs: matchedJobs.slice(0, 6).map((job) => summarizeTargetJob(job)),
       });
     }
 
     const jobs: Array<JobSummary | (JobSummary & { recent_events: unknown[] })> =
       [];
+    const matchedJobs: Job[] = [];
     const missing: string[] = [];
     for (const id of ids) {
       const job = this.manager.get(id);
-      if (job) jobs.push(withRecentEvents(job, job.summary()));
-      else missing.push(id);
+      if (job) {
+        matchedJobs.push(job);
+        jobs.push(withRecentEvents(job, job.summary()));
+      } else {
+        missing.push(id);
+      }
     }
     const structured: Record<string, unknown> = {
+      action: "check",
       jobs: jobs as unknown as unknown[],
+      agent_names: matchedJobs.map((job) => displayJobTitle(job)),
+      target_jobs: matchedJobs.map((job) => summarizeTargetJob(job)),
     };
     if (missing.length > 0) structured.missing = missing;
     const text =
@@ -1647,9 +1901,11 @@ export class OrchestratorServer {
 
     const results: Array<{
       job_id: string;
+      agent_name: string;
       cancelled: boolean;
       status: string;
     }> = [];
+    const matchedJobs: Job[] = [];
     const missing: string[] = [];
     const lines: string[] = [];
     for (const id of jobIds) {
@@ -1658,16 +1914,19 @@ export class OrchestratorServer {
         missing.push(id);
         continue;
       }
+      matchedJobs.push(job);
       const outcome = this.manager.cancelJob(job, reason);
+      const name = displayJobTitle(job);
       results.push({
         job_id: id,
+        agent_name: name,
         cancelled: outcome.cancelled,
         status: outcome.status,
       });
       lines.push(
         outcome.cancelled
-          ? `Cancelled job ${id}.`
-          : `Job ${id} is already ${outcome.status}.`,
+          ? `Cancelled ${name} (${id}).`
+          : `${name} (${id}) is already ${outcome.status}.`,
       );
     }
     if (missing.length > 0) {
@@ -1675,7 +1934,10 @@ export class OrchestratorServer {
     }
     const cancelledCount = results.filter((entry) => entry.cancelled).length;
     const structured: Record<string, unknown> = {
+      action: "cancel",
       results,
+      agent_names: matchedJobs.map((job) => displayJobTitle(job)),
+      target_jobs: matchedJobs.map((job) => summarizeTargetJob(job)),
       cancelled_count: cancelledCount,
     };
     if (missing.length > 0) structured.missing = missing;
@@ -1760,6 +2022,11 @@ export class OrchestratorServer {
 
   private workerListHarnesses(): ToolResult {
     const config = this.currentConfig();
+    const enabledHarnessIds = new Set(
+      Object.values(config.harnesses)
+        .filter((harness) => harness.enabled)
+        .map((harness) => harness.id),
+    );
     const harnesses = Object.values(config.harnesses)
       .filter((harness) => harness.enabled)
       .map((harness) => ({
@@ -1768,25 +2035,34 @@ export class OrchestratorServer {
         displayName: harness.displayName,
         enabled: harness.enabled,
       }));
-    const models = config.models.map((profile) => ({
-      id: profile.id,
-      label: profile.label,
-      harness: profile.harness,
-      model: profile.model,
-      aliases: profile.aliases ?? [],
-      role: profile.role,
-      supportedEfforts: profile.supportedEfforts ?? [],
-      defaultEffort: profile.defaultEffort ?? null,
-      userGatedEfforts: profile.userGatedEfforts ?? [],
-    }));
+    const models = config.models
+      .filter((profile) => enabledHarnessIds.has(profile.harness))
+      .map((profile) => ({
+        id: profile.id,
+        label: profile.label,
+        harness: profile.harness,
+        model: profile.model,
+        aliases: profile.aliases ?? [],
+        role: profile.role,
+        supportedEfforts: profile.supportedEfforts ?? [],
+        defaultEffort: profile.defaultEffort ?? null,
+        userGatedEfforts: profile.userGatedEfforts ?? [],
+      }));
+    const activeFallback = (profileId?: string): string | null => {
+      const id = profileId?.trim();
+      if (!id) return null;
+      const profile = config.models.find((entry) => entry.id === id);
+      if (!profile || !enabledHarnessIds.has(profile.harness)) return null;
+      return id;
+    };
     const structured: Record<string, unknown> = {
       harnesses,
       models,
       defaultExecutionProfile: config.defaultExecutionProfile,
       defaultAdvisorProfile: config.defaultAdvisorProfile,
       defaultIdleTimeoutSeconds: config.defaultIdleTimeoutSeconds ?? 0,
-      fallbackExecutionProfile: config.fallbackExecutionProfile ?? null,
-      fallbackAdvisorProfile: config.fallbackAdvisorProfile ?? null,
+      fallbackExecutionProfile: activeFallback(config.fallbackExecutionProfile),
+      fallbackAdvisorProfile: activeFallback(config.fallbackAdvisorProfile),
       policy: config.policy,
       maxWorkers: config.maxWorkers,
     };
@@ -1887,6 +2163,16 @@ export class OrchestratorServer {
       return this.applyWorktreeAction(job, jobId, worktreePath);
     }
 
+    if (action === "remove") {
+      const activeUsingWorktree = this.findActiveJobsUsingWorktree(worktreePath);
+      if (activeUsingWorktree.length > 0) {
+        const ids = activeUsingWorktree.map((entry) => entry.job_id).join(", ");
+        return errorResult(
+          `Cannot remove worktree while job(s) are still active or settling: ${ids}.`,
+        );
+      }
+    }
+
     if (action === "diff") {
       const status = runGit(["-C", worktreePath, "status", "--short"]);
       const diffStat = runGit(["-C", worktreePath, "diff", "--stat"]);
@@ -1961,9 +2247,16 @@ export class OrchestratorServer {
     jobId: string,
     worktreePath: string,
   ): ToolResult {
-    if (!isTerminalStatus(job.status)) {
+    if (!isTerminalStatus(job.status) || this.manager.isJobActive(job.job_id)) {
       return errorResult(
         "Cannot apply worktree while job is still running; wait or cancel first.",
+      );
+    }
+    const activeUsingWorktree = this.findActiveJobsUsingWorktree(worktreePath);
+    if (activeUsingWorktree.length > 0) {
+      const ids = activeUsingWorktree.map((entry) => entry.job_id).join(", ");
+      return errorResult(
+        `Cannot apply worktree while another job sharing it is still active: ${ids}.`,
       );
     }
 

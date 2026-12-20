@@ -597,7 +597,14 @@ test("app_steer_job is app-only, works via RPC, and preserves worktree paths acr
   const appSteer = TOOL_DEFINITIONS.find((tool) => tool.name === "app_steer_job");
   assert.ok(workerSteer);
   assert.ok(appSteer);
-  assert.equal(workerSteer._meta, undefined);
+  assert.equal(
+    (workerSteer._meta?.ui as { resourceUri?: string } | undefined)?.resourceUri,
+    "ui://harnesses-orchestrator/worker-card.html",
+  );
+  assert.equal(
+    (workerSteer._meta?.ui as { visibility?: unknown } | undefined)?.visibility,
+    undefined,
+  );
   const appMeta = appSteer._meta as Record<string, any>;
   assert.deepEqual(appMeta.ui.visibility, ["app"]);
   const steerSchema = appSteer.inputSchema as Record<string, any>;

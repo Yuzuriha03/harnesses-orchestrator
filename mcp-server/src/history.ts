@@ -2,6 +2,7 @@ import fs from "node:fs";
 import type {
   Backend,
   JobStatus,
+  SandboxMode,
   StreamEvent,
   TokenUsage,
 } from "./types.ts";
@@ -48,6 +49,8 @@ export interface JobSnapshot {
   conversation_id?: string | null;
   conversation_title?: string | null;
   role?: "execution" | "advisor" | null;
+  agent_name?: string | null;
+  origin_sandbox?: SandboxMode;
 }
 
 export function truncateHistoryText(

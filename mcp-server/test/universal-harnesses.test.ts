@@ -1561,7 +1561,17 @@ test("ListHarnesses lists enabled harnesses/models/defaults and never leaks env 
     }
 
     const models = structured.models as Array<Record<string, any>>;
-    assert.equal(models.length, DEFAULT_MODELS.length);
+    const enabledSet = new Set(ids);
+    const expectedEnabledModels = DEFAULT_MODELS.filter((m) =>
+      enabledSet.has(m.harness),
+    );
+    assert.equal(models.length, expectedEnabledModels.length);
+    for (const model of models) {
+      assert.ok(
+        enabledSet.has(model.harness),
+        `ListHarnesses must not return models for disabled harness ${model.harness}`,
+      );
+    }
     const astra = models.find((model) => model.id === "codex-astra");
     assert.ok(astra);
     assert.equal(astra?.harness, "codex");

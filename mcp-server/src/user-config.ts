@@ -7,7 +7,7 @@ import type {
   ReasoningEffort,
   SandboxMode,
 } from "./types.ts";
-import { getMaxWorkers, MAX_WORKERS_LIMIT } from "./config.ts";
+import { getMaxWorkers, MAX_TIMEOUT_SECONDS, MAX_WORKERS_LIMIT } from "./config.ts";
 import { VALID_REASONING_EFFORTS } from "./effort.ts";
 
 export type PromptMode = "stdin" | "arg";
@@ -578,7 +578,7 @@ function optionalStringArray(
   return result;
 }
 
-function requirePositiveInteger(
+function requireBoundedTimeoutInteger(
   record: Record<string, unknown>,
   key: string,
   pathLabel: string,
@@ -588,9 +588,13 @@ function requirePositiveInteger(
     typeof value !== "number" ||
     !Number.isInteger(value) ||
     !Number.isSafeInteger(value) ||
-    value < 1
+    value < 1 ||
+    value > MAX_TIMEOUT_SECONDS
   ) {
-    schemaError(`${pathLabel}.${key}`, "expected an integer >= 1.");
+    schemaError(
+      `${pathLabel}.${key}`,
+      `expected an integer between 1 and ${MAX_TIMEOUT_SECONDS}.`,
+    );
   }
   return value;
 }
@@ -1004,12 +1008,12 @@ export function validateUserConfig(value: unknown): UserConfig {
       `expected an integer between 1 and ${MAX_WORKERS_LIMIT}.`,
     );
   }
-  const defaultTimeoutSeconds = requirePositiveInteger(
+  const defaultTimeoutSeconds = requireBoundedTimeoutInteger(
     root,
     "defaultTimeoutSeconds",
     "$",
   );
-  const persistentTimeoutSeconds = requirePositiveInteger(
+  const persistentTimeoutSeconds = requireBoundedTimeoutInteger(
     root,
     "persistentTimeoutSeconds",
     "$",

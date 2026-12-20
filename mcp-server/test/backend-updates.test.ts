@@ -16,6 +16,8 @@ import {
 } from "../src/tool-definitions.ts";
 import { validateToolArguments } from "../src/validation.ts";
 import { discoverModels } from "../src/model-discovery.ts";
+import { prepareExec, prepareResume } from "../src/exec.ts";
+import { SessionStore } from "../src/sessions.ts";
 import { OrchestratorServer } from "../src/server.ts";
 import type { JsonRpcResponse } from "../src/types.ts";
 
@@ -653,6 +655,294 @@ test("conversation_id, conversation_title, and role persist across history and i
     }
   } finally {
     await server.shutdownAndWait(2500);
+    mock.cleanup();
+  }
+});
+
+test("AGY-style agent_name assigns, deduplicates, inherits on ResumeTask, and populates WaitTasks/CheckTasks", async () => {
+  const mock = makeMockEnv();
+  const server = new OrchestratorServer({ env: mock.env, disableHistory: true });
+  try {
+    const first = asSingle(
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "RunTask",
+          arguments: {
+            prompt: "audit dispatch logic",
+            agent_name: "Dispatch Auditor",
+            role: "execution",
+            harness: "pi",
+            model: "magpie/deepseek-flash",
+            workdir: mock.dir,
+            conversation_id: "conv-naming-1",
+          },
+        },
+      }),
+    );
+    const job1 = (first.result as Record<string, any>).structuredContent.job;
+    assert.equal(job1.agent_name, "Dispatch Auditor");
+
+    const second = asSingle(
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "RunTask",
+          arguments: {
+            prompt: "audit dispatch logic again",
+            agent_name: "Dispatch Auditor",
+            role: "execution",
+            harness: "pi",
+            model: "magpie/deepseek-flash",
+            workdir: mock.dir,
+            conversation_id: "conv-naming-1",
+          },
+        },
+      }),
+    );
+    const job2 = (second.result as Record<string, any>).structuredContent.job;
+    assert.equal(job2.agent_name, "Dispatch Auditor 2");
+
+    // Inherit exact agent_name on ResumeTask instead of appending a suffix.
+    const resumed = asSingle(
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "ResumeTask",
+          arguments: {
+            prompt: "continue auditing",
+            session_id: job1.session_id,
+            workdir: mock.dir,
+          },
+        },
+      }),
+    );
+    const resumedJob = (resumed.result as Record<string, any>).structuredContent.job;
+    assert.equal(resumedJob.agent_name, "Dispatch Auditor");
+
+    // WaitTasks and CheckTasks expose action metadata & agent_names for compact inline UI.
+    const waited = asSingle(
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "WaitTasks",
+          arguments: { job_ids: [job1.job_id, job2.job_id], timeout_seconds: 10 },
+        },
+      }),
+    );
+    const waitSc = (waited.result as Record<string, any>).structuredContent;
+    assert.equal(waitSc.action, "wait");
+    assert.deepEqual(waitSc.agent_names, ["Dispatch Auditor", "Dispatch Auditor 2"]);
+
+    const checked = asSingle(
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: {
+          name: "CheckTasks",
+          arguments: { job_ids: [job1.job_id] },
+        },
+      }),
+    );
+    const checkSc = (checked.result as Record<string, any>).structuredContent;
+    assert.equal(checkSc.action, "check");
+    assert.deepEqual(checkSc.agent_names, ["Dispatch Auditor"]);
+
+    // L1: WaitTasks with all-missing IDs returns explicit error with no_matches.
+    const missingWait = asSingle(
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: {
+          name: "WaitTasks",
+          arguments: { job_ids: ["does-not-exist"], timeout_seconds: 5 },
+        },
+      }),
+    );
+    const missingRes = missingWait.result as Record<string, any>;
+    assert.equal(missingRes.isError, true);
+    assert.equal(missingRes.structuredContent.no_matches, true);
+  } finally {
+    await server.shutdownAndWait(2500);
+    mock.cleanup();
+  }
+});
+
+test("Dispatch audit fixes: H1 sandbox preservation, H3 codex worktree, H5 single-flight resume, H7 advisor guardrails, M2/M4", async () => {
+  const mock = makeMockEnv();
+  try {
+    // H1: prepareResume preserves original read-only sandbox from SessionStore.
+    const sessions = new SessionStore();
+    sessions.set("sess-ro-1", {
+      backend: "pi",
+      model: "magpie/deepseek-flash",
+      harness_id: "pi",
+      sandbox: "read-only",
+      role: "execution",
+      agent_name: "Security Auditor",
+    });
+    const config = defaultUserConfig(mock.env);
+    config.harnesses.pi.command = mock.env.PI_CLI_PATH;
+    const roPrep = prepareResume(
+      { prompt: "inspect again", session_id: "sess-ro-1", workdir: mock.dir },
+      mock.env,
+      sessions,
+      config,
+    );
+    assert.equal(roPrep.sandbox, "read-only");
+    assert.equal(roPrep.agent_name, "Security Auditor");
+    const roCmd = roPrep.createCommand(null);
+    assert.ok(roCmd.includes("--tools"));
+
+    // H3: Codex worktree=true uses orchestrator prepareWorkspace instead of --worktree.
+    const codexCfg = cloneUserConfig(config);
+    codexCfg.harnesses.codex.command = process.execPath;
+    const codexWtPrep = prepareExec(
+      {
+        prompt: "isolated codex work",
+        harness: "codex",
+        model: "gpt-6.2-sol",
+        workdir: mock.dir,
+        worktree: true,
+      },
+      mock.env,
+      codexCfg,
+    );
+    assert.equal(typeof codexWtPrep.prepareWorkspace, "function");
+    const codexCmd = codexWtPrep.createCommand(path.join(mock.dir, "out.txt"));
+    assert.ok(!codexCmd.includes("--worktree"));
+
+    // H7: Advisor user-gated efforts and proactive ceiling are enforced at runtime.
+    assert.throws(
+      () =>
+        prepareExec(
+          {
+            prompt: "audit",
+            role: "advisor",
+            reasoning_effort: "max",
+            workdir: mock.dir,
+          },
+          mock.env,
+          codexCfg,
+        ),
+      /user-gated/i,
+    );
+    const allowedGated = prepareExec(
+      {
+        prompt: "audit",
+        role: "advisor",
+        reasoning_effort: "max",
+        allow_user_gated_effort: true,
+        workdir: mock.dir,
+      },
+      mock.env,
+      codexCfg,
+    );
+    assert.equal(allowedGated.reasoning_effort, "max");
+
+    // H7: advisorMaxRetries=0 disables automatic advisor fallback.
+    const noRetryCfg = cloneUserConfig(codexCfg);
+    noRetryCfg.fallbackAdvisorProfile = "codex-sol";
+    noRetryCfg.policy.advisorMaxRetries = 0;
+    const noRetryPrep = prepareExec(
+      { prompt: "audit", role: "advisor", workdir: mock.dir },
+      mock.env,
+      noRetryCfg,
+    );
+    assert.equal(noRetryPrep.fallbackPrep, undefined);
+
+    // M4: Out-of-range timeouts rejected directly by prepareExec.
+    assert.throws(
+      () =>
+        prepareExec(
+          {
+            prompt: "bad timeout",
+            harness: "pi",
+            model: "magpie/deepseek-flash",
+            workdir: mock.dir,
+            timeout_seconds: 99999999,
+          },
+          mock.env,
+          config,
+        ),
+      /timeout_seconds/,
+    );
+
+    // H5 + M2: Single-flight session resume & enableParallel=false concurrency cap.
+    const server = new OrchestratorServer({ env: mock.env, disableHistory: true });
+    try {
+      const cfg = cloneUserConfig(server.configStore.getConfig());
+      cfg.harnesses.pi.command = mock.env.PI_CLI_PATH;
+      cfg.maxWorkers = 4;
+      cfg.policy.enableParallel = false;
+      server.configStore.save(cfg);
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: { name: "ListHarnesses", arguments: {} },
+      });
+      assert.equal(server.manager.semaphore.max, 1);
+
+      const started = asSingle(
+        await server.handleMessage({
+          jsonrpc: "2.0",
+          id: 11,
+          method: "tools/call",
+          params: {
+            name: "StartTask",
+            arguments: {
+              prompt: "[HOLD] active session",
+              harness: "pi",
+              model: "magpie/deepseek-flash",
+              workdir: mock.dir,
+            },
+          },
+        }),
+      );
+      const activeId = (started.result as Record<string, any>).structuredContent
+        .job_id as string;
+      const activeJob = server.manager.get(activeId);
+      assert.ok(activeJob);
+      await waitFor(() => activeJob.status === "running" && activeJob.session_id !== null);
+
+      const dupResume = asSingle(
+        await server.handleMessage({
+          jsonrpc: "2.0",
+          id: 12,
+          method: "tools/call",
+          params: {
+            name: "ResumeTask",
+            arguments: {
+              prompt: "concurrent resume must fail",
+              session_id: activeJob.session_id,
+              workdir: mock.dir,
+              async: true,
+            },
+          },
+        }),
+      );
+      assert.equal((dupResume.result as Record<string, any>).isError, true);
+      assert.match(
+        String((dupResume.result as Record<string, any>).content?.[0]?.text),
+        /already has an active job/i,
+      );
+      fs.writeFileSync(mock.releasePath, "go", "utf8");
+      await waitFor(() => activeJob.status === "done");
+    } finally {
+      await server.shutdownAndWait(2500);
+    }
+  } finally {
     mock.cleanup();
   }
 });

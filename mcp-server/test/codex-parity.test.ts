@@ -176,15 +176,18 @@ test("tools/list exposes CancelTask, WaitTasks.mode, CheckTasks.tail_events, tit
 
     const cancelTool = tools.find((tool) => tool.name === "CancelTask");
     assert.ok(cancelTool, "missing CancelTask");
-    assert.equal(cancelTool._meta, undefined);
+    assert.equal(
+      cancelTool._meta?.ui?.resourceUri,
+      "ui://harnesses-orchestrator/worker-card.html",
+    );
     assert.equal(cancelTool.title, "Cancel task");
     assert.deepEqual(cancelTool.annotations, {
       title: "Cancel task",
       destructiveHint: true,
     });
-    assert.equal(
+    assert.match(
       cancelTool.description,
-      "Cancel one or more queued or running worker jobs (terminating child process trees, clearing queued follow-ups, and releasing worker pool slots immediately).",
+      /Cancel one or more queued or running worker jobs/,
     );
     const cancelProps = cancelTool.inputSchema.properties as Record<string, any>;
     assert.equal(cancelProps.job_id.type, "string");
@@ -221,7 +224,10 @@ test("tools/list exposes CancelTask, WaitTasks.mode, CheckTasks.tail_events, tit
       TOOL_DEFINITIONS.some(
         (definition) =>
           definition.name === "CancelTask" &&
-          definition._meta === undefined,
+          !(
+            Array.isArray((definition._meta?.ui as { visibility?: unknown })?.visibility) &&
+            ((definition._meta?.ui as { visibility?: unknown[] }).visibility ?? []).includes("app")
+          ),
       ),
     );
   } finally {
@@ -269,10 +275,18 @@ test("CancelTask cancels a single job_id with default reason and handles finishe
       job_id: doneId,
     });
     assert.equal(cancelFinished.isError, undefined);
-    assert.deepEqual(cancelFinished.structuredContent, {
-      results: [{ job_id: doneId, cancelled: false, status: "done" }],
-      cancelled_count: 0,
-    });
+    assert.equal(cancelFinished.structuredContent.action, "cancel");
+    assert.equal(cancelFinished.structuredContent.cancelled_count, 0);
+    assert.deepEqual(
+      cancelFinished.structuredContent.results.map(
+        ({ job_id, cancelled, status }: Record<string, unknown>) => ({
+          job_id,
+          cancelled,
+          status,
+        }),
+      ),
+      [{ job_id: doneId, cancelled: false, status: "done" }],
+    );
     assert.match(cancelFinished.content[0].text, /already done/);
 
     const slowStart = await callTool(server, 5, "StartTask", {
@@ -301,10 +315,18 @@ test("CancelTask cancels a single job_id with default reason and handles finishe
       job_id: slowId,
     });
     assert.equal(cancelSingle.isError, undefined);
-    assert.deepEqual(cancelSingle.structuredContent, {
-      results: [{ job_id: slowId, cancelled: true, status: "cancelled" }],
-      cancelled_count: 1,
-    });
+    assert.equal(cancelSingle.structuredContent.action, "cancel");
+    assert.equal(cancelSingle.structuredContent.cancelled_count, 1);
+    assert.deepEqual(
+      cancelSingle.structuredContent.results.map(
+        ({ job_id, cancelled, status }: Record<string, unknown>) => ({
+          job_id,
+          cancelled,
+          status,
+        }),
+      ),
+      [{ job_id: slowId, cancelled: true, status: "cancelled" }],
+    );
     assert.equal(slowJob.status, "cancelled");
     assert.equal(slowJob.error, "Cancelled by orchestrator.");
     assert.equal(slowJob.pendingFollowups.length, 0);
@@ -317,11 +339,10 @@ test("CancelTask cancels a single job_id with default reason and handles finishe
       job_id: "missing-only",
     });
     assert.equal(missing.isError, undefined);
-    assert.deepEqual(missing.structuredContent, {
-      results: [],
-      cancelled_count: 0,
-      missing: ["missing-only"],
-    });
+    assert.equal(missing.structuredContent.action, "cancel");
+    assert.deepEqual(missing.structuredContent.results, []);
+    assert.equal(missing.structuredContent.cancelled_count, 0);
+    assert.deepEqual(missing.structuredContent.missing, ["missing-only"]);
     assert.match(missing.content[0].text, /Missing job ids: missing-only/);
   } finally {
     await server.shutdownAndWait(2500);
@@ -385,10 +406,19 @@ test("CancelTask accepts multiple job_ids, dedupes them, trims/clips reason, cle
       payload.results.map((entry: any) => entry.job_id),
       [runningId, queuedId],
     );
-    assert.deepEqual(payload.results, [
-      { job_id: runningId, cancelled: true, status: "cancelled" },
-      { job_id: queuedId, cancelled: true, status: "cancelled" },
-    ]);
+    assert.deepEqual(
+      payload.results.map(
+        ({ job_id, cancelled, status }: Record<string, unknown>) => ({
+          job_id,
+          cancelled,
+          status,
+        }),
+      ),
+      [
+        { job_id: runningId, cancelled: true, status: "cancelled" },
+        { job_id: queuedId, cancelled: true, status: "cancelled" },
+      ],
+    );
     assert.equal(runningJob.status, "cancelled");
     assert.equal(queuedJob.status, "cancelled");
     assert.equal(runningJob.error, "r".repeat(200));
@@ -422,11 +452,19 @@ test("CancelTask accepts multiple job_ids, dedupes them, trims/clips reason, cle
       reason: "  already stopped  ",
     });
     assert.equal(mixed.isError, undefined);
-    assert.deepEqual(mixed.structuredContent, {
-      results: [{ job_id: runningId, cancelled: false, status: "cancelled" }],
-      cancelled_count: 0,
-      missing: ["not-found"],
-    });
+    assert.equal(mixed.structuredContent.action, "cancel");
+    assert.equal(mixed.structuredContent.cancelled_count, 0);
+    assert.deepEqual(mixed.structuredContent.missing, ["not-found"]);
+    assert.deepEqual(
+      mixed.structuredContent.results.map(
+        ({ job_id, cancelled, status }: Record<string, unknown>) => ({
+          job_id,
+          cancelled,
+          status,
+        }),
+      ),
+      [{ job_id: runningId, cancelled: false, status: "cancelled" }],
+    );
     assert.equal(runningJob.error, "r".repeat(200));
   } finally {
     await server.shutdownAndWait(2500);

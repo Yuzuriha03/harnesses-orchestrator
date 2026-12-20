@@ -1571,10 +1571,14 @@ test("prepareExec prepends the context header and stores contextFiles without do
       );
       assert.equal(prep.useWorktree, true);
 
-      const fallbackPrep = prep.fallbackPrep?.();
+      // H3: worktree=true must never silently fall back into the main workspace when no isolated worktree exists.
+      assert.equal(prep.fallbackPrep?.(), null);
+
+      const fallbackPrep = prep.fallbackPrep?.(setup.dir);
       assert.ok(fallbackPrep);
       assert.equal(fallbackPrep.contextFiles?.[0], "src/foo.ts");
       assert.equal(fallbackPrep.useWorktree, false);
+      assert.equal(fallbackPrep.worktree, setup.dir);
       assert.equal(
         fallbackPrep.prompt.split("[Attached Context Files").length - 1,
         1,

@@ -10,6 +10,17 @@ export const VALID_REASONING_EFFORTS: readonly ReasoningEffort[] = [
   "persistent",
 ];
 
+export function effortRank(effort: string): number {
+  return VALID_REASONING_EFFORTS.indexOf(effort as ReasoningEffort);
+}
+
+export function compareEffort(a: string, b: string): number {
+  const rankA = effortRank(a);
+  const rankB = effortRank(b);
+  if (rankA === -1 || rankB === -1) return 0;
+  return rankA - rankB;
+}
+
 export const PI_MODEL_ALIASES: Readonly<Record<string, string>> = {
   "deepseek-flash": "magpie/deepseek-flash",
   "magpie/deepseek-flash": "magpie/deepseek-flash",

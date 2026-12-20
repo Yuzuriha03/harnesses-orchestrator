@@ -84,6 +84,7 @@ export interface JobSummary {
   conversation_id?: string | null;
   conversation_title?: string | null;
   role?: "execution" | "advisor" | null;
+  agent_name?: string | null;
 }
 
 export interface JobDetail extends JobSummary {
@@ -134,6 +135,7 @@ export interface PreparedRun {
   reasoning_effort: string | null;
   prompt: string;
   label: string | null;
+  agent_name?: string | null;
   workdir: string;
   worktree: string | null;
   cwd: string;

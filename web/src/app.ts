@@ -75,6 +75,7 @@ interface JobSummary {
   conversation_id?: string | null;
   conversation_title?: string | null;
   role?: 'execution' | 'advisor' | null;
+  agent_name?: string | null;
 }
 
 interface JobDetail extends JobSummary {
@@ -1910,6 +1911,7 @@ function renderThread(job: JobDetail, force = false): void {
 function matchesSearch(job: JobSummary): boolean {
   if (!searchQuery) return true;
   const hay = [
+    job.agent_name,
     job.label,
     job.job_id,
     job.model,
@@ -2138,13 +2140,14 @@ function buildRailItemButton(
 
   const title = document.createElement('span');
   title.className = 'job-card-title';
+  const displayName = job.agent_name || job.label || job.job_id;
   if (options.childTurn) {
     const turnPill = document.createElement('span');
     turnPill.className = 'org-turn-pill mono';
     turnPill.textContent = `#${options.childTurn}`;
-    title.append(turnPill, document.createTextNode(job.label || job.job_id));
+    title.append(turnPill, document.createTextNode(displayName));
   } else {
-    title.textContent = job.label || job.job_id;
+    title.textContent = displayName;
   }
 
   const sub = document.createElement('span');
@@ -2408,7 +2411,8 @@ function renderDetailLineage(job: JobSummary): void {
   workerNode.className = 'lineage-node';
   workerNode.append(makeRolePill(inferJobRole(job)));
   const modelSpan = document.createElement('span');
-  modelSpan.textContent = `${backendLabel(job.backend)} · ${job.model}`;
+  const agentPart = job.agent_name ? `${job.agent_name} · ` : '';
+  modelSpan.textContent = `${agentPart}${backendLabel(job.backend)} · ${job.model}`;
   workerNode.append(modelSpan);
 
   el.detailLineage.append(convNode, sep1, workerNode);
@@ -2502,7 +2506,7 @@ function renderDetailChrome(job: JobDetail): void {
   const isWorkers = activeTab === 'workers';
   el.topbarDivider.hidden = !isWorkers;
   el.topbarJobTitle.hidden = !isWorkers;
-  el.topbarJobTitle.textContent = job.label || job.job_id;
+  el.topbarJobTitle.textContent = job.agent_name || job.label || job.job_id;
   el.moreActionsMenu.hidden = !isWorkers;
 
   const isActive = job.status === 'running' || job.status === 'queued';

@@ -24,7 +24,7 @@ import {
   type AcpDriverResult,
 } from "./backends/acp.ts";
 import { CustomStreamParser, TextStreamParser } from "./backends/custom.ts";
-import { spawnProcess, terminateChild } from "./process-utils.ts";
+import { spawnProcess, terminateChild, waitForChildExit } from "./process-utils.ts";
 import { MAX_STDERR_TAIL_CHARS } from "./config.ts";
 import { errorMessage } from "./util.ts";
 
@@ -195,6 +195,14 @@ function runAcpJob(
   spawnEnv: NodeJS.ProcessEnv,
 ): Promise<RunOutcome> {
   const label = labelFor(prep);
+  if (job.status === "cancelled" || job.cancelled || job.cancelSignal.aborted) {
+    return Promise.resolve({
+      finalOutput: job.final_output,
+      error: job.error ?? "Cancelled.",
+      isError: true,
+      exitCode: null,
+    });
+  }
   let command: string[];
   try {
     command = prep.createCommand(null);
@@ -209,6 +217,7 @@ function runAcpJob(
 
   return new Promise<RunOutcome>((resolve) => {
     let settled = false;
+    let boundaryCompleting = false;
     let timedOut = false;
     let idleTimedOut = false;
     let stderrTail = "";
@@ -382,7 +391,7 @@ function runAcpJob(
     };
 
     const completeFromExit = (code: number | null): void => {
-      if (settled) return;
+      if (settled || boundaryCompleting) return;
       outReader?.flush();
       errReader?.flush();
       if (settled) return;
@@ -500,6 +509,10 @@ function runAcpJob(
     };
 
     try {
+      if (job.status === "cancelled" || job.cancelled || job.cancelSignal.aborted) {
+        finishCancelled(null);
+        return;
+      }
       child = spawnProcess(command, {
         cwd: prep.cwd,
         env: spawnEnv,
@@ -735,16 +748,28 @@ export function runPreparedJob(
   }
 
   const label = labelFor(prep);
+  if (job.status === "cancelled" || job.cancelled || job.cancelSignal.aborted) {
+    cleanupTempDir(outDir);
+    return Promise.resolve({
+      finalOutput: job.final_output,
+      error: job.error ?? "Cancelled.",
+      isError: true,
+      exitCode: null,
+    });
+  }
   const parser = createParser(prep, job);
 
   return new Promise<RunOutcome>((resolve) => {
     let settled = false;
+    let boundaryCompleting = false;
     let timedOut = false;
     let idleTimedOut = false;
     let stderrTail = "";
     let timer: ReturnType<typeof setTimeout> | null = null;
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
     let closeGraceTimer: ReturnType<typeof setTimeout> | null = null;
+    let cancelGraceTimer: ReturnType<typeof setTimeout> | null = null;
+    let abortHandler: (() => void) | null = null;
     let outReader: LineReader | null = null;
     let errReader: LineReader | null = null;
     let child: ChildProcess | null = null;
@@ -761,6 +786,18 @@ export function runPreparedJob(
       if (closeGraceTimer) {
         clearTimeout(closeGraceTimer);
         closeGraceTimer = null;
+      }
+      if (cancelGraceTimer) {
+        clearTimeout(cancelGraceTimer);
+        cancelGraceTimer = null;
+      }
+      if (abortHandler) {
+        try {
+          job.cancelSignal.removeEventListener("abort", abortHandler);
+        } catch {
+          // ignore abort listener teardown failures
+        }
+        abortHandler = null;
       }
       outReader?.stop();
       outReader = null;
@@ -824,6 +861,7 @@ export function runPreparedJob(
       if (job.status === "cancelled" || job.cancelled) return;
       const boundary = completedOutputAtBoundary();
       if (boundary.completed) {
+        boundaryCompleting = true;
         if (job.status === "running") {
           job.addEvent(
             "status",
@@ -832,26 +870,39 @@ export function runPreparedJob(
           );
         }
         const exitCode = child?.exitCode ?? 0;
-        if (child) terminateChild(child);
-        finish({
-          finalOutput: boundary.finalOutput,
-          error: null,
-          isError: false,
-          exitCode,
+        const activeChild = child;
+        if (activeChild) terminateChild(activeChild);
+        void (activeChild
+          ? waitForChildExit(activeChild, 2500)
+          : Promise.resolve()
+        ).then(() => {
+          finish({
+            finalOutput: boundary.finalOutput,
+            error: null,
+            isError: false,
+            exitCode,
+          });
         });
         return;
       }
+      boundaryCompleting = true;
       idleTimedOut = true;
       const message = `${label} stalled with no output for ${prep.idleTimeoutSeconds}s.`;
       if (job.status === "running") {
         job.addEvent("error", "Idle timeout", message);
       }
-      if (child) terminateChild(child);
-      finish({
-        finalOutput: job.final_output,
-        error: message,
-        isError: true,
-        exitCode: child?.exitCode ?? null,
+      const activeChild = child;
+      if (activeChild) terminateChild(activeChild);
+      void (activeChild
+        ? waitForChildExit(activeChild, 2500)
+        : Promise.resolve()
+      ).then(() => {
+        finish({
+          finalOutput: job.final_output,
+          error: message,
+          isError: true,
+          exitCode: activeChild?.exitCode ?? null,
+        });
       });
     };
 
@@ -867,7 +918,7 @@ export function runPreparedJob(
     };
 
     const completeFromExit = (code: number | null): void => {
-      if (settled) return;
+      if (settled || boundaryCompleting) return;
       if (job.status === "cancelled" || job.cancelled) {
         finish({
           finalOutput: job.final_output,
@@ -948,7 +999,35 @@ export function runPreparedJob(
       });
     };
 
+    abortHandler = (): void => {
+      if (settled) return;
+      if (child) terminateChild(child);
+      if (!cancelGraceTimer) {
+        cancelGraceTimer = setTimeout(() => {
+          cancelGraceTimer = null;
+          if (settled) return;
+          finish({
+            finalOutput: job.final_output,
+            error: job.error ?? "Cancelled.",
+            isError: true,
+            exitCode: child?.exitCode ?? null,
+          });
+        }, 2500);
+        cancelGraceTimer.unref?.();
+      }
+    };
+    job.cancelSignal.addEventListener("abort", abortHandler, { once: true });
+
     try {
+      if (job.status === "cancelled" || job.cancelled || job.cancelSignal.aborted) {
+        finish({
+          finalOutput: job.final_output,
+          error: job.error ?? "Cancelled.",
+          isError: true,
+          exitCode: null,
+        });
+        return;
+      }
       child = spawnProcess(command, {
         cwd: prep.cwd,
         env: spawnEnv,
@@ -1007,6 +1086,7 @@ export function runPreparedJob(
         (parserMessage.length > 0 || hasCodexFileMessage);
 
       if (completedAtTimeoutCheck) {
+        boundaryCompleting = true;
         const finalOutput =
           parserMessage || fileMessage || job.final_output || null;
         if (job.status === "running") {
@@ -1017,12 +1097,18 @@ export function runPreparedJob(
           );
         }
         const exitCode = child?.exitCode ?? 0;
-        if (child) terminateChild(child);
-        finish({
-          finalOutput,
-          error: null,
-          isError: false,
-          exitCode,
+        const activeChild = child;
+        if (activeChild) terminateChild(activeChild);
+        void (activeChild
+          ? waitForChildExit(activeChild, 2500)
+          : Promise.resolve()
+        ).then(() => {
+          finish({
+            finalOutput,
+            error: null,
+            isError: false,
+            exitCode,
+          });
         });
         return;
       }
@@ -1035,7 +1121,16 @@ export function runPreparedJob(
           `${label} timed out after ${prep.timeoutSeconds}s.`,
         );
       }
-      if (child) terminateChild(child);
+      const activeChild = child;
+      if (activeChild) terminateChild(activeChild);
+      if (!cancelGraceTimer) {
+        cancelGraceTimer = setTimeout(() => {
+          cancelGraceTimer = null;
+          if (settled) return;
+          completeFromExit(activeChild?.exitCode ?? null);
+        }, 2500);
+        cancelGraceTimer.unref?.();
+      }
     }, prep.timeoutSeconds * 1000);
     timer.unref?.();
 

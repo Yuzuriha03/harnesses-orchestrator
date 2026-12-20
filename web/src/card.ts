@@ -17,6 +17,7 @@ interface StreamEvent {
 
 interface JobData {
   job_id: string;
+  agent_name?: string | null;
   label?: string | null;
   backend?: string;
   harness_id?: string;
@@ -34,6 +35,27 @@ interface JobData {
   error?: string | null;
 }
 
+type ActionKind = 'wait' | 'check' | 'steer' | 'cancel';
+
+interface TargetJobBrief {
+  job_id: string;
+  agent_name?: string | null;
+  label?: string | null;
+  status?: JobStatus;
+  elapsed_seconds?: number;
+  model?: string;
+}
+
+interface ActionRowState {
+  kind: ActionKind;
+  verb: string;
+  pending: boolean;
+  isError: boolean;
+  names: string[];
+  jobIds: string[];
+  meta: string;
+}
+
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const POLL_MS = 850;
 
@@ -46,6 +68,11 @@ const app = new App({ name: 'Worker Card', version: '0.7.0' }, {}, { autoResize:
 
 const cardRoot = document.getElementById('card-root') as HTMLDivElement;
 const cardEl = document.getElementById('worker-card') as HTMLDivElement;
+const actionRowEl = document.getElementById('action-row') as HTMLButtonElement;
+const actionIconEl = document.getElementById('action-icon') as HTMLSpanElement;
+const actionVerbEl = document.getElementById('action-verb') as HTMLSpanElement;
+const actionTargetEl = document.getElementById('action-target') as HTMLSpanElement;
+const actionMetaEl = document.getElementById('action-meta') as HTMLSpanElement;
 const statusIconEl = document.getElementById('status-icon') as HTMLSpanElement;
 const titleEl = document.getElementById('card-title') as HTMLSpanElement;
 const modelEl = document.getElementById('card-model') as HTMLSpanElement;
@@ -56,9 +83,12 @@ const drawerCloseBtn = document.getElementById('drawer-close-btn') as HTMLButton
 const drawerStepsEl = document.getElementById('drawer-steps') as HTMLUListElement;
 const drawerOutputEl = document.getElementById('drawer-output') as HTMLPreElement;
 
+let viewMode: 'card' | 'action' = 'card';
+let actionState: ActionRowState | null = null;
+let actionLookupGen = 0;
 let currentJobId: string | null = null;
 let currentJob: JobData | null = null;
-let inputHint: { label?: string; prompt?: string; model?: string } = {};
+let inputHint: { agent_name?: string; label?: string; prompt?: string; model?: string } = {};
 let events: StreamEvent[] = [];
 let nextSeq = 0;
 let pollTimer: number | null = null;
@@ -434,7 +464,124 @@ function renderDrawer(): void {
   reportSize();
 }
 
+function actionVerbLabel(kind: ActionKind): string {
+  switch (kind) {
+    case 'wait':
+      return 'WaitTasks';
+    case 'check':
+      return 'CheckTasks';
+    case 'steer':
+      return 'SteerTask';
+    case 'cancel':
+      return 'CancelTask';
+  }
+}
+
+function formatTargetNames(names: string[], fallbackIds: string[]): string {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of names) {
+    const clean = raw.trim();
+    if (!clean || seen.has(clean.toLowerCase())) continue;
+    seen.add(clean.toLowerCase());
+    unique.push(clean);
+  }
+  if (unique.length === 0) {
+    if (fallbackIds.length === 0) return 'All workers';
+    return fallbackIds.length <= 2
+      ? fallbackIds.join(', ')
+      : `${fallbackIds.slice(0, 2).join(', ')} +${fallbackIds.length - 2}`;
+  }
+  if (unique.length <= 3) return unique.join(', ');
+  return `${unique.slice(0, 2).join(', ')} +${unique.length - 2}`;
+}
+
+function renderActionRow(): void {
+  if (viewMode !== 'action' || !actionState) {
+    cardRoot.dataset.mode = 'card';
+    cardEl.hidden = false;
+    actionRowEl.hidden = true;
+    return;
+  }
+  cardRoot.dataset.mode = 'action';
+  cardEl.hidden = true;
+  drawerEl.hidden = true;
+  actionRowEl.hidden = false;
+  actionRowEl.dataset.error = String(actionState.isError);
+
+  if (actionState.pending) {
+    actionIconEl.hidden = false;
+    actionIconEl.replaceChildren();
+    const svg = createSvg(12, 12, 'card-spinner');
+    const track = document.createElementNS(SVG_NS, 'circle');
+    track.setAttribute('cx', '8');
+    track.setAttribute('cy', '8');
+    track.setAttribute('r', '5.5');
+    track.setAttribute('stroke', 'currentColor');
+    track.setAttribute('stroke-width', '1.7');
+    track.setAttribute('opacity', '0.24');
+    const arc = document.createElementNS(SVG_NS, 'path');
+    arc.setAttribute('d', 'M8 2.5A5.5 5.5 0 0 1 13.5 8');
+    arc.setAttribute('stroke', 'currentColor');
+    arc.setAttribute('stroke-width', '1.8');
+    arc.setAttribute('stroke-linecap', 'round');
+    svg.append(track, arc);
+    actionIconEl.append(svg);
+  } else {
+    actionIconEl.hidden = true;
+    actionIconEl.replaceChildren();
+  }
+
+  actionVerbEl.textContent = actionState.verb;
+  const targetText = formatTargetNames(actionState.names, actionState.jobIds);
+  actionTargetEl.textContent = targetText;
+  actionRowEl.title = actionState.meta
+    ? `${actionState.verb} · ${targetText} (${actionState.meta})`
+    : `${actionState.verb} · ${targetText}`;
+
+  if (actionState.meta) {
+    actionMetaEl.hidden = false;
+    actionMetaEl.textContent = `· ${actionState.meta}`;
+  } else {
+    actionMetaEl.hidden = true;
+    actionMetaEl.textContent = '';
+  }
+
+  reportSize();
+}
+
+async function resolveActionNamesFromServer(jobIds: string[], gen: number): Promise<void> {
+  if (jobIds.length === 0) return;
+  const resolved: string[] = [];
+  for (const id of jobIds.slice(0, 6)) {
+    if (gen !== actionLookupGen || viewMode !== 'action' || !actionState) return;
+    try {
+      const res = await app.callServerTool({
+        name: 'app_get_job',
+        arguments: { job_id: id, since_seq: 999999 },
+      });
+      const sc = res?.structuredContent as { job?: JobData } | undefined;
+      const name = sc?.job?.agent_name || sc?.job?.label || id;
+      resolved.push(name);
+    } catch {
+      resolved.push(id);
+    }
+  }
+  if (gen !== actionLookupGen || viewMode !== 'action' || !actionState) return;
+  if (resolved.length > 0 && actionState.names.length === 0) {
+    actionState = { ...actionState, names: resolved };
+    renderActionRow();
+  }
+}
+
 function renderCard(): void {
+  if (viewMode === 'action') {
+    renderActionRow();
+    return;
+  }
+  cardRoot.dataset.mode = 'card';
+  cardEl.hidden = false;
+  actionRowEl.hidden = true;
   const job = currentJob;
   const status: JobStatus | 'pending' = job?.status ?? 'pending';
   const running = job ? isActive(job.status) : true;
@@ -444,13 +591,15 @@ function renderCard(): void {
   setStatusIcon(status);
 
   const rawTitle =
+    job?.agent_name ||
+    inputHint.agent_name ||
     job?.label ||
     inputHint.label ||
     job?.prompt_preview ||
     job?.prompt ||
     inputHint.prompt ||
     'Worker task';
-  const title = humanizeTitle(rawTitle);
+  const title = job?.agent_name || inputHint.agent_name ? rawTitle : humanizeTitle(rawTitle);
   titleEl.textContent = title;
   titleEl.title = title;
 
@@ -599,27 +748,137 @@ cardEl.addEventListener('keydown', (e) => {
   }
 });
 
+actionRowEl.addEventListener('click', () => {
+  const focusId = actionState?.jobIds[0] || currentJobId;
+  if (focusId) currentJobId = focusId;
+  void openInMonitorOrExpand();
+});
+
 drawerCloseBtn.addEventListener('click', () => {
   inlineExpanded = false;
   renderDrawer();
 });
 
 app.ontoolinput = ({ arguments: args }) => {
-  if (args && typeof args === 'object') {
-    const rec = args as Record<string, unknown>;
-    inputHint = {
-      label: typeof rec.label === 'string' ? rec.label : undefined,
-      prompt: typeof rec.prompt === 'string' ? rec.prompt : undefined,
-      model: typeof rec.model === 'string' ? rec.model : undefined,
+  if (!args || typeof args !== 'object') return;
+  const rec = args as Record<string, unknown>;
+  const hasJobIds = Array.isArray(rec.job_ids);
+  const hasJobId = typeof rec.job_id === 'string' && rec.job_id.trim().length > 0;
+  const hasPrompt = typeof rec.prompt === 'string' && rec.prompt.trim().length > 0;
+
+  // Detect lifecycle action tools (WaitTasks / CheckTasks / SteerTask / CancelTask)
+  // before the tool result arrives so live waiting already shows the subagent name!
+  const isSteerInput = hasJobId && hasPrompt;
+  const isWaitInput = hasJobIds && !hasPrompt && ('mode' in rec || 'timeout_seconds' in rec);
+  const isCancelInput = !hasPrompt && 'reason' in rec && (hasJobId || hasJobIds);
+  const isCheckInput = !hasPrompt && !isWaitInput && !isCancelInput && (hasJobIds || 'tail_events' in rec || Object.keys(rec).length === 0);
+
+  if (isSteerInput || isWaitInput || isCancelInput || isCheckInput) {
+    const kind: ActionKind = isSteerInput
+      ? 'steer'
+      : isWaitInput
+        ? 'wait'
+        : isCancelInput
+          ? 'cancel'
+          : 'check';
+    const ids: string[] = [];
+    if (hasJobId) ids.push((rec.job_id as string).trim());
+    if (hasJobIds) {
+      for (const entry of rec.job_ids as unknown[]) {
+        if (typeof entry === 'string' && entry.trim()) ids.push(entry.trim());
+      }
+    }
+    viewMode = 'action';
+    currentJobId = ids[0] ?? null;
+    actionLookupGen += 1;
+    const gen = actionLookupGen;
+    actionState = {
+      kind,
+      verb: actionVerbLabel(kind),
+      pending: true,
+      isError: false,
+      names: [],
+      jobIds: ids,
+      meta: isSteerInput && typeof rec.mode === 'string' ? rec.mode : '',
     };
-    renderCard();
+    renderActionRow();
+    if (ids.length > 0) {
+      void resolveActionNamesFromServer(ids, gen);
+    }
+    return;
   }
+
+  viewMode = 'card';
+  inputHint = {
+    agent_name: typeof rec.agent_name === 'string' ? rec.agent_name : undefined,
+    label: typeof rec.label === 'string' ? rec.label : undefined,
+    prompt: typeof rec.prompt === 'string' ? rec.prompt : undefined,
+    model: typeof rec.model === 'string' ? rec.model : undefined,
+  };
+  renderCard();
 };
 
 app.ontoolresult = (result) => {
   const sc = result?.structuredContent as
-    | { job?: JobData; job_id?: string }
+    | {
+        action?: ActionKind;
+        agent_names?: string[];
+        target_jobs?: TargetJobBrief[];
+        mode?: string;
+        timed_out?: boolean;
+        active_ids?: string[];
+        cancelled_count?: number;
+        job?: JobData;
+        job_id?: string;
+        job_ids?: string[];
+      }
     | undefined;
+
+  if (sc?.action && ['wait', 'check', 'steer', 'cancel'].includes(sc.action)) {
+    stopPolling();
+    viewMode = 'action';
+    actionLookupGen += 1;
+    const targetJobs = Array.isArray(sc.target_jobs) ? sc.target_jobs : [];
+    const ids = targetJobs.length > 0
+      ? targetJobs.map((entry) => entry.job_id)
+      : Array.isArray(sc.job_ids)
+        ? sc.job_ids
+        : sc.job_id
+          ? [sc.job_id]
+          : actionState?.jobIds ?? [];
+    const names = Array.isArray(sc.agent_names) && sc.agent_names.length > 0
+      ? sc.agent_names
+      : targetJobs.map((entry) => entry.agent_name || entry.label || entry.job_id);
+
+    let meta = '';
+    if (sc.action === 'wait') {
+      if (sc.timed_out) {
+        const runningCount = Array.isArray(sc.active_ids) ? sc.active_ids.length : 0;
+        meta = runningCount > 0 ? `still running` : 'timed out';
+      } else if (targetJobs.length === 1 && typeof targetJobs[0].elapsed_seconds === 'number') {
+        meta = formatDuration(targetJobs[0].elapsed_seconds);
+      }
+    } else if (sc.action === 'steer' && typeof sc.mode === 'string') {
+      meta = sc.mode;
+    } else if (sc.action === 'cancel' && typeof sc.cancelled_count === 'number') {
+      meta = sc.cancelled_count > 0 ? 'cancelled' : 'already finished';
+    }
+
+    currentJobId = ids[0] ?? null;
+    actionState = {
+      kind: sc.action,
+      verb: actionVerbLabel(sc.action),
+      pending: false,
+      isError: result?.isError === true,
+      names,
+      jobIds: ids,
+      meta,
+    };
+    renderActionRow();
+    return;
+  }
+
+  viewMode = 'card';
   const jobId = sc?.job_id || sc?.job?.job_id;
   if (typeof jobId === 'string' && jobId) {
     startTrackingJob(jobId, sc?.job);
@@ -638,6 +897,11 @@ app.ontoolresult = (result) => {
 
 app.ontoolcancelled = () => {
   stopPolling();
+  if (viewMode === 'action' && actionState) {
+    actionState = { ...actionState, pending: false };
+    renderActionRow();
+    return;
+  }
   if (currentJob && isActive(currentJob.status)) {
     currentJob = { ...currentJob, status: 'cancelled' };
     renderCard();

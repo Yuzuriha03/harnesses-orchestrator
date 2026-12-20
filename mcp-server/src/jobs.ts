@@ -25,6 +25,7 @@ import { Semaphore, type ReleaseFn } from "./semaphore.ts";
 import { SessionStore } from "./sessions.ts";
 import { terminateChild, waitForChildExit } from "./process-utils.ts";
 import { runPreparedJob } from "./runner.ts";
+import { removeTempWorktree } from "./worktree.ts";
 import { clipText, errorMessage, singleLine } from "./util.ts";
 import {
   MAX_HISTORY_JOBS,
@@ -75,6 +76,7 @@ export interface JobParams {
   conversation_id?: string | null;
   conversation_title?: string | null;
   role?: "execution" | "advisor" | null;
+  agent_name?: string | null;
   onSession?: (sessionId: string) => void;
 }
 
@@ -109,6 +111,7 @@ export class Job implements StreamSink {
   conversation_id: string | null = null;
   conversation_title: string | null = null;
   role: "execution" | "advisor" | null = null;
+  agent_name: string | null = null;
   child: ChildProcess | null = null;
   cancelled = false;
   pendingFollowups: PendingFollowup[] = [];
@@ -144,6 +147,7 @@ export class Job implements StreamSink {
     this.conversation_id = params.conversation_id?.trim() || null;
     this.conversation_title = params.conversation_title?.trim() || null;
     this.role = params.role ?? null;
+    this.agent_name = params.agent_name?.trim() || null;
     this.from_history = params.from_history === true;
     this.originSandbox = params.originSandbox;
     this.originWorktreeFlag = params.originWorktreeFlag;
@@ -261,6 +265,7 @@ export class Job implements StreamSink {
       conversation_id: this.conversation_id,
       conversation_title: this.conversation_title,
       role: this.role,
+      agent_name: this.agent_name,
     };
   }
 
@@ -316,6 +321,10 @@ export class Job implements StreamSink {
         ? { conversation_title: this.conversation_title }
         : {}),
       ...(this.role !== null ? { role: this.role } : {}),
+      ...(this.agent_name !== null ? { agent_name: this.agent_name } : {}),
+      ...(this.originSandbox !== undefined
+        ? { origin_sandbox: this.originSandbox }
+        : {}),
     };
   }
 }
@@ -348,6 +357,7 @@ export interface CreateJobParams {
   conversation_id?: string | null;
   conversation_title?: string | null;
   role?: "execution" | "advisor" | null;
+  agent_name?: string | null;
 }
 
 export class JobManager {
@@ -420,14 +430,24 @@ export class JobManager {
     return this.jobs.get(jobId);
   }
 
+  isJobActive(jobId: string): boolean {
+    return this.activeRuns.has(jobId);
+  }
+
   listSummaries(now: number = this.now()): JobSummary[] {
     return [...this.jobs.values()]
       .sort((a, b) => b.order - a.order)
       .map((job) => job.summary(now));
   }
 
-  createJob(params: CreateJobParams): Job {
-    this.pruneForNewJob();
+  createJob(
+    params: CreateJobParams,
+    options?: { protectJobIds?: Iterable<string> },
+  ): Job {
+    const protectedSet = options?.protectJobIds
+      ? new Set(options.protectJobIds)
+      : undefined;
+    this.pruneForNewJob(protectedSet);
     const jobId = randomBytes(6).toString("hex");
     const order = ++this.orderCounter;
     const job = new Job({
@@ -448,11 +468,16 @@ export class JobManager {
       conversation_id: params.conversation_id ?? null,
       conversation_title: params.conversation_title ?? null,
       role: params.role ?? null,
+      agent_name: params.agent_name ?? null,
       onSession: (sessionId) => {
         this.sessions.set(sessionId, {
           backend: job.backend,
           model: job.model,
           harness_id: job.harness_id,
+          sandbox: job.originSandbox,
+          role: job.role,
+          worktree: job.worktree,
+          agent_name: job.agent_name,
         });
       },
     });
@@ -508,6 +533,11 @@ export class JobManager {
           snapshot.role === "execution" || snapshot.role === "advisor"
             ? snapshot.role
             : null,
+        agent_name:
+          typeof snapshot.agent_name === "string"
+            ? snapshot.agent_name
+            : null,
+        originSandbox: snapshot.origin_sandbox,
       });
       job.status = snapshot.status;
       job.finished_at_ms = snapshot.finished_at_ms ?? null;
@@ -541,6 +571,10 @@ export class JobManager {
           backend: job.backend,
           model: job.model,
           harness_id: job.harness_id,
+          sandbox: job.originSandbox,
+          role: job.role,
+          worktree: job.worktree,
+          agent_name: job.agent_name,
         });
       }
       loaded += 1;
@@ -595,6 +629,13 @@ export class JobManager {
           prep.worktree = workspace.worktree;
           prep.cwd = workspace.cwd;
           job.worktree = workspace.worktree;
+          if (job.cancelled || job.status === "cancelled" || this.shuttingDown) {
+            if (workspace.worktree) {
+              removeTempWorktree(workspace.worktree);
+              job.worktree = null;
+            }
+            return;
+          }
         }
         job.status = "running";
         const effortNote = prep.reasoning_effort
@@ -698,18 +739,40 @@ export class JobManager {
     const child = job.child;
     if (child) terminateChild(child);
     this.persistHistorySoon();
-    job.resolveDone();
+    // Tie job.done settlement to actual child exit when a run is active (H2).
+    const hasLiveChild =
+      Boolean(child) && child!.exitCode === null && child!.signalCode === null;
+    if (!this.activeRuns.has(job.job_id) || !hasLiveChild) {
+      job.resolveDone();
+    }
     return { cancelled: true, status: "cancelled" };
+  }
+
+  private isWorktreeReferencedByAnyJob(worktreePath: string): boolean {
+    const needle = worktreePath.toLowerCase();
+    for (const job of this.jobs.values()) {
+      if (job.worktree && job.worktree.toLowerCase() === needle) {
+        return true;
+      }
+    }
+    return false;
   }
 
   clearFinished(): number {
     let removed = 0;
     const removedIds: string[] = [];
+    const candidateWorktrees: string[] = [];
     for (const [jobId, job] of this.jobs) {
-      if (isTerminalStatus(job.status)) {
+      if (isTerminalStatus(job.status) && !this.activeRuns.has(jobId)) {
+        if (job.worktree) candidateWorktrees.push(job.worktree);
         this.jobs.delete(jobId);
         removedIds.push(jobId);
         removed += 1;
+      }
+    }
+    for (const wt of candidateWorktrees) {
+      if (!this.isWorktreeReferencedByAnyJob(wt)) {
+        removeTempWorktree(wt);
       }
     }
     if (removed > 0) this.persistHistorySoon(removedIds);
@@ -845,18 +908,49 @@ export class JobManager {
     this.persistHistorySoon();
   }
 
-  private pruneForNewJob(): void {
+  private collectProtectedChainIds(extra?: ReadonlySet<string>): Set<string> {
+    const protectedIds = new Set<string>(extra);
+    for (const job of this.jobs.values()) {
+      if (!isTerminalStatus(job.status) || this.activeRuns.has(job.job_id)) {
+        let cursor: Job | undefined = job;
+        let hops = 0;
+        while (cursor && hops < 64) {
+          protectedIds.add(cursor.job_id);
+          cursor = cursor.steered_from_job_id
+            ? this.jobs.get(cursor.steered_from_job_id)
+            : undefined;
+          hops += 1;
+        }
+      }
+    }
+    return protectedIds;
+  }
+
+  private pruneForNewJob(extraProtected?: ReadonlySet<string>): void {
     if (this.jobs.size < this.maxStoredJobs) return;
+    const protectedIds = this.collectProtectedChainIds(extraProtected);
     const finished = [...this.jobs.values()]
-      .filter((job) => isTerminalStatus(job.status))
+      .filter(
+        (job) =>
+          isTerminalStatus(job.status) &&
+          !this.activeRuns.has(job.job_id) &&
+          !protectedIds.has(job.job_id),
+      )
       .sort((a, b) => {
         const aFinished = a.finished_at_ms ?? a.started_at_ms;
         const bFinished = b.finished_at_ms ?? b.started_at_ms;
         return aFinished - bFinished;
       });
+    const prunedWorktrees: string[] = [];
     for (const job of finished) {
       if (this.jobs.size < this.maxStoredJobs) break;
+      if (job.worktree) prunedWorktrees.push(job.worktree);
       this.jobs.delete(job.job_id);
+    }
+    for (const wt of prunedWorktrees) {
+      if (!this.isWorktreeReferencedByAnyJob(wt)) {
+        removeTempWorktree(wt);
+      }
     }
     if (this.jobs.size >= this.maxStoredJobs) {
       throw new Error(

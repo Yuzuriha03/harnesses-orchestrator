@@ -1,10 +1,14 @@
-import type { Backend } from "./types.ts";
+import type { Backend, SandboxMode } from "./types.ts";
 import { MAX_SESSIONS } from "./config.ts";
 
 export interface SessionRecord {
   backend: Backend;
   model: string;
   harness_id?: string;
+  sandbox?: SandboxMode;
+  role?: "execution" | "advisor" | null;
+  worktree?: string | null;
+  agent_name?: string | null;
 }
 
 /**
@@ -28,6 +32,18 @@ export class SessionStore {
     };
     if (record.harness_id && record.harness_id !== record.backend) {
       stored.harness_id = record.harness_id;
+    }
+    if (record.sandbox) {
+      stored.sandbox = record.sandbox;
+    }
+    if (record.role === "execution" || record.role === "advisor") {
+      stored.role = record.role;
+    }
+    if (record.worktree) {
+      stored.worktree = record.worktree;
+    }
+    if (record.agent_name?.trim()) {
+      stored.agent_name = record.agent_name.trim();
     }
     this.records.set(id, stored);
     while (this.records.size > this.maxSessions) {
