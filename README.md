@@ -44,7 +44,7 @@ Antigravity Main Model (Orchestrator)
   │     ├── SteerTask / CancelTask                      (Mid-run followup/interrupt steering & pool cancellation)
   │     ├── RunTask / ResumeTask                        (Sync/async single-task & auto-routed session resume)
   │     ├── ListHarnesses                               (Live discovery of enabled harnesses & models)
-  │     └── OpenMonitor                                 (Opens Workers Monitor side pane; legacy worker_* aliases supported)
+  │     └── OpenMonitor                                 (Opens Workers Monitor side pane)
   │
   ├── 3-Tier Harness Backends (Native → ACP → Custom, LF-framed streaming)
   │     ├── Tier 1 · Native (13)  Pi, Codex, DSH, Claude, Gemini, OpenCode, Copilot, Cursor, Qwen, Kimi, Droid, Amp, Goose
@@ -98,15 +98,15 @@ After installation:
 
 | Tool | Purpose |
 | --- | --- |
-| `StartTask` *(alias: `worker_start`)* | Launch an async background worker (supports `role: "execution" \| "advisor"`, `harness`, `model`, `reasoning_effort`, `sandbox`, `worktree`, `context_files`, `idle_timeout_seconds`) and return `job_id` immediately. |
-| `WaitTasks` *(alias: `worker_wait`)* | Wait for one or more `job_ids` with configurable `timeout_seconds`, `mode: "all" \| "any"`, and live MCP `notifications/progress` updates. |
-| `CheckTasks` *(alias: `worker_status`)* | Poll current status (`queued` / `running` / `done` / `error` / `cancelled`), elapsed time, and optional `tail_events` (last N redacted events) to inspect live progress. |
-| `RunTask` *(alias: `worker_exec`)* | Run a single fast task synchronously while streaming live in Workers Monitor and via MCP progress notifications. |
-| `ResumeTask` *(alias: `worker_resume`)* | Resume a prior session by `session_id` (supports `async: true` for long follow-ups; auto-routes back to the original harness & model). |
-| `SteerTask` *(alias: `worker_steer`)* | Steer an active, queued, or finished worker (`mode: "followup"` queues an automatic follow-up resume once the current turn finishes; `mode: "interrupt"` stops cleanly and immediately resumes the session while preserving its worktree). |
-| `CancelTask` *(alias: `worker_cancel`)* | Cancel one or more queued or running worker jobs (terminates process trees, clears queued follow-ups, and frees pool slots immediately). |
-| `ListHarnesses` *(alias: `worker_list_harnesses`)* | Inspect currently enabled harnesses, model profiles, `defaultExecutionProfile` / `defaultAdvisorProfile`, live `policy`, and concurrency limits (credentials/env strictly redacted). |
-| `OpenMonitor` *(alias: `open_monitor`)* | Open or focus the **Workers Monitor** MCP App side pane (`aux_pane` & `global`). |
+| `StartTask` | Launch an async background worker (supports `role: "execution" \| "advisor"`, `harness`, `model`, `reasoning_effort`, `sandbox`, `worktree`, `context_files`, `idle_timeout_seconds`) and return `job_id` immediately. |
+| `WaitTasks` | Wait for one or more `job_ids` with configurable `timeout_seconds`, `mode: "all" \| "any"`, and live MCP `notifications/progress` updates. |
+| `CheckTasks` | Poll current status (`queued` / `running` / `done` / `error` / `cancelled`), elapsed time, and optional `tail_events` (last N redacted events) to inspect live progress. |
+| `RunTask` | Run a single fast task synchronously while streaming live in Workers Monitor and via MCP progress notifications. |
+| `ResumeTask` | Resume a prior session by `session_id` (supports `async: true` for long follow-ups; auto-routes back to the original harness & model). |
+| `SteerTask` | Steer an active, queued, or finished worker (`mode: "followup"` queues an automatic follow-up resume once the current turn finishes; `mode: "interrupt"` stops cleanly and immediately resumes the session while preserving its worktree). |
+| `CancelTask` | Cancel one or more queued or running worker jobs (terminates process trees, clears queued follow-ups, and frees pool slots immediately). |
+| `ListHarnesses` | Inspect currently enabled harnesses, model profiles, `defaultExecutionProfile` / `defaultAdvisorProfile`, live `policy`, and concurrency limits (credentials/env strictly redacted). |
+| `OpenMonitor` | Open or focus the **Workers Monitor** MCP App side pane (`aux_pane` & `global`). |
 
 ### App-Only Tools (`visibility: ["app"]`, Hidden from Model)
 

@@ -9,11 +9,7 @@ import {
   SUPPORTED_PROTOCOL_VERSIONS,
   WORKER_CARD_URI,
 } from "./config.ts";
-import {
-  TOOL_DEFINITIONS,
-  getToolDefinition,
-  resolveCanonicalToolName,
-} from "./tool-definitions.ts";
+import { TOOL_DEFINITIONS, getToolDefinition } from "./tool-definitions.ts";
 import { validateToolArguments } from "./validation.ts";
 import {
   JobManager,
@@ -2139,14 +2135,13 @@ export class OrchestratorServer {
     rawArgs: unknown,
     inflight?: InflightRequest,
   ): Promise<ToolResult> {
-    const canonicalName = resolveCanonicalToolName(name);
-    const definition = getToolDefinition(canonicalName);
+    const definition = getToolDefinition(name);
     if (!definition) {
       throw new RpcError(-32602, `Unknown tool: ${name}`);
     }
 
     if (
-      (canonicalName === "SteerTask" || canonicalName === "app_steer_job") &&
+      (name === "SteerTask" || name === "app_steer_job") &&
       rawArgs &&
       typeof rawArgs === "object" &&
       !Array.isArray(rawArgs)
@@ -2159,14 +2154,14 @@ export class OrchestratorServer {
 
     let args: Record<string, unknown>;
     try {
-      args = validateToolArguments(canonicalName, rawArgs);
+      args = validateToolArguments(name, rawArgs);
     } catch (error) {
       return errorResult(errorMessage(error));
     }
 
     try {
       this.currentConfig();
-      switch (canonicalName) {
+      switch (name) {
         case "RunTask":
           return await this.runJobSync(args, inflight);
         case "StartTask":

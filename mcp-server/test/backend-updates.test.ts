@@ -11,10 +11,8 @@ import {
   type ModelProfile,
 } from "../src/user-config.ts";
 import {
-  LEGACY_TOOL_ALIASES,
   TOOL_DEFINITIONS,
   getToolDefinition,
-  resolveCanonicalToolName,
 } from "../src/tool-definitions.ts";
 import { validateToolArguments } from "../src/validation.ts";
 import { discoverModels } from "../src/model-discovery.ts";
@@ -170,34 +168,26 @@ test("userAdded is preserved and validated on HarnessConfig and ModelProfile", (
   assert.throws(() => validateUserConfig(badModel), /userAdded.*boolean/);
 });
 
-test("legacy worker_* and open_monitor aliases resolve to canonical tools and execute via RPC", async () => {
-  assert.deepEqual(LEGACY_TOOL_ALIASES, {
-    worker_exec: "RunTask",
-    worker_start: "StartTask",
-    worker_wait: "WaitTasks",
-    worker_status: "CheckTasks",
-    worker_resume: "ResumeTask",
-    worker_steer: "SteerTask",
-    worker_cancel: "CancelTask",
-    worker_list_harnesses: "ListHarnesses",
-    open_monitor: "OpenMonitor",
-  });
-  for (const [legacy, canonical] of Object.entries(LEGACY_TOOL_ALIASES)) {
-    assert.equal(resolveCanonicalToolName(legacy), canonical);
-    assert.equal(resolveCanonicalToolName(canonical), canonical);
-    assert.equal(getToolDefinition(legacy)?.name, canonical);
+test("legacy worker_* and open_monitor names are rejected as unknown tools", async () => {
+  const legacyNames = [
+    "worker_exec",
+    "worker_start",
+    "worker_wait",
+    "worker_status",
+    "worker_resume",
+    "worker_steer",
+    "worker_cancel",
+    "worker_list_harnesses",
+    "open_monitor",
+  ];
+  for (const legacy of legacyNames) {
+    assert.equal(getToolDefinition(legacy), undefined);
+    assert.equal(
+      TOOL_DEFINITIONS.some((tool) => tool.name === legacy),
+      false,
+    );
+    assert.throws(() => validateToolArguments(legacy, {}), /Unknown tool/);
   }
-  assert.equal(
-    TOOL_DEFINITIONS.some((tool) =>
-      Object.prototype.hasOwnProperty.call(LEGACY_TOOL_ALIASES, tool.name),
-    ),
-    false,
-  );
-  assert.doesNotThrow(() => validateToolArguments("worker_exec", { prompt: "x" }));
-  assert.throws(
-    () => validateToolArguments("worker_wait", { job_ids: [] }),
-    /non-empty array/,
-  );
 
   const mock = makeMockEnv();
   const server = new OrchestratorServer({
@@ -205,35 +195,28 @@ test("legacy worker_* and open_monitor aliases resolve to canonical tools and ex
     disableHistory: true,
   });
   try {
-    const legacyExec = asSingle(
-      await server.handleMessage({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "tools/call",
-        params: {
-          name: "worker_exec",
-          arguments: {
-            prompt: "legacy alias",
-            harness: "pi",
-            model: "magpie/deepseek-flash",
-            workdir: mock.dir,
-          },
-        },
-      }),
-    );
-    assert.equal(legacyExec.error, undefined);
-    const legacyResult = legacyExec.result as Record<string, any>;
-    assert.match(String(legacyResult.content[0].text), /done:legacy alias/);
+    for (let i = 0; i < legacyNames.length; i += 1) {
+      const legacy = legacyNames[i];
+      const res = asSingle(
+        await server.handleMessage({
+          jsonrpc: "2.0",
+          id: i + 1,
+          method: "tools/call",
+          params: { name: legacy, arguments: {} },
+        }),
+      );
+      assert.equal(res.error?.code, -32602, `expected -32602 for ${legacy}`);
+    }
 
     const canonicalExec = asSingle(
       await server.handleMessage({
         jsonrpc: "2.0",
-        id: 2,
+        id: 100,
         method: "tools/call",
         params: {
           name: "RunTask",
           arguments: {
-            prompt: "canonical alias",
+            prompt: "canonical call",
             harness: "pi",
             model: "magpie/deepseek-flash",
             workdir: mock.dir,
@@ -243,59 +226,7 @@ test("legacy worker_* and open_monitor aliases resolve to canonical tools and ex
     );
     assert.equal(canonicalExec.error, undefined);
     const canonicalResult = canonicalExec.result as Record<string, any>;
-    assert.match(String(canonicalResult.content[0].text), /done:canonical alias/);
-
-    const legacyMonitor = asSingle(
-      await server.handleMessage({
-        jsonrpc: "2.0",
-        id: 3,
-        method: "tools/call",
-        params: { name: "open_monitor", arguments: {} },
-      }),
-    );
-    const canonicalMonitor = asSingle(
-      await server.handleMessage({
-        jsonrpc: "2.0",
-        id: 4,
-        method: "tools/call",
-        params: { name: "OpenMonitor", arguments: {} },
-      }),
-    );
-    assert.equal(legacyMonitor.error, undefined);
-    assert.equal(canonicalMonitor.error, undefined);
-    assert.equal(
-      typeof (legacyMonitor.result as Record<string, any>).structuredContent,
-      "object",
-    );
-    assert.equal(
-      typeof (canonicalMonitor.result as Record<string, any>).structuredContent,
-      "object",
-    );
-
-    const legacyStatus = asSingle(
-      await server.handleMessage({
-        jsonrpc: "2.0",
-        id: 5,
-        method: "tools/call",
-        params: { name: "worker_status", arguments: {} },
-      }),
-    );
-    const canonicalStatus = asSingle(
-      await server.handleMessage({
-        jsonrpc: "2.0",
-        id: 6,
-        method: "tools/call",
-        params: { name: "CheckTasks", arguments: {} },
-      }),
-    );
-    assert.deepEqual(
-      (legacyStatus.result as Record<string, any>).structuredContent.jobs.map(
-        (job: Record<string, any>) => job.job_id,
-      ),
-      (canonicalStatus.result as Record<string, any>).structuredContent.jobs.map(
-        (job: Record<string, any>) => job.job_id,
-      ),
-    );
+    assert.match(String(canonicalResult.content[0].text), /done:canonical call/);
   } finally {
     await server.shutdownAndWait(2500);
     mock.cleanup();
@@ -445,7 +376,7 @@ test("WaitTasks emits progress for active/completed jobs and clears timers on ca
       id: 4,
       method: "tools/call",
       params: {
-        name: "worker_wait",
+        name: "WaitTasks",
         arguments: { job_ids: [nextId], timeout_seconds: 30 },
         _meta: { progressToken: "wait-cancel" },
       },

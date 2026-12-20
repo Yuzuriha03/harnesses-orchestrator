@@ -229,7 +229,7 @@ test("tools/list exposes CancelTask, WaitTasks.mode, CheckTasks.tail_events, tit
   }
 });
 
-test("worker_cancel cancels a single job_id with default reason and handles finished/missing/invalid input", async () => {
+test("CancelTask cancels a single job_id with default reason and handles finished/missing/invalid input", async () => {
   const mock = makeMockEnv();
   const server = new OrchestratorServer({
     env: mock.env,
@@ -237,14 +237,14 @@ test("worker_cancel cancels a single job_id with default reason and handles fini
     disableHistory: true,
   });
   try {
-    const invalid = await callTool(server, 1, "worker_cancel", {});
+    const invalid = await callTool(server, 1, "CancelTask", {});
     assert.equal(invalid.isError, true);
     assert.equal(
       invalid.content[0].text,
       "Provide 'job_id' or a non-empty 'job_ids' array.",
     );
 
-    const invalidBlank = await callTool(server, 2, "worker_cancel", {
+    const invalidBlank = await callTool(server, 2, "CancelTask", {
       job_id: "   ",
       job_ids: ["  "],
     });
@@ -254,7 +254,7 @@ test("worker_cancel cancels a single job_id with default reason and handles fini
       "Provide 'job_id' or a non-empty 'job_ids' array.",
     );
 
-    const started = await callTool(server, 3, "worker_start", {
+    const started = await callTool(server, 3, "StartTask", {
       prompt: "quick task",
       harness: "pi",
       model: "magpie/deepseek-flash",
@@ -265,7 +265,7 @@ test("worker_cancel cancels a single job_id with default reason and handles fini
     assert.ok(doneJob);
     await waitFor(() => doneJob.status === "done");
 
-    const cancelFinished = await callTool(server, 4, "worker_cancel", {
+    const cancelFinished = await callTool(server, 4, "CancelTask", {
       job_id: doneId,
     });
     assert.equal(cancelFinished.isError, undefined);
@@ -275,7 +275,7 @@ test("worker_cancel cancels a single job_id with default reason and handles fini
     });
     assert.match(cancelFinished.content[0].text, /already done/);
 
-    const slowStart = await callTool(server, 5, "worker_start", {
+    const slowStart = await callTool(server, 5, "StartTask", {
       prompt: "[SLOW] single cancel",
       harness: "pi",
       model: "magpie/deepseek-flash",
@@ -289,7 +289,7 @@ test("worker_cancel cancels a single job_id with default reason and handles fini
     );
     await waitFor(() => server.manager.semaphore.active === 1);
 
-    const queued = await callTool(server, 6, "worker_steer", {
+    const queued = await callTool(server, 6, "SteerTask", {
       job_id: slowId,
       prompt: "queued follow-up should be cleared",
       mode: "followup",
@@ -297,7 +297,7 @@ test("worker_cancel cancels a single job_id with default reason and handles fini
     assert.equal(queued.structuredContent.status, "queued_followup");
     assert.equal(slowJob.pendingFollowups.length, 1);
 
-    const cancelSingle = await callTool(server, 7, "worker_cancel", {
+    const cancelSingle = await callTool(server, 7, "CancelTask", {
       job_id: slowId,
     });
     assert.equal(cancelSingle.isError, undefined);
@@ -313,7 +313,7 @@ test("worker_cancel cancels a single job_id with default reason and handles fini
     await server.manager.awaitJobSettled(slowId);
     await waitFor(() => server.manager.semaphore.active === 0);
 
-    const missing = await callTool(server, 8, "worker_cancel", {
+    const missing = await callTool(server, 8, "CancelTask", {
       job_id: "missing-only",
     });
     assert.equal(missing.isError, undefined);
@@ -329,7 +329,7 @@ test("worker_cancel cancels a single job_id with default reason and handles fini
   }
 });
 
-test("worker_cancel accepts multiple job_ids, dedupes them, trims/clips reason, clears follow-ups, and releases pool slots", async () => {
+test("CancelTask accepts multiple job_ids, dedupes them, trims/clips reason, clears follow-ups, and releases pool slots", async () => {
   const mock = makeMockEnv();
   const server = new OrchestratorServer({
     env: mock.env,
@@ -337,7 +337,7 @@ test("worker_cancel accepts multiple job_ids, dedupes them, trims/clips reason, 
     disableHistory: true,
   });
   try {
-    const runningStart = await callTool(server, 1, "worker_start", {
+    const runningStart = await callTool(server, 1, "StartTask", {
       prompt: "[SLOW] running job",
       harness: "pi",
       model: "magpie/deepseek-flash",
@@ -351,7 +351,7 @@ test("worker_cancel accepts multiple job_ids, dedupes them, trims/clips reason, 
     );
     await waitFor(() => server.manager.semaphore.active === 1);
 
-    const steered = await callTool(server, 2, "worker_steer", {
+    const steered = await callTool(server, 2, "SteerTask", {
       job_id: runningId,
       prompt: "queued follow-up must be dropped",
       mode: "followup",
@@ -359,7 +359,7 @@ test("worker_cancel accepts multiple job_ids, dedupes them, trims/clips reason, 
     assert.equal(steered.structuredContent.status, "queued_followup");
     assert.equal(runningJob.pendingFollowups.length, 1);
 
-    const queuedStart = await callTool(server, 3, "worker_start", {
+    const queuedStart = await callTool(server, 3, "StartTask", {
       prompt: "queued behind the only slot",
       harness: "pi",
       model: "magpie/deepseek-flash",
@@ -372,7 +372,7 @@ test("worker_cancel accepts multiple job_ids, dedupes them, trims/clips reason, 
     await waitFor(() => server.manager.semaphore.pending === 1);
 
     const longReason = `  ${"r".repeat(240)}  `;
-    const cancelled = await callTool(server, 4, "worker_cancel", {
+    const cancelled = await callTool(server, 4, "CancelTask", {
       job_id: `  ${runningId}  `,
       job_ids: [queuedId, runningId, queuedId],
       reason: longReason,
@@ -407,7 +407,7 @@ test("worker_cancel accepts multiple job_ids, dedupes them, trims/clips reason, 
     assert.equal(readLog(mock.logPath).length, 1);
 
     // Pool slot is immediately reusable after cancellation.
-    const nextStart = await callTool(server, 5, "worker_start", {
+    const nextStart = await callTool(server, 5, "StartTask", {
       prompt: "after cancel",
       harness: "pi",
       model: "magpie/deepseek-flash",
@@ -417,7 +417,7 @@ test("worker_cancel accepts multiple job_ids, dedupes them, trims/clips reason, 
     assert.ok(nextJob);
     await waitFor(() => nextJob.status === "done");
 
-    const mixed = await callTool(server, 6, "worker_cancel", {
+    const mixed = await callTool(server, 6, "CancelTask", {
       job_ids: [runningId, "not-found"],
       reason: "  already stopped  ",
     });
@@ -434,7 +434,7 @@ test("worker_cancel accepts multiple job_ids, dedupes them, trims/clips reason, 
   }
 });
 
-test("worker_wait(mode='any') returns when the fast job finishes while the slow job keeps running, and returns immediately for already-terminal jobs", async () => {
+test("WaitTasks(mode='any') returns when the fast job finishes while the slow job keeps running, and returns immediately for already-terminal jobs", async () => {
   const mock = makeMockEnv({ MOCK_FAST_DELAY_MS: "400" });
   const server = new OrchestratorServer({
     env: mock.env,
@@ -442,13 +442,13 @@ test("worker_wait(mode='any') returns when the fast job finishes while the slow 
     disableHistory: true,
   });
   try {
-    const slowStart = await callTool(server, 1, "worker_start", {
+    const slowStart = await callTool(server, 1, "StartTask", {
       prompt: "[SLOW] background task",
       harness: "pi",
       model: "magpie/deepseek-flash",
       workdir: mock.dir,
     });
-    const fastStart = await callTool(server, 2, "worker_start", {
+    const fastStart = await callTool(server, 2, "StartTask", {
       prompt: "[FAST_DELAY] quick task",
       harness: "pi",
       model: "magpie/deepseek-flash",
@@ -465,7 +465,7 @@ test("worker_wait(mode='any') returns when the fast job finishes while the slow 
     );
 
     const started = Date.now();
-    const waited = await callTool(server, 3, "worker_wait", {
+    const waited = await callTool(server, 3, "WaitTasks", {
       job_ids: [slowId, fastId],
       timeout_seconds: 30,
       mode: "any",
@@ -501,7 +501,7 @@ test("worker_wait(mode='any') returns when the fast job finishes while the slow 
 
     // Passing an already-terminal job returns immediately without waiting for slow.
     const startedImmediate = Date.now();
-    const immediate = await callTool(server, 4, "worker_wait", {
+    const immediate = await callTool(server, 4, "WaitTasks", {
       job_ids: [slowId, fastId],
       timeout_seconds: 30,
       mode: "any",
@@ -564,7 +564,7 @@ test("Codex AppX discovery skips higher-version runtime packages that do not con
   }
 });
 
-test("worker_status(tail_events) returns bounded redacted recent events while omitting it preserves summaries", async () => {
+test("CheckTasks(tail_events) returns bounded redacted recent events while omitting it preserves summaries", async () => {
   const dir = tmpDir("harnesses-parity-status-");
   const secret = ["very", "secret", "token", "value"].join("-");
   const env = { ...process.env, HARNESSES_DATA_DIR: dir };
@@ -608,7 +608,7 @@ test("worker_status(tail_events) returns bounded redacted recent events while om
     job.addEvent("message", "Message", `final answer uses ${secret}`);
 
     // Omitting tail_events keeps the exact JobSummary response shape.
-    const plain = await callTool(server, 1, "worker_status", {
+    const plain = await callTool(server, 1, "CheckTasks", {
       job_ids: [job.job_id],
     });
     assert.equal(plain.isError, undefined);
@@ -618,7 +618,7 @@ test("worker_status(tail_events) returns bounded redacted recent events while om
       Object.keys(plainJob).sort(),
       Object.keys(job.summary()).sort(),
     );
-    const zero = await callTool(server, 2, "worker_status", {
+    const zero = await callTool(server, 2, "CheckTasks", {
       job_ids: [job.job_id],
       tail_events: 0,
     });
@@ -628,7 +628,7 @@ test("worker_status(tail_events) returns bounded redacted recent events while om
       Object.keys(job.summary()).sort(),
     );
 
-    const tailed = await callTool(server, 3, "worker_status", {
+    const tailed = await callTool(server, 3, "CheckTasks", {
       job_ids: [job.job_id],
       tail_events: 3,
     });
@@ -665,7 +665,7 @@ test("worker_status(tail_events) returns bounded redacted recent events while om
     assert.ok(serialized.includes("[REDACTED]"));
 
     // No job_ids also supports tail_events.
-    const allJobs = await callTool(server, 4, "worker_status", {
+    const allJobs = await callTool(server, 4, "CheckTasks", {
       tail_events: 2,
     });
     assert.equal(allJobs.structuredContent.jobs.length, 1);
@@ -688,7 +688,7 @@ test("worker_status(tail_events) returns bounded redacted recent events while om
     for (let index = 0; index < 60; index += 1) {
       noisy.addEvent("tool_call", `call-${index}`, `payload ${index}`);
     }
-    const clamped = await callTool(server, 5, "worker_status", {
+    const clamped = await callTool(server, 5, "CheckTasks", {
       job_ids: [noisy.job_id],
       tail_events: 999,
     });
@@ -699,7 +699,7 @@ test("worker_status(tail_events) returns bounded redacted recent events while om
     assert.equal(clampedEvents[0]?.title, "call-10");
 
     // Missing ids still reported alongside tail events.
-    const missing = await callTool(server, 6, "worker_status", {
+    const missing = await callTool(server, 6, "CheckTasks", {
       job_ids: [job.job_id, "nope"],
       tail_events: 1,
     });

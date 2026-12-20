@@ -177,7 +177,7 @@ setInterval(() => {}, 1000);
   }
 });
 
-test("notifications/cancelled cancels an in-flight worker_exec job", async () => {
+test("notifications/cancelled cancels an in-flight RunTask job", async () => {
   const dir = tmpDir("harnesses-cancel-");
   const cli = path.join(dir, "fake-pi.mjs");
   fs.writeFileSync(cli, "setInterval(() => {}, 1000);\n", "utf8");
@@ -189,7 +189,7 @@ test("notifications/cancelled cancels an in-flight worker_exec job", async () =>
       id: 42,
       method: "tools/call",
       params: {
-        name: "worker_exec",
+        name: "RunTask",
         arguments: { prompt: "long task", model: "magpie/deepseek-flash" },
       },
     });
@@ -209,7 +209,7 @@ test("notifications/cancelled cancels an in-flight worker_exec job", async () =>
       await Promise.race([
         requestPromise,
         delay(2500).then(() => {
-          throw new Error("worker_exec did not cancel promptly");
+          throw new Error("RunTask did not cancel promptly");
         }),
       ]),
     );
@@ -225,7 +225,7 @@ test("notifications/cancelled cancels an in-flight worker_exec job", async () =>
   }
 });
 
-test("notifications/cancelled detaches an in-flight worker_wait", async () => {
+test("notifications/cancelled detaches an in-flight WaitTasks", async () => {
   const manager = new JobManager({ env: {}, maxWorkers: 1 });
   const server = new OrchestratorServer({ env: {}, manager });
   try {
@@ -235,7 +235,7 @@ test("notifications/cancelled detaches an in-flight worker_wait", async () => {
       id: 7,
       method: "tools/call",
       params: {
-        name: "worker_wait",
+        name: "WaitTasks",
         arguments: { job_ids: [job.job_id], timeout_seconds: 30 },
       },
     });
@@ -253,7 +253,7 @@ test("notifications/cancelled detaches an in-flight worker_wait", async () => {
       await Promise.race([
         waitPromise,
         delay(2000).then(() => {
-          throw new Error("worker_wait was not detached on cancellation");
+          throw new Error("WaitTasks was not detached on cancellation");
         }),
       ]),
     );
@@ -286,7 +286,7 @@ test("stdin EOF cancels running jobs and unblocks disconnected waits", async () 
         id: 9,
         method: "tools/call",
         params: {
-          name: "worker_wait",
+          name: "WaitTasks",
           arguments: { job_ids: [job.job_id], timeout_seconds: 600 },
         },
       })}\n`,
@@ -391,7 +391,7 @@ test("Pi rejects workspace-write sandbox and documents the limitation", () => {
       ),
     /workspace-write.*Codex|Pi CLI does not support sandbox 'workspace-write'/,
   );
-  const schema = getToolDefinition("worker_exec")?.inputSchema as Record<string, any>;
+  const schema = getToolDefinition("RunTask")?.inputSchema as Record<string, any>;
   const description = schema.properties.sandbox.description as string;
   assert.match(description, /Pi CLI supports only 'read-only'/);
   assert.match(description, /workspace-write.*rejected/);
@@ -718,7 +718,7 @@ test("cancellation reasons distinguish user cancel and shutdown", async () => {
   }
 });
 
-test("notifications/cancelled with timeout reason detaches worker_exec without killing worker", async () => {
+test("notifications/cancelled with timeout reason detaches RunTask without killing worker", async () => {
   const dir = tmpDir("harnesses-timeout-detach-");
   const cli = path.join(dir, "slow-pi.mjs");
   fs.writeFileSync(
@@ -746,7 +746,7 @@ setTimeout(() => {
       id: 43,
       method: "tools/call",
       params: {
-        name: "worker_exec",
+        name: "RunTask",
         arguments: { prompt: "long task", model: "magpie/deepseek-flash" },
       },
     });
@@ -772,7 +772,7 @@ setTimeout(() => {
       await Promise.race([
         requestPromise,
         delay(2000).then(() => {
-          throw new Error("worker_exec was not detached on timeout cancellation");
+          throw new Error("RunTask was not detached on timeout cancellation");
         }),
       ]),
     );
@@ -834,7 +834,7 @@ setInterval(() => {}, 1000);
   );
 });
 
-test("worker_resume async starts background job and completes via worker_wait", async () => {
+test("ResumeTask async starts background job and completes via WaitTasks", async () => {
   const dir = tmpDir("harnesses-resume-async-");
   const cli = path.join(dir, "fake-resume-pi.mjs");
   fs.writeFileSync(
@@ -857,7 +857,7 @@ setTimeout(() => {
   const env = { ...process.env, PI_CLI_JS: cli };
   const server = new OrchestratorServer({ env, disableHistory: true });
   try {
-    const schema = getToolDefinition("worker_resume")?.inputSchema as Record<
+    const schema = getToolDefinition("ResumeTask")?.inputSchema as Record<
       string,
       any
     >;
@@ -871,7 +871,7 @@ setTimeout(() => {
         id: 51,
         method: "tools/call",
         params: {
-          name: "worker_resume",
+          name: "ResumeTask",
           arguments: {
             prompt: "follow up",
             session_id: "sess-async-1",
@@ -896,7 +896,7 @@ setTimeout(() => {
         id: 52,
         method: "tools/call",
         params: {
-          name: "worker_wait",
+          name: "WaitTasks",
           arguments: { job_ids: [jobId], timeout_seconds: 10 },
         },
       }),

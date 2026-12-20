@@ -167,7 +167,7 @@ function readLog(logPath: string): Array<Record<string, any>> {
     .map((line) => JSON.parse(line) as Record<string, any>);
 }
 
-test("worker_steer(mode=followup) queues on a running job and auto-resumes the same session", async () => {
+test("SteerTask(mode=followup) queues on a running job and auto-resumes the same session", async () => {
   const mock = makeMockEnv({
     MOCK_HOLD: "1",
     MOCK_SESSION: "sess-steer-followup",
@@ -178,7 +178,7 @@ test("worker_steer(mode=followup) queues on a running job and auto-resumes the s
     disableHistory: true,
   });
   try {
-    const started = await callTool(server, 1, "worker_start", {
+    const started = await callTool(server, 1, "StartTask", {
       prompt: "turn one work",
       harness: "pi",
       model: "magpie/deepseek-flash",
@@ -195,7 +195,7 @@ test("worker_steer(mode=followup) queues on a running job and auto-resumes the s
         original.session_id === "sess-steer-followup",
     );
 
-    const steered = await callTool(server, 2, "worker_steer", {
+    const steered = await callTool(server, 2, "SteerTask", {
       job_id: jobId,
       prompt: "turn two instruction",
       mode: "followup",
@@ -255,7 +255,7 @@ test("worker_steer(mode=followup) queues on a running job and auto-resumes the s
   }
 });
 
-test("worker_steer(mode=interrupt) terminates a running job, waits for exit, and resumes the same session", async () => {
+test("SteerTask(mode=interrupt) terminates a running job, waits for exit, and resumes the same session", async () => {
   const mock = makeMockEnv({
     MOCK_HOLD: "1",
     MOCK_SESSION: "sess-steer-interrupt",
@@ -266,7 +266,7 @@ test("worker_steer(mode=interrupt) terminates a running job, waits for exit, and
     disableHistory: true,
   });
   try {
-    const started = await callTool(server, 1, "worker_start", {
+    const started = await callTool(server, 1, "StartTask", {
       prompt: "long original turn",
       harness: "pi",
       model: "magpie/deepseek-flash",
@@ -283,7 +283,7 @@ test("worker_steer(mode=interrupt) terminates a running job, waits for exit, and
     const oldChild = original.child;
     assert.ok(oldChild);
 
-    const steered = await callTool(server, 2, "worker_steer", {
+    const steered = await callTool(server, 2, "SteerTask", {
       job_id: jobId,
       prompt: "redirect the work immediately",
       mode: "interrupt",
@@ -332,7 +332,7 @@ test("worker_steer(mode=interrupt) terminates a running job, waits for exit, and
   }
 });
 
-test("worker_steer(mode=interrupt) refuses to kill a running job without a session_id", async () => {
+test("SteerTask(mode=interrupt) refuses to kill a running job without a session_id", async () => {
   const mock = makeMockEnv({
     MOCK_HOLD: "1",
     MOCK_NO_SESSION: "1",
@@ -343,7 +343,7 @@ test("worker_steer(mode=interrupt) refuses to kill a running job without a sessi
     disableHistory: true,
   });
   try {
-    const started = await callTool(server, 1, "worker_start", {
+    const started = await callTool(server, 1, "StartTask", {
       prompt: "starting without session yet",
       harness: "pi",
       model: "magpie/deepseek-flash",
@@ -355,7 +355,7 @@ test("worker_steer(mode=interrupt) refuses to kill a running job without a sessi
     await waitFor(() => original.status === "running");
     assert.equal(original.session_id, null);
 
-    const steered = await callTool(server, 2, "worker_steer", {
+    const steered = await callTool(server, 2, "SteerTask", {
       job_id: jobId,
       prompt: "too early to interrupt",
       mode: "interrupt",
@@ -371,7 +371,7 @@ test("worker_steer(mode=interrupt) refuses to kill a running job without a sessi
   }
 });
 
-test("worker_steer(mode=interrupt) on a queued job cancels it and starts a combined-prompt job", async () => {
+test("SteerTask(mode=interrupt) on a queued job cancels it and starts a combined-prompt job", async () => {
   const mock = makeMockEnv({
     MOCK_HOLD: "1",
     MOCK_SESSION: "sess-queued-steer",
@@ -382,7 +382,7 @@ test("worker_steer(mode=interrupt) on a queued job cancels it and starts a combi
     disableHistory: true,
   });
   try {
-    const blocker = await callTool(server, 1, "worker_start", {
+    const blocker = await callTool(server, 1, "StartTask", {
       prompt: "occupy the only worker",
       harness: "pi",
       model: "magpie/deepseek-flash",
@@ -394,7 +394,7 @@ test("worker_steer(mode=interrupt) on a queued job cancels it and starts a combi
     assert.ok(blockerJob);
     await waitFor(() => blockerJob.status === "running");
 
-    const queuedStart = await callTool(server, 2, "worker_start", {
+    const queuedStart = await callTool(server, 2, "StartTask", {
       prompt: "original queued task",
       harness: "pi",
       model: "magpie/deepseek-flash",
@@ -407,7 +407,7 @@ test("worker_steer(mode=interrupt) on a queued job cancels it and starts a combi
     assert.ok(queuedJob);
     assert.equal(queuedJob.status, "queued");
 
-    const steered = await callTool(server, 3, "worker_steer", {
+    const steered = await callTool(server, 3, "SteerTask", {
       job_id: queuedId,
       prompt: "updated steering policy",
       mode: "interrupt",
@@ -445,7 +445,7 @@ test("worker_steer(mode=interrupt) on a queued job cancels it and starts a combi
   }
 });
 
-test("worker_steer on a finished job immediately resumes the session in background", async () => {
+test("SteerTask on a finished job immediately resumes the session in background", async () => {
   const mock = makeMockEnv({});
   const manager = new JobManager({ env: mock.env, maxWorkers: 2 });
   const server = new OrchestratorServer({
@@ -469,7 +469,7 @@ test("worker_steer on a finished job immediately resumes the session in backgrou
     finished.finished_at_ms = Date.now();
     finished.final_output = "first turn done";
 
-    const steered = await callTool(server, 1, "worker_steer", {
+    const steered = await callTool(server, 1, "SteerTask", {
       job_id: finished.job_id,
       prompt: "continue after finish",
     });
@@ -511,7 +511,7 @@ test("explicit cancel and shutdown clear queued follow-ups without spawning orph
       disableHistory: true,
     });
     try {
-      const started = await callTool(server, 1, "worker_start", {
+      const started = await callTool(server, 1, "StartTask", {
         prompt: "cancel me",
         harness: "pi",
         model: "magpie/deepseek-flash",
@@ -524,7 +524,7 @@ test("explicit cancel and shutdown clear queued follow-ups without spawning orph
         () => job.status === "running" && job.session_id === "sess-cancel",
       );
 
-      const steered = await callTool(server, 2, "worker_steer", {
+      const steered = await callTool(server, 2, "SteerTask", {
         job_id: jobId,
         prompt: "queued follow-up should be dropped",
       });
@@ -557,7 +557,7 @@ test("explicit cancel and shutdown clear queued follow-ups without spawning orph
       disableHistory: true,
     });
     try {
-      const started = await callTool(server, 1, "worker_start", {
+      const started = await callTool(server, 1, "StartTask", {
         prompt: "shutdown me",
         harness: "pi",
         model: "magpie/deepseek-flash",
@@ -569,7 +569,7 @@ test("explicit cancel and shutdown clear queued follow-ups without spawning orph
       await waitFor(
         () => job.status === "running" && job.session_id === "sess-shutdown",
       );
-      const steered = await callTool(server, 2, "worker_steer", {
+      const steered = await callTool(server, 2, "SteerTask", {
         job_id: jobId,
         prompt: "queued follow-up should not spawn on shutdown",
       });
@@ -671,7 +671,7 @@ test("app_steer_job is app-only, works via RPC, and preserves worktree paths acr
     assert.equal(emptyPrompt.isError, true);
     assert.equal(emptyPrompt.content[0].text, "'prompt' is required.");
 
-    const missing = await callTool(server, 3, "worker_steer", {
+    const missing = await callTool(server, 3, "SteerTask", {
       job_id: "missing-job",
       prompt: "hello",
     });
@@ -694,7 +694,7 @@ test("concurrent interrupt steering calls spawn at most one resumed job", async 
     disableHistory: true,
   });
   try {
-    const started = await callTool(server, 1, "worker_start", {
+    const started = await callTool(server, 1, "StartTask", {
       prompt: "concurrent steer target",
       harness: "pi",
       model: "magpie/deepseek-flash",
@@ -710,12 +710,12 @@ test("concurrent interrupt steering calls spawn at most one resumed job", async 
     );
 
     const [first, second] = await Promise.all([
-      callTool(server, 2, "worker_steer", {
+      callTool(server, 2, "SteerTask", {
         job_id: jobId,
         prompt: "first interrupt instruction",
         mode: "interrupt",
       }),
-      callTool(server, 3, "worker_steer", {
+      callTool(server, 3, "SteerTask", {
         job_id: jobId,
         prompt: "second interrupt instruction",
         mode: "interrupt",
@@ -761,7 +761,7 @@ test("shutdown while interrupt steering awaits settlement does not spawn a resum
   });
   let releaseGate: (() => void) | undefined;
   try {
-    const started = await callTool(server, 1, "worker_start", {
+    const started = await callTool(server, 1, "StartTask", {
       prompt: "shutdown during steer",
       harness: "pi",
       model: "magpie/deepseek-flash",
@@ -787,7 +787,7 @@ test("shutdown while interrupt steering awaits settlement does not spawn a resum
       return originalAwait(targetId, timeoutMs);
     };
 
-    const steerPromise = callTool(server, 2, "worker_steer", {
+    const steerPromise = callTool(server, 2, "SteerTask", {
       job_id: jobId,
       prompt: "should not spawn after shutdown",
       mode: "interrupt",
@@ -849,7 +849,7 @@ test("interrupt steering refuses to overlap when awaitJobSettled times out", asy
       timeoutMs?: number,
     ): Promise<boolean> => originalAwait(targetId, timeoutMs ?? 80);
 
-    const result = await callTool(server, 1, "worker_steer", {
+    const result = await callTool(server, 1, "SteerTask", {
       job_id: job.job_id,
       prompt: "must not overlap old process",
       mode: "interrupt",

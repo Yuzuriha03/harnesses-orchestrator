@@ -520,24 +520,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
 ];
 
-export const LEGACY_TOOL_ALIASES: Readonly<Record<string, string>> = {
-  worker_exec: "RunTask",
-  worker_start: "StartTask",
-  worker_wait: "WaitTasks",
-  worker_status: "CheckTasks",
-  worker_resume: "ResumeTask",
-  worker_steer: "SteerTask",
-  worker_cancel: "CancelTask",
-  worker_list_harnesses: "ListHarnesses",
-  open_monitor: "OpenMonitor",
-};
-
-export function resolveCanonicalToolName(name: string): string {
-  return LEGACY_TOOL_ALIASES[name] ?? name;
-}
-
 const TOOL_MAP = new Map(TOOL_DEFINITIONS.map((tool) => [tool.name, tool]));
 
 export function getToolDefinition(name: string): ToolDefinition | undefined {
-  return TOOL_MAP.get(resolveCanonicalToolName(name));
+  return TOOL_MAP.get(name);
 }

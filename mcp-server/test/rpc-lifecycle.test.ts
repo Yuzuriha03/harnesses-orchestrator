@@ -305,14 +305,14 @@ test("resources/read falls back to scriptDir/../ui/monitor.html", async () => {
   }
 });
 
-test("open_monitor works with {} and returns content + structuredContent.jobs", async () => {
+test("OpenMonitor works with {} and returns content + structuredContent.jobs", async () => {
   const server = new OrchestratorServer({
     env: { ...process.env },
     disableHistory: true,
   });
   try {
     const response = await rpc(server, 1, "tools/call", {
-      name: "open_monitor",
+      name: "OpenMonitor",
       arguments: {},
     });
     assert.equal(response.error, undefined);
@@ -431,7 +431,7 @@ test("app-only tools: list, get with since_seq, cancel, and clear finished", asy
   }
 });
 
-test("worker_status and worker_wait handle tracked and missing jobs", async () => {
+test("CheckTasks and WaitTasks handle tracked and missing jobs", async () => {
   let now = 500;
   const manager = new JobManager({ now: () => now, env: { ...process.env } });
   const server = new OrchestratorServer({
@@ -455,13 +455,13 @@ test("worker_status and worker_wait handle tracked and missing jobs", async () =
     job.worktree = "/tmp/wt-42";
 
     const status = await rpc(server, 1, "tools/call", {
-      name: "worker_status",
+      name: "CheckTasks",
       arguments: {},
     });
     assert.equal((status.result as Record<string, any>).structuredContent.jobs.length, 1);
 
     const filtered = await rpc(server, 2, "tools/call", {
-      name: "worker_status",
+      name: "CheckTasks",
       arguments: { job_ids: [job.job_id, "nope"] },
     });
     const filteredResult = filtered.result as Record<string, any>;
@@ -469,7 +469,7 @@ test("worker_status and worker_wait handle tracked and missing jobs", async () =
     assert.deepEqual(filteredResult.structuredContent.missing, ["nope"]);
 
     const wait = await rpc(server, 3, "tools/call", {
-      name: "worker_wait",
+      name: "WaitTasks",
       arguments: { job_ids: [job.job_id, "missing-id"], timeout_seconds: 1 },
     });
     const waitResult = wait.result as Record<string, any>;

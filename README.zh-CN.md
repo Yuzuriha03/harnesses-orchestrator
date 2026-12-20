@@ -44,7 +44,7 @@ Antigravity 主模型（Orchestrator）
   │     ├── SteerTask / CancelTask                      （运行中排队续接 / 打断纠偏与主模型主动取消）
   │     ├── RunTask / ResumeTask                        （单任务同步/异步执行与按 session_id 自动路由续接）
   │     ├── ListHarnesses                               （动态查询已启用 Harness 与模型清单）
-  │     └── OpenMonitor                                 （打开 Workers Monitor 侧栏面板；完全兼容旧版 worker_* 别名）
+  │     └── OpenMonitor                                 （打开 Workers Monitor 侧栏面板）
   │
   ├── 三层 Harness 驱动层（原生 → ACP 协议 → 自定义模板，严格 LF 分帧流式解析）
   │     ├── Tier 1 · 原生驱动 (13)  Pi、Codex、DSH、Claude、Gemini、OpenCode、Copilot、Cursor、Qwen、Kimi、Droid、Amp、Goose
@@ -98,15 +98,15 @@ npm run setup
 
 | 工具名 | 说明 |
 | --- | --- |
-| `StartTask` *（兼容别名 `worker_start`）* | 异步启动后台子任务（支持 `role: "execution" \| "advisor"`、`harness`、`model`、`reasoning_effort`、`sandbox`、`worktree`、`context_files`、`idle_timeout_seconds`），立即返回 `job_id`。 |
-| `WaitTasks` *（兼容别名 `worker_wait`）* | 批量等待一个或多个 `job_ids`（支持 `timeout_seconds`、`mode: "all" \| "any"` 与 MCP 实时 `notifications/progress` 进度通知）。 |
-| `CheckTasks` *（兼容别名 `worker_status`）* | 查询任务实时状态、耗时及可选 `tail_events`（最近 N 条已脱敏过程事件，便于编排模型决策插话或取消）。 |
-| `RunTask` *（兼容别名 `worker_exec`）* | 同步执行单个快速任务，同时在 Workers Monitor 与主对话进度条实时流式展示。 |
-| `ResumeTask` *（兼容别名 `worker_resume`）* | 按 `session_id` 自动路由回原 Harness 与模型续接会话（支持 `async: true` 异步后台续跑）。 |
-| `SteerTask` *（兼容别名 `worker_steer`）* | 对运行中、排队中或已结束的任务插话（`mode: "followup"` 排队等本轮结束自动续接；`mode: "interrupt"` 立即优雅中止当前轮次并沿原 `session_id` 与 worktree 纠偏续跑），由编排模型自主决策模式。 |
-| `CancelTask` *（兼容别名 `worker_cancel`）* | 由主模型主动取消一个或多个排队/运行中的子任务，终止进程树、清空排队续接并立即释放并发槽位。 |
-| `ListHarnesses` *（兼容别名 `worker_list_harnesses`）* | 列出当前已启用的 Harness、模型 Profile、`defaultExecutionProfile` / `defaultAdvisorProfile`、实时调度 `policy` 与并发上限（严格过滤环境变量与敏感参数）。 |
-| `OpenMonitor` *（兼容别名 `open_monitor`）* | 打开或聚焦 **Workers Monitor** 侧栏面板（`aux_pane` 与 `global` 入口）。 |
+| `StartTask` | 异步启动后台子任务（支持 `role: "execution" \| "advisor"`、`harness`、`model`、`reasoning_effort`、`sandbox`、`worktree`、`context_files`、`idle_timeout_seconds`），立即返回 `job_id`。 |
+| `WaitTasks` | 批量等待一个或多个 `job_ids`（支持 `timeout_seconds`、`mode: "all" \| "any"` 与 MCP 实时 `notifications/progress` 进度通知）。 |
+| `CheckTasks` | 查询任务实时状态、耗时及可选 `tail_events`（最近 N 条已脱敏过程事件，便于编排模型决策插话或取消）。 |
+| `RunTask` | 同步执行单个快速任务，同时在 Workers Monitor 与主对话进度条实时流式展示。 |
+| `ResumeTask` | 按 `session_id` 自动路由回原 Harness 与模型续接会话（支持 `async: true` 异步后台续跑）。 |
+| `SteerTask` | 对运行中、排队中或已结束的任务插话（`mode: "followup"` 排队等本轮结束自动续接；`mode: "interrupt"` 立即优雅中止当前轮次并沿原 `session_id` 与 worktree 纠偏续跑），由编排模型自主决策模式。 |
+| `CancelTask` | 由主模型主动取消一个或多个排队/运行中的子任务，终止进程树、清空排队续接并立即释放并发槽位。 |
+| `ListHarnesses` | 列出当前已启用的 Harness、模型 Profile、`defaultExecutionProfile` / `defaultAdvisorProfile`、实时调度 `policy` 与并发上限（严格过滤环境变量与敏感参数）。 |
+| `OpenMonitor` | 打开或聚焦 **Workers Monitor** 侧栏面板（`aux_pane` 与 `global` 入口）。 |
 
 ### 面板专属工具（`visibility: ["app"]`，对模型隐藏）
 

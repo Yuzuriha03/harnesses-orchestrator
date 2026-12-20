@@ -1471,10 +1471,10 @@ test("CustomStreamParser and TextStreamParser extract events, errors, and usage"
 });
 
 // ---------------------------------------------------------------------------
-// 3. worker_list_harnesses secret redaction
+// 3. ListHarnesses secret redaction
 // ---------------------------------------------------------------------------
 
-test("worker_list_harnesses lists enabled harnesses/models/defaults and never leaks env secrets", async () => {
+test("ListHarnesses lists enabled harnesses/models/defaults and never leaks env secrets", async () => {
   const dir = tmpDir("harnesses-list-");
   const configPath = path.join(dir, "config.json");
   const env = { ...process.env, HARNESSES_DATA_DIR: dir };
@@ -1510,7 +1510,7 @@ test("worker_list_harnesses lists enabled harnesses/models/defaults and never le
 
   const server = new OrchestratorServer({ env, disableHistory: true });
   try {
-    const result = await callTool(server, 1, "worker_list_harnesses");
+    const result = await callTool(server, 1, "ListHarnesses");
     assert.notEqual(result.isError, true);
     const structured = result.structuredContent as Record<string, any>;
     assert.equal(structured.maxWorkers, 3);
@@ -1942,7 +1942,7 @@ test("finished jobs persist to history.json and reload on a fresh OrchestratorSe
     assert.equal(restored?.summary().from_history, true);
     assert.ok((restored?.events.length ?? 0) > 0);
 
-    const status = await callTool(fresh, 1, "worker_status", {
+    const status = await callTool(fresh, 1, "CheckTasks", {
       job_ids: [jobId],
     });
     const jobs = status.structuredContent.jobs as Array<Record<string, any>>;
@@ -2571,7 +2571,7 @@ test("OrchestratorServer preserves explicit constructor maxWorkers until app_sav
   });
   try {
     assert.equal(server.manager.semaphore.max, 2);
-    await callTool(server, 1, "worker_list_harnesses");
+    await callTool(server, 1, "ListHarnesses");
     assert.equal(server.manager.semaphore.max, 2);
     const fetched = await callTool(server, 2, "app_get_config");
     const edited = fetched.structuredContent.config as UserConfig;
@@ -2627,7 +2627,7 @@ test("explicit harness without model resolves its own profile before defaultExec
   assert.equal(direct.model, "");
 });
 
-test("execution and advisor roles route worker_exec/worker_start and honor dynamic config switches", async () => {
+test("execution and advisor roles route RunTask/StartTask and honor dynamic config switches", async () => {
   const dir = tmpDir("harnesses-role-dispatch-");
   const configPath = path.join(dir, "config.json");
   const scriptPath = path.join(dir, "worker-ok.mjs");
@@ -2737,7 +2737,7 @@ test("execution and advisor roles route worker_exec/worker_start and honor dynam
 
   const server = new OrchestratorServer({ env, disableHistory: true });
   try {
-    const execResult = await callTool(server, 1, "worker_exec", {
+    const execResult = await callTool(server, 1, "RunTask", {
       prompt: "hello execution",
       role: "execution",
       workdir: dir,
@@ -2748,7 +2748,7 @@ test("execution and advisor roles route worker_exec/worker_start and honor dynam
     assert.equal(execJob.model, "exec-model");
     assert.equal(execJob.reasoning_effort, "high");
 
-    const advisorResult = await callTool(server, 2, "worker_exec", {
+    const advisorResult = await callTool(server, 2, "RunTask", {
       prompt: "hello advisor",
       role: "advisor",
       workdir: dir,
@@ -2759,7 +2759,7 @@ test("execution and advisor roles route worker_exec/worker_start and honor dynam
     assert.equal(advisorJob.model, "advisor-model");
     assert.equal(advisorJob.reasoning_effort, "xhigh");
 
-    const defaultResult = await callTool(server, 3, "worker_exec", {
+    const defaultResult = await callTool(server, 3, "RunTask", {
       prompt: "hello default",
       workdir: dir,
     });
@@ -2769,7 +2769,7 @@ test("execution and advisor roles route worker_exec/worker_start and honor dynam
     assert.equal(defaultJob.model, "exec-model");
     assert.equal(defaultJob.reasoning_effort, "high");
 
-    const started = await callTool(server, 4, "worker_start", {
+    const started = await callTool(server, 4, "StartTask", {
       prompt: "hello advisor async",
       role: "advisor",
       workdir: dir,
@@ -2779,7 +2779,7 @@ test("execution and advisor roles route worker_exec/worker_start and honor dynam
     assert.equal(startedJob.harness_id, "role-advisor");
     assert.equal(startedJob.model, "advisor-model");
     assert.equal(startedJob.reasoning_effort, "xhigh");
-    await callTool(server, 5, "worker_wait", {
+    await callTool(server, 5, "WaitTasks", {
       job_ids: [started.structuredContent.job_id],
       timeout_seconds: 10,
     });
@@ -2793,7 +2793,7 @@ test("execution and advisor roles route worker_exec/worker_start and honor dynam
     const saved = await callTool(server, 7, "app_save_config", { config: next });
     assert.notEqual(saved.isError, true, saved.content?.[0]?.text);
 
-    const switchedExec = await callTool(server, 8, "worker_exec", {
+    const switchedExec = await callTool(server, 8, "RunTask", {
       prompt: "hello switched execution",
       role: "execution",
       workdir: dir,
@@ -2804,7 +2804,7 @@ test("execution and advisor roles route worker_exec/worker_start and honor dynam
     assert.equal(switchedExecJob.model, "advisor-model");
     assert.equal(switchedExecJob.reasoning_effort, "medium");
 
-    const switchedAdvisor = await callTool(server, 9, "worker_exec", {
+    const switchedAdvisor = await callTool(server, 9, "RunTask", {
       prompt: "hello switched advisor",
       role: "advisor",
       workdir: dir,
@@ -2815,7 +2815,7 @@ test("execution and advisor roles route worker_exec/worker_start and honor dynam
     assert.equal(switchedAdvisorJob.model, "exec-model");
     assert.equal(switchedAdvisorJob.reasoning_effort, "low");
 
-    const switchedStarted = await callTool(server, 10, "worker_start", {
+    const switchedStarted = await callTool(server, 10, "StartTask", {
       prompt: "hello switched advisor async",
       role: "advisor",
       workdir: dir,
@@ -2825,12 +2825,12 @@ test("execution and advisor roles route worker_exec/worker_start and honor dynam
     assert.equal(switchedStartedJob.harness_id, "role-exec");
     assert.equal(switchedStartedJob.model, "exec-model");
     assert.equal(switchedStartedJob.reasoning_effort, "low");
-    await callTool(server, 11, "worker_wait", {
+    await callTool(server, 11, "WaitTasks", {
       job_ids: [switchedStarted.structuredContent.job_id],
       timeout_seconds: 10,
     });
 
-    const invalidRole = await callTool(server, 12, "worker_exec", {
+    const invalidRole = await callTool(server, 12, "RunTask", {
       prompt: "hello invalid",
       role: "review",
       workdir: dir,

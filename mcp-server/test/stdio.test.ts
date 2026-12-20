@@ -134,7 +134,7 @@ test("attachStdio handles slow tools/call concurrently and serializes stdout wri
         id: 100,
         method: "tools/call",
         params: {
-          name: "worker_wait",
+          name: "WaitTasks",
           arguments: { job_ids: [job.job_id], timeout_seconds: 1 },
         },
       }),
@@ -149,7 +149,7 @@ test("attachStdio handles slow tools/call concurrently and serializes stdout wri
         jsonrpc: "2.0",
         id: 200,
         method: "tools/call",
-        params: { name: "open_monitor", arguments: {} },
+        params: { name: "OpenMonitor", arguments: {} },
       }),
     );
     input.write("\uFEFF" + messages.join("\n") + "\n");

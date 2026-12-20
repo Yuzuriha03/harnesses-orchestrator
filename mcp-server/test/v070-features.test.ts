@@ -675,7 +675,7 @@ test("app_worktree_action(apply) applies commits ahead together with uncommitted
 // Feature 2: Idle Watchdog + Automatic Fallback Model
 // ---------------------------------------------------------------------------
 
-test("UserConfig validates idle timeout and fallback profiles, and worker_list_harnesses exposes them", async () => {
+test("UserConfig validates idle timeout and fallback profiles, and ListHarnesses exposes them", async () => {
   const base = defaultUserConfig({});
   assert.equal(base.defaultIdleTimeoutSeconds, 0);
 
@@ -753,7 +753,7 @@ test("UserConfig validates idle timeout and fallback profiles, and worker_list_h
   });
   const server = new OrchestratorServer({ env, disableHistory: true });
   try {
-    const result = await callTool(server, 1, "worker_list_harnesses");
+    const result = await callTool(server, 1, "ListHarnesses");
     const structured = result.structuredContent as Record<string, any>;
     assert.equal(structured.defaultIdleTimeoutSeconds, 45);
     assert.equal(structured.fallbackExecutionProfile, "codex-sol");
@@ -893,7 +893,7 @@ test("prepareExec resolves idle_timeout_seconds and config default; prepareResum
     assert.equal(resumed.idleTimeoutSeconds, 12);
     assert.equal(resumed.fallbackPrep, undefined);
 
-    const execSchema = getToolDefinition("worker_exec")?.inputSchema as Record<
+    const execSchema = getToolDefinition("RunTask")?.inputSchema as Record<
       string,
       any
     >;
@@ -901,7 +901,7 @@ test("prepareExec resolves idle_timeout_seconds and config default; prepareResum
     assert.equal(execSchema.properties.idle_timeout_seconds?.minimum, 0);
     assert.equal(execSchema.properties.context_files?.type, "array");
     assert.equal(execSchema.properties.context_files?.items?.type, "string");
-    const resumeSchema = getToolDefinition("worker_resume")?.inputSchema as Record<
+    const resumeSchema = getToolDefinition("ResumeTask")?.inputSchema as Record<
       string,
       any
     >;
@@ -1045,7 +1045,7 @@ process.exit(0);
   });
   try {
     const started = Date.now();
-    const result = await callTool(server, 1, "worker_exec", {
+    const result = await callTool(server, 1, "RunTask", {
       prompt: "do fallback task",
       model: "primary-model",
       workdir: setup.dir,
@@ -1115,7 +1115,7 @@ process.exit(3);
     disableHistory: true,
   });
   try {
-    const result = await callTool(server, 1, "worker_exec", {
+    const result = await callTool(server, 1, "RunTask", {
       prompt: "fallback should not loop",
       model: "primary-model",
       workdir: setup.dir,
@@ -1171,7 +1171,7 @@ process.exit(0);
     disableHistory: true,
   });
   try {
-    const started = await callTool(server, 1, "worker_start", {
+    const started = await callTool(server, 1, "StartTask", {
       prompt: "cancel fallback test",
       model: "primary-model",
       workdir: setup.dir,
@@ -1219,7 +1219,7 @@ process.exit(0);
     disableHistory: true,
   });
   try {
-    const started = await callTool(server, 1, "worker_start", {
+    const started = await callTool(server, 1, "StartTask", {
       prompt: "shutdown fallback test",
       model: "primary-model",
       workdir: setup.dir,
@@ -1273,7 +1273,7 @@ process.exit(0);
     disableHistory: true,
   });
   try {
-    const result = await callTool(server, 1, "worker_exec", {
+    const result = await callTool(server, 1, "RunTask", {
       prompt: "worktree fallback",
       model: "primary-model",
       workdir: repo,
@@ -1588,7 +1588,7 @@ test("prepareExec prepends the context header and stores contextFiles without do
   }
 });
 
-test("worker_exec mounts context_files on the prompt and exposes them on JobDetail", async () => {
+test("RunTask mounts context_files on the prompt and exposes them on JobDetail", async () => {
   const dir = tmpDir("v070-context-integration-");
   const dataDir = path.join(dir, "data");
   fs.mkdirSync(dataDir, { recursive: true });
@@ -1620,7 +1620,7 @@ process.stdin.on("end", () => {
   };
   const server = new OrchestratorServer({ env, disableHistory: true });
   try {
-    const result = await callTool(server, 1, "worker_exec", {
+    const result = await callTool(server, 1, "RunTask", {
       prompt: "inspect attached files",
       model: "magpie/deepseek-flash",
       workdir: dir,
@@ -1682,7 +1682,7 @@ process.stdin.on("end", () => {
     disableHistory: true,
   });
   try {
-    const result = await callTool(server, 1, "worker_exec", {
+    const result = await callTool(server, 1, "RunTask", {
       prompt: "fallback context task",
       model: "primary-model",
       workdir: setup.dir,
