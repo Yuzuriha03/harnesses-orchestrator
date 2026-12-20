@@ -28,7 +28,7 @@
   - **Configurable Dispatch Policy**: Tune Advisor review frequency (`off` / `selective` / `always`), Advisor default & max proactive effort, user-gated efforts (`max`/`ultra`/`persistent`), max failure retries, parallel fan-out, local-only exceptions (`skipFrontend` / `skipPureText` / `skipTrivial`), and freeform `customNotes`—all editable in **Workers Monitor → Settings** or `config.json` with instant hot reload.
 - **Real-Time Side Pane — Workers Monitor (MCP App)**:
   - Watch up to **10+ concurrent workers** stream live inside Antigravity's side pane (`aux_pane`) or sidebar (`global`).
-  - Features search & status filters, **grouped session/steer chains**, event-kind toggles (`Thinking` / `Tools` / `Messages` / `Errors`), **mid-run Steer / Follow-up** (`Queue Follow-up` & `Interrupt & Steer`), **token usage telemetry** (`input` / `output` / `reasoning`), one-click **Copy Session ID / Output / Export Markdown**, **Send to Chat**, **Worktree Diff & Cleanup**, process-tree cancellation, and **persistent job history** across restarts.
+  - Features search & status filters, **grouped session/steer chains**, event-kind toggles (`Thinking` / `Tools` / `Messages` / `Errors`), **mid-run Steer / Follow-up** (`Queue Follow-up` & `Interrupt & Steer`), **idle stall & fallback badges**, **token usage telemetry** (`input` / `output` / `reasoning`), one-click **Copy Session ID / Output / Export Markdown**, **Send to Chat**, **Worktree Diff, Conflict-Checked Apply & Cleanup**, process-tree cancellation, and **persistent job history** across restarts.
 - **Zero-Dependency Cross-Platform Runtime**: Written in strict TypeScript and bundled with `esbuild` into a single `server.mjs` using only Node.js built-ins—runs identically on Windows, macOS, and Linux.
 
 ---
@@ -101,7 +101,7 @@ After installation:
 
 | Tool | Purpose |
 | --- | --- |
-| `worker_start` | Launch an async background worker (supports `role: "execution" | "advisor"`, `harness`, `model`, `reasoning_effort`, `sandbox`, `worktree`) and return `job_id` immediately. |
+| `worker_start` | Launch an async background worker (supports `role: "execution" \| "advisor"`, `harness`, `model`, `reasoning_effort`, `sandbox`, `worktree`, `context_files`, `idle_timeout_seconds`) and return `job_id` immediately. |
 | `worker_wait` | Wait for one or more `job_ids` with configurable `timeout_seconds` and `mode: "all" \| "any"` (collect all results or process each worker as soon as it finishes). |
 | `worker_status` | Poll current status (`queued` / `running` / `done` / `error` / `cancelled`), elapsed time, and optional `tail_events` (last N redacted events) to inspect live progress. |
 | `worker_exec` | Run a single fast task synchronously while still streaming live in Workers Monitor. |
@@ -125,7 +125,7 @@ After installation:
 | `app_reset_config` | Reset `config.json` back to built-in defaults. |
 | `app_probe_harnesses` | Cross-platform probe of configured CLI executables and versions. |
 | `app_discover_models` | Automatically scan local CLI configs/catalogs (`pi`, `codex`, `dsh`, `claude`, `gemini`, `opencode`) for non-secret model metadata & reasoning efforts for selective import in Settings. |
-| `app_worktree_action` | Safely view `git status`/`git diff` or remove a tracked detached temp worktree (`harnesses-worktrees/`). |
+| `app_worktree_action` | Safely view `git status`/`git diff`, conflict-check & apply changes cleanly back to the main workspace (`apply`), or remove a tracked detached temp worktree (`harnesses-worktrees/`). |
 
 ---
 

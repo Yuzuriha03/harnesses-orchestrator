@@ -94,6 +94,18 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
       description:
         "Execution timeout in seconds. Defaults to 600, or 3600 when reasoning_effort is 'persistent'.",
     },
+    idle_timeout_seconds: {
+      type: "integer",
+      minimum: 0,
+      description:
+        "Idle output watchdog in seconds. 0 disables the watchdog (default unless configured). When non-zero, a worker that emits no stdout/stderr output for this many seconds is terminated.",
+    },
+    context_files: {
+      type: "array",
+      items: { type: "string" },
+      description:
+        "Optional list of workspace-relative (or absolute) file paths inside workdir to mount as structured context hints at the top of the worker prompt.",
+    },
   },
   required: ["prompt"],
 };
@@ -260,6 +272,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           minimum: 1,
           description:
             "Execution timeout in seconds. Defaults to 600, or 3600 for persistent.",
+        },
+        idle_timeout_seconds: {
+          type: "integer",
+          minimum: 0,
+          description:
+            "Idle output watchdog in seconds. 0 disables the watchdog (default unless configured).",
         },
         async: {
           type: "boolean",
@@ -431,7 +449,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "app_worktree_action",
     description:
-      "App-only tool: inspect a tracked job worktree diff or safely remove it (only paths inside <tmpdir>/harnesses-worktrees/).",
+      "App-only tool: inspect a tracked job worktree diff, safely apply its changes to the main workspace, or remove it (only paths inside <tmpdir>/harnesses-worktrees/).",
     inputSchema: {
       type: "object",
       properties: {
@@ -441,7 +459,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         },
         action: {
           type: "string",
-          enum: ["diff", "remove"],
+          enum: ["diff", "apply", "remove"],
           description: "Worktree action to perform.",
         },
       },

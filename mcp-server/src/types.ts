@@ -64,17 +64,22 @@ export interface JobSummary {
   elapsed_seconds: number;
   event_count: number;
   last_activity: string;
+  last_event_at_ms: number;
+  idle_seconds: number;
   usage: TokenUsage | null;
   from_history: boolean;
   pending_followups: number;
   steered_to_job_id: string | null;
   steered_from_job_id: string | null;
+  fallback_used: boolean;
+  fallback_from: string | null;
 }
 
 export interface JobDetail extends JobSummary {
   prompt: string;
   final_output: string | null;
   error: string | null;
+  context_files?: string[];
 }
 
 export interface StreamSink {
@@ -128,6 +133,9 @@ export interface PreparedRun {
   outputMode?: OutputMode;
   envOverrides?: Record<string, string>;
   useWorktree?: boolean;
+  idleTimeoutSeconds?: number;
+  fallbackPrep?: (existingWorktree?: string | null) => PreparedRun | null;
+  contextFiles?: string[];
   createCommand: (outFile: string | null) => string[];
   /** Optional deferred workspace setup (e.g. git worktree) run after admission. */
   prepareWorkspace?: () => { worktree: string | null; cwd: string };

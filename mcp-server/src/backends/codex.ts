@@ -10,6 +10,29 @@ import type { TokenUsage } from "../types.ts";
 import { mergeUsage, normalizeUsage } from "../usage.ts";
 import { contentToText, extractErrorDetail, formatJsonText } from "../util.ts";
 
+export function findCodexExeInInstallLocations(
+  installLocations: readonly string[],
+): string | null {
+  for (const raw of installLocations) {
+    const dir = raw.trim();
+    if (!dir) continue;
+    for (const candidate of [
+      path.join(dir, "app", "resources", "codex.exe"),
+      path.join(dir, "codex.exe"),
+    ]) {
+      if (isFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+const APPX_CODEX_DISCOVERY_PS = [
+  "$pkgs = Get-AppxPackage | Where-Object Name -like 'OpenAI.Codex*';",
+  "$pkgs | Sort-Object @{Expression={$_.Name -eq 'OpenAI.Codex'}; Descending=$true},",
+  "@{Expression={$_.Version}; Descending=$true} |",
+  "ForEach-Object { $_.InstallLocation }",
+].join(" ");
+
 export function findCodexExe(
   env: NodeJS.ProcessEnv = process.env,
   commandOverride?: string,
@@ -56,27 +79,19 @@ export function findCodexExe(
     try {
       const ps = spawnSync(
         "powershell.exe",
-        [
-          "-NoProfile",
-          "-Command",
-          "(Get-AppxPackage | Where-Object Name -like 'OpenAI.Codex*' | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation",
-        ],
+        ["-NoProfile", "-Command", APPX_CODEX_DISCOVERY_PS],
         {
           encoding: "utf8",
           timeout: 10000,
           windowsHide: true,
         },
       );
-      const installDir = (ps.stdout || "").trim();
-      if (installDir) {
-        const candidate = path.join(
-          installDir,
-          "app",
-          "resources",
-          "codex.exe",
-        );
-        if (isFile(candidate)) return candidate;
-      }
+      const installLocations = (ps.stdout || "")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+      const candidate = findCodexExeInInstallLocations(installLocations);
+      if (candidate) return candidate;
     } catch {
       // ignore powershell discovery failure
     }

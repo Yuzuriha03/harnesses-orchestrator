@@ -41,6 +41,10 @@ export interface JobSnapshot {
   pending_followups?: number;
   steered_to_job_id?: string | null;
   steered_from_job_id?: string | null;
+  last_event_at_ms?: number;
+  fallback_used?: boolean;
+  fallback_from?: string | null;
+  context_files?: string[];
 }
 
 export function truncateHistoryText(

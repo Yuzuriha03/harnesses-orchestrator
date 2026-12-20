@@ -87,7 +87,7 @@ export function validateToolArguments(
         for (const item of value) {
           if (
             typeof item !== "string" ||
-            (!item.trim() && name !== "worker_cancel")
+            (!item.trim() && name !== "worker_cancel" && key !== "context_files")
           ) {
             throw new Error(`'${key}' must be an array of non-empty strings.`);
           }

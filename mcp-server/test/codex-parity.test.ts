@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { OrchestratorServer } from "../src/server.ts";
 import { JobManager } from "../src/jobs.ts";
+import { findCodexExeInInstallLocations } from "../src/backends/codex.ts";
 import { TOOL_DEFINITIONS } from "../src/tool-definitions.ts";
 import { defaultUserConfig, saveUserConfig } from "../src/user-config.ts";
 import type { JsonRpcResponse } from "../src/types.ts";
@@ -505,6 +506,46 @@ test("worker_wait(mode='any') returns when the fast job finishes while the slow 
   } finally {
     await server.shutdownAndWait(2500);
     mock.cleanup();
+  }
+});
+
+test("Codex AppX discovery skips higher-version runtime packages that do not contain codex.exe", () => {
+  const root = tmpDir("harnesses-codex-appx-");
+  try {
+    const runtimeDir = path.join(
+      root,
+      "OpenAI.CodexPrimaryRuntime.v26-1218-836-0",
+    );
+    const codexDir = path.join(root, "OpenAI.Codex");
+    fs.mkdirSync(runtimeDir, { recursive: true });
+    fs.mkdirSync(path.join(codexDir, "app", "resources"), {
+      recursive: true,
+    });
+    fs.writeFileSync(path.join(runtimeDir, "runtime.dat"), "stub", "utf8");
+    const codexExe = path.join(codexDir, "app", "resources", "codex.exe");
+    fs.writeFileSync(codexExe, "stub", "utf8");
+
+    assert.equal(
+      findCodexExeInInstallLocations([runtimeDir, codexDir]),
+      codexExe,
+    );
+
+    // Also supports the direct <install>/codex.exe layout and skips missing dirs.
+    const directDir = path.join(root, "direct");
+    fs.mkdirSync(directDir, { recursive: true });
+    const directExe = path.join(directDir, "codex.exe");
+    fs.writeFileSync(directExe, "stub", "utf8");
+    assert.equal(
+      findCodexExeInInstallLocations([
+        path.join(root, "missing"),
+        runtimeDir,
+        directDir,
+      ]),
+      directExe,
+    );
+    assert.equal(findCodexExeInInstallLocations([runtimeDir]), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

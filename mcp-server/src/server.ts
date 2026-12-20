@@ -272,6 +272,56 @@ function runGit(
   };
 }
 
+function runGitBuffer(
+  args: string[],
+  options: { cwd?: string; timeoutMs?: number } = {},
+): { status: number | null; stdout: Buffer; stderr: string; error?: string } {
+  const result = spawnSync("git", args, {
+    cwd: options.cwd,
+    timeout: options.timeoutMs ?? 15000,
+    windowsHide: true,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  const stdout = Buffer.isBuffer(result.stdout)
+    ? result.stdout
+    : Buffer.from(result.stdout ?? "");
+  const stderr = result.stderr
+    ? Buffer.isBuffer(result.stderr)
+      ? result.stderr.toString("utf8")
+      : String(result.stderr)
+    : "";
+  if (result.error) {
+    return {
+      status: result.status,
+      stdout,
+      stderr,
+      error: result.error.message,
+    };
+  }
+  return { status: result.status, stdout, stderr };
+}
+
+function normalizeContainmentPath(value: string): string {
+  const resolved = path.resolve(value);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function isContainedPath(
+  root: string,
+  candidate: string,
+  allowEqual: boolean,
+): boolean {
+  const rel = path.relative(
+    normalizeContainmentPath(root),
+    normalizeContainmentPath(candidate),
+  );
+  if (!rel || rel === ".") return allowEqual;
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return false;
+  }
+  return true;
+}
+
 function findMainWorktree(worktreePath: string): string | null {
   const listed = runGit(["-C", worktreePath, "worktree", "list", "--porcelain"]);
   if (listed.status !== 0 || listed.error) return null;
@@ -639,6 +689,7 @@ export class OrchestratorServer {
       worktree: prep.worktree,
       originSandbox: prep.sandbox,
       originWorktreeFlag: prep.useWorktree === true,
+      context_files: prep.contextFiles,
     });
   }
 
@@ -1318,6 +1369,9 @@ export class OrchestratorServer {
       models,
       defaultExecutionProfile: config.defaultExecutionProfile,
       defaultAdvisorProfile: config.defaultAdvisorProfile,
+      defaultIdleTimeoutSeconds: config.defaultIdleTimeoutSeconds ?? 0,
+      fallbackExecutionProfile: config.fallbackExecutionProfile ?? null,
+      fallbackAdvisorProfile: config.fallbackAdvisorProfile ?? null,
       policy: config.policy,
       maxWorkers: config.maxWorkers,
     };
@@ -1395,8 +1449,8 @@ export class OrchestratorServer {
     const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
     if (!jobId) return errorResult("'job_id' is required.");
     const action = args.action;
-    if (action !== "diff" && action !== "remove") {
-      return errorResult("'action' must be 'diff' or 'remove'.");
+    if (action !== "diff" && action !== "apply" && action !== "remove") {
+      return errorResult("'action' must be 'diff', 'apply', or 'remove'.");
     }
     const job = this.manager.get(jobId);
     if (!job) return errorResult(`Job not found: ${jobId}`);
@@ -1412,6 +1466,10 @@ export class OrchestratorServer {
     }
     if (!fs.existsSync(worktreePath)) {
       return errorResult(`Tracked worktree no longer exists: ${worktreePath}`);
+    }
+
+    if (action === "apply") {
+      return this.applyWorktreeAction(job, jobId, worktreePath);
     }
 
     if (action === "diff") {
@@ -1481,6 +1539,378 @@ export class OrchestratorServer {
       removed: true,
     };
     return textResult(formatJsonText(structured), structured);
+  }
+
+  private applyWorktreeAction(
+    job: Job,
+    jobId: string,
+    worktreePath: string,
+  ): ToolResult {
+    if (!isTerminalStatus(job.status)) {
+      return errorResult(
+        "Cannot apply worktree while job is still running; wait or cancel first.",
+      );
+    }
+
+    const rawMain = findMainWorktree(worktreePath);
+    if (!rawMain) {
+      return errorResult(
+        `Refusing worktree apply: cannot resolve main worktree for ${worktreePath}.`,
+      );
+    }
+    const mainWorktree = path.resolve(rawMain);
+    if (!fs.existsSync(mainWorktree)) {
+      return errorResult(
+        `Refusing worktree apply: main worktree does not exist (${mainWorktree}).`,
+      );
+    }
+    if (
+      normalizeContainmentPath(mainWorktree) ===
+      normalizeContainmentPath(worktreePath)
+    ) {
+      return errorResult(
+        `Refusing worktree apply: main worktree equals tracked worktree (${worktreePath}).`,
+      );
+    }
+
+    let diffBase = "HEAD";
+    const mainHeadRes = runGit(["-C", mainWorktree, "rev-parse", "HEAD"]);
+    const worktreeHeadRes = runGit([
+      "-C",
+      worktreePath,
+      "rev-parse",
+      "HEAD",
+    ]);
+    const mainHead =
+      !mainHeadRes.error && mainHeadRes.status === 0
+        ? mainHeadRes.stdout.trim()
+        : "";
+    const worktreeHead =
+      !worktreeHeadRes.error && worktreeHeadRes.status === 0
+        ? worktreeHeadRes.stdout.trim()
+        : "";
+    if (mainHead && worktreeHead && worktreeHead !== mainHead) {
+      const ancestor = runGit([
+        "-C",
+        worktreePath,
+        "merge-base",
+        "--is-ancestor",
+        mainHead,
+        "HEAD",
+      ]);
+      if (!ancestor.error && ancestor.status === 0) {
+        diffBase = mainHead;
+      }
+    }
+
+    const trackedDiff = runGitBuffer([
+      "-C",
+      worktreePath,
+      "diff",
+      "--binary",
+      diffBase,
+    ]);
+    if (trackedDiff.error) {
+      return errorResult(
+        `Failed to inspect worktree diff: ${trackedDiff.error}`,
+      );
+    }
+    if (trackedDiff.status !== 0) {
+      return errorResult(
+        `git diff failed in worktree: ${trackedDiff.stderr.trim() || `exit ${trackedDiff.status}`}`,
+      );
+    }
+    const trackedPatch = trackedDiff.stdout;
+    const diffNameArgs = [
+      "-C",
+      worktreePath,
+      "diff",
+      "--name-only",
+      diffBase,
+    ];
+
+    const untrackedResult = runGitBuffer([
+      "-C",
+      worktreePath,
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+    ]);
+    if (untrackedResult.error) {
+      return errorResult(
+        `Failed to inspect worktree untracked files: ${untrackedResult.error}`,
+      );
+    }
+    if (untrackedResult.status !== 0) {
+      return errorResult(
+        `git ls-files failed in worktree: ${untrackedResult.stderr.trim() || `exit ${untrackedResult.status}`}`,
+      );
+    }
+    const untracked = untrackedResult.stdout
+      .toString("utf8")
+      .split("\0")
+      .filter((entry) => entry.length > 0);
+
+    if (trackedPatch.length === 0 && untracked.length === 0) {
+      const structured: Record<string, unknown> = {
+        ok: true,
+        applied: false,
+        action: "apply",
+        job_id: jobId,
+        target: mainWorktree,
+        files_changed: [],
+        untracked_copied: [],
+        message: "Worktree has no changes to apply.",
+      };
+      return textResult(formatJsonText(structured), structured);
+    }
+
+    let tempDir: string | null = null;
+    try {
+      const conflicts: string[] = [];
+      let patchFile: string | null = null;
+      if (trackedPatch.length > 0) {
+        tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "harnesses-apply-"));
+        patchFile = path.join(tempDir, "tracked.patch");
+        const fd = fs.openSync(patchFile, "wx", 0o600);
+        try {
+          fs.writeFileSync(fd, trackedPatch);
+        } finally {
+          fs.closeSync(fd);
+        }
+        try {
+          fs.chmodSync(patchFile, 0o600);
+        } catch {
+          // Best-effort on platforms without POSIX permission bits.
+        }
+        const check = spawnSync(
+          "git",
+          ["-C", mainWorktree, "apply", "--check", patchFile],
+          {
+            encoding: "utf8",
+            timeout: 15000,
+            windowsHide: true,
+            maxBuffer: 64 * 1024 * 1024,
+          },
+        );
+        if (check.error) {
+          conflicts.push(
+            `Tracked changes conflict with workspace: ${check.error.message}`,
+          );
+        } else if (check.status !== 0) {
+          const detail =
+            (check.stderr || "").trim() ||
+            (check.stdout || "").trim() ||
+            `git apply --check exited with code ${check.status}`;
+          conflicts.push(
+            `Tracked changes conflict with workspace: ${detail}`,
+          );
+        }
+      }
+
+      let realMain: string;
+      let realWorktree: string;
+      try {
+        realMain = fs.realpathSync(mainWorktree);
+        realWorktree = fs.realpathSync(worktreePath);
+      } catch (error) {
+        return errorResult(
+          `Failed to resolve worktree paths: ${errorMessage(error)}`,
+        );
+      }
+
+      const validatedUntracked: Array<{
+        rel: string;
+        src: string;
+        dest: string;
+        needsCopy: boolean;
+      }> = [];
+
+      for (const rel of untracked) {
+        if (path.isAbsolute(rel)) {
+          conflicts.push(`Untracked file path is unsafe: ${rel}`);
+          continue;
+        }
+        const segments = rel.split(/[\\/]+/);
+        if (segments.some((segment) => segment === "..")) {
+          conflicts.push(`Untracked file path is unsafe: ${rel}`);
+          continue;
+        }
+        const src = path.resolve(worktreePath, rel);
+        if (!isContainedPath(worktreePath, src, false)) {
+          conflicts.push(`Untracked file path escapes worktree: ${rel}`);
+          continue;
+        }
+        let srcStat: fs.Stats;
+        try {
+          srcStat = fs.lstatSync(src);
+        } catch {
+          conflicts.push(`Untracked file cannot be read: ${rel}`);
+          continue;
+        }
+        if (!srcStat.isFile() || srcStat.isSymbolicLink()) {
+          conflicts.push(`Untracked file is not a regular file: ${rel}`);
+          continue;
+        }
+        let realSrc: string;
+        try {
+          realSrc = fs.realpathSync(src);
+        } catch {
+          conflicts.push(`Untracked file cannot be resolved: ${rel}`);
+          continue;
+        }
+        if (!isContainedPath(realWorktree, realSrc, false)) {
+          conflicts.push(`Untracked file escapes worktree via symlink: ${rel}`);
+          continue;
+        }
+
+        const dest = path.resolve(mainWorktree, rel);
+        if (!isContainedPath(mainWorktree, dest, false)) {
+          conflicts.push(`Untracked file path escapes workspace: ${rel}`);
+          continue;
+        }
+        let ancestor = dest;
+        while (!fs.existsSync(ancestor)) {
+          const parent = path.dirname(ancestor);
+          if (parent === ancestor) break;
+          ancestor = parent;
+        }
+        let realAncestor: string;
+        try {
+          realAncestor = fs.realpathSync(ancestor);
+        } catch {
+          conflicts.push(`Untracked file ancestor cannot be resolved: ${rel}`);
+          continue;
+        }
+        if (!isContainedPath(realMain, realAncestor, true)) {
+          conflicts.push(`Untracked file path escapes workspace: ${rel}`);
+          continue;
+        }
+
+        let needsCopy = true;
+        if (fs.existsSync(dest)) {
+          let destStat: fs.Stats;
+          try {
+            destStat = fs.lstatSync(dest);
+          } catch {
+            conflicts.push(
+              `Untracked file already exists in workspace: ${rel}`,
+            );
+            continue;
+          }
+          if (!destStat.isFile() || destStat.isSymbolicLink()) {
+            conflicts.push(
+              `Untracked file already exists in workspace: ${rel}`,
+            );
+            continue;
+          }
+          let realDest: string;
+          try {
+            realDest = fs.realpathSync(dest);
+          } catch {
+            conflicts.push(
+              `Untracked file already exists in workspace: ${rel}`,
+            );
+            continue;
+          }
+          if (!isContainedPath(realMain, realDest, false)) {
+            conflicts.push(`Untracked file path escapes workspace: ${rel}`);
+            continue;
+          }
+          let identical = false;
+          try {
+            identical = fs
+              .readFileSync(src)
+              .equals(fs.readFileSync(dest));
+          } catch {
+            identical = false;
+          }
+          if (!identical) {
+            conflicts.push(
+              `Untracked file already exists in workspace: ${rel}`,
+            );
+            continue;
+          }
+          needsCopy = false;
+        }
+        validatedUntracked.push({ rel, src, dest, needsCopy });
+      }
+
+      if (conflicts.length > 0) {
+        return errorResult(
+          `Cannot apply worktree cleanly:\n- ${conflicts.join("\n- ")}`,
+        );
+      }
+
+      if (trackedPatch.length > 0 && patchFile) {
+        const applied = spawnSync(
+          "git",
+          ["-C", mainWorktree, "apply", patchFile],
+          {
+            encoding: "utf8",
+            timeout: 15000,
+            windowsHide: true,
+            maxBuffer: 64 * 1024 * 1024,
+          },
+        );
+        if (applied.error) {
+          return errorResult(
+            `Failed to apply tracked changes: ${applied.error.message}`,
+          );
+        }
+        if (applied.status !== 0) {
+          return errorResult(
+            `Failed to apply tracked changes: ${(applied.stderr || applied.stdout || "").trim() || `git apply exited with code ${applied.status}`}`,
+          );
+        }
+      }
+
+      const untrackedCopied: string[] = [];
+      for (const entry of validatedUntracked) {
+        if (!entry.needsCopy) continue;
+        fs.mkdirSync(path.dirname(entry.dest), { recursive: true });
+        fs.copyFileSync(entry.src, entry.dest);
+        untrackedCopied.push(entry.rel);
+      }
+
+      const names = runGit(diffNameArgs);
+      const filesChanged =
+        names.error || names.status !== 0
+          ? []
+          : names.stdout
+              .split(/\r?\n/)
+              .map((entry) => entry.trim())
+              .filter((entry) => entry.length > 0);
+
+      job.addEvent(
+        "status",
+        "Worktree applied",
+        `Applied changes cleanly to ${mainWorktree}.`,
+      );
+      job.updateActivity("Worktree applied");
+      this.manager.persistHistorySoon();
+
+      const structured: Record<string, unknown> = {
+        ok: true,
+        applied: true,
+        action: "apply",
+        job_id: jobId,
+        worktree: worktreePath,
+        target: mainWorktree,
+        files_changed: filesChanged,
+        untracked_copied: untrackedCopied,
+      };
+      return textResult(formatJsonText(structured), structured);
+    } finally {
+      if (tempDir) {
+        try {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        } catch {
+          // ignore temp cleanup failures
+        }
+      }
+    }
   }
 
   async callTool(

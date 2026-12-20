@@ -28,7 +28,7 @@
   - **可视化调度策略（Dispatch Policy）**：在 **Workers Monitor → Settings** 或 `config.json` 中随时调整顾问审查频率（`off` / `selective` / `always`）、顾问默认/主动最高思考深度、仅限用户指令档位（`max`/`ultra`/`persistent`）、失败最大重试次数、并发开关、本地直出例外（前端 / 纯文字 / 琐碎改动）以及自定义调度备注，保存即热生效，且支持一键 **Probe CLIs** 探测本机各 CLI 安装与版本状态。
 - **实时流式侧栏 — Workers Monitor（MCP App）**：
   - 在 Antigravity 右侧辅助栏（`aux_pane`）或左侧栏（`global`）实时监控最多 **10+ 路并发 Worker**；
-  - 支持关键词搜索、状态筛选、**同会话/插话链路聚合分组**、事件类型开关（`Thinking` / `Tools` / `Messages` / `Errors`）、**运行中插话（Queue Follow-up / Interrupt & Steer）**、**Token 用量统计**（输入 / 输出 / 思考 token）、一键**复制 Session ID / 复制输出 / 导出 Markdown**、**发送到对话（Send to Chat）**、**Worktree Diff 查看与一键清理**、终止进程树，以及跨重启的**历史任务持久化**。
+  - 支持关键词搜索、状态筛选、**同会话/插话链路聚合分组**、事件类型开关（`Thinking` / `Tools` / `Messages` / `Errors`）、**运行中插话（Queue Follow-up / Interrupt & Steer）**、**静默卡死与自动降级标记**、**Token 用量统计**（输入 / 输出 / 思考 token）、一键**复制 Session ID / 复制输出 / 导出 Markdown**、**发送到对话（Send to Chat）**、**Worktree Diff、预检防冲突一键合入与清理**、终止进程树，以及跨重启的**历史任务持久化**。
 - **跨平台零运行时依赖**：采用严格 TypeScript 编写，`esbuild` 打包为单个 `server.mjs`（仅使用 Node.js 内置模块），Windows / macOS / Linux 一致运行。
 
 ---
@@ -101,7 +101,7 @@ npm run setup
 
 | 工具名 | 说明 |
 | --- | --- |
-| `worker_start` | 异步启动后台子任务（支持 `role: "execution" | "advisor"`、`harness`、`model`、`reasoning_effort`、`sandbox`、`worktree`），立即返回 `job_id`。 |
+| `worker_start` | 异步启动后台子任务（支持 `role: "execution" \| "advisor"`、`harness`、`model`、`reasoning_effort`、`sandbox`、`worktree`、`context_files`、`idle_timeout_seconds`），立即返回 `job_id`。 |
 | `worker_wait` | 批量等待一个或多个 `job_ids`（支持 `timeout_seconds` 与 `mode: "all" \| "any"`，可全等或先完先收）。 |
 | `worker_status` | 查询任务实时状态、耗时及可选 `tail_events`（最近 N 条已脱敏过程事件，便于编排模型决策插话或取消）。 |
 | `worker_exec` | 同步执行单个快速任务，同时实时流式展示在 Workers Monitor 中。 |
@@ -125,7 +125,7 @@ npm run setup
 | `app_reset_config` | 一键恢复内置默认配置。 |
 | `app_probe_harnesses` | 跨平台探测所有配置 Harness 的安装状态、路径与版本。 |
 | `app_discover_models` | 自动扫描本机各 CLI 配置与模型目录（`pi`、`codex`、`dsh`、`claude`、`gemini`、`opencode`），提取非敏感模型元数据与支持的思考深度供 Settings 勾选导入。 |
-| `app_worktree_action` | 安全查看隔离临时 worktree（`harnesses-worktrees/`）的 `git status`/`git diff` 或一键移除。 |
+| `app_worktree_action` | 安全查看隔离临时 worktree（`harnesses-worktrees/`）的 `git status`/`git diff`、预检无冲突后一键合入主工作区（`apply`）或一键移除。 |
 
 ---
 

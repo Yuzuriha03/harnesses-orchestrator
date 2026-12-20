@@ -71,6 +71,7 @@ export interface JobParams {
   from_history?: boolean;
   originSandbox?: SandboxMode;
   originWorktreeFlag?: boolean;
+  context_files?: string[];
   onSession?: (sessionId: string) => void;
 }
 
@@ -78,10 +79,10 @@ export class Job implements StreamSink {
   readonly job_id: string;
   readonly prompt: string;
   readonly label: string | null;
-  readonly backend: Backend;
-  readonly harness_id: string;
-  readonly model: string;
-  readonly reasoning_effort: string | null;
+  backend: Backend;
+  harness_id: string;
+  model: string;
+  reasoning_effort: string | null;
   readonly workdir: string | null;
   readonly order: number;
 
@@ -98,6 +99,10 @@ export class Job implements StreamSink {
   events: StreamEvent[] = [];
   lastSeq = 0;
   last_activity = "queued";
+  last_event_at_ms: number;
+  fallback_used = false;
+  fallback_from: string | null = null;
+  context_files?: string[];
   child: ChildProcess | null = null;
   cancelled = false;
   pendingFollowups: PendingFollowup[] = [];
@@ -126,6 +131,10 @@ export class Job implements StreamSink {
     this.now = params.now;
     this.onSession = params.onSession;
     this.started_at_ms = params.started_at_ms ?? params.now();
+    this.last_event_at_ms = this.started_at_ms;
+    if (params.context_files !== undefined) {
+      this.context_files = [...params.context_files];
+    }
     this.from_history = params.from_history === true;
     this.originSandbox = params.originSandbox;
     this.originWorktreeFlag = params.originWorktreeFlag;
@@ -152,9 +161,10 @@ export class Job implements StreamSink {
     const safeTitle = title || kind;
     const clipped = clipText(text ?? "", MAX_EVENT_TEXT_CHARS);
     this.lastSeq += 1;
+    const now = this.now();
     const event: StreamEvent = {
       seq: this.lastSeq,
-      ts_ms: this.now(),
+      ts_ms: now,
       kind,
       title: safeTitle,
       text: clipped,
@@ -164,9 +174,11 @@ export class Job implements StreamSink {
       this.events.splice(0, this.events.length - MAX_EVENTS_PER_JOB);
     }
     this.last_activity = makeActivity(safeTitle, clipped);
+    this.last_event_at_ms = now;
   }
 
   updateActivity(text: string): void {
+    this.last_event_at_ms = this.now();
     const clean = singleLine(text);
     if (!clean) return;
     this.last_activity =
@@ -226,21 +238,31 @@ export class Job implements StreamSink {
       elapsed_seconds: Math.round(elapsedSeconds * 100) / 100,
       event_count: this.events.length,
       last_activity: this.last_activity,
+      last_event_at_ms: this.last_event_at_ms,
+      idle_seconds: isTerminalStatus(this.status)
+        ? 0
+        : Math.max(0, Math.round((now - this.last_event_at_ms) / 1000)),
       usage: this.usage ? { ...this.usage } : null,
       from_history: this.from_history,
       pending_followups: this.pendingFollowups.length,
       steered_to_job_id: this.steered_to_job_id,
       steered_from_job_id: this.steered_from_job_id,
+      fallback_used: this.fallback_used,
+      fallback_from: this.fallback_from,
     };
   }
 
   detail(now: number = this.now()): JobDetail {
-    return {
+    const detail: JobDetail = {
       ...this.summary(now),
       prompt: this.prompt,
       final_output: this.final_output,
       error: this.error,
     };
+    if (this.context_files !== undefined) {
+      detail.context_files = [...this.context_files];
+    }
+    return detail;
   }
 
   historySnapshot(): JobSnapshot {
@@ -269,6 +291,12 @@ export class Job implements StreamSink {
       pending_followups: this.pendingFollowups.length,
       steered_to_job_id: this.steered_to_job_id,
       steered_from_job_id: this.steered_from_job_id,
+      last_event_at_ms: this.last_event_at_ms,
+      fallback_used: this.fallback_used,
+      fallback_from: this.fallback_from,
+      ...(this.context_files !== undefined
+        ? { context_files: [...this.context_files] }
+        : {}),
     };
   }
 }
@@ -297,6 +325,7 @@ export interface CreateJobParams {
   worktree?: string | null;
   originSandbox?: SandboxMode;
   originWorktreeFlag?: boolean;
+  context_files?: string[];
 }
 
 export class JobManager {
@@ -393,6 +422,7 @@ export class JobManager {
       now: this.now,
       originSandbox: params.originSandbox,
       originWorktreeFlag: params.originWorktreeFlag,
+      context_files: params.context_files,
       onSession: (sessionId) => {
         this.sessions.set(sessionId, {
           backend: job.backend,
@@ -436,6 +466,11 @@ export class JobManager {
         now: this.now,
         started_at_ms: snapshot.started_at_ms,
         from_history: true,
+        context_files: Array.isArray(snapshot.context_files)
+          ? snapshot.context_files.filter(
+              (entry): entry is string => typeof entry === "string",
+            )
+          : undefined,
       });
       job.status = snapshot.status;
       job.finished_at_ms = snapshot.finished_at_ms ?? null;
@@ -446,6 +481,15 @@ export class JobManager {
       job.steered_to_job_id = snapshot.steered_to_job_id ?? null;
       job.steered_from_job_id = snapshot.steered_from_job_id ?? null;
       job.last_activity = snapshot.last_activity ?? "Restored from history";
+      job.last_event_at_ms =
+        typeof snapshot.last_event_at_ms === "number"
+          ? snapshot.last_event_at_ms
+          : snapshot.finished_at_ms ?? snapshot.started_at_ms;
+      job.fallback_used = snapshot.fallback_used === true;
+      job.fallback_from =
+        typeof snapshot.fallback_from === "string"
+          ? snapshot.fallback_from
+          : null;
       if (Array.isArray(snapshot.events)) {
         job.events = snapshot.events.map((event) => ({ ...event }));
         job.lastSeq = job.events.reduce(
@@ -524,7 +568,46 @@ export class JobManager {
           "Started",
           `Running ${prep.backend} worker (${prep.model}${effortNote}).`,
         );
-        const outcome = await runPreparedJob(job, prep, this.env);
+        let outcome = await runPreparedJob(job, prep, this.env);
+        if (
+          outcome.isError === true &&
+          !job.cancelled &&
+          !this.shuttingDown &&
+          !job.fallback_used &&
+          prep.fallbackPrep
+        ) {
+          if (job.child) {
+            await waitForChildExit(job.child, 3000);
+          }
+          if (job.cancelled || this.shuttingDown) return;
+          let nextPrep: PreparedRun | null = null;
+          try {
+            nextPrep = prep.fallbackPrep(job.worktree);
+          } catch {
+            nextPrep = null;
+          }
+          if (nextPrep) {
+            if (job.worktree) {
+              nextPrep.worktree = job.worktree;
+              nextPrep.cwd = job.worktree;
+            }
+            const fallbackFrom = `${job.harness_id} · ${job.model}`;
+            job.fallback_used = true;
+            job.fallback_from = fallbackFrom;
+            job.backend = nextPrep.backend;
+            job.harness_id = nextPrep.harness_id;
+            job.model = nextPrep.model;
+            job.reasoning_effort = nextPrep.reasoning_effort;
+            job.session_id = null;
+            job.addEvent(
+              "status",
+              "Fallback triggered",
+              `Primary worker (${fallbackFrom}) failed: ${outcome.error ?? "Worker failed."}. Falling back to ${nextPrep.harness_id} · ${nextPrep.model}.`,
+            );
+            outcome = await runPreparedJob(job, nextPrep, this.env);
+            if (job.status === "cancelled") return;
+          }
+        }
         if (job.status === "cancelled") return;
         this.finishJob(job, outcome);
         this.notifyJobTerminal(job);

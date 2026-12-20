@@ -87,6 +87,8 @@
                     <span id="detail-model" class="meta-chip mono">magpie/deepseek-flash</span>
                     <span id="detail-effort" class="meta-chip mono">high</span>
                     <span id="detail-usage" class="meta-chip mono" hidden>0 tok</span>
+                    <span id="detail-idle" class="meta-chip mono" hidden></span>
+                    <span id="detail-fallback" class="meta-chip mono" hidden></span>
                     <button type="button" id="copy-session-btn" class="meta-chip action-chip mono" hidden>session</button>
                     <button type="button" id="copy-output-btn" class="meta-chip action-chip">Copy Output</button>
                     <button type="button" id="export-md-btn" class="meta-chip action-chip">Export MD</button>
@@ -97,8 +99,11 @@
                   <div id="worktree-bar" class="worktree-bar" hidden>
                     <span id="detail-worktree" class="meta-chip mono worktree-path"></span>
                     <button type="button" id="wt-diff-btn" class="icon-btn">View Diff</button>
+                    <button type="button" id="wt-apply-btn" class="primary-btn steer-btn">Apply to Workspace</button>
                     <button type="button" id="wt-remove-btn" class="danger-btn">Remove Worktree</button>
                   </div>
+
+                  <div id="context-files-bar" class="detail-meta-row" hidden></div>
 
                   <details id="wt-diff-details" class="prompt-details" hidden>
                     <summary class="prompt-summary">Worktree Diff</summary>
@@ -193,6 +198,14 @@
                     <label for="cfg-default-advisor">Advisor Model (Review &amp; Consultation)</label>
                     <select id="cfg-default-advisor" name="defaultAdvisorProfile"></select>
                   </div>
+                  <div class="field field-wide">
+                    <label for="cfg-fallback-exec">Execution Fallback Model (Optional)</label>
+                    <select id="cfg-fallback-exec" name="fallbackExecutionProfile"></select>
+                  </div>
+                  <div class="field field-wide">
+                    <label for="cfg-fallback-advisor">Advisor Fallback Model (Optional)</label>
+                    <select id="cfg-fallback-advisor" name="fallbackAdvisorProfile"></select>
+                  </div>
                   <div class="field">
                     <label for="cfg-max-workers">Max Parallel Workers (1–32)</label>
                     <input id="cfg-max-workers" name="maxWorkers" type="number" min="1" max="32" required />
@@ -204,6 +217,10 @@
                   <div class="field">
                     <label for="cfg-persistent-timeout">Persistent Timeout (sec)</label>
                     <input id="cfg-persistent-timeout" name="persistentTimeoutSeconds" type="number" min="60" max="86400" required />
+                  </div>
+                  <div class="field">
+                    <label for="cfg-idle-timeout">Idle Watchdog (sec, 0 = off)</label>
+                    <input id="cfg-idle-timeout" name="defaultIdleTimeoutSeconds" type="number" min="0" max="86400" required />
                   </div>
                 </div>
                 <div class="checkbox-grid field-spaced">

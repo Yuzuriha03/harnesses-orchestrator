@@ -89,8 +89,11 @@ export interface UserConfig {
   maxWorkers: number;
   defaultTimeoutSeconds: number;
   persistentTimeoutSeconds: number;
+  defaultIdleTimeoutSeconds?: number;
   defaultExecutionProfile: string;
   defaultAdvisorProfile: string;
+  fallbackExecutionProfile?: string;
+  fallbackAdvisorProfile?: string;
   persistHistory: boolean;
   policy: DispatchPolicy;
   harnesses: Record<string, HarnessConfig>;
@@ -300,7 +303,7 @@ export function cloneUserConfig(config: UserConfig): UserConfig {
   for (const [id, harness] of Object.entries(config.harnesses)) {
     harnesses[id] = cloneHarness(harness);
   }
-  return {
+  const copy: UserConfig = {
     version: 1,
     maxWorkers: config.maxWorkers,
     defaultTimeoutSeconds: config.defaultTimeoutSeconds,
@@ -312,6 +315,16 @@ export function cloneUserConfig(config: UserConfig): UserConfig {
     harnesses,
     models: config.models.map(cloneModel),
   };
+  if (config.defaultIdleTimeoutSeconds !== undefined) {
+    copy.defaultIdleTimeoutSeconds = config.defaultIdleTimeoutSeconds;
+  }
+  if (config.fallbackExecutionProfile !== undefined) {
+    copy.fallbackExecutionProfile = config.fallbackExecutionProfile;
+  }
+  if (config.fallbackAdvisorProfile !== undefined) {
+    copy.fallbackAdvisorProfile = config.fallbackAdvisorProfile;
+  }
+  return copy;
 }
 
 export function getEffectiveHomeDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -361,6 +374,7 @@ export function defaultUserConfig(
     maxWorkers: getMaxWorkers(env),
     defaultTimeoutSeconds: 600,
     persistentTimeoutSeconds: 3600,
+    defaultIdleTimeoutSeconds: 0,
     defaultExecutionProfile: "pi-deepseek-flash",
     defaultAdvisorProfile: "codex-astra",
     persistHistory: true,
@@ -836,8 +850,11 @@ export function validateUserConfig(value: unknown): UserConfig {
       "maxWorkers",
       "defaultTimeoutSeconds",
       "persistentTimeoutSeconds",
+      "defaultIdleTimeoutSeconds",
       "defaultExecutionProfile",
       "defaultAdvisorProfile",
+      "fallbackExecutionProfile",
+      "fallbackAdvisorProfile",
       "defaultReviewProfile",
       "persistHistory",
       "policy",
@@ -871,6 +888,23 @@ export function validateUserConfig(value: unknown): UserConfig {
     "persistentTimeoutSeconds",
     "$",
   );
+  let defaultIdleTimeoutSeconds = 0;
+  if (root.defaultIdleTimeoutSeconds !== undefined) {
+    const rawIdle = root.defaultIdleTimeoutSeconds;
+    if (
+      typeof rawIdle !== "number" ||
+      !Number.isInteger(rawIdle) ||
+      !Number.isSafeInteger(rawIdle) ||
+      rawIdle < 0 ||
+      rawIdle > 86400
+    ) {
+      schemaError(
+        "defaultIdleTimeoutSeconds",
+        "expected an integer between 0 and 86400.",
+      );
+    }
+    defaultIdleTimeoutSeconds = rawIdle;
+  }
   const defaultExecutionProfile = requireString(
     root,
     "defaultExecutionProfile",
@@ -940,11 +974,31 @@ export function validateUserConfig(value: unknown): UserConfig {
     );
   }
 
-  return {
+  const optionalFallbackProfile = (key: string): string | undefined => {
+    if (root[key] === undefined) return undefined;
+    const raw = root[key];
+    if (typeof raw !== "string") {
+      schemaError(key, "expected a string.");
+    }
+    if (!raw.trim()) return undefined;
+    if (!modelIds.has(raw)) {
+      schemaError(key, `references unknown model profile '${raw}'.`);
+    }
+    return raw;
+  };
+  const fallbackExecutionProfile = optionalFallbackProfile(
+    "fallbackExecutionProfile",
+  );
+  const fallbackAdvisorProfile = optionalFallbackProfile(
+    "fallbackAdvisorProfile",
+  );
+
+  const normalized: UserConfig = {
     version: 1,
     maxWorkers: root.maxWorkers,
     defaultTimeoutSeconds,
     persistentTimeoutSeconds,
+    defaultIdleTimeoutSeconds,
     defaultExecutionProfile,
     defaultAdvisorProfile,
     persistHistory: root.persistHistory,
@@ -952,6 +1006,13 @@ export function validateUserConfig(value: unknown): UserConfig {
     harnesses,
     models,
   };
+  if (fallbackExecutionProfile !== undefined) {
+    normalized.fallbackExecutionProfile = fallbackExecutionProfile;
+  }
+  if (fallbackAdvisorProfile !== undefined) {
+    normalized.fallbackAdvisorProfile = fallbackAdvisorProfile;
+  }
+  return normalized;
 }
 
 export function parseUserConfigJson(text: string): UserConfig {

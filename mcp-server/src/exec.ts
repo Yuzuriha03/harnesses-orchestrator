@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import type {
   OutputMode,
@@ -63,6 +64,195 @@ import {
 function optionString(args: Record<string, unknown>, key: string): string {
   const value = args[key];
   return typeof value === "string" ? value.trim() : "";
+}
+
+export const MAX_CONTEXT_FILES = 32;
+
+function normalizeForPathCompare(value: string): string {
+  const normalized = path.normalize(value);
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function isStrictlyInsidePath(root: string, target: string): boolean {
+  const rel = path.relative(
+    normalizeForPathCompare(root),
+    normalizeForPathCompare(target),
+  );
+  if (!rel || rel === ".") return false;
+  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return false;
+  }
+  return true;
+}
+
+function formatContextFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  return `${(mb / 1024).toFixed(1)} GB`;
+}
+
+export function resolveContextFiles(
+  workdir: string,
+  rawFiles: unknown,
+): { relativePaths: string[]; header: string } {
+  if (rawFiles === undefined || rawFiles === null) {
+    return { relativePaths: [], header: "" };
+  }
+  if (!Array.isArray(rawFiles)) {
+    throw new Error("'context_files' must be an array of file paths.");
+  }
+  const candidates: string[] = [];
+  for (const entry of rawFiles) {
+    if (typeof entry !== "string") {
+      throw new Error("'context_files' entries must be strings.");
+    }
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    candidates.push(trimmed);
+  }
+  if (candidates.length > MAX_CONTEXT_FILES) {
+    throw new Error(
+      `Too many context_files: ${candidates.length} provided (maximum ${MAX_CONTEXT_FILES}).`,
+    );
+  }
+  if (candidates.length === 0) {
+    return { relativePaths: [], header: "" };
+  }
+
+  const resolvedWorkdir = path.resolve(workdir);
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(resolvedWorkdir);
+  } catch {
+    throw new Error(`Working directory cannot be resolved: ${workdir}`);
+  }
+
+  const seen = new Set<string>();
+  const relativePaths: string[] = [];
+  const lines: string[] = [];
+  for (const candidate of candidates) {
+    const target = path.resolve(resolvedWorkdir, candidate);
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(target);
+    } catch {
+      throw new Error(`Context file does not exist: ${candidate}`);
+    }
+    if (!stat.isFile()) {
+      throw new Error(`Context file is not a regular file: ${candidate}`);
+    }
+    let realTarget: string;
+    try {
+      realTarget = fs.realpathSync(target);
+    } catch {
+      throw new Error(`Context file cannot be resolved: ${candidate}`);
+    }
+    if (!isStrictlyInsidePath(realRoot, realTarget)) {
+      throw new Error(`Refusing context file outside workdir: ${candidate}`);
+    }
+    const relRaw = path.relative(resolvedWorkdir, target);
+    const rel = relRaw.split(/[\\/]+/).join("/");
+    if (
+      !rel ||
+      rel === "." ||
+      rel === ".." ||
+      rel.startsWith("../") ||
+      path.isAbsolute(rel)
+    ) {
+      throw new Error(`Refusing context file outside workdir: ${candidate}`);
+    }
+    if (seen.has(rel)) continue;
+    seen.add(rel);
+    relativePaths.push(rel);
+    lines.push(`- ${rel} (${formatContextFileSize(stat.size)})`);
+  }
+
+  const header =
+    relativePaths.length > 0
+      ? `[Attached Context Files — inspect these first]\n${lines.join("\n")}`
+      : "";
+  return { relativePaths, header };
+}
+
+function resolveIdleTimeoutSeconds(
+  args: Record<string, unknown>,
+  config: UserConfig,
+): number {
+  const raw = args.idle_timeout_seconds;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return raw;
+  const configured = config.defaultIdleTimeoutSeconds;
+  if (
+    typeof configured === "number" &&
+    Number.isFinite(configured) &&
+    configured >= 0
+  ) {
+    return configured;
+  }
+  return 0;
+}
+
+function buildFallbackPrep(params: {
+  config: UserConfig;
+  env: NodeJS.ProcessEnv;
+  args: Record<string, unknown>;
+  role: "execution" | "advisor" | undefined;
+  currentHarness: HarnessConfig;
+  currentModel: string;
+  workdir: string;
+  prompt: string;
+  contextFiles: string[];
+}): ((existingWorktree?: string | null) => PreparedRun | null) | undefined {
+  const {
+    config,
+    env,
+    args,
+    role,
+    currentHarness,
+    currentModel,
+    workdir,
+    prompt,
+    contextFiles,
+  } = params;
+  const rawFallbackId =
+    role === "advisor"
+      ? config.fallbackAdvisorProfile
+      : config.fallbackExecutionProfile;
+  const fallbackId = rawFallbackId?.trim();
+  if (!fallbackId) return undefined;
+  const fbProfile = config.models.find((profile) => profile.id === fallbackId);
+  if (!fbProfile) return undefined;
+  const fbHarness = config.harnesses[fbProfile.harness];
+  if (!fbHarness || !fbHarness.enabled) return undefined;
+  if (
+    fbHarness.id === currentHarness.id &&
+    fbProfile.model === currentModel
+  ) {
+    return undefined;
+  }
+  return (existingWorktree?: string | null) =>
+    prepareExec(
+      {
+        ...args,
+        harness: fbProfile.harness,
+        model: fbProfile.id,
+        role: undefined,
+        reasoning_effort: undefined,
+        worktree: false,
+        workdir,
+        prompt,
+        context_files: undefined,
+      },
+      env,
+      config,
+      {
+        fromFallback: true,
+        existingWorktree: existingWorktree ?? null,
+        fallbackContextFiles: contextFiles,
+      },
+    );
 }
 
 function resolveWorkdir(rawArgs: Record<string, unknown>): {
@@ -433,9 +623,14 @@ export function prepareExec(
   args: Record<string, unknown>,
   env: NodeJS.ProcessEnv = process.env,
   configInput?: ConfigInput,
+  internal: {
+    fromFallback?: boolean;
+    existingWorktree?: string | null;
+    fallbackContextFiles?: string[];
+  } = {},
 ): PreparedRun {
-  const prompt = optionString(args, "prompt");
-  if (!prompt) {
+  const rawPrompt = optionString(args, "prompt");
+  if (!rawPrompt) {
     throw new Error("'prompt' is required.");
   }
 
@@ -484,6 +679,35 @@ export function prepareExec(
       ? true
       : args.skip_git_repo_check === true;
   const timeoutSeconds = resolveTimeout(args, effort, config);
+  const idleTimeoutSeconds = resolveIdleTimeoutSeconds(args, config);
+  let context: { relativePaths: string[]; header: string };
+  let prompt: string;
+  if (internal.fromFallback && internal.fallbackContextFiles !== undefined) {
+    context = {
+      relativePaths: [...internal.fallbackContextFiles],
+      header: "",
+    };
+    prompt = rawPrompt;
+  } else {
+    context = resolveContextFiles(workdir, args.context_files);
+    prompt = context.header
+      ? `${context.header}\n\n${rawPrompt}`
+      : rawPrompt;
+  }
+  const existingWorktree = internal.existingWorktree?.trim() || null;
+  const fallbackPrep = internal.fromFallback
+    ? undefined
+    : buildFallbackPrep({
+        config,
+        env,
+        args,
+        role,
+        currentHarness: harness,
+        currentModel: model,
+        workdir,
+        prompt,
+        contextFiles: context.relativePaths,
+      });
   const { promptMode, outputMode } = harnessModes(harness);
   const extraArgs = harness.extraArgs;
   const envOverrides = envOverridesFor(harness);
@@ -496,15 +720,20 @@ export function prepareExec(
     prompt,
     label: resolveLabel(args),
     workdir,
-    worktree: null,
-    cwd: workdir,
+    worktree: existingWorktree,
+    cwd: existingWorktree ?? workdir,
     timeoutSeconds,
+    idleTimeoutSeconds,
     sandbox,
     resumeSessionId: null,
     promptMode,
     outputMode,
     envOverrides,
     useWorktree,
+    ...(context.relativePaths.length > 0
+      ? { contextFiles: context.relativePaths }
+      : {}),
+    ...(fallbackPrep ? { fallbackPrep } : {}),
   } as const;
 
   switch (harness.type) {
@@ -523,7 +752,7 @@ export function prepareExec(
     }
     case "codex": {
       const codexCommand = findCodexCommand(env, harness.command);
-      return makePreparedRun(base, (_self, outFile) => {
+      return makePreparedRun(base, (self, outFile) => {
         if (!outFile) {
           throw new Error("Codex execution requires a temporary output file.");
         }
@@ -533,7 +762,8 @@ export function prepareExec(
             model,
             sandbox,
             effort,
-            workdir: explicitWorkdir ? workdir : null,
+            workdir:
+              explicitWorkdir || Boolean(self.worktree) ? self.cwd : null,
             worktree: useWorktree,
             skipGitRepoCheck,
             outFile,
@@ -591,7 +821,7 @@ export function prepareExec(
           );
         }
         const addDirs: string[] = [];
-        if (useWorktree && sandbox !== "read-only") {
+        if ((useWorktree || Boolean(self.worktree)) && sandbox !== "read-only") {
           const commonGitDir = resolveDshWorktreeAddDir(self.cwd);
           if (commonGitDir) addDirs.push(commonGitDir);
         }
@@ -684,6 +914,7 @@ export function prepareResume(
 
   const { workdir } = resolveWorkdir(args);
   const timeoutSeconds = resolveTimeout(args, effort, config);
+  const idleTimeoutSeconds = resolveIdleTimeoutSeconds(args, config);
   const { promptMode, outputMode } = harnessModes(harness);
   const extraArgs = harness.extraArgs;
   const envOverrides = envOverridesFor(harness);
@@ -699,6 +930,7 @@ export function prepareResume(
     worktree: null,
     cwd: workdir,
     timeoutSeconds,
+    idleTimeoutSeconds,
     sandbox: "danger-full-access" as SandboxMode,
     resumeSessionId: sessionId,
     promptMode,

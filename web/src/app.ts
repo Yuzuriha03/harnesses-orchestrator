@@ -52,12 +52,17 @@ interface JobSummary {
   pending_followups?: number;
   steered_to_job_id?: string | null;
   steered_from_job_id?: string | null;
+  last_event_at_ms?: number;
+  idle_seconds?: number;
+  fallback_used?: boolean;
+  fallback_from?: string | null;
 }
 
 interface JobDetail extends JobSummary {
   prompt?: string;
   final_output?: string | null;
   error?: string | null;
+  context_files?: string[];
 }
 
 interface StreamEvent {
@@ -100,8 +105,11 @@ interface UserConfig {
   maxWorkers: number;
   defaultTimeoutSeconds: number;
   persistentTimeoutSeconds: number;
+  defaultIdleTimeoutSeconds?: number;
   defaultExecutionProfile: string;
   defaultAdvisorProfile: string;
+  fallbackExecutionProfile?: string;
+  fallbackAdvisorProfile?: string;
   persistHistory: boolean;
   policy: DispatchPolicy;
   harnesses: Record<string, HarnessConfig>;
@@ -154,7 +162,7 @@ const ACTIVE_POLL_MS = 850;
 const IDLE_POLL_MS = 3000;
 const HARNESS_TYPES: HarnessType[] = ['pi', 'codex', 'claude', 'gemini', 'opencode', 'dsh', 'custom'];
 
-const app = new App({ name: 'Workers Monitor', version: '0.6.0' }, {});
+const app = new App({ name: 'Workers Monitor', version: '0.7.0' }, {});
 
 let activeTab: MainTab = 'workers';
 let jobs: JobSummary[] = [];
@@ -208,6 +216,8 @@ const el = {
   detailModel: document.getElementById('detail-model') as HTMLSpanElement,
   detailEffort: document.getElementById('detail-effort') as HTMLSpanElement,
   detailUsage: document.getElementById('detail-usage') as HTMLSpanElement,
+  detailIdle: document.getElementById('detail-idle') as HTMLSpanElement,
+  detailFallback: document.getElementById('detail-fallback') as HTMLSpanElement,
   copySessionBtn: document.getElementById('copy-session-btn') as HTMLButtonElement,
   copyOutputBtn: document.getElementById('copy-output-btn') as HTMLButtonElement,
   exportMdBtn: document.getElementById('export-md-btn') as HTMLButtonElement,
@@ -216,7 +226,9 @@ const el = {
   worktreeBar: document.getElementById('worktree-bar') as HTMLDivElement,
   detailWorktree: document.getElementById('detail-worktree') as HTMLSpanElement,
   wtDiffBtn: document.getElementById('wt-diff-btn') as HTMLButtonElement,
+  wtApplyBtn: document.getElementById('wt-apply-btn') as HTMLButtonElement,
   wtRemoveBtn: document.getElementById('wt-remove-btn') as HTMLButtonElement,
+  contextFilesBar: document.getElementById('context-files-bar') as HTMLDivElement,
   wtDiffDetails: document.getElementById('wt-diff-details') as HTMLDetailsElement,
   wtDiffPre: document.getElementById('wt-diff-pre') as HTMLPreElement,
   detailPrompt: document.getElementById('detail-prompt') as HTMLPreElement,
@@ -257,8 +269,11 @@ const el = {
   cfgMaxWorkers: document.getElementById('cfg-max-workers') as HTMLInputElement,
   cfgDefaultExec: document.getElementById('cfg-default-exec') as HTMLSelectElement,
   cfgDefaultAdvisor: document.getElementById('cfg-default-advisor') as HTMLSelectElement,
+  cfgFallbackExec: document.getElementById('cfg-fallback-exec') as HTMLSelectElement,
+  cfgFallbackAdvisor: document.getElementById('cfg-fallback-advisor') as HTMLSelectElement,
   cfgTimeout: document.getElementById('cfg-timeout') as HTMLInputElement,
   cfgPersistentTimeout: document.getElementById('cfg-persistent-timeout') as HTMLInputElement,
+  cfgIdleTimeout: document.getElementById('cfg-idle-timeout') as HTMLInputElement,
   cfgPersistHistory: document.getElementById('cfg-persist-history') as HTMLInputElement,
   polReviewMode: document.getElementById('pol-review-mode') as HTMLSelectElement,
   polAdvisorEffort: document.getElementById('pol-advisor-effort') as HTMLSelectElement,
@@ -531,9 +546,14 @@ function buildJobCardButton(
   const effortPart = job.reasoning_effort ? ` · ${job.reasoning_effort}` : '';
   const histTag = job.from_history ? ' · saved' : '';
   const queuedPart = (job.pending_followups ?? 0) > 0 ? ` · ${job.pending_followups} queued` : '';
+  const idlePart =
+    job.status === 'running' && (job.idle_seconds ?? 0) >= 60
+      ? ` · idle ${formatElapsed(job.idle_seconds ?? 0)}`
+      : '';
+  const fallbackPart = job.fallback_used ? ' · fallback' : '';
   const chainPart =
     options.chainCount && options.chainCount > 1 ? ` · ${options.chainCount} turns` : '';
-  modelSpan.textContent = `${backendLabel(job.backend)} · ${job.model}${effortPart}${queuedPart}${chainPart}${histTag}`;
+  modelSpan.textContent = `${backendLabel(job.backend)} · ${job.model}${effortPart}${queuedPart}${idlePart}${fallbackPart}${chainPart}${histTag}`;
   sub.append(modelSpan);
 
   const tokText = formatTokens(job.usage);
@@ -600,6 +620,19 @@ function renderDetailHeader(job: JobDetail): void {
   el.detailUsage.hidden = !tokText;
   if (tokText) el.detailUsage.textContent = tokText;
 
+  const isIdleWarning = job.status === 'running' && (job.idle_seconds ?? 0) >= 60;
+  el.detailIdle.hidden = !isIdleWarning;
+  if (isIdleWarning) {
+    el.detailIdle.textContent = `idle ${formatElapsed(job.idle_seconds ?? 0)}`;
+  }
+
+  el.detailFallback.hidden = !job.fallback_used;
+  if (job.fallback_used) {
+    el.detailFallback.textContent = job.fallback_from
+      ? `fallback from ${job.fallback_from}`
+      : 'fallback';
+  }
+
   if (job.session_id) {
     el.copySessionBtn.hidden = false;
     el.copySessionBtn.textContent = `session: ${job.session_id.slice(0, 8)}…`;
@@ -618,9 +651,29 @@ function renderDetailHeader(job: JobDetail): void {
     el.wtDiffDetails.hidden = true;
   }
 
+  const ctxFiles = Array.isArray(job.context_files) ? job.context_files : [];
+  el.contextFilesBar.hidden = ctxFiles.length === 0;
+  el.contextFilesBar.replaceChildren();
+  if (ctxFiles.length > 0) {
+    const lbl = document.createElement('span');
+    lbl.className = 'muted';
+    lbl.textContent = `Context (${ctxFiles.length}):`;
+    el.contextFilesBar.append(lbl);
+    for (const f of ctxFiles) {
+      const chip = document.createElement('span');
+      chip.className = 'meta-chip mono';
+      chip.textContent = f;
+      el.contextFilesBar.append(chip);
+    }
+  }
+
   const isActive = job.status === 'running' || job.status === 'queued';
   el.cancelBtn.hidden = !isActive;
   el.cancelBtn.disabled = false;
+  el.wtApplyBtn.disabled = isActive;
+  el.wtApplyBtn.title = isActive
+    ? 'Wait for the worker to finish before applying worktree changes'
+    : 'Run conflict check and safely apply worktree changes to main workspace';
 
   renderSteerBar(job);
 
@@ -798,18 +851,26 @@ function parseArgsText(val: string): string[] {
 }
 
 function renderProfileSelects(cfg: UserConfig): void {
-  const fill = (select: HTMLSelectElement, current: string) => {
+  const fill = (select: HTMLSelectElement, current: string, allowEmpty = false) => {
     select.replaceChildren();
+    if (allowEmpty) {
+      const noneOpt = document.createElement('option');
+      noneOpt.value = '';
+      noneOpt.textContent = '(None — disabled)';
+      select.append(noneOpt);
+    }
     for (const m of cfg.models) {
       const opt = document.createElement('option');
       opt.value = m.id;
       opt.textContent = `${m.label || m.id} (${m.harness} · ${m.model})`;
       select.append(opt);
     }
-    select.value = current;
+    select.value = current || '';
   };
   fill(el.cfgDefaultExec, cfg.defaultExecutionProfile);
   fill(el.cfgDefaultAdvisor, cfg.defaultAdvisorProfile);
+  fill(el.cfgFallbackExec, cfg.fallbackExecutionProfile || '', true);
+  fill(el.cfgFallbackAdvisor, cfg.fallbackAdvisorProfile || '', true);
 }
 
 function renderHarnessesEditor(cfg: UserConfig): void {
@@ -1088,6 +1149,7 @@ function renderSettings(cfg: UserConfig): void {
   el.cfgMaxWorkers.value = String(cfg.maxWorkers);
   el.cfgTimeout.value = String(cfg.defaultTimeoutSeconds);
   el.cfgPersistentTimeout.value = String(cfg.persistentTimeoutSeconds);
+  el.cfgIdleTimeout.value = String(cfg.defaultIdleTimeoutSeconds ?? 0);
   el.cfgPersistHistory.checked = Boolean(cfg.persistHistory);
   const pol = cfg.policy || {
     advisorReviewMode: 'selective',
@@ -1528,6 +1590,53 @@ el.wtDiffBtn.addEventListener('click', async () => {
   }
 });
 
+el.wtApplyBtn.addEventListener('click', async () => {
+  if (!selectedJobId) return;
+  el.wtApplyBtn.disabled = true;
+  el.wtApplyBtn.textContent = 'Applying...';
+  try {
+    const raw = await app.callServerTool({
+      name: 'app_worktree_action',
+      arguments: { job_id: selectedJobId, action: 'apply' },
+    });
+    if (raw?.isError) {
+      const errBlock = raw.content?.find((b) => b.type === 'text');
+      const msg = errBlock && 'text' in errBlock ? String(errBlock.text) : 'Apply failed (conflict detected).';
+      el.wtDiffPre.textContent = `Apply aborted (workspace untouched):\n\n${msg}`;
+      el.wtDiffDetails.hidden = false;
+      el.wtDiffDetails.open = true;
+      announce('Worktree apply failed due to conflict');
+      return;
+    }
+    const res = (raw?.structuredContent as {
+      applied?: boolean;
+      target?: string;
+      files_changed?: string[];
+      untracked_copied?: string[];
+      message?: string;
+    } | undefined) ?? {};
+    const lines = [
+      res.applied
+        ? `Applied cleanly to: ${res.target || 'main workspace'}`
+        : (res.message || 'Worktree has no changes to apply.'),
+    ];
+    if (res.files_changed?.length) {
+      lines.push(`\nModified files (${res.files_changed.length}):\n` + res.files_changed.map((f) => `  - ${f}`).join('\n'));
+    }
+    if (res.untracked_copied?.length) {
+      lines.push(`\nNew files copied (${res.untracked_copied.length}):\n` + res.untracked_copied.map((f) => `  + ${f}`).join('\n'));
+    }
+    el.wtDiffPre.textContent = lines.join('\n');
+    el.wtDiffDetails.hidden = false;
+    el.wtDiffDetails.open = true;
+    announce(res.applied ? 'Worktree changes applied cleanly' : 'No worktree changes to apply');
+    await refreshAll();
+  } finally {
+    el.wtApplyBtn.textContent = 'Apply to Workspace';
+    el.wtApplyBtn.disabled = Boolean(selectedDetail && (selectedDetail.status === 'running' || selectedDetail.status === 'queued'));
+  }
+});
+
 el.wtRemoveBtn.addEventListener('click', async () => {
   if (!selectedJobId) return;
   el.wtRemoveBtn.disabled = true;
@@ -1751,8 +1860,11 @@ el.settingsForm.addEventListener('submit', (e) => {
   currentConfig.maxWorkers = Math.max(1, Math.min(32, Number(el.cfgMaxWorkers.value) || 10));
   currentConfig.defaultTimeoutSeconds = Math.max(10, Number(el.cfgTimeout.value) || 600);
   currentConfig.persistentTimeoutSeconds = Math.max(60, Number(el.cfgPersistentTimeout.value) || 3600);
+  currentConfig.defaultIdleTimeoutSeconds = Math.max(0, Math.min(86400, Number(el.cfgIdleTimeout.value) || 0));
   currentConfig.defaultExecutionProfile = el.cfgDefaultExec.value;
   currentConfig.defaultAdvisorProfile = el.cfgDefaultAdvisor.value;
+  currentConfig.fallbackExecutionProfile = el.cfgFallbackExec.value || undefined;
+  currentConfig.fallbackAdvisorProfile = el.cfgFallbackAdvisor.value || undefined;
   currentConfig.persistHistory = el.cfgPersistHistory.checked;
   currentConfig.policy = {
     advisorReviewMode: (el.polReviewMode.value as AdvisorReviewMode) || 'selective',

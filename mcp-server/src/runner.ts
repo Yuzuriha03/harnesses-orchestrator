@@ -218,8 +218,10 @@ export function runPreparedJob(
   return new Promise<RunOutcome>((resolve) => {
     let settled = false;
     let timedOut = false;
+    let idleTimedOut = false;
     let stderrTail = "";
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
     let closeGraceTimer: ReturnType<typeof setTimeout> | null = null;
     let outReader: LineReader | null = null;
     let errReader: LineReader | null = null;
@@ -229,6 +231,10 @@ export function runPreparedJob(
       if (timer) {
         clearTimeout(timer);
         timer = null;
+      }
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
       }
       if (closeGraceTimer) {
         clearTimeout(closeGraceTimer);
@@ -252,6 +258,90 @@ export function runPreparedJob(
       settled = true;
       cleanup();
       resolve(outcome);
+    };
+
+    const completedOutputAtBoundary = (): {
+      completed: boolean;
+      finalOutput: string | null;
+    } => {
+      outReader?.flush();
+      errReader?.flush();
+      parser.finalize();
+      if (parser.usage) job.setUsage(parser.usage);
+
+      let fileMessage = "";
+      if (outFile && prep.backend === "codex") {
+        try {
+          fileMessage = fs.readFileSync(outFile, "utf8").trim();
+        } catch {
+          // Output file may not have been created yet.
+        }
+      }
+      const parserMessage = parser.finalMessage.trim();
+      const hasCodexFileMessage =
+        prep.backend === "codex" && fileMessage.length > 0;
+      return {
+        completed:
+          !parser.error &&
+          (parserMessage.length > 0 || hasCodexFileMessage),
+        finalOutput:
+          parserMessage || fileMessage || job.final_output || null,
+      };
+    };
+
+    const clearIdleTimer = (): void => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+
+    const onIdleTimeout = (): void => {
+      if (settled) return;
+      idleTimer = null;
+      if (job.status === "cancelled" || job.cancelled) return;
+      const boundary = completedOutputAtBoundary();
+      if (boundary.completed) {
+        if (job.status === "running") {
+          job.addEvent(
+            "status",
+            "Completed at idle check",
+            "Worker already produced final output; finishing cleanly.",
+          );
+        }
+        const exitCode = child?.exitCode ?? 0;
+        if (child) terminateChild(child);
+        finish({
+          finalOutput: boundary.finalOutput,
+          error: null,
+          isError: false,
+          exitCode,
+        });
+        return;
+      }
+      idleTimedOut = true;
+      const message = `${label} stalled with no output for ${prep.idleTimeoutSeconds}s.`;
+      if (job.status === "running") {
+        job.addEvent("error", "Idle timeout", message);
+      }
+      if (child) terminateChild(child);
+      finish({
+        finalOutput: job.final_output,
+        error: message,
+        isError: true,
+        exitCode: child?.exitCode ?? null,
+      });
+    };
+
+    const resetIdleTimer = (): void => {
+      if (settled) return;
+      if (!prep.idleTimeoutSeconds || prep.idleTimeoutSeconds <= 0) return;
+      clearIdleTimer();
+      idleTimer = setTimeout(
+        onIdleTimeout,
+        prep.idleTimeoutSeconds * 1000,
+      );
+      idleTimer.unref?.();
     };
 
     const completeFromExit = (code: number | null): void => {
@@ -300,7 +390,9 @@ export function runPreparedJob(
       }
 
       let errorDetail = "";
-      if (timedOut) {
+      if (idleTimedOut) {
+        errorDetail = `${label} stalled with no output for ${prep.idleTimeoutSeconds}s.`;
+      } else if (timedOut) {
         errorDetail = `${label} timed out after ${prep.timeoutSeconds}s.`;
       } else if (parser.error) {
         errorDetail = parser.error;
@@ -314,7 +406,11 @@ export function runPreparedJob(
       }
 
       const failed =
-        timedOut || code !== 0 || Boolean(parser.error) || !finalMessage;
+        idleTimedOut ||
+        timedOut ||
+        code !== 0 ||
+        Boolean(parser.error) ||
+        !finalMessage;
 
       if (failed && job.status === "running") {
         if (!parser.error && !timedOut) {
@@ -422,6 +518,7 @@ export function runPreparedJob(
     timer.unref?.();
 
     if (child.stdout) {
+      child.stdout.on("data", resetIdleTimer);
       outReader = attachLineReader(child.stdout, (line) => {
         if (job.status !== "running") return;
         try {
@@ -433,6 +530,7 @@ export function runPreparedJob(
     }
 
     if (child.stderr) {
+      child.stderr.on("data", resetIdleTimer);
       errReader = attachLineReader(child.stderr, (line) => {
         if (!line.trim()) return;
         stderrTail = (stderrTail + line + "\n").slice(-MAX_STDERR_TAIL_CHARS);
@@ -440,6 +538,8 @@ export function runPreparedJob(
         job.addEvent("stderr", "stderr", line);
       });
     }
+
+    resetIdleTimer();
 
     let observedExitCode: number | null | undefined;
     child.once("error", (error) => {
