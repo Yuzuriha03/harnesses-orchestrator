@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Worker Card | Harnesses Orchestrator</title>
+    <style>
+/*__INLINE_CSS__*/
+    </style>
+  </head>
+  <body>
+    <div id="card-root" class="card-root">
+      <div id="worker-card" class="worker-card" role="button" tabindex="0" aria-label="Open worker in Workers Monitor">
+        <div class="card-main">
+          <div class="card-top">
+            <span id="status-icon" class="status-icon" aria-hidden="true"></span>
+            <span id="card-title" class="card-title">Starting worker…</span>
+            <span id="card-model" class="card-model"></span>
+          </div>
+          <div id="card-sub" class="card-sub">Queued…</div>
+        </div>
+        <button
+          type="button"
+          id="stop-btn"
+          class="stop-btn"
+          title="Stop worker"
+          aria-label="Stop worker"
+          hidden
+        >
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true">
+            <rect x="3.5" y="3.5" width="9" height="9" rx="1.8"></rect>
+          </svg>
+        </button>
+      </div>
+
+      <!-- Inline fallback drawer (used only if host cannot open Workers Monitor side pane) -->
+      <div id="inline-drawer" class="inline-drawer" hidden>
+        <div class="drawer-head">
+          <span id="drawer-meta" class="drawer-meta"></span>
+          <button type="button" id="drawer-close-btn" class="drawer-close" aria-label="Collapse">Hide</button>
+        </div>
+        <ul id="drawer-steps" class="drawer-steps" role="list"></ul>
+        <pre id="drawer-output" class="drawer-output" hidden></pre>
+      </div>
+    </div>
+
+    <script type="module">
+/*__INLINE_JS__*/
+    </script>
+  </body>
+</html>

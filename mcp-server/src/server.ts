@@ -7,6 +7,7 @@ import {
   PROTOCOL_VERSION,
   SERVER_INFO,
   SUPPORTED_PROTOCOL_VERSIONS,
+  WORKER_CARD_URI,
 } from "./config.ts";
 import {
   TOOL_DEFINITIONS,
@@ -22,9 +23,12 @@ import {
 } from "./jobs.ts";
 import { prepareExec, prepareResume } from "./exec.ts";
 import {
+  CARD_RESOURCE_META,
+  MONITOR_RESOURCE_META,
   monitorResourceDescriptor,
   resolveMonitorHtml,
-  MONITOR_RESOURCE_META,
+  resolveWorkerCardHtml,
+  workerCardResourceDescriptor,
 } from "./html.ts";
 import { errorMessage, formatJsonText } from "./util.ts";
 import { ConfigStore, collectHarnessEnvSecrets } from "./user-config.ts";
@@ -357,6 +361,8 @@ export class OrchestratorServer {
   private readonly steeringJobs = new Set<string>();
   private notificationSink: ((notification: Record<string, unknown>) => void) | null =
     null;
+  private focusJobId: string | null = null;
+  private focusSeq = 0;
   private pinnedMaxWorkers: boolean;
 
   constructor(options: McpServerOptions = {}) {
@@ -678,7 +684,12 @@ export class OrchestratorServer {
       case "tools/call":
         return this.handleToolsCall(params, inflight);
       case "resources/list":
-        return { resources: [monitorResourceDescriptor()] };
+        return {
+          resources: [
+            monitorResourceDescriptor(),
+            workerCardResourceDescriptor(),
+          ],
+        };
       case "resources/templates/list":
         return { resourceTemplates: [] };
       case "resources/read": {
@@ -713,24 +724,41 @@ export class OrchestratorServer {
   }
 
   private readResource(uri: string): Record<string, unknown> {
-    if (uri !== MONITOR_URI) {
-      throw new RpcError(-32002, `Resource not found: ${uri}`, { uri });
+    if (uri === MONITOR_URI) {
+      const html = resolveMonitorHtml({
+        env: this.env,
+        scriptDir: this.scriptDir,
+      });
+      return {
+        contents: [
+          {
+            uri: MONITOR_URI,
+            mimeType: monitorResourceDescriptor().mimeType,
+            text: html,
+            _meta: MONITOR_RESOURCE_META,
+          },
+        ],
+        _meta: MONITOR_RESOURCE_META,
+      };
     }
-    const html = resolveMonitorHtml({
-      env: this.env,
-      scriptDir: this.scriptDir,
-    });
-    return {
-      contents: [
-        {
-          uri: MONITOR_URI,
-          mimeType: monitorResourceDescriptor().mimeType,
-          text: html,
-          _meta: MONITOR_RESOURCE_META,
-        },
-      ],
-      _meta: MONITOR_RESOURCE_META,
-    };
+    if (uri === WORKER_CARD_URI) {
+      const html = resolveWorkerCardHtml({
+        env: this.env,
+        scriptDir: this.scriptDir,
+      });
+      return {
+        contents: [
+          {
+            uri: WORKER_CARD_URI,
+            mimeType: workerCardResourceDescriptor().mimeType,
+            text: html,
+            _meta: CARD_RESOURCE_META,
+          },
+        ],
+        _meta: CARD_RESOURCE_META,
+      };
+    }
+    throw new RpcError(-32002, `Resource not found: ${uri}`, { uri });
   }
 
   private createJobFromPrep(prep: PreparedRun): Job {
@@ -1505,6 +1533,8 @@ export class OrchestratorServer {
     const jobs = this.manager.listSummaries();
     const structured: Record<string, unknown> = {
       jobs: jobs as unknown as unknown[],
+      focus_job_id: this.focusJobId,
+      focus_seq: this.focusSeq,
     };
     return textResult(formatJsonText(structured), structured);
   }
@@ -1513,6 +1543,23 @@ export class OrchestratorServer {
     const jobs = this.manager.listSummaries();
     const structured: Record<string, unknown> = {
       jobs: jobs as unknown as unknown[],
+      focus_job_id: this.focusJobId,
+      focus_seq: this.focusSeq,
+    };
+    return textResult(formatJsonText(structured), structured);
+  }
+
+  private appSelectJob(args: Record<string, unknown>): ToolResult {
+    const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
+    if (!jobId) {
+      return errorResult("'job_id' is required.");
+    }
+    this.focusJobId = jobId;
+    this.focusSeq += 1;
+    const structured: Record<string, unknown> = {
+      ok: true,
+      focus_job_id: this.focusJobId,
+      focus_seq: this.focusSeq,
     };
     return textResult(formatJsonText(structured), structured);
   }
@@ -2165,6 +2212,8 @@ export class OrchestratorServer {
           return await this.appDiscoverModels(args);
         case "app_worktree_action":
           return this.appWorktreeAction(args);
+        case "app_select_job":
+          return this.appSelectJob(args);
         default:
           throw new RpcError(-32602, `Unknown tool: ${name}`);
       }

@@ -15,6 +15,10 @@ export const MONITOR_MIME = "text/html;profile=mcp-app";
 export const MONITOR_NAME = "Workers Monitor";
 export const MONITOR_DESCRIPTION =
   "Real-time side pane monitor for parallel Pi CLI and Codex CLI workers.";
+export const WORKER_CARD_URI = "ui://harnesses-orchestrator/worker-card.html";
+export const WORKER_CARD_NAME = "Worker Card";
+export const WORKER_CARD_DESCRIPTION =
+  "Inline live status card for delegated CLI workers in the conversation.";
 
 export const DEFAULT_TIMEOUT_SECONDS = 600;
 export const PERSISTENT_TIMEOUT_SECONDS = 3600;

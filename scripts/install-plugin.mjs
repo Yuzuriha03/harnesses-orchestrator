@@ -8,13 +8,14 @@ const repoRoot = path.resolve(__dirname, '..');
 const pluginSrc = path.join(repoRoot, 'plugin');
 const serverBundle = path.join(repoRoot, 'mcp-server', 'dist', 'server.mjs');
 const uiBundle = path.join(repoRoot, 'web', 'dist', 'monitor.html');
+const cardBundle = path.join(repoRoot, 'web', 'dist', 'worker-card.html');
 
 const homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir();
 const targetRoot =
   process.env.AGY_PLUGIN_DIR ||
   path.join(homeDir, '.gemini', 'config', 'plugins', 'harnesses-orchestrator');
 
-for (const required of [serverBundle, uiBundle]) {
+for (const required of [serverBundle, uiBundle, cardBundle]) {
   if (!fs.existsSync(required)) {
     throw new Error(`Missing build artifact: ${required}. Run "npm run build" first.`);
   }
@@ -41,5 +42,6 @@ fs.copyFileSync(
 );
 fs.copyFileSync(serverBundle, path.join(targetRoot, 'bin', 'server.mjs'));
 fs.copyFileSync(uiBundle, path.join(targetRoot, 'ui', 'monitor.html'));
+fs.copyFileSync(cardBundle, path.join(targetRoot, 'ui', 'worker-card.html'));
 
 console.log(`Installed Harnesses Orchestrator plugin to: ${targetRoot}`);

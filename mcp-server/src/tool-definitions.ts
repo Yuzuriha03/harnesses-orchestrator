@@ -1,5 +1,5 @@
 import { VALID_REASONING_EFFORTS } from "./effort.ts";
-import { MONITOR_URI } from "./config.ts";
+import { MONITOR_URI, WORKER_CARD_URI } from "./config.ts";
 
 export interface ToolDefinition {
   name: string;
@@ -19,6 +19,12 @@ export interface ToolDefinition {
 export const APP_ONLY_META: Record<string, unknown> = {
   ui: {
     visibility: ["app"],
+  },
+};
+
+export const WORKER_CARD_META: Record<string, unknown> = {
+  ui: {
+    resourceUri: WORKER_CARD_URI,
   },
 };
 
@@ -157,6 +163,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     description:
       "Run a coding, debugging, or analysis task synchronously via Pi CLI (default magpie/deepseek-flash) or Codex CLI (gpt-6.3-astra, gpt-6.2-sol, etc.). Also appears live in Workers Monitor.",
     inputSchema: WORKER_EXEC_SCHEMA,
+    _meta: WORKER_CARD_META,
   },
   {
     name: "StartTask",
@@ -165,6 +172,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     description:
       "Start a Pi CLI or Codex CLI task asynchronously in the bounded background worker pool and immediately return a job summary. Use with WaitTasks for parallel execution.",
     inputSchema: WORKER_EXEC_SCHEMA,
+    _meta: WORKER_CARD_META,
   },
   {
     name: "CheckTasks",
@@ -308,6 +316,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       },
       required: ["prompt"],
     },
+    _meta: WORKER_CARD_META,
   },
   {
     name: "SteerTask",
@@ -490,6 +499,22 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         },
       },
       required: ["job_id", "action"],
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_select_job",
+    description:
+      "App-only tool: focus a specific worker job_id in the Workers Monitor side pane.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Job id to focus in Workers Monitor.",
+        },
+      },
+      required: ["job_id"],
     },
     _meta: APP_ONLY_META,
   },

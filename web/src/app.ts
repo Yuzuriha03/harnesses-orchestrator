@@ -195,6 +195,7 @@ let promptExpanded = false;
 let currentCleanPrompt = '';
 let lastRenderedSignature = '';
 let lastPromptChromeKey = '';
+let lastHandledFocusSeq = 0;
 
 let currentConfig: UserConfig | null = null;
 let currentConfigPath = '';
@@ -2310,15 +2311,39 @@ function applyJobList(nextJobs: JobSummary[]): void {
   renderJobList();
 }
 
+function applyRequestedFocus(focusJobId?: string | null, focusSeq?: number): boolean {
+  if (!focusJobId || typeof focusSeq !== 'number' || focusSeq <= lastHandledFocusSeq) {
+    return false;
+  }
+  if (!jobs.some((j) => j.job_id === focusJobId)) {
+    return false;
+  }
+  lastHandledFocusSeq = focusSeq;
+  if (activeTab !== 'workers') {
+    switchMainTab('workers');
+  }
+  if (selectedJobId !== focusJobId) {
+    void selectJob(focusJobId);
+    return true;
+  }
+  return false;
+}
+
 async function refreshAll(): Promise<void> {
   if (pollingInFlight) return;
   pollingInFlight = true;
   try {
-    const data = await callAppTool<{ jobs?: JobSummary[] }>('app_list_jobs', {});
+    const data = await callAppTool<{
+      jobs?: JobSummary[];
+      focus_job_id?: string | null;
+      focus_seq?: number;
+    }>('app_list_jobs', {});
+    let switchedViaFocus = false;
     if (data?.jobs) {
       applyJobList(data.jobs);
+      switchedViaFocus = applyRequestedFocus(data.focus_job_id, data.focus_seq);
     }
-    if (selectedJobId && activeTab === 'workers') {
+    if (!switchedViaFocus && selectedJobId && activeTab === 'workers') {
       await refreshSelectedJob();
     }
   } finally {
@@ -4073,10 +4098,13 @@ document.addEventListener('visibilitychange', () => {
 });
 
 app.ontoolresult = (result) => {
-  const sc = result?.structuredContent as { jobs?: JobSummary[] } | undefined;
+  const sc = result?.structuredContent as
+    | { jobs?: JobSummary[]; focus_job_id?: string | null; focus_seq?: number }
+    | undefined;
   if (sc?.jobs) {
     applyJobList(sc.jobs);
-    if (selectedJobId) void refreshSelectedJob();
+    const switched = applyRequestedFocus(sc.focus_job_id, sc.focus_seq);
+    if (!switched && selectedJobId) void refreshSelectedJob();
   }
 };
 

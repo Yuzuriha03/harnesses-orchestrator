@@ -5,7 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { OrchestratorServer } from "../src/server.ts";
 import { JobManager } from "../src/jobs.ts";
-import { MONITOR_MIME, MONITOR_URI, SERVER_INFO } from "../src/config.ts";
+import {
+  MONITOR_MIME,
+  MONITOR_URI,
+  SERVER_INFO,
+  WORKER_CARD_URI,
+} from "../src/config.ts";
 import { TOOL_DEFINITIONS } from "../src/tool-definitions.ts";
 import type { JsonRpcResponse } from "../src/types.ts";
 
@@ -144,11 +149,20 @@ test("tools/list exposes action tool names, titles/annotations, OpenMonitor entr
       "object",
     );
 
+    for (const inlineTool of ["RunTask", "StartTask", "ResumeTask"]) {
+      const tool = tools.find((entry) => entry.name === inlineTool);
+      assert.ok(tool, `missing ${inlineTool}`);
+      const inlineMeta = tool._meta as Record<string, any>;
+      assert.equal(inlineMeta?.ui?.resourceUri, WORKER_CARD_URI);
+      assert.equal(inlineMeta?.["com.google.antigravity/ui"], undefined);
+    }
+
     for (const appTool of [
       "app_list_jobs",
       "app_get_job",
       "app_cancel_job",
       "app_clear_finished",
+      "app_select_job",
     ]) {
       const tool = tools.find((entry) => entry.name === appTool);
       assert.ok(tool, `missing ${appTool}`);
@@ -160,23 +174,36 @@ test("tools/list exposes action tool names, titles/annotations, OpenMonitor entr
   }
 });
 
-test("resources/list and resources/read return the monitor resource", async () => {
+test("resources/list and resources/read return monitor and inline worker card resources", async () => {
   const dir = tmpDir("harnesses-html-");
   const html = "<!doctype html><title>Custom Monitor</title><p>marker-123</p>";
+  const cardHtml = "<!doctype html><title>Custom Card</title><p>card-456</p>";
   const htmlPath = path.join(dir, "custom.html");
+  const cardPath = path.join(dir, "card.html");
   fs.writeFileSync(htmlPath, html, "utf8");
+  fs.writeFileSync(cardPath, cardHtml, "utf8");
   const server = new OrchestratorServer({
-    env: { ...process.env, HARNESSES_APP_HTML: htmlPath },
+    env: {
+      ...process.env,
+      HARNESSES_APP_HTML: htmlPath,
+      HARNESSES_CARD_HTML: cardPath,
+    },
   });
   try {
     const list = await rpc(server, 1, "resources/list");
     const resources = (list.result as { resources: Array<Record<string, any>> })
       .resources;
-    assert.equal(resources.length, 1);
-    const descriptor = resources[0];
-    assert.equal(descriptor.uri, MONITOR_URI);
+    assert.equal(resources.length, 2);
+    const descriptor = resources.find((r) => r.uri === MONITOR_URI);
+    assert.ok(descriptor, "missing monitor resource");
     assert.equal(descriptor.mimeType, MONITOR_MIME);
     assert.equal(descriptor._meta.ui.prefersBorder, false);
+
+    const cardDescriptor = resources.find((r) => r.uri === WORKER_CARD_URI);
+    assert.ok(cardDescriptor, "missing worker card resource");
+    assert.equal(cardDescriptor.mimeType, MONITOR_MIME);
+    assert.equal(cardDescriptor._meta.ui.prefersBorder, false);
+    assert.equal(cardDescriptor._meta["com.google.antigravity/ui"].scrollable, false);
 
     const read = await rpc(server, 2, "resources/read", { uri: MONITOR_URI });
     const readResult = read.result as Record<string, any>;
@@ -186,6 +213,18 @@ test("resources/list and resources/read return the monitor resource", async () =
     assert.equal(content.mimeType, "text/html;profile=mcp-app");
     assert.deepEqual(content._meta, { ui: { prefersBorder: false } });
     assert.equal(content.text, html);
+
+    const readCard = await rpc(server, 20, "resources/read", { uri: WORKER_CARD_URI });
+    const readCardResult = readCard.result as Record<string, any>;
+    assert.equal(readCardResult.contents.length, 1);
+    const cardContent = readCardResult.contents[0];
+    assert.equal(cardContent.uri, WORKER_CARD_URI);
+    assert.equal(cardContent.mimeType, MONITOR_MIME);
+    assert.deepEqual(cardContent._meta, {
+      ui: { prefersBorder: false },
+      "com.google.antigravity/ui": { scrollable: false },
+    });
+    assert.equal(cardContent.text, cardHtml);
 
     const dynamicHtml = "<!doctype html><title>Changed</title>";
     fs.writeFileSync(htmlPath, dynamicHtml, "utf8");
@@ -203,6 +242,46 @@ test("resources/list and resources/read return the monitor resource", async () =
   } finally {
     server.shutdown();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("app_select_job updates focus_job_id and focus_seq in app_list_jobs and OpenMonitor", async () => {
+  const server = new OrchestratorServer({ env: { ...process.env } });
+  try {
+    const before = await rpc(server, 1, "tools/call", {
+      name: "app_list_jobs",
+      arguments: {},
+    });
+    const beforeSc = (before.result as Record<string, any>).structuredContent;
+    assert.equal(beforeSc.focus_job_id, null);
+    assert.equal(beforeSc.focus_seq, 0);
+
+    const sel = await rpc(server, 2, "tools/call", {
+      name: "app_select_job",
+      arguments: { job_id: "job-abc-123" },
+    });
+    const selSc = (sel.result as Record<string, any>).structuredContent;
+    assert.equal(selSc.ok, true);
+    assert.equal(selSc.focus_job_id, "job-abc-123");
+    assert.equal(selSc.focus_seq, 1);
+
+    const after = await rpc(server, 3, "tools/call", {
+      name: "app_list_jobs",
+      arguments: {},
+    });
+    const afterSc = (after.result as Record<string, any>).structuredContent;
+    assert.equal(afterSc.focus_job_id, "job-abc-123");
+    assert.equal(afterSc.focus_seq, 1);
+
+    const mon = await rpc(server, 4, "tools/call", {
+      name: "OpenMonitor",
+      arguments: {},
+    });
+    const monSc = (mon.result as Record<string, any>).structuredContent;
+    assert.equal(monSc.focus_job_id, "job-abc-123");
+    assert.equal(monSc.focus_seq, 1);
+  } finally {
+    server.shutdown();
   }
 });
 
