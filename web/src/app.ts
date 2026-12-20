@@ -187,6 +187,7 @@ const selectedDiscoveredKeys = new Set<string>();
 const openHarnessIds = new Set<string>();
 const openModelIds = new Set<string>();
 const openWorkGroups = new Set<string>();
+const closedLiveGroups = new Set<string>();
 const closedSubgroups = new Set<string>();
 const openSteps = new Set<string>();
 
@@ -248,6 +249,7 @@ const el = {
   composerModelPill: document.getElementById('composer-model-pill') as HTMLSpanElement,
   steerFollowupBtn: document.getElementById('steer-followup-btn') as HTMLButtonElement,
   steerInterruptBtn: document.getElementById('steer-interrupt-btn') as HTMLButtonElement,
+  composerStopBtn: document.getElementById('composer-stop-btn') as HTMLButtonElement,
   settingsBanner: document.getElementById('settings-banner') as HTMLDivElement,
   settingsForm: document.getElementById('settings-form') as HTMLFormElement,
   copyConfigPathBtn: document.getElementById('copy-config-path-btn') as HTMLButtonElement,
@@ -315,6 +317,15 @@ function formatShortDuration(sec: number): string {
   const m = Math.floor(sec / 60);
   const s = Math.round(sec % 60);
   if (s < 5 || s === 60) return `${s === 60 ? m + 1 : m}m`;
+  return `${m}m ${s}s`;
+}
+
+function formatLiveDuration(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '1s';
+  const total = Math.max(1, Math.floor(sec));
+  if (total < 60) return `${total}s`;
+  const m = Math.floor(total / 60);
+  const s = total % 60;
   return `${m}m ${s}s`;
 }
 
@@ -405,8 +416,50 @@ function createFileBadge(fileName: string): HTMLElement {
     return span;
   }
 
+  if (['html', 'htm', 'xml', 'xhtml', 'svelte', 'vue'].includes(ext)) {
+    span.className = 'file-badge file-badge-html';
+    span.textContent = '</>';
+    return span;
+  }
+
+  if (['ts', 'tsx', 'mts', 'cts'].includes(ext)) {
+    span.className = 'file-badge file-badge-ts';
+    span.textContent = 'TS';
+    return span;
+  }
+
+  if (['js', 'jsx', 'mjs', 'cjs'].includes(ext)) {
+    span.className = 'file-badge file-badge-js';
+    span.textContent = 'JS';
+    return span;
+  }
+
+  if (['py', 'pyi'].includes(ext)) {
+    span.className = 'file-badge file-badge-py';
+    span.textContent = 'PY';
+    return span;
+  }
+
+  if (ext === 'rs') {
+    span.className = 'file-badge file-badge-rs';
+    span.textContent = 'RS';
+    return span;
+  }
+
+  if (ext === 'go') {
+    span.className = 'file-badge file-badge-go';
+    span.textContent = 'GO';
+    return span;
+  }
+
+  if (['md', 'mdx'].includes(ext)) {
+    span.className = 'file-badge file-badge-md';
+    span.textContent = 'M↓';
+    return span;
+  }
+
   if (
-    ['css', 'scss', 'less', 'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'json', 'rs', 'py', 'go', 'java', 'kt', 'swift', 'c', 'cpp', 'h', 'html', 'xml', 'yaml', 'yml', 'toml', 'sh', 'ps1'].includes(ext)
+    ['css', 'scss', 'less', 'json', 'jsonc', 'java', 'kt', 'swift', 'c', 'cpp', 'h', 'hpp', 'yaml', 'yml', 'toml', 'sh', 'ps1'].includes(ext)
   ) {
     span.className = 'file-badge file-badge-code';
     span.textContent = '{ }';
@@ -1011,11 +1064,19 @@ function buildWorkGroupElement(
 ): HTMLElement {
   const details = document.createElement('details');
   details.className = 'work-group';
-  details.open = openWorkGroups.has(block.key);
-  details.addEventListener('toggle', () => {
-    if (details.open) openWorkGroups.add(block.key);
-    else openWorkGroups.delete(block.key);
-  });
+  if (isLiveTail) {
+    details.open = !closedLiveGroups.has(block.key);
+    details.addEventListener('toggle', () => {
+      if (details.open) closedLiveGroups.delete(block.key);
+      else closedLiveGroups.add(block.key);
+    });
+  } else {
+    details.open = openWorkGroups.has(block.key);
+    details.addEventListener('toggle', () => {
+      if (details.open) openWorkGroups.add(block.key);
+      else openWorkGroups.delete(block.key);
+    });
+  }
 
   const summary = document.createElement('summary');
   summary.className = 'work-summary';
@@ -1023,16 +1084,53 @@ function buildWorkGroupElement(
 
   const labelSpan = document.createElement('span');
   labelSpan.className = 'work-summary-label';
+
   if (isLiveTail) {
     const lastStep = block.steps[block.steps.length - 1];
-    labelSpan.textContent = lastStep?.livePhrase || 'Working…';
-  } else {
-    const spanSec = isOnlyWorkBlock
-      ? job.elapsed_seconds
-      : Math.max(1, (block.endMs - block.startMs) / 1000);
-    labelSpan.textContent = `Worked for ${formatShortDuration(spanSec)}`;
+    const cleanLive = (lastStep?.livePhrase || 'Working').replace(/…$/, '');
+    labelSpan.textContent = cleanLive;
+    const timerSpan = document.createElement('span');
+    timerSpan.className = 'work-summary-timer';
+    timerSpan.textContent = formatLiveDuration(job.elapsed_seconds);
+    summary.append(labelSpan, timerSpan, createAgyChevron());
+    details.append(summary);
+
+    // AGY live execution view: flat indented scrollable step window with top fade + quiet live tail line
+    const liveBody = document.createElement('div');
+    liveBody.className = 'work-live-body';
+
+    const liveList = document.createElement('div');
+    liveList.className = 'work-live-list';
+    for (const step of block.steps) {
+      liveList.append(buildStepRowElement(step));
+    }
+    liveBody.append(liveList);
+
+    const liveTail = document.createElement('div');
+    liveTail.className = 'work-live-tail';
+    const liveTailLabel = document.createElement('span');
+    liveTailLabel.className = 'work-live-tail-label';
+    liveTailLabel.textContent = cleanLive;
+    liveTail.append(liveTailLabel);
+    liveBody.append(liveTail);
+
+    details.append(liveBody);
+
+    requestAnimationFrame(() => {
+      if (liveList.scrollHeight > liveList.clientHeight + 4) {
+        liveList.classList.add('has-overflow');
+        liveList.scrollTop = liveList.scrollHeight;
+      }
+    });
+
+    return details;
   }
 
+  // Completed work block: exact 3-level GIF disclosure (collapsed by default)
+  const spanSec = isOnlyWorkBlock
+    ? job.elapsed_seconds
+    : Math.max(1, (block.endMs - block.startMs) / 1000);
+  labelSpan.textContent = `Worked for ${formatShortDuration(spanSec)}`;
   summary.append(labelSpan, createAgyChevron());
   details.append(summary);
 
@@ -1109,14 +1207,17 @@ function renderThread(job: JobDetail, force = false): void {
     frag.append(errDiv);
   }
 
-  // Active job with no tool calls yet -> quiet AGY shimmer line
+  // Active job with no tool calls yet -> exact AGY "Thinking for 2s" muted shimmer line (no chevron)
   if (isActive && blocks.length === 0) {
     const line = document.createElement('div');
-    line.className = 'work-summary';
-    line.dataset.live = 'true';
+    line.className = 'work-live-static';
     const lbl = document.createElement('span');
     lbl.className = 'work-summary-label';
-    lbl.textContent = job.status === 'queued' ? 'Waiting for a worker slot…' : 'Working…';
+    const elapsedStr = formatLiveDuration(job.elapsed_seconds);
+    lbl.textContent =
+      job.status === 'queued'
+        ? `Waiting for a worker slot · ${elapsedStr}`
+        : `Thinking for ${elapsedStr}`;
     line.append(lbl);
     frag.append(line);
   }
@@ -1199,7 +1300,7 @@ function switchTab(next: MainTab): void {
   el.moreActionsMenu.hidden = !isWorkers || !selectedDetail;
   if (!isWorkers) el.cancelBtn.hidden = true;
   else if (selectedDetail) {
-    el.cancelBtn.hidden = !(selectedDetail.status === 'running' || selectedDetail.status === 'queued');
+    renderSteerBar(selectedDetail);
   }
 
   if (!isWorkers && !currentConfig) {
@@ -1433,8 +1534,8 @@ function renderDetailChrome(job: JobDetail): void {
   }
   el.promptBubbleFoot.hidden = ctxFiles.length === 0 && !isLongPrompt;
 
-  // Worktree changes bar
-  if (job.worktree) {
+  // Worktree changes bar (shown once worker finishes, matching AGY's post-turn changes bar)
+  if (job.worktree && !isActive) {
     el.worktreeBar.hidden = false;
     el.detailWorktree.textContent = `Worktree changes · ${baseName(job.worktree)}`;
     el.detailWorktree.title = job.worktree;
@@ -1467,6 +1568,7 @@ async function selectJob(jobId: string): Promise<void> {
     promptExpanded = false;
     lastRenderedSignature = '';
     openWorkGroups.clear();
+    closedLiveGroups.clear();
     closedSubgroups.clear();
     openSteps.clear();
     el.eventStream.replaceChildren();
@@ -2287,12 +2389,21 @@ el.clearBtn.addEventListener('click', async () => {
   await refreshAll();
 });
 
-el.cancelBtn.addEventListener('click', async () => {
+async function cancelSelectedJob(): Promise<void> {
   if (!selectedJobId) return;
   el.cancelBtn.disabled = true;
+  el.composerStopBtn.disabled = true;
   await callAppTool('app_cancel_job', { job_id: selectedJobId });
   announce('Cancellation requested');
   await refreshAll();
+}
+
+el.cancelBtn.addEventListener('click', () => {
+  void cancelSelectedJob();
+});
+
+el.composerStopBtn.addEventListener('click', () => {
+  void cancelSelectedJob();
 });
 
 async function copyText(text: string, btn: HTMLButtonElement, label: string): Promise<void> {
@@ -2484,10 +2595,16 @@ function renderSteerBar(job: JobDetail): void {
   el.steerLinksRow.hidden = !hasMeta;
 
   if (isActive) {
+    const hasDraft = el.steerInput.value.trim().length > 0;
     el.steerInput.placeholder = 'Queue follow-up or interrupt…';
     el.steerFollowupBtn.title = 'Queue follow-up';
     el.steerFollowupBtn.setAttribute('aria-label', 'Queue follow-up');
-    el.steerInterruptBtn.hidden = false;
+    el.composerStopBtn.hidden = hasDraft;
+    el.composerStopBtn.disabled = false;
+    el.steerFollowupBtn.hidden = !hasDraft;
+    el.steerInterruptBtn.hidden = !hasDraft;
+    // Keep topbar clean when composer stop square is already visible
+    el.cancelBtn.hidden = true;
     const waitingSession = job.status === 'running' && !job.session_id;
     el.steerInterruptBtn.disabled = waitingSession;
     el.steerInterruptBtn.title = waitingSession
@@ -2497,6 +2614,8 @@ function renderSteerBar(job: JobDetail): void {
     el.steerInput.placeholder = 'Follow up with this worker…';
     el.steerFollowupBtn.title = 'Send follow-up';
     el.steerFollowupBtn.setAttribute('aria-label', 'Send follow-up');
+    el.composerStopBtn.hidden = true;
+    el.steerFollowupBtn.hidden = false;
     el.steerInterruptBtn.hidden = true;
   }
 }
@@ -2545,6 +2664,10 @@ async function submitSteer(mode: 'followup' | 'interrupt'): Promise<void> {
     if (selectedDetail) renderSteerBar(selectedDetail);
   }
 }
+
+el.steerInput.addEventListener('input', () => {
+  if (selectedDetail) renderSteerBar(selectedDetail);
+});
 
 el.steerInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
