@@ -87,7 +87,12 @@ const READ_WRITE_CMDLET_RE = /\b(?:Set-Content|Out-File|Add-Content|Clear-Conten
 function oneLine(text: string, max = 72): string {
   const s = text.replace(/\s+/g, ' ').trim();
   if (s.length <= max) return s;
-  return `${s.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+  return `${s.slice(0, Math.max(0, max - 1)).trimEnd().replace(/…+$/, '')}…`;
+}
+
+function liveText(prefix: string, body: string, max: number): string {
+  const clipped = oneLine(body, max).replace(/…+$/, '');
+  return `${prefix} ${clipped}…`;
 }
 
 function baseName(filePath: string): string {
@@ -118,27 +123,52 @@ function formatExplicitSummary(raw: string): string {
 
 function peelQuotes(raw: string): string {
   const s = raw.trim();
-  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
-    return s
-      .slice(1, -1)
-      .replace(/\\"/g, '"')
-      .replace(/`"/g, '"')
-      .replace(/\\\\/g, '\\');
+  if (!s || (s[0] !== '"' && s[0] !== "'")) return s;
+
+  let out = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else out += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if ((ch === '\\' || ch === '`') && i + 1 < s.length) {
+        const next = s[i + 1];
+        if (ch === '\\' && (next === '"' || next === '\\' || next === '$' || next === '`')) {
+          out += next;
+          i += 1;
+          continue;
+        }
+        if (ch === '`' && next === '"') {
+          out += '"';
+          i += 1;
+          continue;
+        }
+      }
+      if (ch === '"') quote = null;
+      else out += ch;
+      continue;
+    }
+    // Unquoted between adjacent quoted segments (POSIX word concatenation)
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      // Unexpected unquoted whitespace before end of string: fall back to original
+      return s;
+    }
+    if (ch === '\\' && i + 1 < s.length) {
+      out += s[i + 1];
+      i += 1;
+      continue;
+    }
+    out += ch;
   }
-  if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
-    return s
-      .slice(1, -1)
-      .replace(/'"'"'/g, "'")
-      .replace(/''/g, "'");
-  }
-  // Truncated command without closing quote (e.g. clipped to 1000 chars in history)
-  if (s.startsWith('"') && !s.slice(1).endsWith('"')) {
-    return s.slice(1).replace(/\\"/g, '"').replace(/`"/g, '"');
-  }
-  if (s.startsWith("'") && !s.slice(1).endsWith("'")) {
-    return s.slice(1).replace(/'"'"'/g, "'").replace(/''/g, "'");
-  }
-  return s;
+  return out;
 }
 
 function hasBalancedOuterParens(s: string): boolean {
@@ -252,10 +282,13 @@ function tokenizeArgs(input: string): string[] {
   for (let i = 0; i < input.length; i += 1) {
     const ch = input[i];
     if (quote) {
-      if (ch === '\\' && quote === '"' && i + 1 < input.length) {
-        cur += input[i + 1];
-        i += 1;
-        continue;
+      if (quote === '"' && ch === '\\' && i + 1 < input.length) {
+        const next = input[i + 1];
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          cur += next;
+          i += 1;
+          continue;
+        }
       }
       if (ch === quote) {
         // Handle PowerShell/bash concatenated quote escapes like '"'
@@ -652,11 +685,16 @@ function trySummarizePowerShellReadScript(cmd: string): ClauseResult | null {
     /\b(?:Get-Content|gc)\b(?:\s+-(?:LiteralPath|Path))?\s+(?:'([^']+)'|"([^"]+)"|([^\s|;)]+))/i,
   );
   const gcArg = gcMatch ? (gcMatch[1] || gcMatch[2] || gcMatch[3] || '').trim() : '';
-  if (gcArg && !gcArg.startsWith('$') && !gcArg.startsWith('-')) {
+  const isLikelyPath = (val: string) =>
+    Boolean(val) &&
+    !val.startsWith('$') &&
+    !val.startsWith('-') &&
+    /[A-Za-z0-9\u4e00-\u9fff]/.test(val);
+  if (isLikelyPath(gcArg)) {
     filePath = gcArg;
   } else if (varDefMatch) {
     const candidate = (varDefMatch[1] || varDefMatch[2] || '').trim();
-    if (candidate && !candidate.startsWith('-')) {
+    if (isLikelyPath(candidate)) {
       filePath = candidate;
     }
   }
@@ -791,6 +829,18 @@ function classifySelectString(tokens: string[]): ClauseResult {
       i += 1;
       continue;
     }
+    if (
+      (lower === '-context' ||
+        lower === '-encoding' ||
+        lower === '-include' ||
+        lower === '-exclude' ||
+        lower === '-culture' ||
+        lower === '-inputobject') &&
+      i + 1 < tokens.length
+    ) {
+      i += 1;
+      continue;
+    }
     if (lower.startsWith('-')) continue;
     if (!pattern) pattern = tok;
     else paths.push(tok);
@@ -907,7 +957,40 @@ function classifySinglePipeSegment(rawSegment: string): ClauseResult {
   if (head === 'sed') {
     const isInPlace = tokens.slice(1).some((t) => t === '-i' || t.startsWith('-i') || t === '--in-place');
     if (isInPlace) {
-      const files = tokens.slice(1).filter((t) => !t.startsWith('-') && (t.includes('/') || CODE_EXT_RE.test(t)));
+      let hasScript = false;
+      const files: string[] = [];
+      for (let i = 1; i < tokens.length; i += 1) {
+        const t = tokens[i];
+        if (t === '-e' || t === '--expression') {
+          hasScript = true;
+          i += 1;
+          continue;
+        }
+        if (t.startsWith('--expression=')) {
+          hasScript = true;
+          continue;
+        }
+        if (
+          t === '-i' ||
+          t.startsWith('-i') ||
+          t === '--in-place' ||
+          t.startsWith('--in-place=') ||
+          t === '-E' ||
+          t === '-r' ||
+          t === '-n' ||
+          t === '--regexp-extended'
+        ) {
+          continue;
+        }
+        if (t.startsWith('-')) continue;
+        if (!hasScript) {
+          hasScript = true;
+          continue;
+        }
+        if (t.includes('/') || t.includes('\\') || CODE_EXT_RE.test(t)) {
+          files.push(t);
+        }
+      }
       return {
         kind: 'command',
         phrase: files.length > 0 ? `sed edit on ${formatFileSuffix(files)}` : 'sed edit',
@@ -1335,7 +1418,7 @@ function aggregateClauses(clauses: ClauseResult[]): CommandSummaryResult {
         category: 'search',
         verb: 'Searched',
         summaryText: c.phrase,
-        livePhrase: `Searching ${oneLine(c.phrase, 44)}…`,
+        livePhrase: liveText('Searching', c.phrase, 44),
       };
     }
     if (c.kind === 'list') {
@@ -1343,14 +1426,14 @@ function aggregateClauses(clauses: ClauseResult[]): CommandSummaryResult {
         category: 'other',
         verb: 'Listed',
         summaryText: c.phrase,
-        livePhrase: `Listing ${oneLine(c.phrase, 44)}…`,
+        livePhrase: liveText('Listing', c.phrase, 44),
       };
     }
     return {
       category: 'command',
       verb: 'Ran',
       summaryText: c.phrase,
-      livePhrase: `Running ${oneLine(c.phrase, 48)}…`,
+      livePhrase: liveText('Running', c.phrase, 48),
     };
   }
 
@@ -1395,7 +1478,7 @@ function aggregateClauses(clauses: ClauseResult[]): CommandSummaryResult {
       category: 'other',
       verb: 'Listed',
       summaryText,
-      livePhrase: `Listing ${oneLine(summaryText, 44)}…`,
+      livePhrase: liveText('Listing', summaryText, 44),
     };
   }
 
@@ -1408,7 +1491,7 @@ function aggregateClauses(clauses: ClauseResult[]): CommandSummaryResult {
       category: 'search',
       verb: 'Searched',
       summaryText: oneLine(summaryText, 72),
-      livePhrase: `Searching ${oneLine(summaryText, 44)}…`,
+      livePhrase: liveText('Searching', summaryText, 44),
     };
   }
 
@@ -1456,7 +1539,7 @@ function aggregateClauses(clauses: ClauseResult[]): CommandSummaryResult {
         category: 'command',
         verb: 'Ran',
         summaryText: oneLine(text, 72),
-        livePhrase: `Running ${oneLine(text, 48)}…`,
+        livePhrase: liveText('Running', text, 48),
       };
     }
 
@@ -1473,7 +1556,7 @@ function aggregateClauses(clauses: ClauseResult[]): CommandSummaryResult {
         category: 'command',
         verb: 'Ran',
         summaryText: oneLine(text, 72),
-        livePhrase: `Running ${oneLine(text, 48)}…`,
+        livePhrase: liveText('Running', text, 48),
       };
     }
   }
@@ -1487,7 +1570,7 @@ function aggregateClauses(clauses: ClauseResult[]): CommandSummaryResult {
     category: 'command',
     verb: 'Ran',
     summaryText: oneLine(summaryText, 72),
-    livePhrase: `Running ${oneLine(summaryText, 48)}…`,
+    livePhrase: liveText('Running', summaryText, 48),
   };
 }
 
@@ -1503,7 +1586,7 @@ export function summarizeCommandStep(
       category: 'command',
       verb: 'Ran',
       summaryText: formatted,
-      livePhrase: `Running ${oneLine(formatted, 48)}…`,
+      livePhrase: liveText('Running', formatted, 48),
     };
   }
 

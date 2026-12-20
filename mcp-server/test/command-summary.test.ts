@@ -188,3 +188,69 @@ test("handles truncated commands and avoids duplicate verbs", () => {
   assert.equal(res.summaryText, "test suite");
   assert.equal(res.livePhrase, "Running test suite…");
 });
+
+test("regression: Codex POSIX mixed quotes, sed -i script skipping, regex \\b, and no double ellipsis", () => {
+  // #48: Codex PowerShell mixed single/double quoted Get-Content
+  const c48 = summarizeCommandStep(
+    `"C:\\\\Users\\\\yyz57\\\\AppData\\\\Local\\\\Microsoft\\\\WindowsApps\\\\pwsh.exe" -Command '$f='"'apps/android/lib/src/services/update_service.dart'; "'$lines=Get-Content -LiteralPath $f; for($a=40;$a -le 190;$a++){ '"'{0,4}:{1}' -f "'$a,$lines[$a-1] }; for($a=300;$a -le 370;$a++){ '"'{0,4}:{1}' -f "'$a,$lines[$a-1] }'`,
+  );
+  assert.equal(c48.category, "read");
+  assert.equal(c48.verb, "Analyzed");
+  assert.equal(c48.fileName, "update_service.dart");
+  assert.equal(c48.lineRange, "#L40-190");
+
+  // #51: Codex PowerShell mixed quoted Get-Content on updates.rs
+  const c51 = summarizeCommandStep(
+    `"C:\\\\Users\\\\yyz57\\\\AppData\\\\Local\\\\Microsoft\\\\WindowsApps\\\\pwsh.exe" -Command '$f='"'rust/crates/dvda-core/src/updates.rs'; "'$lines=Get-Content -LiteralPath $f; for($a=340;$a -le 475;$a++){ '"'{0,4}:{1}' -f "'$a,$lines[$a-1] }'`,
+  );
+  assert.equal(c51.category, "read");
+  assert.equal(c51.fileName, "updates.rs");
+  assert.equal(c51.lineRange, "#L340-475");
+
+  // #60: Codex PowerShell mixed quoted multi-command Get-Content
+  const c60 = summarizeCommandStep(
+    `"C:\\\\Users\\\\yyz57\\\\AppData\\\\Local\\\\Microsoft\\\\WindowsApps\\\\pwsh.exe" -Command '$p='"'mcp-server/src/jobs.ts'; "'$c=Get-Content $p; $ranges=@(@(280,700)); foreach($r in $ranges){$c[($r[0]-1)..($r[1]-1)]}; Write-Output '"'--- server related ---'; "'$c2=Get-Content mcp-server/src/server.ts; $c2[580..900]; Write-Output '"'--- exec ---'; rg -n \\"useWorktree|prepareResume\\" mcp-server/src/exec.ts"`,
+  );
+  assert.equal(c60.category, "read");
+  assert.equal(c60.fileName, "jobs.ts");
+
+  // #49: Codex PowerShell mixed quoted Select-String
+  const c49 = summarizeCommandStep(
+    `"C:\\\\Users\\\\yyz57\\\\AppData\\\\Local\\\\Microsoft\\\\WindowsApps\\\\pwsh.exe" -Command "Select-String -Path rust/crates/dvda-android/src/api.rs -Pattern '"'^pub fn '"' -Context 1,0 | ForEach-Object { \\""'$($_.LineNumber):$($_.Line)" } | Select-Object -First 60'`,
+  );
+  assert.equal(c49.category, "search");
+  assert.equal(c49.verb, "Searched");
+  assert.equal(c49.summaryText, '"^pub fn" in api.rs');
+  assert.ok(!c49.livePhrase.includes("……"), c49.livePhrase);
+
+  const c49Multi = summarizeCommandStep(
+    `"C:\\\\Users\\\\yyz57\\\\AppData\\\\Local\\\\Microsoft\\\\WindowsApps\\\\pwsh.exe" -Command "Select-String -Path rust/crates/dvda-android/src/api.rs -Pattern '"'^pub fn '"' -Context 1,0 | Select-Object -First 60; Select-String -Path rust/crates/dvda-android/src/api.rs -Pattern '"'#\\[must_use\\]' | Select-Object -First 60"`,
+  );
+  assert.ok(!c49Multi.livePhrase.includes("……"), c49Multi.livePhrase);
+
+  // #82: sed -i must skip the expression argument and report only edited file(s)
+  const c82 = summarizeCommandStep(
+    `cd /c/Users/yyz57/harnesses-orchestrator/mcp-server && cat tsconfig.json && sed -i 's/import { OrchestratorServer, type RpcError } from "..\\/src\\/server.ts";/import { OrchestratorServer } from "..\\/src\\/server.ts";/' test/steer.test.ts && grep -n "OrchestratorServer" test/steer.test.ts | head -2`,
+  );
+  assert.ok(c82.summaryText?.includes("sed edit on steer.test.ts"), c82.summaryText);
+  assert.ok(!c82.summaryText?.includes("server.ts"), c82.summaryText);
+
+  // #93 & #97: preserve regex \b inside double-quoted patterns
+  const c93 = summarizeCommandStep(
+    `cd "c:/repo" && rg -n "DOWNLOAD_ROOT\\b|DOWNLOAD_URL_PREFIX" rust/crates/dvda-core/src/updates.rs`,
+  );
+  assert.equal(c93.category, "search");
+  assert.ok(c93.summaryText?.includes("DOWNLOAD_ROOT\\b"), c93.summaryText);
+
+  const c97 = summarizeCommandStep(
+    `cd "c:/repo" && rg -n "\\btotal\\b" rust/crates/dvda-desktop/src/updates.rs | head -30`,
+  );
+  assert.equal(c97.category, "search");
+  assert.ok(c97.summaryText?.includes("\\btotal\\b"), c97.summaryText);
+
+  // #75: no double ellipsis when truncating a summary that already ends with ellipsis
+  const c75 = summarizeCommandStep(
+    `cd "c:/repo" && rustfmt --check --edition 2021 rust/crates/dvda-android/src/frb_generated.rs && rg -n "update_release_api_url|update_download_urls|very_long_symbol_name" rust/crates/dvda-android/src/api.rs`,
+  );
+  assert.ok(!c75.summaryText?.includes("……"), c75.summaryText);
+});
