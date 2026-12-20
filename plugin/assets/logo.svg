@@ -13,10 +13,13 @@
   </style>
   <!-- Outer orchestration ring matching Antigravity sidebar line icons -->
   <circle class="line" cx="12" cy="12" r="8.5" stroke-width="1.65"/>
-  <!-- Central 4-point orchestrator spark -->
-  <path
-    class="line"
-    d="M12 7.35C12.35 10.65 13.35 11.65 16.65 12C13.35 12.35 12.35 13.35 12 16.65C11.65 13.35 10.65 12.35 7.35 12C10.65 11.65 11.65 10.65 12 7.35Z"
-    stroke-width="1.55"
-  />
+  <!-- Exact official Gemini 4-point sparkle silhouette centered at (12, 12) -->
+  <g transform="translate(7.32 7.29) scale(0.0316)">
+    <path
+      class="line"
+      vector-effect="non-scaling-stroke"
+      stroke-width="1.5"
+      d="M141.201 4.886c2.282-6.17 11.042-6.071 13.184.148l5.985 17.37a184.004 184.004 0 0 0 111.257 113.049l19.304 6.997c6.143 2.227 6.156 10.91.02 13.155l-19.35 7.082a184.001 184.001 0 0 0-109.495 109.385l-7.573 20.629c-2.241 6.105-10.869 6.121-13.133.025l-7.908-21.296a184 184 0 0 0-109.02-108.658l-19.698-7.239c-6.102-2.243-6.118-10.867-.025-13.132l20.083-7.467A183.998 183.998 0 0 0 133.291 26.28l7.91-21.394Z"
+    />
+  </g>
 </svg>
