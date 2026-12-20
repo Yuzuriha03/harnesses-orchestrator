@@ -155,6 +155,23 @@ npm run setup
 
 ---
 
+## 与 Antigravity 自带 Orchestrator 的兼容性
+
+**本插件与 Antigravity 自带的 Orchestrator 模式技术上完全兼容**（AGY 自带 Orchestrator 是在同一会话内由规划模型如 Gemini 4 Neon / Carbon 与轻量执行模型如 Gemini 4 Hydrogen 动态交接）。所有 MCP 工具（`worker_start`、`worker_wait`、`worker_steer`、`open_monitor` 等）、**Workers Monitor** 侧栏和插件规则都会正常加载与运行，不会冲突。
+
+由于两者都包含“规划 + 执行”的分工机制，同时启用属于**两层编排叠加**：
+
+- **互补优势**：本插件默认把前端 UI、纯文字/文档、简单改动以及本地 `git diff` / 测试验收保留在主代理本地处理（`skipFrontend` / `skipPureText` / `skipTrivial`）。搭配 AGY 自带 Orchestrator 时，这些本地工作可由轻量执行模型（如 Hydrogen）低成本承担，而后端重实现、隔离 Git `worktree` 多路并发与跨模型顾问审查（如 Codex `gpt-6.3-astra`）继续由外部 CLI 承接。
+- **需要注意的权衡**：
+  - **两级转包**：AGY 规划模型可能先切给内置执行模型，再由其调用 `worker_start` 委派给外部 CLI，多一层中转。
+  - **规则遵从度差异**：当对话切换到轻量执行模型处理工具循环时，对同轮多路并发 `worker_start` 等复杂调度细则的遵循度，有时不如直接单选前沿模型（Neon / Carbon）当主代理稳定。
+- **使用建议**：
+  - 希望最大限度节省前沿模型配额（让 Hydrogen 负责本地前端/文档/测试，外部 CLI 负责后端实现与跨模型审查）时，可直接搭配使用 **AGY Orchestrator + 本插件**。
+  - 追求多路并行调度最稳、少一层中转时，建议直接单选 **Neon / Carbon** 作为主代理。
+  - 若某次任务只想纯用 AGY 自带的 Orchestrator 而不调用外部 CLI，直接在对话中说明“本次本地完成，不调用外部 worker”，或在 Antigravity 的 **Plugins** 面板临时禁用本插件即可。
+
+---
+
 ## 本地开发与测试
 
 ```bash

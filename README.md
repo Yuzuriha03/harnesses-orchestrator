@@ -155,6 +155,23 @@ Settings are persisted to `config.json` (resolution order: `HARNESSES_CONFIG_PAT
 
 ---
 
+## Compatibility with Antigravity's Built-in Orchestrator
+
+**Harnesses Orchestrator is fully compatible with Antigravity's built-in Orchestrator model mode** (which dynamically hands off turns between a planner model such as Gemini 4 Neon / Carbon and a faster executor model such as Gemini 4 Hydrogen). All MCP tools (`worker_start`, `worker_wait`, `worker_steer`, `open_monitor`, etc.), the **Workers Monitor** side pane, and plugin rules work normally without conflicts.
+
+Because both systems coordinate planning and execution, combining them creates a **two-layer orchestration stack**:
+
+- **Where they complement each other**: By default, Harnesses Orchestrator keeps frontend/UI edits, pure text/docs, trivial changes, diff inspection, and test verification local (`skipFrontend` / `skipPureText` / `skipTrivial`). When paired with Antigravity's built-in Orchestrator, the built-in fast executor (e.g., Hydrogen) handles those local tasks and verification loops cheaply, while heavy backend implementation, isolated Git `worktree` parallelism, and cross-model Advisor reviews (e.g., Codex `gpt-6.3-astra`) continue to route through your external CLI harnesses.
+- **Trade-offs to keep in mind**:
+  - **Double handoff**: Antigravity's planner may hand off to its built-in executor, which then delegates again to an external CLI via `worker_start`.
+  - **Rule-adherence variance**: Lightweight built-in executor models occasionally adhere less strictly to complex multi-worker dispatch rules (such as emitting parallel `worker_start` calls in one turn) than running a single frontier model (Neon / Carbon) directly as the main agent.
+- **Recommended usage**:
+  - Use **Antigravity Orchestrator + Harnesses Orchestrator** when you want to conserve frontier quota on local frontend/docs/testing work while still offloading backend work and cross-model reviews to external CLIs.
+  - Switch to a **single frontier model (Neon / Carbon)** when you want the strictest parallel dispatch control with zero extra handoff layer.
+  - To run a single turn or task purely with Antigravity's built-in Orchestrator without external CLIs, simply tell the agent to handle it locally without invoking external workers (or temporarily disable the plugin in Antigravity's **Plugins** panel).
+
+---
+
 ## Development & Testing
 
 ```bash
