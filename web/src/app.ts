@@ -154,11 +154,11 @@ interface ModelDiscoveryResult {
   harnesses: HarnessDiscoverySummary[];
 }
 
-type FilterMode = 'all' | 'active' | 'done' | 'error';
 type MainTab = 'workers' | 'settings';
 
 const ACTIVE_POLL_MS = 850;
 const IDLE_POLL_MS = 3000;
+const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const app = new App({ name: 'Workers Monitor', version: '0.7.0' }, {});
 
@@ -168,7 +168,6 @@ let selectedJobId: string | null = null;
 let selectedDetail: JobDetail | null = null;
 let loadedEvents: StreamEvent[] = [];
 let nextSeq = 0;
-let filterMode: FilterMode = 'all';
 let searchQuery = '';
 let autoFollow = true;
 let pollTimer: number | null = null;
@@ -187,38 +186,42 @@ let discoverSearchQuery = '';
 const selectedDiscoveredKeys = new Set<string>();
 const openHarnessIds = new Set<string>();
 const openModelIds = new Set<string>();
-const openGroupKeys = new Set<string>();
-const openStepKeys = new Set<string>();
+const openWorkGroups = new Set<string>();
+const closedSubgroups = new Set<string>();
+const openSteps = new Set<string>();
 
 const el = {
   tabWorkers: document.getElementById('tab-workers') as HTMLButtonElement,
   tabSettings: document.getElementById('tab-settings') as HTMLButtonElement,
   panelWorkers: document.getElementById('panel-workers') as HTMLDivElement,
   panelSettings: document.getElementById('panel-settings') as HTMLDivElement,
-  runningPill: document.getElementById('running-pill') as HTMLSpanElement,
-  runningCount: document.getElementById('running-count') as HTMLSpanElement,
+  topbarDivider: document.getElementById('topbar-divider') as HTMLSpanElement,
+  topbarJobTitle: document.getElementById('topbar-job-title') as HTMLSpanElement,
   refreshBtn: document.getElementById('refresh-btn') as HTMLButtonElement,
   clearBtn: document.getElementById('clear-btn') as HTMLButtonElement,
+  cancelBtn: document.getElementById('cancel-btn') as HTMLButtonElement,
+  moreActionsMenu: document.getElementById('more-actions-menu') as HTMLDetailsElement,
+  copySessionBtn: document.getElementById('copy-session-btn') as HTMLButtonElement,
+  exportMdBtn: document.getElementById('export-md-btn') as HTMLButtonElement,
+  sendChatBtn: document.getElementById('send-chat-btn') as HTMLButtonElement,
   jobSearch: document.getElementById('job-search') as HTMLInputElement,
-  jobList: document.getElementById('job-list') as HTMLUListElement,
+  activeSection: document.getElementById('active-section') as HTMLDivElement,
+  activeCountBadge: document.getElementById('active-count-badge') as HTMLSpanElement,
+  activeJobList: document.getElementById('active-job-list') as HTMLUListElement,
+  recentSection: document.getElementById('recent-section') as HTMLDivElement,
+  recentCountBadge: document.getElementById('recent-count-badge') as HTMLSpanElement,
+  recentJobList: document.getElementById('recent-job-list') as HTMLUListElement,
   emptyList: document.getElementById('empty-list') as HTMLDivElement,
   detailEmpty: document.getElementById('detail-empty') as HTMLDivElement,
   detailBody: document.getElementById('detail-body') as HTMLDivElement,
-  detailStatusDot: document.getElementById('detail-status-dot') as HTMLSpanElement,
-  detailTitle: document.getElementById('detail-title') as HTMLHeadingElement,
-  detailMetaSummary: document.getElementById('detail-meta-summary') as HTMLSpanElement,
-  detailIdle: document.getElementById('detail-idle') as HTMLSpanElement,
-  detailFallback: document.getElementById('detail-fallback') as HTMLSpanElement,
-  moreActionsMenu: document.getElementById('more-actions-menu') as HTMLDetailsElement,
-  copySessionBtn: document.getElementById('copy-session-btn') as HTMLButtonElement,
-  copyOutputBtn: document.getElementById('copy-output-btn') as HTMLButtonElement,
-  exportMdBtn: document.getElementById('export-md-btn') as HTMLButtonElement,
-  sendChatBtn: document.getElementById('send-chat-btn') as HTMLButtonElement,
-  cancelBtn: document.getElementById('cancel-btn') as HTMLButtonElement,
   promptBubble: document.getElementById('prompt-bubble') as HTMLDivElement,
   detailPromptText: document.getElementById('detail-prompt-text') as HTMLDivElement,
+  promptBubbleFoot: document.getElementById('prompt-bubble-foot') as HTMLDivElement,
   promptExpandBtn: document.getElementById('prompt-expand-btn') as HTMLButtonElement,
   contextFilesBar: document.getElementById('context-files-bar') as HTMLDivElement,
+  detailAlerts: document.getElementById('detail-alerts') as HTMLDivElement,
+  detailIdle: document.getElementById('detail-idle') as HTMLSpanElement,
+  detailFallback: document.getElementById('detail-fallback') as HTMLSpanElement,
   worktreeBar: document.getElementById('worktree-bar') as HTMLDivElement,
   detailWorktree: document.getElementById('detail-worktree') as HTMLSpanElement,
   wtDiffBtn: document.getElementById('wt-diff-btn') as HTMLButtonElement,
@@ -226,6 +229,11 @@ const el = {
   wtRemoveBtn: document.getElementById('wt-remove-btn') as HTMLButtonElement,
   wtDiffDetails: document.getElementById('wt-diff-details') as HTMLDetailsElement,
   wtDiffPre: document.getElementById('wt-diff-pre') as HTMLPreElement,
+  responseActions: document.getElementById('response-actions') as HTMLDivElement,
+  copyOutputBtn: document.getElementById('copy-output-btn') as HTMLButtonElement,
+  inlineExportBtn: document.getElementById('inline-export-btn') as HTMLButtonElement,
+  inlineSendBtn: document.getElementById('inline-send-btn') as HTMLButtonElement,
+  responseMetaTail: document.getElementById('response-meta-tail') as HTMLSpanElement,
   timelinePane: document.getElementById('timeline-pane') as HTMLDivElement,
   eventStream: document.getElementById('event-stream') as HTMLDivElement,
   jumpBottomBtn: document.getElementById('jump-bottom-btn') as HTMLButtonElement,
@@ -237,6 +245,7 @@ const el = {
   steerFeedback: document.getElementById('steer-feedback') as HTMLSpanElement,
   steerForm: document.getElementById('steer-form') as HTMLFormElement,
   steerInput: document.getElementById('steer-input') as HTMLInputElement,
+  composerModelPill: document.getElementById('composer-model-pill') as HTMLSpanElement,
   steerFollowupBtn: document.getElementById('steer-followup-btn') as HTMLButtonElement,
   steerInterruptBtn: document.getElementById('steer-interrupt-btn') as HTMLButtonElement,
   settingsBanner: document.getElementById('settings-banner') as HTMLDivElement,
@@ -300,11 +309,12 @@ function showBanner(msg: string, tone: 'success' | 'error' | 'info' = 'info'): v
   announce(msg);
 }
 
-function formatElapsed(sec: number): string {
-  if (!Number.isFinite(sec) || sec < 0) return '0.0s';
-  if (sec < 60) return `${sec.toFixed(1)}s`;
+function formatShortDuration(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '1s';
+  if (sec < 60) return `${Math.max(1, Math.round(sec))}s`;
   const m = Math.floor(sec / 60);
-  const s = Math.floor(sec % 60);
+  const s = Math.round(sec % 60);
+  if (s < 5 || s === 60) return `${s === 60 ? m + 1 : m}m`;
   return `${m}m ${s}s`;
 }
 
@@ -329,20 +339,13 @@ function backendLabel(backend: string): string {
   return map[backend] || backend;
 }
 
-function shortPath(raw: string): string {
-  const clean = raw.replace(/\\/g, '/').replace(/\/+$/, '');
-  const parts = clean.split('/').filter(Boolean);
-  if (parts.length <= 2) return clean;
-  return parts.slice(-2).join('/');
-}
-
 function baseName(raw: string): string {
   const clean = raw.replace(/\\/g, '/').replace(/\/+$/, '');
   const parts = clean.split('/').filter(Boolean);
   return parts[parts.length - 1] || raw;
 }
 
-function oneLine(raw: string, maxLen = 72): string {
+function oneLine(raw: string, maxLen = 68): string {
   const collapsed = raw.replace(/\s+/g, ' ').trim();
   if (collapsed.length <= maxLen) return collapsed;
   return `${collapsed.slice(0, maxLen - 1)}…`;
@@ -353,15 +356,188 @@ function stripContextHeader(prompt: string): string {
   return match ? match[1].trim() : prompt.trim();
 }
 
-function summarizeToolCall(ev: StreamEvent): string {
-  const title = (ev.title || '').trim();
-  const toolName = title.replace(/^Tool call:\s*/i, '').trim().toLowerCase();
+/* ==================== Crisp Inline SVG Helpers ==================== */
+
+function createAgyChevron(): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('class', 'agy-chevron');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.6');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS(SVG_NS, 'path');
+  p.setAttribute('d', 'M6 3.75L10.25 8L6 12.25');
+  svg.append(p);
+  return svg;
+}
+
+function createFileBadge(fileName: string): HTMLElement {
+  const ext = (fileName.split('.').pop() || '').toLowerCase();
+  const span = document.createElement('span');
+  span.setAttribute('aria-hidden', 'true');
+
+  if (['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'ico', 'bmp'].includes(ext)) {
+    span.className = 'file-badge file-badge-image';
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', '13');
+    svg.setAttribute('height', '13');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.4');
+    const rect = document.createElementNS(SVG_NS, 'rect');
+    rect.setAttribute('x', '2');
+    rect.setAttribute('y', '2.5');
+    rect.setAttribute('width', '12');
+    rect.setAttribute('height', '11');
+    rect.setAttribute('rx', '2');
+    const circle = document.createElementNS(SVG_NS, 'circle');
+    circle.setAttribute('cx', '5.7');
+    circle.setAttribute('cy', '6');
+    circle.setAttribute('r', '1');
+    const poly = document.createElementNS(SVG_NS, 'path');
+    poly.setAttribute('d', 'M3.5 11.5L6.8 8.3L9.2 10.6L10.8 9L13 11.5');
+    svg.append(rect, circle, poly);
+    span.append(svg);
+    return span;
+  }
+
+  if (
+    ['css', 'scss', 'less', 'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'json', 'rs', 'py', 'go', 'java', 'kt', 'swift', 'c', 'cpp', 'h', 'html', 'xml', 'yaml', 'yml', 'toml', 'sh', 'ps1'].includes(ext)
+  ) {
+    span.className = 'file-badge file-badge-code';
+    span.textContent = '{ }';
+    return span;
+  }
+
+  span.className = 'file-badge file-badge-doc';
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', '12');
+  svg.setAttribute('height', '12');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.4');
+  const p = document.createElementNS(SVG_NS, 'path');
+  p.setAttribute('d', 'M4 2.5h5.5L12.5 5.5v8h-8.5z');
+  svg.append(p);
+  span.append(svg);
+  return span;
+}
+
+function createRailStatusIcon(status: JobStatus): HTMLElement {
+  const wrap = document.createElement('span');
+  wrap.className = 'rail-icon';
+  wrap.dataset.status = status;
+  wrap.setAttribute('aria-hidden', 'true');
+
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', '14');
+  svg.setAttribute('height', '14');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.5');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+
+  if (status === 'done') {
+    const c = document.createElementNS(SVG_NS, 'circle');
+    c.setAttribute('cx', '8');
+    c.setAttribute('cy', '8');
+    c.setAttribute('r', '5.5');
+    const p = document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', 'M5.6 8.2L7.3 9.8L10.6 6.4');
+    svg.append(c, p);
+  } else if (status === 'error') {
+    const c = document.createElementNS(SVG_NS, 'circle');
+    c.setAttribute('cx', '8');
+    c.setAttribute('cy', '8');
+    c.setAttribute('r', '5.5');
+    const p = document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', 'M6 6L10 10M10 6L6 10');
+    svg.append(c, p);
+  } else if (status === 'running') {
+    const c = document.createElementNS(SVG_NS, 'circle');
+    c.setAttribute('cx', '8');
+    c.setAttribute('cy', '8');
+    c.setAttribute('r', '5.5');
+    c.setAttribute('stroke-dasharray', '22 12');
+    svg.append(c);
+  } else {
+    const c = document.createElementNS(SVG_NS, 'circle');
+    c.setAttribute('cx', '8');
+    c.setAttribute('cy', '8');
+    c.setAttribute('r', '4.5');
+    svg.append(c);
+  }
+
+  wrap.append(svg);
+  return wrap;
+}
+
+/* ==================== Structured AGY Step Parsing ==================== */
+
+type StepCategory = 'read' | 'edit' | 'command' | 'search' | 'other';
+
+interface AgyStep {
+  key: string;
+  category: StepCategory;
+  verb: string;
+  fileName?: string;
+  lineRange?: string;
+  diffAdd?: number;
+  diffDel?: number;
+  summaryText?: string;
+  livePhrase: string;
+  inputText?: string;
+  outputText?: string;
+  isError: boolean;
+  tsMs: number;
+}
+
+function countLines(text: string): number {
+  if (!text) return 0;
+  return text.replace(/\r\n/g, '\n').split('\n').length;
+}
+
+function parseStepFromToolCall(ev: StreamEvent): AgyStep {
+  const rawTitle = (ev.title || '').trim();
+  const toolName = rawTitle.replace(/^Tool call:\s*/i, '').trim().toLowerCase();
   const text = (ev.text || '').trim();
+  const key = `s-${ev.seq}`;
+
   if (text.startsWith('{')) {
     try {
       const obj = JSON.parse(text) as Record<string, unknown>;
-      const cmd = typeof obj.command === 'string' ? obj.command : typeof obj.cmd === 'string' ? obj.cmd : '';
-      if (cmd) return `Ran ${oneLine(cmd, 64)}`;
+
+      // Command execution
+      const summary = typeof obj.toolSummary === 'string' && obj.toolSummary.trim()
+        ? obj.toolSummary.trim()
+        : '';
+      const cmd =
+        (typeof obj.command === 'string' && obj.command) ||
+        (typeof obj.CommandLine === 'string' && obj.CommandLine) ||
+        (typeof obj.cmd === 'string' && obj.cmd) ||
+        '';
+      if (cmd || /bash|shell|exec|command|terminal/.test(toolName)) {
+        const display = summary ? summary.charAt(0).toLowerCase() + summary.slice(1) : oneLine(cmd || toolName, 58);
+        return {
+          key,
+          category: 'command',
+          verb: 'Ran',
+          summaryText: display,
+          livePhrase: `Running ${oneLine(display, 48)}…`,
+          inputText: text,
+          isError: false,
+          tsMs: ev.ts_ms,
+        };
+      }
+
+      // File path operations (read / edit / write)
       const filePath =
         (typeof obj.path === 'string' && obj.path) ||
         (typeof obj.file_path === 'string' && obj.file_path) ||
@@ -369,26 +545,160 @@ function summarizeToolCall(ev: StreamEvent): string {
         (typeof obj.Path === 'string' && obj.Path) ||
         '';
       if (filePath) {
-        if (/edit|write|patch|replace/i.test(toolName)) return `Edited ${baseName(filePath)}`;
-        if (/read|view|open|cat/i.test(toolName)) return `Read ${baseName(filePath)}`;
-        if (/list|ls|dir/i.test(toolName)) return `Listed ${baseName(filePath)}`;
-        return `${title.replace(/^Tool call:\s*/i, '') || 'Tool'} ${baseName(filePath)}`;
+        const fname = baseName(filePath);
+        if (/edit|write|patch|replace|create/.test(toolName)) {
+          let diffAdd: number | undefined;
+          let diffDel: number | undefined;
+          if (typeof obj.oldText === 'string' && typeof obj.newText === 'string') {
+            diffDel = countLines(obj.oldText);
+            diffAdd = countLines(obj.newText);
+          } else if (typeof obj.Target === 'string' && typeof obj.Replacement === 'string') {
+            diffDel = countLines(obj.Target);
+            diffAdd = countLines(obj.Replacement);
+          } else if (Array.isArray(obj.edits)) {
+            let a = 0;
+            let d = 0;
+            for (const ed of obj.edits as Array<Record<string, unknown>>) {
+              if (typeof ed.oldText === 'string') d += countLines(ed.oldText);
+              if (typeof ed.newText === 'string') a += countLines(ed.newText);
+              if (typeof ed.Target === 'string') d += countLines(ed.Target);
+              if (typeof ed.Replacement === 'string') a += countLines(ed.Replacement);
+            }
+            if (a > 0 || d > 0) {
+              diffAdd = a;
+              diffDel = d;
+            }
+          } else if (typeof obj.Content === 'string' || typeof obj.content === 'string') {
+            const c = (obj.Content || obj.content) as string;
+            diffAdd = countLines(c);
+            diffDel = 0;
+          }
+          return {
+            key,
+            category: 'edit',
+            verb: 'Edited',
+            fileName: fname,
+            diffAdd,
+            diffDel,
+            livePhrase: `Editing ${fname}…`,
+            inputText: text,
+            isError: false,
+            tsMs: ev.ts_ms,
+          };
+        }
+
+        // Read / Analyze file
+        const startLine =
+          (typeof obj.StartLine === 'number' && obj.StartLine) ||
+          (typeof obj.start === 'number' && obj.start) ||
+          (typeof obj.offset === 'number' && obj.offset) ||
+          undefined;
+        const endLine =
+          (typeof obj.EndLine === 'number' && obj.EndLine) ||
+          (typeof obj.end === 'number' && obj.end) ||
+          (typeof obj.limit === 'number' && startLine !== undefined ? startLine + obj.limit - 1 : undefined);
+        const lineRange =
+          startLine !== undefined && endLine !== undefined
+            ? `#L${startLine}-${endLine}`
+            : startLine !== undefined
+              ? `#L${startLine}`
+              : undefined;
+        return {
+          key,
+          category: 'read',
+          verb: 'Analyzed',
+          fileName: fname,
+          lineRange,
+          livePhrase: `Analyzing ${fname}…`,
+          inputText: text,
+          isError: false,
+          tsMs: ev.ts_ms,
+        };
       }
+
+      // Search / Grep
       const pattern =
         (typeof obj.pattern === 'string' && obj.pattern) ||
         (typeof obj.query === 'string' && obj.query) ||
         '';
-      if (pattern) return `Searched "${oneLine(pattern, 52)}"`;
+      if (pattern || /grep|search|find/.test(toolName)) {
+        const cleanPat = oneLine(pattern || toolName, 52);
+        return {
+          key,
+          category: 'search',
+          verb: 'Searched',
+          summaryText: cleanPat,
+          livePhrase: `Searching ${oneLine(cleanPat, 44)}…`,
+          inputText: text,
+          isError: false,
+          tsMs: ev.ts_ms,
+        };
+      }
     } catch {
       // fall through
     }
   }
-  const cleanTitle = title.replace(/^Tool call:\s*/i, '') || 'Action';
-  if (!text) return cleanTitle;
-  return `${cleanTitle} · ${oneLine(text, 56)}`;
+
+  const cleanTitle = rawTitle.replace(/^Tool call:\s*/i, '') || 'Action';
+  const summaryText = text ? `${cleanTitle} ${oneLine(text, 50)}` : cleanTitle;
+  return {
+    key,
+    category: 'other',
+    verb: 'Ran',
+    summaryText,
+    livePhrase: `Working…`,
+    inputText: text || undefined,
+    isError: false,
+    tsMs: ev.ts_ms,
+  };
 }
 
-/* Safe Pure-DOM Inline & Block Prose Renderer (Zero innerHTML) */
+function attachResultToStep(step: AgyStep, ev: StreamEvent): void {
+  const title = (ev.title || '').trim();
+  const out = (ev.text || '').trim();
+  const isErr = /^tool error/i.test(title) || /\berror\b/i.test(title);
+  step.outputText = out;
+  if (isErr) step.isError = true;
+
+  // Extract (+9/-2 lines) from edit tool output when available
+  if (step.category === 'edit' && out) {
+    const m = out.match(/\(\+(\d+)\s*\/\s*-(\d+)\s*lines?\)/i);
+    if (m) {
+      step.diffAdd = Number(m[1]);
+      step.diffDel = Number(m[2]);
+    }
+  }
+}
+
+function buildSemanticSummary(steps: AgyStep[]): string {
+  const counts: Record<StepCategory, number> = {
+    read: 0,
+    search: 0,
+    command: 0,
+    edit: 0,
+    other: 0,
+  };
+  const order: StepCategory[] = [];
+  for (const s of steps) {
+    if (counts[s.category] === 0) order.push(s.category);
+    counts[s.category] += 1;
+  }
+
+  const phrases: string[] = [];
+  for (const cat of order) {
+    const n = counts[cat];
+    if (cat === 'read') phrases.push(n === 1 ? 'explored file' : 'explored files');
+    else if (cat === 'search') phrases.push('searched codebase');
+    else if (cat === 'command') phrases.push(n === 1 ? 'ran command' : 'ran commands');
+    else if (cat === 'edit') phrases.push(n === 1 ? 'edited file' : 'edited files');
+    else if (phrases.length === 0) phrases.push(n === 1 ? 'ran step' : 'ran steps');
+  }
+  const joined = phrases.join(', ') || 'completed steps';
+  return joined.charAt(0).toUpperCase() + joined.slice(1);
+}
+
+/* ==================== Safe Pure-DOM Assistant Prose ==================== */
+
 function appendInlineFormatted(parent: HTMLElement, text: string): void {
   const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*)/g;
   let lastIndex = 0;
@@ -424,7 +734,6 @@ function buildAssistantTurn(text: string): HTMLElement {
   while (i < lines.length) {
     const line = lines[i];
 
-    // Fenced code block
     if (/^\s*```/.test(line)) {
       const codeLines: string[] = [];
       i += 1;
@@ -440,13 +749,11 @@ function buildAssistantTurn(text: string): HTMLElement {
       continue;
     }
 
-    // Blank line
     if (!line.trim()) {
       i += 1;
       continue;
     }
 
-    // Heading
     const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
     if (headingMatch) {
       const h = document.createElement(headingMatch[1].length <= 2 ? 'h3' : 'h4');
@@ -456,7 +763,6 @@ function buildAssistantTurn(text: string): HTMLElement {
       continue;
     }
 
-    // Bullet / numbered list
     if (/^\s*(?:[-*•]|\d+[.)])\s+/.test(line)) {
       const ul = document.createElement('ul');
       while (i < lines.length && /^\s*(?:[-*•]|\d+[.)])\s+/.test(lines[i])) {
@@ -470,7 +776,6 @@ function buildAssistantTurn(text: string): HTMLElement {
       continue;
     }
 
-    // Paragraph (join contiguous plain lines)
     const paraLines: string[] = [];
     while (
       i < lines.length &&
@@ -490,36 +795,25 @@ function buildAssistantTurn(text: string): HTMLElement {
   return container;
 }
 
-interface PairedStep {
-  key: string;
-  label: string;
-  inputText?: string;
-  outputText?: string;
-  isError: boolean;
-}
+/* ==================== AGY 3-Level Thread Blocks ==================== */
 
 type ThreadBlock =
-  | { kind: 'activity'; key: string; steps: PairedStep[] }
+  | { kind: 'work'; key: string; steps: AgyStep[]; startMs: number; endMs: number }
   | { kind: 'message'; seq: number; text: string }
   | { kind: 'error'; seq: number; text: string };
 
-/**
- * Transform raw stream events into a clean Antigravity-style conversation:
- * - Thinking chains are completely omitted (never shown).
- * - Consecutive tool calls + results are paired into single steps and collapsed
- *   into one quiet expandable activity group between assistant messages.
- * - Routine status/stderr chatter stays tucked inside the activity group.
- */
-function buildThreadBlocks(events: StreamEvent[]): ThreadBlock[] {
+function buildThreadBlocks(events: StreamEvent[], job: JobDetail): ThreadBlock[] {
   const blocks: ThreadBlock[] = [];
-  let currentSteps: PairedStep[] = [];
-  let currentGroupKey = '';
+  let currentSteps: AgyStep[] = [];
+  let currentKey = '';
+  let startMs = job.started_at_ms;
+  let endMs = job.started_at_ms;
 
-  const flushActivity = () => {
+  const flushWork = () => {
     if (currentSteps.length === 0) return;
-    blocks.push({ kind: 'activity', key: currentGroupKey, steps: currentSteps });
+    blocks.push({ kind: 'work', key: currentKey, steps: currentSteps, startMs, endMs });
     currentSteps = [];
-    currentGroupKey = '';
+    currentKey = '';
   };
 
   for (const ev of events) {
@@ -529,7 +823,8 @@ function buildThreadBlocks(events: StreamEvent[]): ThreadBlock[] {
     if (ev.kind === 'message') {
       const txt = (ev.text || '').trim();
       if (!txt) continue;
-      flushActivity();
+      if (currentSteps.length > 0) endMs = Math.max(endMs, ev.ts_ms);
+      flushWork();
       blocks.push({ kind: 'message', seq: ev.seq, text: txt });
       continue;
     }
@@ -537,39 +832,42 @@ function buildThreadBlocks(events: StreamEvent[]): ThreadBlock[] {
     if (ev.kind === 'error') {
       const txt = (ev.text || ev.title || '').trim();
       if (!txt) continue;
-      flushActivity();
+      flushWork();
       blocks.push({ kind: 'error', seq: ev.seq, text: txt });
       continue;
     }
 
     if (ev.kind === 'tool_call') {
-      if (!currentGroupKey) currentGroupKey = `g-${ev.seq}`;
-      currentSteps.push({
-        key: `s-${ev.seq}`,
-        label: summarizeToolCall(ev),
-        inputText: (ev.text || '').trim() || undefined,
-        isError: false,
-      });
+      if (!currentKey) {
+        currentKey = `w-${ev.seq}`;
+        startMs = ev.ts_ms;
+      }
+      endMs = Math.max(endMs, ev.ts_ms);
+      currentSteps.push(parseStepFromToolCall(ev));
       continue;
     }
 
     if (ev.kind === 'tool_result') {
-      const title = (ev.title || '').trim();
-      const isErr = /^tool error/i.test(title) || /\berror\b/i.test(title);
-      const out = (ev.text || '').trim();
+      endMs = Math.max(endMs, ev.ts_ms);
       const prev = currentSteps[currentSteps.length - 1];
-      // Pair directly with the preceding tool_call that has no output yet
       if (prev && prev.outputText === undefined) {
-        prev.outputText = out;
-        if (isErr) prev.isError = true;
+        attachResultToStep(prev, ev);
       } else {
-        if (!currentGroupKey) currentGroupKey = `g-${ev.seq}`;
+        if (!currentKey) {
+          currentKey = `w-${ev.seq}`;
+          startMs = ev.ts_ms;
+        }
+        const out = (ev.text || '').trim();
         const firstLine = out.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
         currentSteps.push({
           key: `s-${ev.seq}`,
-          label: firstLine ? oneLine(firstLine, 64) : (title || 'Step output'),
+          category: 'command',
+          verb: 'Ran',
+          summaryText: firstLine ? oneLine(firstLine, 56) : (ev.title || 'step'),
+          livePhrase: 'Working…',
           outputText: out || undefined,
-          isError: isErr,
+          isError: /^tool error/i.test(ev.title || ''),
+          tsMs: ev.ts_ms,
         });
       }
       continue;
@@ -578,150 +876,216 @@ function buildThreadBlocks(events: StreamEvent[]): ThreadBlock[] {
     if (ev.kind === 'stderr') {
       const out = (ev.text || '').trim();
       if (!out) continue;
-      if (!currentGroupKey) currentGroupKey = `g-${ev.seq}`;
+      if (!currentKey) {
+        currentKey = `w-${ev.seq}`;
+        startMs = ev.ts_ms;
+      }
+      endMs = Math.max(endMs, ev.ts_ms);
       currentSteps.push({
         key: `s-${ev.seq}`,
-        label: `stderr · ${oneLine(out, 58)}`,
+        category: 'other',
+        verb: 'Stderr',
+        summaryText: oneLine(out, 56),
+        livePhrase: 'Working…',
         outputText: out,
         isError: false,
+        tsMs: ev.ts_ms,
       });
       continue;
     }
 
-    // Quietly ignore routine status events like "Started" / "Completed" / "Queued"
-    // unless it's a meaningful transition like Fallback or Worktree applied
     if (ev.kind === 'status') {
       const t = (ev.title || '').toLowerCase();
-      if (t.includes('fallback') || t.includes('worktree') || t.includes('follow-up')) {
-        if (!currentGroupKey) currentGroupKey = `g-${ev.seq}`;
+      if (t.includes('fallback') || t.includes('worktree')) {
+        if (!currentKey) {
+          currentKey = `w-${ev.seq}`;
+          startMs = ev.ts_ms;
+        }
+        endMs = Math.max(endMs, ev.ts_ms);
         currentSteps.push({
           key: `s-${ev.seq}`,
-          label: ev.text ? `${ev.title}: ${oneLine(ev.text, 64)}` : (ev.title || 'Update'),
+          category: 'other',
+          verb: ev.title || 'Status',
+          summaryText: ev.text ? oneLine(ev.text, 56) : undefined,
+          livePhrase: ev.title || 'Working…',
           isError: false,
+          tsMs: ev.ts_ms,
         });
       }
     }
   }
 
-  flushActivity();
+  flushWork();
   return blocks;
 }
 
-function buildActivityGroupElement(
-  block: Extract<ThreadBlock, { kind: 'activity' }>,
-  isLiveTail: boolean,
-): HTMLElement {
+function buildStepRowElement(step: AgyStep): HTMLElement {
+  const isFileRow = (step.category === 'read' || step.category === 'edit') && Boolean(step.fileName);
+  const expandable = !isFileRow && Boolean(step.inputText || step.outputText);
+
+  const populateContent = (target: HTMLElement) => {
+    if (step.fileName) {
+      const verbSpan = document.createElement('span');
+      verbSpan.className = step.isError ? 'step-verb step-error-text' : 'step-verb';
+      verbSpan.textContent = step.verb;
+      target.append(verbSpan);
+
+      target.append(createFileBadge(step.fileName));
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'step-target';
+      nameSpan.textContent = step.fileName;
+      target.append(nameSpan);
+
+      if (step.lineRange) {
+        const rangeSpan = document.createElement('span');
+        rangeSpan.className = 'step-range';
+        rangeSpan.textContent = step.lineRange;
+        target.append(rangeSpan);
+      }
+
+      if (step.category === 'edit' && (step.diffAdd !== undefined || step.diffDel !== undefined)) {
+        if (step.diffAdd !== undefined && step.diffAdd > 0) {
+          const add = document.createElement('span');
+          add.className = 'step-diff-add';
+          add.textContent = `+${step.diffAdd}`;
+          target.append(add);
+        }
+        if (step.diffDel !== undefined && step.diffDel > 0) {
+          const del = document.createElement('span');
+          del.className = 'step-diff-del';
+          del.textContent = `-${step.diffDel}`;
+          target.append(del);
+        }
+      }
+    } else {
+      const lineSpan = document.createElement('span');
+      lineSpan.className = step.isError ? 'step-verb step-error-text' : 'step-verb';
+      lineSpan.textContent = step.summaryText ? `${step.verb} ${step.summaryText}` : step.verb;
+      target.append(lineSpan);
+    }
+  };
+
+  if (!expandable) {
+    const row = document.createElement('div');
+    row.className = 'work-step-line';
+    populateContent(row);
+    return row;
+  }
+
   const details = document.createElement('details');
-  details.className = 'activity-group';
-  details.open = openGroupKeys.has(block.key);
+  details.className = 'work-step-details';
+  details.open = openSteps.has(step.key);
   details.addEventListener('toggle', () => {
-    if (details.open) openGroupKeys.add(block.key);
-    else openGroupKeys.delete(block.key);
+    if (details.open) openSteps.add(step.key);
+    else openSteps.delete(step.key);
   });
 
   const summary = document.createElement('summary');
-  summary.className = 'activity-summary';
+  populateContent(summary);
+  summary.append(createAgyChevron());
+  details.append(summary);
 
-  const chevron = document.createElement('span');
-  chevron.className = 'activity-chevron';
-  chevron.setAttribute('aria-hidden', 'true');
-  chevron.textContent = '▸';
+  const body = document.createElement('div');
+  body.className = 'step-expand-body';
+  if (step.inputText) {
+    const preIn = document.createElement('pre');
+    preIn.className = 'step-pre';
+    preIn.textContent = step.inputText;
+    body.append(preIn);
+  }
+  if (step.outputText) {
+    const preOut = document.createElement('pre');
+    preOut.className = 'step-pre';
+    preOut.textContent = step.outputText;
+    body.append(preOut);
+  }
+  details.append(body);
+  return details;
+}
 
-  const textSpan = document.createElement('span');
-  textSpan.className = 'activity-summary-text';
-  const count = block.steps.length;
-  const lastStep = block.steps[count - 1];
+function buildWorkGroupElement(
+  block: Extract<ThreadBlock, { kind: 'work' }>,
+  job: JobDetail,
+  isLiveTail: boolean,
+  isOnlyWorkBlock: boolean,
+): HTMLElement {
+  const details = document.createElement('details');
+  details.className = 'work-group';
+  details.open = openWorkGroups.has(block.key);
+  details.addEventListener('toggle', () => {
+    if (details.open) openWorkGroups.add(block.key);
+    else openWorkGroups.delete(block.key);
+  });
 
+  const summary = document.createElement('summary');
+  summary.className = 'work-summary';
+  if (isLiveTail) summary.dataset.live = 'true';
+
+  const labelSpan = document.createElement('span');
+  labelSpan.className = 'work-summary-label';
   if (isLiveTail) {
-    const dot = document.createElement('span');
-    dot.className = 'pulse-dot';
-    dot.setAttribute('aria-hidden', 'true');
-    textSpan.textContent = `${lastStep.label} (${count} step${count === 1 ? '' : 's'})`;
-    summary.append(chevron, dot, textSpan);
+    const lastStep = block.steps[block.steps.length - 1];
+    labelSpan.textContent = lastStep?.livePhrase || 'Working…';
   } else {
-    const errCount = block.steps.filter((s) => s.isError).length;
-    const suffix = errCount > 0 ? ` · ${errCount} error${errCount === 1 ? '' : 's'}` : '';
-    textSpan.textContent = `${count} step${count === 1 ? '' : 's'}${suffix}`;
-    summary.append(chevron, textSpan);
+    const spanSec = isOnlyWorkBlock
+      ? job.elapsed_seconds
+      : Math.max(1, (block.endMs - block.startMs) / 1000);
+    labelSpan.textContent = `Worked for ${formatShortDuration(spanSec)}`;
   }
 
-  const list = document.createElement('div');
-  list.className = 'activity-steps';
+  summary.append(labelSpan, createAgyChevron());
+  details.append(summary);
 
+  // Level 2: Semantic subgroup ("Explored files, ran commands, edited file ⌄")
+  const subgroupsWrap = document.createElement('div');
+  subgroupsWrap.className = 'work-subgroups';
+
+  const subKey = `${block.key}:sub`;
+  const subgroup = document.createElement('details');
+  subgroup.className = 'work-subgroup';
+  subgroup.open = !closedSubgroups.has(subKey);
+  subgroup.addEventListener('toggle', () => {
+    if (subgroup.open) closedSubgroups.delete(subKey);
+    else closedSubgroups.add(subKey);
+  });
+
+  const subSummary = document.createElement('summary');
+  subSummary.className = 'work-subgroup-summary';
+  const subText = document.createElement('span');
+  subText.textContent = buildSemanticSummary(block.steps);
+  subSummary.append(subText, createAgyChevron());
+  subgroup.append(subSummary);
+
+  // Level 3: Clean indented step list (no dots, no borders)
+  const stepList = document.createElement('div');
+  stepList.className = 'work-step-list';
   for (const step of block.steps) {
-    const hasBody = Boolean(step.inputText || step.outputText);
-    if (!hasBody) {
-      const simple = document.createElement('div');
-      simple.className = 'step-summary';
-      const dot = document.createElement('span');
-      dot.className = 'status-dot';
-      dot.dataset.status = step.isError ? 'error' : 'done';
-      const lbl = document.createElement('span');
-      lbl.className = 'step-label';
-      lbl.textContent = step.label;
-      simple.append(dot, lbl);
-      list.append(simple);
-      continue;
-    }
-
-    const row = document.createElement('details');
-    row.className = 'step-row';
-    if (step.isError) row.dataset.isError = 'true';
-    row.open = openStepKeys.has(step.key);
-    row.addEventListener('toggle', () => {
-      if (row.open) openStepKeys.add(step.key);
-      else openStepKeys.delete(step.key);
-    });
-
-    const rowSummary = document.createElement('summary');
-    rowSummary.className = 'step-summary';
-    const dot = document.createElement('span');
-    dot.className = 'status-dot';
-    dot.dataset.status = step.isError ? 'error' : 'done';
-    const lbl = document.createElement('span');
-    lbl.className = 'step-label';
-    lbl.textContent = step.label;
-    rowSummary.append(dot, lbl);
-    row.append(rowSummary);
-
-    const body = document.createElement('div');
-    body.className = 'step-body';
-    if (step.inputText) {
-      const preIn = document.createElement('pre');
-      preIn.className = 'step-pre';
-      preIn.textContent = step.inputText;
-      body.append(preIn);
-    }
-    if (step.outputText) {
-      const preOut = document.createElement('pre');
-      preOut.className = 'step-pre';
-      preOut.textContent = step.outputText;
-      body.append(preOut);
-    }
-    row.append(body);
-    list.append(row);
+    stepList.append(buildStepRowElement(step));
   }
+  subgroup.append(stepList);
+  subgroupsWrap.append(subgroup);
+  details.append(subgroupsWrap);
 
-  details.append(summary, list);
   return details;
 }
 
 function renderThread(job: JobDetail, force = false): void {
   const isActive = job.status === 'running' || job.status === 'queued';
-  const sig = `${job.job_id}:${job.status}:${loadedEvents.length}:${job.final_output?.length ?? 0}:${job.error ?? ''}`;
+  const sig = `${job.job_id}:${job.status}:${loadedEvents.length}:${Math.floor(job.elapsed_seconds)}:${job.final_output?.length ?? 0}:${job.error ?? ''}`;
   if (!force && sig === lastRenderedSignature) return;
   lastRenderedSignature = sig;
 
   const shouldStick = autoFollow;
-  const blocks = buildThreadBlocks(loadedEvents);
+  const blocks = buildThreadBlocks(loadedEvents, job);
+  const workBlockCount = blocks.filter((b) => b.kind === 'work').length;
   const frag = document.createDocumentFragment();
 
   let hasMessage = false;
   let hasError = false;
   blocks.forEach((block, idx) => {
-    if (block.kind === 'activity') {
+    if (block.kind === 'work') {
       const isLiveTail = isActive && idx === blocks.length - 1;
-      frag.append(buildActivityGroupElement(block, isLiveTail));
+      frag.append(buildWorkGroupElement(block, job, isLiveTail, workBlockCount === 1));
     } else if (block.kind === 'message') {
       hasMessage = true;
       frag.append(buildAssistantTurn(block.text));
@@ -734,8 +1098,8 @@ function renderThread(job: JobDetail, force = false): void {
     }
   });
 
-  // Fallback when final_output or error exists without a streamed message/error event
   if (!hasMessage && job.final_output?.trim()) {
+    hasMessage = true;
     frag.append(buildAssistantTurn(job.final_output.trim()));
   }
   if (!hasError && job.error?.trim()) {
@@ -745,20 +1109,31 @@ function renderThread(job: JobDetail, force = false): void {
     frag.append(errDiv);
   }
 
-  // Quiet working indicator when active and no steps have arrived yet
+  // Active job with no tool calls yet -> quiet AGY shimmer line
   if (isActive && blocks.length === 0) {
-    const working = document.createElement('div');
-    working.className = 'working-line';
-    const dot = document.createElement('span');
-    dot.className = 'pulse-dot';
-    dot.setAttribute('aria-hidden', 'true');
-    const txt = document.createElement('span');
-    txt.textContent = job.status === 'queued' ? 'Waiting for a worker slot...' : 'Working...';
-    working.append(dot, txt);
-    frag.append(working);
+    const line = document.createElement('div');
+    line.className = 'work-summary';
+    line.dataset.live = 'true';
+    const lbl = document.createElement('span');
+    lbl.className = 'work-summary-label';
+    lbl.textContent = job.status === 'queued' ? 'Waiting for a worker slot…' : 'Working…';
+    line.append(lbl);
+    frag.append(line);
   }
 
   el.eventStream.replaceChildren(frag);
+
+  // Show quiet response action footer under finished/answered worker
+  el.responseActions.hidden = !hasMessage && !job.error;
+  const tok = formatTokens(job.usage);
+  const metaTail = [
+    `${backendLabel(job.backend)} · ${job.model}`,
+    job.reasoning_effort || null,
+    formatShortDuration(job.elapsed_seconds),
+    tok || null,
+  ].filter(Boolean);
+  el.responseMetaTail.textContent = metaTail.join(' · ');
+
   if (shouldStick) {
     scrollToBottom();
   } else {
@@ -766,18 +1141,15 @@ function renderThread(job: JobDetail, force = false): void {
   }
 }
 
-function matchesFilter(job: JobSummary): boolean {
-  if (filterMode === 'active' && job.status !== 'running' && job.status !== 'queued') return false;
-  if (filterMode === 'done' && job.status !== 'done') return false;
-  if (filterMode === 'error' && job.status !== 'error' && job.status !== 'cancelled') return false;
-  if (searchQuery) {
-    const hay = [job.label, job.job_id, job.model, job.backend, job.harness_id, job.last_activity, job.prompt_preview]
-      .filter(Boolean)
-      .join(' ')
-      .toLowerCase();
-    if (!hay.includes(searchQuery)) return false;
-  }
-  return true;
+/* ==================== Right Rail Grouping (Active / Recent) ==================== */
+
+function matchesSearch(job: JobSummary): boolean {
+  if (!searchQuery) return true;
+  const hay = [job.label, job.job_id, job.model, job.backend, job.harness_id, job.last_activity, job.prompt_preview]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  return hay.includes(searchQuery);
 }
 
 function isNearBottom(node: HTMLElement): boolean {
@@ -822,18 +1194,17 @@ function switchTab(next: MainTab): void {
   el.tabSettings.tabIndex = !isWorkers ? 0 : -1;
   el.panelWorkers.hidden = !isWorkers;
   el.panelSettings.hidden = isWorkers;
+  el.topbarDivider.hidden = !isWorkers || !selectedDetail;
+  el.topbarJobTitle.hidden = !isWorkers || !selectedDetail;
+  el.moreActionsMenu.hidden = !isWorkers || !selectedDetail;
+  if (!isWorkers) el.cancelBtn.hidden = true;
+  else if (selectedDetail) {
+    el.cancelBtn.hidden = !(selectedDetail.status === 'running' || selectedDetail.status === 'queued');
+  }
 
   if (!isWorkers && !currentConfig) {
     void loadSettings();
   }
-}
-
-function renderCounters(): void {
-  const running = jobs.filter((j) => j.status === 'running' || j.status === 'queued').length;
-  const finished = jobs.length - running;
-  el.runningCount.textContent = String(running);
-  el.runningPill.hidden = running === 0;
-  el.clearBtn.hidden = finished === 0;
 }
 
 function groupJobChains(visible: JobSummary[]): JobSummary[][] {
@@ -903,13 +1274,13 @@ function groupJobChains(visible: JobSummary[]): JobSummary[][] {
   return chains;
 }
 
-function buildJobCardButton(
+function buildRailItemButton(
   job: JobSummary,
-  options: { childTurn?: number; chainCount?: number } = {},
+  options: { childTurn?: number } = {},
 ): HTMLButtonElement {
   const btn = document.createElement('button');
   btn.type = 'button';
-  btn.className = options.childTurn ? 'job-card job-card-child' : 'job-card';
+  btn.className = 'job-card';
   if (job.job_id === selectedJobId) {
     btn.setAttribute('aria-current', 'true');
   }
@@ -917,117 +1288,118 @@ function buildJobCardButton(
     void selectJob(job.job_id);
   });
 
-  const top = document.createElement('div');
-  top.className = 'job-card-top';
+  const left = document.createElement('div');
+  left.className = 'job-card-left';
+  left.append(createRailStatusIcon(job.status));
 
-  const titleWrap = document.createElement('div');
-  titleWrap.className = 'job-card-title-wrap';
-
-  const dot = document.createElement('span');
-  dot.className = 'status-dot';
-  dot.dataset.status = job.status;
-  dot.setAttribute('aria-hidden', 'true');
+  const textWrap = document.createElement('div');
+  textWrap.className = 'job-card-text';
 
   const title = document.createElement('span');
   title.className = 'job-card-title';
   const prefix = options.childTurn ? `↳ #${options.childTurn} ` : '';
   title.textContent = `${prefix}${job.label || job.job_id}`;
-  titleWrap.append(dot, title);
+
+  const sub = document.createElement('span');
+  sub.className = 'job-card-sub';
+  const subParts = [job.model];
+  if (job.fallback_used) subParts.push('fallback');
+  else if (job.status === 'running' && (job.idle_seconds ?? 0) >= 60) {
+    subParts.push(`idle ${formatShortDuration(job.idle_seconds ?? 0)}`);
+  }
+  sub.textContent = subParts.join(' · ');
+
+  textWrap.append(title, sub);
+  left.append(textWrap);
 
   const elapsed = document.createElement('span');
-  elapsed.className = 'mono';
-  elapsed.textContent = formatElapsed(job.elapsed_seconds);
+  elapsed.className = 'job-card-elapsed mono';
+  elapsed.textContent = formatShortDuration(job.elapsed_seconds);
 
-  top.append(titleWrap, elapsed);
-
-  const sub = document.createElement('div');
-  sub.className = 'job-card-sub';
-  const modelSpan = document.createElement('span');
-  modelSpan.className = 'job-card-model';
-  modelSpan.textContent = job.model;
-  sub.append(modelSpan);
-
-  let flagText = '';
-  let flagWarn = false;
-  if (job.status === 'running' && (job.idle_seconds ?? 0) >= 60) {
-    flagText = `idle ${formatElapsed(job.idle_seconds ?? 0)}`;
-    flagWarn = true;
-  } else if ((job.pending_followups ?? 0) > 0) {
-    flagText = `${job.pending_followups} queued`;
-  } else if (job.fallback_used) {
-    flagText = 'fallback';
-  } else if (options.chainCount && options.chainCount > 1) {
-    flagText = `${options.chainCount} turns`;
-  }
-  if (flagText) {
-    const flag = document.createElement('span');
-    flag.className = flagWarn ? 'job-card-flag warn mono' : 'job-card-flag';
-    flag.textContent = flagText;
-    sub.append(flag);
-  }
-
-  btn.append(top, sub);
+  btn.append(left, elapsed);
   return btn;
 }
 
-function renderJobList(): void {
-  renderCounters();
-  const visible = jobs.filter(matchesFilter);
-  el.emptyList.hidden = visible.length > 0;
-  el.jobList.replaceChildren();
-
-  const chains = groupJobChains(visible);
+function appendChainsToList(target: HTMLUListElement, chains: JobSummary[][]): void {
+  target.replaceChildren();
   for (const chain of chains) {
     const li = document.createElement('li');
     if (chain.length === 1) {
-      li.append(buildJobCardButton(chain[0]));
-      el.jobList.append(li);
+      li.append(buildRailItemButton(chain[0]));
+      target.append(li);
       continue;
     }
-
     li.className = 'job-chain';
-    li.append(buildJobCardButton(chain[0], { chainCount: chain.length }));
-
+    li.append(buildRailItemButton(chain[0]));
     const childrenList = document.createElement('ul');
     childrenList.className = 'job-chain-children';
     childrenList.setAttribute('role', 'list');
     for (let i = 1; i < chain.length; i += 1) {
       const childLi = document.createElement('li');
-      childLi.append(buildJobCardButton(chain[i], { childTurn: i + 1 }));
+      childLi.append(buildRailItemButton(chain[i], { childTurn: i + 1 }));
       childrenList.append(childLi);
     }
     li.append(childrenList);
-    el.jobList.append(li);
+    target.append(li);
   }
 }
 
-function renderDetailHeader(job: JobDetail): void {
+function renderJobList(): void {
+  const finishedCount = jobs.filter((j) => j.status !== 'running' && j.status !== 'queued').length;
+  el.clearBtn.hidden = finishedCount === 0;
+
+  const visible = jobs.filter(matchesSearch);
+  el.emptyList.hidden = visible.length > 0;
+
+  const chains = groupJobChains(visible);
+  const activeChains: JobSummary[][] = [];
+  const recentChains: JobSummary[][] = [];
+  for (const chain of chains) {
+    const hasActive = chain.some((j) => j.status === 'running' || j.status === 'queued');
+    if (hasActive) activeChains.push(chain);
+    else recentChains.push(chain);
+  }
+
+  const activeJobCount = activeChains.reduce((sum, c) => sum + c.length, 0);
+  const recentJobCount = recentChains.reduce((sum, c) => sum + c.length, 0);
+
+  el.activeSection.hidden = activeChains.length === 0;
+  el.activeCountBadge.textContent = String(activeJobCount);
+  appendChainsToList(el.activeJobList, activeChains);
+
+  el.recentSection.hidden = recentChains.length === 0;
+  el.recentCountBadge.textContent = String(recentJobCount);
+  appendChainsToList(el.recentJobList, recentChains);
+}
+
+function renderDetailChrome(job: JobDetail): void {
   el.detailEmpty.hidden = true;
   el.detailBody.hidden = false;
 
-  el.detailStatusDot.dataset.status = job.status;
-  el.detailTitle.textContent = job.label || job.job_id;
+  const isWorkers = activeTab === 'workers';
+  el.topbarDivider.hidden = !isWorkers;
+  el.topbarJobTitle.hidden = !isWorkers;
+  el.topbarJobTitle.textContent = job.label || job.job_id;
+  el.moreActionsMenu.hidden = !isWorkers;
 
-  const metaParts = [
-    `${backendLabel(job.backend)} · ${job.model}`,
-    job.reasoning_effort || null,
-    formatElapsed(job.elapsed_seconds),
-    formatTokens(job.usage) || null,
-  ].filter(Boolean);
-  el.detailMetaSummary.textContent = metaParts.join(' · ');
+  const isActive = job.status === 'running' || job.status === 'queued';
+  el.cancelBtn.hidden = !isWorkers || !isActive;
+  el.cancelBtn.disabled = false;
 
+  // Alerts (only shown on idle >= 60s or fallback)
   const isIdleWarning = job.status === 'running' && (job.idle_seconds ?? 0) >= 60;
   el.detailIdle.hidden = !isIdleWarning;
   if (isIdleWarning) {
-    el.detailIdle.textContent = `idle ${formatElapsed(job.idle_seconds ?? 0)}`;
+    el.detailIdle.textContent = `Idle ${formatShortDuration(job.idle_seconds ?? 0)}`;
   }
 
   el.detailFallback.hidden = !job.fallback_used;
   if (job.fallback_used) {
     el.detailFallback.textContent = job.fallback_from
-      ? `fallback ← ${job.fallback_from}`
-      : 'fallback';
+      ? `Fallback ← ${job.fallback_from}`
+      : 'Fallback model';
   }
+  el.detailAlerts.hidden = !isIdleWarning && !job.fallback_used;
 
   if (job.session_id) {
     el.copySessionBtn.hidden = false;
@@ -1038,8 +1410,9 @@ function renderDetailHeader(job: JobDetail): void {
   }
 
   el.sendChatBtn.hidden = !canSendChat;
+  el.inlineSendBtn.hidden = !canSendChat;
 
-  // Compact user prompt bubble
+  // User prompt bubble
   const cleanPrompt = stripContextHeader(job.prompt || job.prompt_preview || '');
   const ctxFiles = Array.isArray(job.context_files) ? job.context_files : [];
   el.promptBubble.hidden = !cleanPrompt && ctxFiles.length === 0;
@@ -1058,24 +1431,29 @@ function renderDetailHeader(job: JobDetail): void {
     pill.title = f;
     el.contextFilesBar.append(pill);
   }
+  el.promptBubbleFoot.hidden = ctxFiles.length === 0 && !isLongPrompt;
 
-  // Worktree dock above composer
+  // Worktree changes bar
   if (job.worktree) {
     el.worktreeBar.hidden = false;
-    el.detailWorktree.textContent = `Isolated worktree · ${baseName(job.worktree)}`;
+    el.detailWorktree.textContent = `Worktree changes · ${baseName(job.worktree)}`;
     el.detailWorktree.title = job.worktree;
   } else {
     el.worktreeBar.hidden = true;
     el.wtDiffDetails.hidden = true;
   }
 
-  const isActive = job.status === 'running' || job.status === 'queued';
-  el.cancelBtn.hidden = !isActive;
-  el.cancelBtn.disabled = false;
   el.wtApplyBtn.disabled = isActive;
   el.wtApplyBtn.title = isActive
     ? 'Wait for the worker to finish before applying changes'
     : 'Check for conflicts and apply worktree changes to main workspace';
+
+  // Composer footer model indicator
+  const modelPillParts = [
+    `${backendLabel(job.backend)} · ${job.model}`,
+    job.reasoning_effort || null,
+  ].filter(Boolean);
+  el.composerModelPill.textContent = modelPillParts.join(' · ');
 
   renderSteerBar(job);
 }
@@ -1088,8 +1466,9 @@ async function selectJob(jobId: string): Promise<void> {
     autoFollow = true;
     promptExpanded = false;
     lastRenderedSignature = '';
-    openGroupKeys.clear();
-    openStepKeys.clear();
+    openWorkGroups.clear();
+    closedSubgroups.clear();
+    openSteps.clear();
     el.eventStream.replaceChildren();
     el.jumpBottomBtn.hidden = true;
     el.wtDiffDetails.hidden = true;
@@ -1109,7 +1488,7 @@ async function refreshSelectedJob(): Promise<void> {
   });
   if (!data?.job) return;
   selectedDetail = data.job;
-  renderDetailHeader(data.job);
+  renderDetailChrome(data.job);
   if (Array.isArray(data.events) && data.events.length > 0) {
     const existingSeqs = new Set(loadedEvents.map((e) => e.seq));
     for (const ev of data.events) {
@@ -1140,6 +1519,10 @@ function applyJobList(nextJobs: JobSummary[]): void {
       selectedDetail = null;
       el.detailEmpty.hidden = false;
       el.detailBody.hidden = true;
+      el.topbarDivider.hidden = true;
+      el.topbarJobTitle.hidden = true;
+      el.moreActionsMenu.hidden = true;
+      el.cancelBtn.hidden = true;
     }
   }
   renderJobList();
@@ -1274,7 +1657,7 @@ function renderHarnessesEditor(cfg: UserConfig): void {
     const chevron = document.createElement('span');
     chevron.className = 'accordion-chevron';
     chevron.setAttribute('aria-hidden', 'true');
-    chevron.textContent = '▸';
+    chevron.textContent = '›';
 
     right.append(cb, chevron);
     summary.append(left, right);
@@ -1423,7 +1806,7 @@ function renderModelsEditor(cfg: UserConfig): void {
     const chevron = document.createElement('span');
     chevron.className = 'accordion-chevron';
     chevron.setAttribute('aria-hidden', 'true');
-    chevron.textContent = '▸';
+    chevron.textContent = '›';
 
     const right = document.createElement('div');
     right.className = 'accordion-right';
@@ -1881,16 +2264,6 @@ el.jobSearch.addEventListener('input', () => {
   renderJobList();
 });
 
-for (const btn of document.querySelectorAll<HTMLButtonElement>('.sidebar .filter-btn')) {
-  btn.addEventListener('click', () => {
-    filterMode = (btn.dataset.filter as FilterMode) || 'all';
-    for (const s of document.querySelectorAll<HTMLButtonElement>('.sidebar .filter-btn')) {
-      s.setAttribute('aria-pressed', String(s === btn));
-    }
-    renderJobList();
-  });
-}
-
 el.promptExpandBtn.addEventListener('click', () => {
   promptExpanded = !promptExpanded;
   el.detailPromptText.classList.toggle('clamped', !promptExpanded);
@@ -1947,7 +2320,7 @@ el.copyOutputBtn.addEventListener('click', () => {
   if (text) void copyText(text, el.copyOutputBtn, 'Output');
 });
 
-el.exportMdBtn.addEventListener('click', () => {
+function exportCurrentMarkdown(triggerBtn: HTMLButtonElement): void {
   if (!selectedDetail) return;
   const lines = [
     `# Worker: ${selectedDetail.label || selectedDetail.job_id}`,
@@ -1962,11 +2335,19 @@ el.exportMdBtn.addEventListener('click', () => {
     '## Output',
     selectedDetail.final_output || selectedDetail.error || '(none)',
   ].filter(Boolean);
-  void copyText(lines.join('\n'), el.exportMdBtn, 'Markdown transcript');
+  void copyText(lines.join('\n'), triggerBtn, 'Markdown transcript');
+}
+
+el.exportMdBtn.addEventListener('click', () => {
+  exportCurrentMarkdown(el.exportMdBtn);
   el.moreActionsMenu.open = false;
 });
 
-el.sendChatBtn.addEventListener('click', async () => {
+el.inlineExportBtn.addEventListener('click', () => {
+  exportCurrentMarkdown(el.inlineExportBtn);
+});
+
+async function sendCurrentToChat(): Promise<void> {
   if (!selectedDetail || !canSendChat) return;
   el.moreActionsMenu.open = false;
   const summary = `Worker ${selectedDetail.label || selectedDetail.job_id} (${selectedDetail.model}, status=${selectedDetail.status}${selectedDetail.session_id ? `, session_id=${selectedDetail.session_id}` : ''}):\n\n${(selectedDetail.final_output || selectedDetail.error || '').slice(0, 3000)}`;
@@ -1976,6 +2357,14 @@ el.sendChatBtn.addEventListener('click', async () => {
   } catch {
     announce('Could not send message to conversation');
   }
+}
+
+el.sendChatBtn.addEventListener('click', () => {
+  void sendCurrentToChat();
+});
+
+el.inlineSendBtn.addEventListener('click', () => {
+  void sendCurrentToChat();
 });
 
 el.wtDiffBtn.addEventListener('click', async () => {
@@ -2095,8 +2484,9 @@ function renderSteerBar(job: JobDetail): void {
   el.steerLinksRow.hidden = !hasMeta;
 
   if (isActive) {
-    el.steerInput.placeholder = 'Queue follow-up or interrupt...';
-    el.steerFollowupBtn.textContent = 'Queue';
+    el.steerInput.placeholder = 'Queue follow-up or interrupt…';
+    el.steerFollowupBtn.title = 'Queue follow-up';
+    el.steerFollowupBtn.setAttribute('aria-label', 'Queue follow-up');
     el.steerInterruptBtn.hidden = false;
     const waitingSession = job.status === 'running' && !job.session_id;
     el.steerInterruptBtn.disabled = waitingSession;
@@ -2104,8 +2494,9 @@ function renderSteerBar(job: JobDetail): void {
       ? 'Waiting for worker to emit session_id before interrupt-resume'
       : 'Stop current turn and immediately resume with this instruction';
   } else if (canResume) {
-    el.steerInput.placeholder = 'Follow up with this worker...';
-    el.steerFollowupBtn.textContent = 'Send';
+    el.steerInput.placeholder = 'Follow up with this worker…';
+    el.steerFollowupBtn.title = 'Send follow-up';
+    el.steerFollowupBtn.setAttribute('aria-label', 'Send follow-up');
     el.steerInterruptBtn.hidden = true;
   }
 }

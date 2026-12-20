@@ -6,11 +6,11 @@
 
     --fallback-bg-primary: #ffffff;
     --fallback-bg-secondary: #f8f9fb;
-    --fallback-bg-tertiary: #eff1f5;
+    --fallback-bg-tertiary: #eef0f4;
     --fallback-text-primary: #17191d;
-    --fallback-text-secondary: #5f6673;
+    --fallback-text-secondary: #5e6572;
     --fallback-text-tertiary: #8c93a2;
-    --fallback-border-primary: #e3e6ed;
+    --fallback-border-primary: #e2e5ec;
     --fallback-border-secondary: #eef0f5;
     --fallback-info: #2563eb;
     --fallback-success: #16a34a;
@@ -20,15 +20,15 @@
     --fallback-scroll-thumb: rgba(128, 136, 152, 0.28);
 
     @media (prefers-color-scheme: dark) {
-      --fallback-bg-primary: #0f1013;
-      --fallback-bg-secondary: #15171c;
-      --fallback-bg-tertiary: #1d2027;
-      --fallback-text-primary: #eceff4;
-      --fallback-text-secondary: #98a1b0;
-      --fallback-text-tertiary: #666e7e;
-      --fallback-border-primary: #262a33;
-      --fallback-border-secondary: #1c1f26;
-      --fallback-info: #6ea8fe;
+      --fallback-bg-primary: #101114;
+      --fallback-bg-secondary: #15171b;
+      --fallback-bg-tertiary: #1e2027;
+      --fallback-text-primary: #e8ebf0;
+      --fallback-text-secondary: #98a0ae;
+      --fallback-text-tertiary: #6a717f;
+      --fallback-border-primary: #262932;
+      --fallback-border-secondary: #1b1e25;
+      --fallback-info: #60a5fa;
       --fallback-success: #4ade80;
       --fallback-warning: #fbbf24;
       --fallback-danger: #f87171;
@@ -36,15 +36,15 @@
     }
 
     @supports (color: light-dark(white, black)) {
-      --fallback-bg-primary: light-dark(#ffffff, #0f1013);
-      --fallback-bg-secondary: light-dark(#f8f9fb, #15171c);
-      --fallback-bg-tertiary: light-dark(#eff1f5, #1d2027);
-      --fallback-text-primary: light-dark(#17191d, #eceff4);
-      --fallback-text-secondary: light-dark(#5f6673, #98a1b0);
-      --fallback-text-tertiary: light-dark(#8c93a2, #666e7e);
-      --fallback-border-primary: light-dark(#e3e6ed, #262a33);
-      --fallback-border-secondary: light-dark(#eef0f5, #1c1f26);
-      --fallback-info: light-dark(#2563eb, #6ea8fe);
+      --fallback-bg-primary: light-dark(#ffffff, #101114);
+      --fallback-bg-secondary: light-dark(#f8f9fb, #15171b);
+      --fallback-bg-tertiary: light-dark(#eef0f4, #1e2027);
+      --fallback-text-primary: light-dark(#17191d, #e8ebf0);
+      --fallback-text-secondary: light-dark(#5e6572, #98a0ae);
+      --fallback-text-tertiary: light-dark(#8c93a2, #6a717f);
+      --fallback-border-primary: light-dark(#e2e5ec, #262932);
+      --fallback-border-secondary: light-dark(#eef0f5, #1b1e25);
+      --fallback-info: light-dark(#2563eb, #60a5fa);
       --fallback-success: light-dark(#16a34a, #4ade80);
       --fallback-warning: light-dark(#d97706, #fbbf24);
       --fallback-danger: light-dark(#dc2626, #f87171);
@@ -59,21 +59,25 @@
     --text-tertiary: var(--color-text-tertiary, var(--fallback-text-tertiary));
     --border-primary: var(--color-border-primary, var(--fallback-border-primary));
     --border-secondary: var(--color-border-secondary, var(--fallback-border-secondary));
-    --hairline: color-mix(in srgb, var(--border-primary) 48%, transparent);
-    --surface-hover: color-mix(in srgb, var(--text-primary) 5.5%, transparent);
-    --surface-active: color-mix(in srgb, var(--text-primary) 9%, transparent);
+    --hairline: color-mix(in srgb, var(--border-primary) 45%, transparent);
+    --surface-hover: color-mix(in srgb, var(--text-primary) 5%, transparent);
+    --surface-active: color-mix(in srgb, var(--text-primary) 8.5%, transparent);
     --tone-info: var(--color-text-info, var(--fallback-info));
-    --accent-solid: #2563eb;
+    --accent-solid: #3b82f6;
     --tone-success: var(--color-text-success, var(--fallback-success));
     --tone-warning: var(--color-text-warning, var(--fallback-warning));
     --tone-danger: var(--color-text-danger, var(--fallback-danger));
     --ring-primary: var(--color-ring-primary, var(--tone-info));
 
+    --icon-code: #58a6ff;
+    --icon-image: #c084fc;
+    --icon-doc: #94a3b8;
+
     --font-ui: var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
     --font-mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
 
     --radius-xs: 6px;
-    --radius-sm: 9px;
+    --radius-sm: 8px;
     --radius-md: 12px;
     --radius-lg: 16px;
     --radius-pill: 999px;
@@ -159,14 +163,14 @@
     container: shell / inline-size;
   }
 
-  /* ==================== Quiet AGY Top Bar ==================== */
+  /* ==================== Ultra-Slim AGY Top Bar ==================== */
   .topbar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 6px 8px;
-    padding: 6px 12px;
+    gap: 6px 10px;
+    padding: 6px 14px;
     min-block-size: 42px;
     background: var(--bg-primary);
     border-block-end: 1px solid var(--hairline);
@@ -187,10 +191,32 @@
     min-inline-size: 0;
   }
 
+  .topbar-left {
+    flex: 1 1 200px;
+  }
+
+  .topbar-sep {
+    color: var(--text-tertiary);
+    opacity: 0.6;
+    font-size: 12px;
+    user-select: none;
+  }
+
+  .topbar-job-title {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-inline-size: 0;
+  }
+
   .main-tablist {
     display: inline-flex;
     align-items: center;
     gap: 2px;
+    flex-shrink: 0;
   }
 
   .main-tab {
@@ -218,43 +244,7 @@
     font-weight: 600;
   }
 
-  .running-indicator {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 2px 9px;
-    margin-inline-start: 4px;
-    border-radius: var(--radius-pill);
-    font-size: 11.5px;
-    font-weight: 500;
-    color: var(--tone-info);
-    background: color-mix(in srgb, var(--tone-info) 12%, transparent);
-    white-space: nowrap;
-  }
-
-  .pulse-dot {
-    inline-size: 6px;
-    block-size: 6px;
-    border-radius: 50%;
-    background: currentColor;
-    animation: pulse 1.6s ease-in-out infinite;
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .pulse-dot {
-      animation: none;
-    }
-    * {
-      transition-duration: 0.01ms !important;
-    }
-  }
-
-  @keyframes pulse {
-    0%, 100% { opacity: 1; transform: scale(1); }
-    50% { opacity: 0.35; transform: scale(0.8); }
-  }
-
-  /* ==================== Clean AGY Buttons ==================== */
+  /* ==================== Clean Buttons ==================== */
   .ghost-btn {
     display: inline-flex;
     align-items: center;
@@ -263,7 +253,7 @@
     border: 0;
     background: transparent;
     color: var(--text-secondary);
-    padding: 4px 10px;
+    padding: 4px 9px;
     min-block-size: var(--target-size);
     min-inline-size: var(--target-size);
     border-radius: var(--radius-sm);
@@ -282,15 +272,6 @@
   .ghost-btn:disabled {
     opacity: 0.4;
     cursor: not-allowed;
-  }
-
-  .danger-text {
-    color: var(--tone-danger);
-  }
-
-  .danger-text:hover:not(:disabled) {
-    color: var(--tone-danger);
-    background: color-mix(in srgb, var(--tone-danger) 10%, transparent);
   }
 
   .primary-btn {
@@ -322,7 +303,7 @@
 
   .compact-btn {
     min-block-size: 26px;
-    padding: 3px 11px;
+    padding: 3px 10px;
     font-size: 12px;
   }
 
@@ -356,7 +337,7 @@
     border: 0;
     background: transparent;
     color: var(--text-tertiary);
-    padding: 2px 4px;
+    padding: 2px 5px;
     font-size: 11.5px;
     cursor: pointer;
     border-radius: var(--radius-xs);
@@ -388,7 +369,7 @@
     display: none;
   }
 
-  /* ==================== AGY Sidebar + Thread Workspace ==================== */
+  /* ==================== Workspace: Left Conversation + Right Rail (AGY Layout) ==================== */
   .workspace {
     display: grid;
     grid-template-columns: 1fr;
@@ -399,7 +380,7 @@
 
   @container shell (min-width: 680px) {
     .workspace {
-      grid-template-columns: minmax(0, 1fr) 264px;
+      grid-template-columns: minmax(0, 1fr) 268px;
       grid-template-rows: minmax(0, 1fr);
     }
 
@@ -409,15 +390,16 @@
     }
   }
 
+  /* ==================== AGY Right Rail (Subagents / Background Tasks style) ==================== */
   .sidebar {
     display: flex;
     flex-direction: column;
-    background: var(--bg-secondary);
+    background: var(--bg-primary);
     border-block-end: 1px solid var(--hairline);
     min-block-size: 0;
     min-inline-size: 0;
-    max-block-size: 32vh;
-    max-block-size: 32dvh;
+    max-block-size: 30vh;
+    max-block-size: 30dvh;
   }
 
   @container shell (min-width: 680px) {
@@ -431,81 +413,97 @@
   }
 
   .sidebar-controls {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 10px 10px 6px;
+    padding: 12px 12px 8px;
     flex-shrink: 0;
+  }
+
+  .search-box {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .search-icon {
+    position: absolute;
+    inset-inline-start: 10px;
+    color: var(--text-tertiary);
+    pointer-events: none;
   }
 
   .search-box input {
     inline-size: 100%;
-    padding: 6px 10px;
+    padding: 6px 10px 6px 30px;
     min-block-size: 32px;
     border: 1px solid transparent;
     border-radius: var(--radius-sm);
-    background: var(--surface-hover);
+    background: var(--bg-secondary);
     font-size: 12.5px;
     transition: background-color 140ms ease, border-color 140ms ease;
   }
 
   .search-box input:focus {
-    background: var(--bg-primary);
-    border-color: var(--hairline);
+    border-color: var(--border-primary);
+    background: var(--bg-tertiary);
     outline: none;
   }
 
-  .filter-pills {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 2px;
-  }
-
-  .filter-btn {
-    border: 0;
-    background: transparent;
-    color: var(--text-tertiary);
-    padding: 3px 9px;
-    min-block-size: 24px;
-    border-radius: var(--radius-pill);
-    font-size: 11.5px;
-    font-weight: 500;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: background-color 140ms ease, color 140ms ease;
-  }
-
-  .filter-btn:hover:not([aria-pressed="true"]) {
-    color: var(--text-primary);
-    background: var(--surface-hover);
-  }
-
-  .filter-btn[aria-pressed="true"] {
-    background: var(--surface-active);
-    color: var(--text-primary);
-  }
-
-  .job-list {
-    display: flex;
-    flex-direction: column;
-    padding: 4px 8px 14px;
-    gap: 2px;
+  .job-list-scroll {
+    flex: 1 1 auto;
+    min-block-size: 0;
     overflow: auto;
     overscroll-behavior: contain;
     scrollbar-gutter: stable;
-    flex: 1 1 auto;
-    min-block-size: 0;
-  }
-
-  /* AGY-style spacious borderless sidebar items */
-  .job-card {
+    padding: 4px 10px 16px;
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 16px;
+  }
+
+  .rail-section {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .rail-heading {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 8px 4px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-tertiary);
+  }
+
+  .rail-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: 18px;
+    padding: 0 5px;
+    block-size: 16px;
+    border-radius: var(--radius-xs);
+    background: var(--surface-hover);
+    color: var(--text-tertiary);
+    font-size: 10.5px;
+    font-weight: 500;
+  }
+
+  .rail-list {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .job-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
     inline-size: 100%;
     min-inline-size: 0;
     text-align: start;
-    padding: 8px 10px;
+    padding: 7px 8px;
     border: 0;
     border-radius: var(--radius-sm);
     background: transparent;
@@ -533,28 +531,9 @@
     gap: 1px;
     margin-inline-start: 14px;
     padding-inline-start: 8px;
-    border-inline-start: 1px solid var(--hairline);
   }
 
-  .job-card-child {
-    padding: 6px 8px;
-  }
-
-  .job-card-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    min-inline-size: 0;
-  }
-
-  .job-card-top > .mono {
-    flex-shrink: 0;
-    font-size: 11px;
-    color: var(--text-tertiary);
-  }
-
-  .job-card-title-wrap {
+  .job-card-left {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -562,154 +541,63 @@
     min-inline-size: 0;
   }
 
-  .status-dot {
-    inline-size: 7px;
-    block-size: 7px;
-    border-radius: 50%;
+  .rail-icon {
     flex-shrink: 0;
-    background: var(--text-tertiary);
+    inline-size: 14px;
+    block-size: 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-tertiary);
   }
 
-  .status-dot[data-status="running"] {
-    background: var(--tone-info);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--tone-info) 20%, transparent);
+  .rail-icon[data-status="running"] {
+    color: var(--tone-info);
   }
-  .status-dot[data-status="queued"] { background: var(--tone-warning); }
-  .status-dot[data-status="done"] { background: var(--tone-success); }
-  .status-dot[data-status="error"] { background: var(--tone-danger); }
-  .status-dot[data-status="cancelled"] { background: var(--text-tertiary); }
+
+  .rail-icon[data-status="queued"] {
+    color: var(--tone-warning);
+  }
+
+  .rail-icon[data-status="done"] {
+    color: var(--text-secondary);
+  }
+
+  .rail-icon[data-status="error"] {
+    color: var(--tone-danger);
+  }
+
+  .job-card-text {
+    display: flex;
+    flex-direction: column;
+    min-inline-size: 0;
+  }
 
   .job-card-title {
-    font-weight: 500;
-    font-size: 13px;
+    font-size: 12.5px;
+    font-weight: 450;
     color: var(--text-primary);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  .job-card-sub {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    padding-inline-start: 15px;
-    min-inline-size: 0;
-    font-size: 11px;
-    color: var(--text-tertiary);
-  }
-
-  .job-card-model {
-    flex: 1 1 auto;
-    min-inline-size: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .job-card-flag {
-    flex-shrink: 0;
-    font-size: 10.5px;
-    color: var(--text-secondary);
-  }
-
-  .job-card-flag.warn {
-    color: var(--tone-warning);
-  }
-
-  /* ==================== AGY Conversation Detail ==================== */
-  .detail {
-    display: flex;
-    flex-direction: column;
-    min-block-size: 0;
-    min-inline-size: 0;
-    background: var(--bg-primary);
-  }
-
-  .detail-body {
-    display: flex;
-    flex-direction: column;
-    flex: 1 1 auto;
-    min-block-size: 0;
-  }
-
-  .detail-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 10px 20px;
-    border-block-end: 1px solid var(--hairline);
-    flex-shrink: 0;
-    min-inline-size: 0;
-  }
-
-  .detail-heading-left {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex: 1 1 auto;
-    min-inline-size: 0;
-  }
-
-  .detail-title-group {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-    min-inline-size: 0;
-  }
-
-  .detail-title {
-    margin: 0;
-    font-size: 13.5px;
-    font-weight: 600;
-    letter-spacing: -0.01em;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .detail-meta-line {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    font-size: 11.5px;
-    color: var(--text-tertiary);
-    min-inline-size: 0;
-  }
-
-  .meta-summary {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    max-inline-size: 100%;
-  }
-
-  .detail-head-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-  }
-
-  .inline-pill {
-    display: inline-flex;
-    align-items: center;
-    padding: 1px 7px;
-    border-radius: var(--radius-pill);
-    font-size: 10.5px;
+  .job-card[aria-current="true"] .job-card-title {
     font-weight: 500;
   }
 
-  .inline-pill.warn {
-    background: color-mix(in srgb, var(--tone-warning) 14%, transparent);
-    color: var(--tone-warning);
+  .job-card-sub {
+    font-size: 11px;
+    color: var(--text-tertiary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
-  .inline-pill.info {
-    background: color-mix(in srgb, var(--tone-info) 13%, transparent);
-    color: var(--tone-info);
+  .job-card-elapsed {
+    flex-shrink: 0;
+    font-size: 11px;
+    color: var(--text-tertiary);
   }
 
   /* ==================== Dropdown Menu ==================== */
@@ -741,7 +629,7 @@
     border-radius: var(--radius-md);
     background: var(--bg-secondary);
     border: 1px solid var(--border-primary);
-    box-shadow: 0 10px 28px color-mix(in srgb, black 30%, transparent);
+    box-shadow: 0 10px 28px color-mix(in srgb, black 32%, transparent);
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -767,7 +655,22 @@
     background: var(--surface-hover);
   }
 
-  /* ==================== Pure AGY Conversation Canvas ==================== */
+  /* ==================== Main Conversation Canvas ==================== */
+  .detail {
+    display: flex;
+    flex-direction: column;
+    min-block-size: 0;
+    min-inline-size: 0;
+    background: var(--bg-primary);
+  }
+
+  .detail-body {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-block-size: 0;
+  }
+
   .stream-wrap {
     position: relative;
     flex: 1 1 auto;
@@ -782,32 +685,31 @@
     overflow: auto;
     overscroll-behavior: contain;
     scrollbar-gutter: stable;
-    padding: 20px 24px 28px;
+    padding: 22px 28px 24px;
   }
 
   .thread-container {
     display: flex;
     flex-direction: column;
-    gap: 16px;
-    max-inline-size: 740px;
+    gap: 14px;
+    max-inline-size: 720px;
     margin-inline: auto;
-    padding-block-end: 36px;
+    padding-block-end: 20px;
   }
 
-  /* Compact User Prompt Bubble (AGY user message pill) */
+  /* AGY Borderless Right-Aligned User Bubble */
   .user-bubble-wrap {
     display: flex;
     justify-content: flex-end;
   }
 
   .user-bubble {
-    max-inline-size: min(86%, 600px);
-    padding: 10px 14px;
-    border-radius: 16px 16px 4px 16px;
-    background: var(--bg-secondary);
-    border: 1px solid var(--hairline);
+    max-inline-size: min(84%, 560px);
+    padding: 9px 14px;
+    border-radius: 14px;
+    background: var(--bg-tertiary);
     color: var(--text-primary);
-    font-size: 13px;
+    font-size: 13.5px;
     line-height: 1.55;
   }
 
@@ -832,10 +734,6 @@
     margin-block-start: 6px;
   }
 
-  .user-bubble-foot:empty {
-    display: none;
-  }
-
   .bubble-files {
     display: flex;
     flex-wrap: wrap;
@@ -845,124 +743,275 @@
   .file-pill {
     display: inline-flex;
     align-items: center;
+    gap: 4px;
     padding: 1px 7px;
-    border-radius: var(--radius-pill);
-    font-size: 10.5px;
+    border-radius: var(--radius-xs);
+    font-size: 11px;
     font-family: var(--font-mono);
-    background: var(--bg-tertiary);
+    background: color-mix(in srgb, var(--text-primary) 7%, transparent);
     color: var(--text-secondary);
   }
 
-  /* Event Stream */
+  .detail-alerts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .inline-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    font-size: 11px;
+    font-weight: 500;
+  }
+
+  .inline-pill.warn {
+    background: color-mix(in srgb, var(--tone-warning) 14%, transparent);
+    color: var(--tone-warning);
+  }
+
+  .inline-pill.info {
+    background: color-mix(in srgb, var(--tone-info) 13%, transparent);
+    color: var(--tone-info);
+  }
+
+  /* ==================== Exact GIF-Matched AGY 3-Level Work Disclosure ==================== */
   .event-stream {
     display: flex;
     flex-direction: column;
     gap: 14px;
   }
 
-  /* AGY Grouped Activity Pill ("▸ 3 steps" — collapses all tool calls into ONE serene row!) */
-  .activity-group {
-    border-radius: var(--radius-md);
+  /* Level 1: "Worked for 1m ›" / "Running npm test… ›" */
+  .work-group {
+    display: flex;
+    flex-direction: column;
   }
 
-  .activity-summary {
-    display: inline-flex;
+  .work-summary {
+    display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 4px 10px 4px 4px;
-    border-radius: var(--radius-sm);
+    gap: 5px;
+    padding: 5px 8px;
+    margin-inline: -8px;
+    border-radius: var(--radius-xs);
     cursor: pointer;
     list-style: none;
     user-select: none;
-    font-size: 12.5px;
+    font-size: 13px;
+    font-weight: 450;
+    color: var(--text-secondary);
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .work-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .work-summary:hover {
+    background: var(--surface-hover);
+    color: var(--text-primary);
+  }
+
+  .work-summary[data-live="true"] .work-summary-label {
+    background: linear-gradient(
+      90deg,
+      var(--text-secondary) 0%,
+      var(--text-primary) 50%,
+      var(--text-secondary) 100%
+    );
+    background-size: 200% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: agy-shimmer 2.2s linear infinite;
+  }
+
+  @keyframes agy-shimmer {
+    0% { background-position: 100% 0; }
+    100% { background-position: -100% 0; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .work-summary[data-live="true"] .work-summary-label {
+      animation: none;
+      background: none;
+      color: var(--text-secondary);
+    }
+    * {
+      transition-duration: 0.01ms !important;
+    }
+  }
+
+  /* Right-side thin AGY chevron (points right › when closed, down ⌄ when open) */
+  .agy-chevron {
+    inline-size: 12px;
+    block-size: 12px;
+    flex-shrink: 0;
+    color: var(--text-tertiary);
+    transition: transform 140ms ease;
+  }
+
+  details[open] > summary > .agy-chevron {
+    transform: rotate(90deg);
+  }
+
+  /* Level 2: Semantic subgroup ("Explored files, ran commands, edited file ⌄") — NO vertical border */
+  .work-subgroups {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding-inline-start: 16px;
+    margin-block-start: 2px;
+  }
+
+  .work-subgroup {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .work-subgroup-summary {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 8px;
+    margin-inline-start: -8px;
+    border-radius: var(--radius-xs);
+    cursor: pointer;
+    list-style: none;
+    user-select: none;
+    font-size: 13px;
+    color: var(--text-secondary);
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .work-subgroup-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .work-subgroup-summary:hover {
+    background: var(--surface-hover);
+    color: var(--text-primary);
+  }
+
+  /* Level 3: Clean indented step rows (NO colored dots, NO vertical lines) */
+  .work-step-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding-inline-start: 16px;
+    padding-block: 4px 6px;
+  }
+
+  .work-step-line {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 3px 6px;
+    margin-inline-start: -6px;
+    border-radius: var(--radius-xs);
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+    min-inline-size: 0;
+  }
+
+  .work-step-details {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .work-step-details > summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 6px;
+    margin-inline-start: -6px;
+    border-radius: var(--radius-xs);
+    cursor: pointer;
+    list-style: none;
+    user-select: none;
+    font-size: 13px;
+    line-height: 1.5;
     color: var(--text-secondary);
     max-inline-size: 100%;
     transition: background-color 140ms ease, color 140ms ease;
   }
 
-  .activity-summary::-webkit-details-marker {
+  .work-step-details > summary::-webkit-details-marker {
     display: none;
   }
 
-  .activity-summary:hover {
+  .work-step-details > summary:hover {
     background: var(--surface-hover);
     color: var(--text-primary);
   }
 
-  .activity-chevron {
-    font-size: 10px;
-    color: var(--text-tertiary);
-    transition: transform 140ms ease;
-    inline-size: 14px;
-    text-align: center;
+  .step-verb {
+    color: var(--text-secondary);
     flex-shrink: 0;
   }
 
-  .activity-group[open] > .activity-summary .activity-chevron {
-    transform: rotate(90deg);
-  }
-
-  .activity-summary-text {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .activity-steps {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    margin-block-start: 4px;
-    margin-inline-start: 10px;
-    padding-inline-start: 14px;
-    border-inline-start: 1.5px solid var(--hairline);
-  }
-
-  .step-row {
-    border-radius: var(--radius-xs);
-  }
-
-  .step-summary {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 4px 8px;
-    border-radius: var(--radius-xs);
-    cursor: pointer;
-    list-style: none;
-    user-select: none;
-    font-size: 12px;
-    color: var(--text-secondary);
-    min-inline-size: 0;
-  }
-
-  .step-summary::-webkit-details-marker {
-    display: none;
-  }
-
-  .step-summary:hover {
-    background: var(--surface-hover);
+  .step-target {
     color: var(--text-primary);
-  }
-
-  .step-label {
-    flex: 1 1 auto;
-    min-inline-size: 0;
+    font-weight: 450;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  .step-row[data-is-error="true"] .step-label {
+  .step-range {
+    color: var(--text-tertiary);
+    font-size: 12px;
+    font-family: var(--font-mono);
+  }
+
+  .step-diff-add {
+    color: var(--tone-success);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .step-diff-del {
+    color: var(--tone-danger);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .step-error-text {
     color: var(--tone-danger);
   }
 
-  .step-row[data-is-error="true"] .status-dot {
-    background: var(--tone-danger);
+  .file-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
   }
 
-  .step-body {
-    padding: 4px 8px 8px 22px;
+  .file-badge-code {
+    color: var(--icon-code);
+  }
+
+  .file-badge-image {
+    color: var(--icon-image);
+  }
+
+  .file-badge-doc {
+    color: var(--icon-doc);
+  }
+
+  .step-expand-body {
+    padding: 6px 0 8px 12px;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -980,15 +1029,15 @@
     white-space: pre-wrap;
     word-break: break-word;
     color: var(--text-secondary);
-    max-block-size: 280px;
+    max-block-size: 260px;
     overflow: auto;
   }
 
-  /* Borderless AGY Assistant Prose directly on canvas */
+  /* ==================== Borderless AGY Assistant Prose ==================== */
   .assistant-turn {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 10px;
     color: var(--text-primary);
     font-size: 13.5px;
     line-height: 1.7;
@@ -1014,7 +1063,7 @@
     padding-inline-start: 20px;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 5px;
   }
 
   .assistant-turn li {
@@ -1044,17 +1093,152 @@
     color: var(--text-primary);
   }
 
-  /* Clean Working Indicator (when active and no response yet) */
-  .working-line {
-    display: inline-flex;
-    align-items: center;
+  /* ==================== Inline AGY Worktree Changes Bar (like "1 file changed +4 -0 [Review]") ==================== */
+  .changes-bar {
+    border-radius: var(--radius-md);
+    background: var(--bg-secondary);
+    border: 1px solid var(--hairline);
+    padding: 8px 12px;
+    display: flex;
+    flex-direction: column;
     gap: 8px;
-    font-size: 12.5px;
-    color: var(--text-secondary);
-    padding: 4px 0;
   }
 
-  /* Error Callout */
+  .changes-bar-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .changes-bar-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    min-inline-size: 0;
+  }
+
+  .changes-bar-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .changes-bar-chevron {
+    color: var(--text-tertiary);
+  }
+
+  .changes-bar-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .bar-btn {
+    border: 1px solid var(--border-primary);
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    padding: 4px 10px;
+    min-block-size: 26px;
+    border-radius: var(--radius-xs);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .bar-btn:hover:not(:disabled) {
+    background: var(--bg-tertiary);
+  }
+
+  .bar-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .bar-btn-accent {
+    border-color: color-mix(in srgb, var(--accent-solid) 32%, transparent);
+    background: color-mix(in srgb, var(--accent-solid) 15%, transparent);
+    color: var(--accent-text);
+  }
+
+  .bar-btn-accent:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent-solid) 24%, transparent);
+    border-color: color-mix(in srgb, var(--accent-solid) 48%, transparent);
+  }
+
+  .bar-btn-danger {
+    color: var(--text-tertiary);
+    border-color: transparent;
+    background: transparent;
+  }
+
+  .bar-btn-danger:hover:not(:disabled) {
+    color: var(--tone-danger);
+    background: color-mix(in srgb, var(--tone-danger) 10%, transparent);
+  }
+
+  .wt-diff-drawer {
+    border-block-start: 1px solid var(--hairline);
+    padding-block-start: 8px;
+  }
+
+  .wt-diff-summary {
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--text-secondary);
+    user-select: none;
+  }
+
+  .wt-diff-pre {
+    margin: 6px 0 2px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-block-size: 220px;
+    overflow: auto;
+    color: var(--text-primary);
+  }
+
+  /* Subtle AGY Message Footer Actions (under response, quiet monochrome) */
+  .response-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    padding-block-start: 2px;
+  }
+
+  .subtle-action-btn {
+    border: 0;
+    background: transparent;
+    color: var(--text-tertiary);
+    padding: 3px 6px;
+    min-block-size: 24px;
+    border-radius: var(--radius-xs);
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: color 140ms ease, background-color 140ms ease;
+  }
+
+  .subtle-action-btn:hover {
+    color: var(--text-primary);
+    background: var(--surface-hover);
+  }
+
+  .response-meta-tail {
+    margin-inline-start: auto;
+    font-size: 11px;
+    color: var(--text-tertiary);
+    font-family: var(--font-mono);
+  }
+
   .error-callout {
     padding: 10px 14px;
     border-radius: var(--radius-sm);
@@ -1082,9 +1266,9 @@
     box-shadow: 0 4px 16px color-mix(in srgb, black 26%, transparent);
   }
 
-  /* ==================== AGY Bottom Dock (Worktree Strip + Floating Composer) ==================== */
+  /* ==================== AGY Two-Tier Rounded Bottom Composer ==================== */
   .bottom-dock {
-    padding: 8px 20px 14px;
+    padding: 6px 24px 16px;
     background: var(--bg-primary);
     flex-shrink: 0;
   }
@@ -1092,74 +1276,9 @@
   .bottom-dock-inner {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    max-inline-size: 740px;
+    gap: 6px;
+    max-inline-size: 720px;
     margin-inline: auto;
-  }
-
-  .worktree-dock {
-    border-radius: var(--radius-md);
-    background: var(--bg-secondary);
-    border: 1px solid var(--hairline);
-    padding: 6px 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .worktree-dock-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
-  .worktree-label {
-    font-size: 12px;
-    color: var(--text-secondary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    min-inline-size: 0;
-    flex: 1 1 160px;
-  }
-
-  .worktree-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-  }
-
-  .wt-diff-drawer {
-    border-block-start: 1px solid var(--hairline);
-    padding-block-start: 6px;
-  }
-
-  .wt-diff-summary {
-    cursor: pointer;
-    font-size: 11.5px;
-    color: var(--text-secondary);
-    user-select: none;
-  }
-
-  .wt-diff-pre {
-    margin: 6px 0 2px;
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-    line-height: 1.5;
-    white-space: pre-wrap;
-    word-break: break-word;
-    max-block-size: 200px;
-    overflow: auto;
-    color: var(--text-primary);
-  }
-
-  .steer-bar {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
   }
 
   .steer-meta-row {
@@ -1183,42 +1302,86 @@
     color: var(--tone-success);
   }
 
-  .composer-box {
+  .composer-card {
     display: flex;
-    align-items: center;
+    flex-direction: column;
     gap: 8px;
-    padding: 7px 8px 7px 14px;
+    padding: 12px 12px 10px 16px;
     border-radius: var(--radius-lg);
     background: var(--bg-secondary);
     border: 1px solid var(--border-primary);
-    box-shadow: 0 2px 10px color-mix(in srgb, black 12%, transparent);
+    box-shadow: 0 2px 14px color-mix(in srgb, black 16%, transparent);
     transition: border-color 150ms ease, box-shadow 150ms ease;
   }
 
-  .composer-box:focus-within {
-    border-color: var(--ring-primary);
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring-primary) 15%, transparent);
+  .composer-card:focus-within {
+    border-color: color-mix(in srgb, var(--ring-primary) 65%, var(--border-primary));
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring-primary) 14%, transparent);
   }
 
-  .composer-box input[type="text"] {
-    flex: 1 1 160px;
-    min-inline-size: 0;
+  .composer-input {
+    inline-size: 100%;
     border: 0;
     background: transparent;
-    padding: 4px 0;
-    min-block-size: 28px;
-    font-size: 13px;
+    padding: 0;
+    min-block-size: 24px;
+    font-size: 13.5px;
+    color: var(--text-primary);
   }
 
-  .composer-box input[type="text"]:focus {
+  .composer-input::placeholder {
+    color: var(--text-tertiary);
+  }
+
+  .composer-input:focus {
     outline: none;
   }
 
-  .composer-actions {
+  .composer-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .composer-footer-left,
+  .composer-footer-right {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
+  .composer-model-pill {
+    font-size: 11.5px;
+    color: var(--text-tertiary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .send-circle-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 30px;
+    block-size: 30px;
+    border: 0;
+    border-radius: 50%;
+    background: var(--accent-solid);
+    color: #ffffff;
+    cursor: pointer;
     flex-shrink: 0;
+    transition: filter 140ms ease, opacity 140ms ease;
+  }
+
+  .send-circle-btn:hover:not(:disabled) {
+    filter: brightness(1.1);
+  }
+
+  .send-circle-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
   }
 
   /* ==================== Flat AGY Settings ==================== */
@@ -1314,7 +1477,6 @@
     letter-spacing: 0.04em;
   }
 
-  /* Flat hairline preference rows (macOS / AGY Settings style) */
   .pref-list {
     display: flex;
     flex-direction: column;
@@ -1399,7 +1561,6 @@
     line-height: 1.5;
   }
 
-  /* Flat progressive disclosures */
   .flat-disclosure {
     border-block-end: 1px solid var(--hairline);
     padding-block: 10px;
@@ -1425,16 +1586,15 @@
     display: none;
   }
 
-  .flat-disclosure-summary::before {
-    content: "▸";
-    font-size: 10px;
+  .flat-disclosure-summary::after {
+    content: "›";
+    font-size: 13px;
     color: var(--text-tertiary);
     transition: transform 140ms ease;
     display: inline-block;
-    inline-size: 12px;
   }
 
-  .flat-disclosure[open] > .flat-disclosure-summary::before {
+  .flat-disclosure[open] > .flat-disclosure-summary::after {
     transform: rotate(90deg);
   }
 
@@ -1443,7 +1603,7 @@
   }
 
   .flat-disclosure-body {
-    padding: 12px 0 4px 20px;
+    padding: 12px 0 4px 12px;
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -1470,7 +1630,6 @@
     border-block-end: 0;
   }
 
-  /* Flat Harnesses & Models Accordion Rows */
   .flat-accordion-list {
     display: flex;
     flex-direction: column;
@@ -1543,7 +1702,7 @@
   }
 
   .accordion-chevron {
-    font-size: 10px;
+    font-size: 12px;
     color: var(--text-tertiary);
     transition: transform 140ms ease;
   }
@@ -1585,7 +1744,6 @@
     color: var(--tone-danger);
   }
 
-  /* AGY Toggle Switch */
   .toggle-switch {
     appearance: none;
     -webkit-appearance: none;
@@ -1702,6 +1860,30 @@
 
   .field-spaced {
     margin-block-start: 4px;
+  }
+
+  .filter-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px;
+  }
+
+  .filter-btn {
+    border: 0;
+    background: transparent;
+    color: var(--text-tertiary);
+    padding: 3px 9px;
+    min-block-size: 24px;
+    border-radius: var(--radius-pill);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .filter-btn[aria-pressed="true"] {
+    background: var(--surface-active);
+    color: var(--text-primary);
   }
 
   /* Discovered Models Picker */

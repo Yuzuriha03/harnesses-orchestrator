@@ -11,6 +11,7 @@
   </head>
   <body>
     <div id="app" class="shell">
+      <!-- Ultra-slim single-row AGY top bar -->
       <header class="topbar">
         <div class="topbar-left">
           <div class="main-tablist" role="tablist" aria-label="Monitor views">
@@ -21,14 +22,21 @@
               Settings
             </button>
           </div>
-          <span id="running-pill" class="running-indicator" hidden>
-            <span class="pulse-dot" aria-hidden="true"></span>
-            <span id="running-count">0</span> active
-          </span>
+          <span id="topbar-divider" class="topbar-sep" hidden>/</span>
+          <span id="topbar-job-title" class="topbar-job-title" hidden></span>
         </div>
         <div class="topbar-right">
-          <button type="button" id="refresh-btn" class="ghost-btn" title="Refresh">Refresh</button>
-          <button type="button" id="clear-btn" class="ghost-btn" title="Clear finished sessions" hidden>Clear</button>
+          <button type="button" id="cancel-btn" class="danger-btn compact-btn" hidden>Stop</button>
+          <button type="button" id="refresh-btn" class="ghost-btn compact-btn" title="Refresh">Refresh</button>
+          <button type="button" id="clear-btn" class="ghost-btn compact-btn" title="Clear finished sessions" hidden>Clear</button>
+          <details id="more-actions-menu" class="menu-dropdown" hidden>
+            <summary class="ghost-btn compact-btn menu-trigger" aria-label="More actions" title="More actions">⋮</summary>
+            <div class="menu-popover" role="menu">
+              <button type="button" id="copy-session-btn" class="menu-item mono" role="menuitem" hidden>Copy Session ID</button>
+              <button type="button" id="export-md-btn" class="menu-item" role="menuitem">Export Markdown</button>
+              <button type="button" id="send-chat-btn" class="menu-item" role="menuitem" hidden>Send to Chat</button>
+            </div>
+          </details>
         </div>
       </header>
 
@@ -36,134 +44,145 @@
         <!-- Workers Tab Panel -->
         <div id="panel-workers" class="tabpanel" role="tabpanel" aria-labelledby="tab-workers">
           <div class="workspace">
+            <!-- Right Rail (AGY Subagents / Background Tasks style; collapses to top on narrow panes) -->
             <aside class="sidebar" aria-label="Worker sessions">
               <div class="sidebar-controls">
                 <search class="search-box">
                   <label for="job-search" class="visually-hidden">Search workers</label>
+                  <svg class="search-icon" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5">
+                    <circle cx="7" cy="7" r="4.5"></circle>
+                    <path d="M10.5 10.5L14 14" stroke-linecap="round"></path>
+                  </svg>
                   <input
                     id="job-search"
                     name="job-search"
                     type="search"
-                    placeholder="Search..."
+                    placeholder="Search workers..."
                     autocorrect="off"
                     autocapitalize="none"
                     spellcheck="false"
                   />
                 </search>
-                <div class="filter-pills" role="group" aria-label="Filter workers by status">
-                  <button type="button" class="filter-btn" data-filter="all" aria-pressed="true">All</button>
-                  <button type="button" class="filter-btn" data-filter="active" aria-pressed="false">Active</button>
-                  <button type="button" class="filter-btn" data-filter="done" aria-pressed="false">Done</button>
-                  <button type="button" class="filter-btn" data-filter="error" aria-pressed="false">Failed</button>
-                </div>
               </div>
-              <ul id="job-list" class="job-list" role="list"></ul>
-              <div id="empty-list" class="empty-state" hidden>
-                <p class="empty-title">No workers yet</p>
-                <p class="empty-hint">Delegated tasks will appear here automatically.</p>
+              <div id="job-list-scroll" class="job-list-scroll">
+                <div id="active-section" class="rail-section" hidden>
+                  <div class="rail-heading">
+                    <span>Active</span>
+                    <span id="active-count-badge" class="rail-count">0</span>
+                  </div>
+                  <ul id="active-job-list" class="rail-list" role="list"></ul>
+                </div>
+                <div id="recent-section" class="rail-section" hidden>
+                  <div class="rail-heading">
+                    <span>Recent</span>
+                    <span id="recent-count-badge" class="rail-count">0</span>
+                  </div>
+                  <ul id="recent-job-list" class="rail-list" role="list"></ul>
+                </div>
+                <div id="empty-list" class="empty-state" hidden>
+                  <p class="empty-title">No workers yet</p>
+                  <p class="empty-hint">Delegated tasks appear here automatically.</p>
+                </div>
               </div>
             </aside>
 
+            <!-- Main Conversation Canvas -->
             <section class="detail" aria-label="Selected worker">
               <div id="detail-empty" class="empty-state detail-empty">
                 <p class="empty-title">Select a worker</p>
-                <p class="empty-hint">Live progress, file changes, and responses appear here.</p>
+                <p class="empty-hint">Live progress, file edits, and responses appear here.</p>
               </div>
 
               <div id="detail-body" class="detail-body" hidden>
-                <!-- Minimal 1-row AGY header -->
-                <div class="detail-header">
-                  <div class="detail-heading-left">
-                    <span id="detail-status-dot" class="status-dot" aria-hidden="true"></span>
-                    <div class="detail-title-group">
-                      <h2 id="detail-title" class="detail-title">Worker</h2>
-                      <div class="detail-meta-line">
-                        <span id="detail-meta-summary" class="meta-summary"></span>
-                        <span id="detail-idle" class="inline-pill warn mono" hidden></span>
-                        <span id="detail-fallback" class="inline-pill info mono" hidden></span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div class="detail-head-actions">
-                    <button type="button" id="cancel-btn" class="danger-btn" hidden>Stop</button>
-                    <button type="button" id="copy-output-btn" class="ghost-btn">Copy</button>
-                    <details id="more-actions-menu" class="menu-dropdown">
-                      <summary class="ghost-btn menu-trigger" aria-label="More actions" title="More actions">⋯</summary>
-                      <div class="menu-popover" role="menu">
-                        <button type="button" id="copy-session-btn" class="menu-item mono" role="menuitem" hidden>Copy Session ID</button>
-                        <button type="button" id="export-md-btn" class="menu-item" role="menuitem">Export Markdown</button>
-                        <button type="button" id="send-chat-btn" class="menu-item" role="menuitem" hidden>Send to Chat</button>
-                      </div>
-                    </details>
-                  </div>
-                </div>
-
-                <!-- Clean AGY Conversation Canvas -->
+                <!-- Clean AGY Conversation Stream -->
                 <div class="stream-wrap">
                   <div id="timeline-pane" class="stream-pane">
                     <div class="thread-container">
-                      <!-- User prompt bubble (compact, click to expand) -->
+                      <!-- User prompt bubble (right-aligned, borderless AGY pill) -->
                       <div id="prompt-bubble" class="user-bubble-wrap" hidden>
                         <div class="user-bubble">
                           <div id="detail-prompt-text" class="user-bubble-text clamped"></div>
-                          <div class="user-bubble-foot">
+                          <div id="prompt-bubble-foot" class="user-bubble-foot" hidden>
                             <div id="context-files-bar" class="bubble-files" hidden></div>
                             <button type="button" id="prompt-expand-btn" class="subtle-link" hidden>Show more</button>
                           </div>
                         </div>
                       </div>
 
-                      <!-- Grouped AGY steps + clean assistant responses -->
+                      <!-- Optional status warning banners (only when idle >= 60s or fallback triggered) -->
+                      <div id="detail-alerts" class="detail-alerts" hidden>
+                        <span id="detail-idle" class="inline-pill warn mono" hidden></span>
+                        <span id="detail-fallback" class="inline-pill info mono" hidden></span>
+                      </div>
+
+                      <!-- AGY 3-level collapsed work progress + borderless Assistant prose -->
                       <div id="event-stream" class="event-stream"></div>
+
+                      <!-- AGY-style Worktree Changes Bar (inline below response, like "1 file changed +4 -0 [Review]") -->
+                      <div id="worktree-bar" class="changes-bar" hidden>
+                        <div class="changes-bar-row">
+                          <div class="changes-bar-left">
+                            <span id="detail-worktree" class="changes-bar-label">Worktree changes</span>
+                            <span class="changes-bar-chevron" aria-hidden="true">›</span>
+                          </div>
+                          <div class="changes-bar-actions">
+                            <button type="button" id="wt-diff-btn" class="bar-btn">Diff</button>
+                            <button type="button" id="wt-apply-btn" class="bar-btn bar-btn-accent">Apply</button>
+                            <button type="button" id="wt-remove-btn" class="bar-btn bar-btn-danger">Discard</button>
+                          </div>
+                        </div>
+                        <details id="wt-diff-details" class="wt-diff-drawer" hidden>
+                          <summary class="wt-diff-summary">Changes preview</summary>
+                          <pre id="wt-diff-pre" class="wt-diff-pre"></pre>
+                        </details>
+                      </div>
+
+                      <!-- Subtle AGY message action bar below response (Copy / Export / Send to Chat) -->
+                      <div id="response-actions" class="response-actions" hidden>
+                        <button type="button" id="copy-output-btn" class="subtle-action-btn" title="Copy output">Copy</button>
+                        <button type="button" id="inline-export-btn" class="subtle-action-btn" title="Export Markdown">Export MD</button>
+                        <button type="button" id="inline-send-btn" class="subtle-action-btn" title="Send summary to chat" hidden>Send to Chat</button>
+                        <span id="response-meta-tail" class="response-meta-tail"></span>
+                      </div>
                     </div>
                   </div>
                   <button type="button" id="jump-bottom-btn" class="jump-bottom" hidden>↓ Latest</button>
                 </div>
 
-                <!-- AGY-style bottom dock: Worktree review bar + Floating Composer -->
-                <div class="bottom-dock">
+                <!-- AGY Two-Tier Rounded Composer Dock -->
+                <div id="steer-bar" class="bottom-dock" hidden>
                   <div class="bottom-dock-inner">
-                    <!-- Conditional Worktree Changes Bar (like AGY Files Changed pill) -->
-                    <div id="worktree-bar" class="worktree-dock" hidden>
-                      <div class="worktree-dock-row">
-                        <span id="detail-worktree" class="worktree-label"></span>
-                        <div class="worktree-actions">
-                          <button type="button" id="wt-diff-btn" class="ghost-btn compact-btn">Diff</button>
-                          <button type="button" id="wt-apply-btn" class="primary-btn compact-btn">Apply</button>
-                          <button type="button" id="wt-remove-btn" class="ghost-btn compact-btn danger-text">Discard</button>
-                        </div>
-                      </div>
-                      <details id="wt-diff-details" class="wt-diff-drawer" hidden>
-                        <summary class="wt-diff-summary">Changes preview</summary>
-                        <pre id="wt-diff-pre" class="wt-diff-pre"></pre>
-                      </details>
+                    <div id="steer-links-row" class="steer-meta-row" hidden>
+                      <span id="steer-queued-pill" class="inline-pill info" hidden>0 queued</span>
+                      <button type="button" id="steer-from-btn" class="subtle-link mono" hidden></button>
+                      <button type="button" id="steer-to-btn" class="subtle-link mono" hidden></button>
+                      <span id="steer-feedback" class="steer-feedback" hidden></span>
                     </div>
-
-                    <!-- Floating AGY Composer -->
-                    <div id="steer-bar" class="steer-bar" hidden>
-                      <div id="steer-links-row" class="steer-meta-row" hidden>
-                        <span id="steer-queued-pill" class="inline-pill info" hidden>0 queued</span>
-                        <button type="button" id="steer-from-btn" class="subtle-link mono" hidden></button>
-                        <button type="button" id="steer-to-btn" class="subtle-link mono" hidden></button>
-                        <span id="steer-feedback" class="steer-feedback" hidden></span>
-                      </div>
-                      <form id="steer-form" class="composer-box">
-                        <label for="steer-input" class="visually-hidden">Follow up or steer worker</label>
-                        <input
-                          id="steer-input"
-                          name="steer-input"
-                          type="text"
-                          placeholder="Follow up with this worker..."
-                          autocomplete="off"
-                          spellcheck="false"
-                        />
-                        <div class="composer-actions">
+                    <form id="steer-form" class="composer-card">
+                      <label for="steer-input" class="visually-hidden">Follow up or steer worker</label>
+                      <input
+                        id="steer-input"
+                        name="steer-input"
+                        type="text"
+                        class="composer-input"
+                        placeholder="Follow up with this worker..."
+                        autocomplete="off"
+                        spellcheck="false"
+                      />
+                      <div class="composer-footer">
+                        <div class="composer-footer-left">
+                          <span id="composer-model-pill" class="composer-model-pill"></span>
+                        </div>
+                        <div class="composer-footer-right">
                           <button type="button" id="steer-interrupt-btn" class="ghost-btn compact-btn" hidden>Interrupt</button>
-                          <button type="submit" id="steer-followup-btn" class="primary-btn compact-btn">Send</button>
+                          <button type="submit" id="steer-followup-btn" class="send-circle-btn" title="Send follow-up" aria-label="Send follow-up">
+                            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                              <path d="M3 8h10M9 4l4 4-4 4"></path>
+                            </svg>
+                          </button>
                         </div>
-                      </form>
-                    </div>
+                      </div>
+                    </form>
                   </div>
                 </div>
               </div>
