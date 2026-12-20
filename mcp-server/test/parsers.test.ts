@@ -2,6 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { PiStreamParser } from "../src/backends/pi.ts";
 import { CodexStreamParser } from "../src/backends/codex.ts";
+import { ClaudeStreamParser } from "../src/backends/claude.ts";
+import { GeminiStreamParser } from "../src/backends/gemini.ts";
+import { OpenCodeStreamParser } from "../src/backends/opencode.ts";
+import { formatToolArgs } from "../src/util.ts";
 import type { EventKind, StreamEvent, StreamSink } from "../src/types.ts";
 
 class FakeSink implements StreamSink {
@@ -320,4 +324,89 @@ test("PiStreamParser preserves write path ahead of large content via formatToolA
   const contentIdx = tc.text.indexOf('"content"');
   assert.ok(pathIdx >= 0 && contentIdx > pathIdx);
   assert.ok(tc.text.includes("src/big.ts"));
+});
+
+test("formatToolArgs prioritizes summary keys before path and command", () => {
+  const out = formatToolArgs({
+    command: "x".repeat(5000),
+    path: "src/app.ts",
+    title: "Title text",
+    summary: "Summary text",
+    description: "Description text",
+    toolAction: "Running tests",
+    toolSummary: "Unit test run",
+  });
+  const indices = [
+    out.indexOf('"toolSummary"'),
+    out.indexOf('"toolAction"'),
+    out.indexOf('"description"'),
+    out.indexOf('"summary"'),
+    out.indexOf('"title"'),
+    out.indexOf('"path"'),
+    out.indexOf('"command"'),
+  ];
+  for (let i = 0; i < indices.length; i += 1) {
+    assert.ok(indices[i] >= 0, `expected key #${i} in output`);
+    if (i > 0) {
+      assert.ok(indices[i] > indices[i - 1], `expected key #${i} after #${i - 1}`);
+    }
+  }
+});
+
+test("ClaudeStreamParser, GeminiStreamParser, and OpenCodeStreamParser preserve summary fields ahead of large payloads", () => {
+  const claudeSink = new FakeSink();
+  const claude = new ClaudeStreamParser(claudeSink);
+  claude.feedLine(
+    JSON.stringify({
+      type: "assistant",
+      message: {
+        content: [
+          {
+            type: "tool_use",
+            id: "c1",
+            name: "Bash",
+            input: { command: "echo " + "a".repeat(2000), description: "Run unit tests" },
+          },
+        ],
+      },
+    }),
+  );
+  const claudeCall = claudeSink.events.find((e) => e.kind === "tool_call");
+  assert.ok(claudeCall);
+  assert.ok(claudeCall.text.indexOf('"description"') < claudeCall.text.indexOf('"command"'));
+
+  const geminiSink = new FakeSink();
+  const gemini = new GeminiStreamParser(geminiSink);
+  gemini.feedLine(
+    JSON.stringify({
+      type: "tool_call",
+      tool_name: "run_shell_command",
+      tool_id: "g1",
+      parameters: { command: "npm test " + "b".repeat(2000), description: "Verify build" },
+    }),
+  );
+  const geminiCall = geminiSink.events.find((e) => e.kind === "tool_call");
+  assert.ok(geminiCall);
+  assert.ok(geminiCall.text.indexOf('"description"') < geminiCall.text.indexOf('"command"'));
+
+  const ocSink = new FakeSink();
+  const oc = new OpenCodeStreamParser(ocSink);
+  oc.feedLine(
+    JSON.stringify({
+      type: "tool",
+      part: {
+        callID: "o1",
+        tool: "bash",
+        state: {
+          status: "running",
+          title: "Check git status",
+          input: { command: "git status " + "c".repeat(2000) },
+        },
+      },
+    }),
+  );
+  const ocCall = ocSink.events.find((e) => e.kind === "tool_call");
+  assert.ok(ocCall);
+  assert.ok(ocCall.text.indexOf('"title"') < ocCall.text.indexOf('"command"'));
+  assert.ok(ocCall.text.includes("Check git status"));
 });

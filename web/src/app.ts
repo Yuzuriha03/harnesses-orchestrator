@@ -3,6 +3,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import { summarizeCommandStep } from './command-summary.ts';
 
 type JobStatus = 'queued' | 'running' | 'done' | 'error' | 'cancelled';
 type HarnessType = 'pi' | 'codex' | 'claude' | 'gemini' | 'opencode' | 'dsh' | 'custom';
@@ -639,6 +640,7 @@ function presentVerb(category: StepCategory, fallback: string): string {
   if (category === 'read') return 'Analyzing';
   if (category === 'edit') return 'Editing';
   if (category === 'search') return 'Searching';
+  if (fallback === 'Listed') return 'Listing';
   return fallback;
 }
 
@@ -669,23 +671,6 @@ function extractJsonString(text: string, keys: string[]): string {
     }
   }
   return '';
-}
-
-function cleanCommandForDisplay(cmd: string): string {
-  let s = cmd.trim();
-  let prev = '';
-  while (s !== prev) {
-    prev = s;
-    s = s
-      .replace(/^(?:cd|Set-Location)\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/i, '')
-      .trim();
-  }
-  s = s
-    .replace(/\s+2>&1\s*\|\s*(?:tail|head)\s+(?:-n\s*)?-?\d+\s*$/i, '')
-    .replace(/\s*\|\s*(?:tail|head)\s+(?:-n\s*)?-?\d+\s*$/i, '')
-    .replace(/\s+2>&1\s*$/, '')
-    .trim();
-  return oneLine(s || cmd, 72);
 }
 
 function classifyToolName(toolName: string): 'read' | 'edit' | 'command' | 'search' | 'list' | 'unknown' {
@@ -732,22 +717,29 @@ function parseStepFromToolCall(ev: StreamEvent): AgyStep {
   };
 
   // Command execution
-  const cmd = pickStr(['command', 'CommandLine', 'cmd']);
-  const summary = pickStr(['toolSummary']).trim();
-  if (cmd || toolKind === 'command') {
-    const display = summary
-      ? summary.charAt(0).toLowerCase() + summary.slice(1)
-      : cmd
-        ? cleanCommandForDisplay(cmd)
-        : cleanTitle || 'command';
+  const rawCmd =
+    pickStr(['command', 'CommandLine', 'cmd']) ||
+    (toolKind === 'command' && text && !text.startsWith('{') ? text : '');
+  const explicitSummary = pickStr([
+    'toolSummary',
+    'description',
+    'summary',
+    'title',
+    'toolAction',
+  ]).trim();
+  if (rawCmd || toolKind === 'command') {
+    const summarized = summarizeCommandStep(rawCmd, explicitSummary, cleanTitle || 'command');
     return {
       key,
-      category: 'command',
-      verb: 'Ran',
+      category: summarized.category,
+      verb: summarized.verb,
       toolName,
-      summaryText: display,
-      commandText: cmd || undefined,
-      livePhrase: `Running ${oneLine(display, 48)}…`,
+      fileName: summarized.fileName,
+      filePath: summarized.filePath,
+      lineRange: summarized.lineRange,
+      summaryText: summarized.summaryText,
+      commandText: rawCmd || undefined,
+      livePhrase: summarized.livePhrase,
       inputText: text || undefined,
       isError: false,
       tsMs: ev.ts_ms,
@@ -842,7 +834,10 @@ function parseStepFromToolCall(ev: StreamEvent): AgyStep {
   // Search / grep
   const pattern = pickStr(['pattern', 'query', 'glob']);
   if (pattern || toolKind === 'search') {
-    const cleanPat = oneLine(pattern || cleanTitle || toolName, 52);
+    const patLabel = oneLine(pattern || cleanTitle || toolName, 40);
+    const searchPath = filePath && filePath !== '.' ? baseName(filePath) : '';
+    const cleanPat =
+      pattern && searchPath ? oneLine(`"${patLabel}" in ${searchPath}`, 56) : patLabel;
     return {
       key,
       category: 'search',
@@ -1305,7 +1300,9 @@ function buildThreadBlocks(events: StreamEvent[], job: JobDetail): ThreadBlock[]
 
 function buildStepRowElement(step: AgyStep, isNew = false): HTMLElement {
   const isFileRow = step.category === 'read' || step.category === 'edit';
-  const expandable = !isFileRow && Boolean(step.commandText || step.inputText || step.outputText);
+  const expandable =
+    (Boolean(step.commandText) || !isFileRow) &&
+    Boolean(step.commandText || step.inputText || step.outputText);
   const displayVerb = step.pending ? presentVerb(step.category, step.verb) : step.verb;
 
   const row = document.createElement('div');

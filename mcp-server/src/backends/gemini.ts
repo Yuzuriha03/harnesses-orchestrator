@@ -1,6 +1,6 @@
 import type { StreamSink, TokenUsage } from "../types.ts";
 import type { HarnessConfig } from "../user-config.ts";
-import { contentToText, extractErrorDetail, formatJsonText } from "../util.ts";
+import { contentToText, extractErrorDetail, formatToolArgs } from "../util.ts";
 import { mergeUsage, normalizeUsage } from "../usage.ts";
 import { resolveExecutableOrThrow } from "./command.ts";
 
@@ -243,7 +243,7 @@ export class GeminiStreamParser {
     this.sink.addEvent(
       "tool_call",
       `Tool call: ${name}`,
-      typeof args === "string" ? args : formatJsonText(args),
+      typeof args === "string" ? args : formatToolArgs(args),
     );
     this.sink.updateActivity(`Calling tool: ${name}`);
   }

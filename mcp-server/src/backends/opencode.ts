@@ -1,6 +1,6 @@
 import type { StreamSink, TokenUsage } from "../types.ts";
 import type { HarnessConfig } from "../user-config.ts";
-import { contentToText, extractErrorDetail, formatJsonText } from "../util.ts";
+import { contentToText, extractErrorDetail, formatToolArgs } from "../util.ts";
 import { mergeUsage, normalizeUsage } from "../usage.ts";
 import { resolveExecutableOrThrow } from "./command.ts";
 
@@ -285,10 +285,32 @@ export class OpenCodeStreamParser {
     if (this.seenToolCalls.has(key)) return;
     this.seenToolCalls.add(key);
     const input = state.input ?? part.input ?? event.args ?? event.input ?? {};
+    const stateTitle = typeof state.title === "string" ? state.title.trim() : "";
+    let formattedInput: string;
+    if (typeof input === "string") {
+      formattedInput = input;
+    } else if (
+      stateTitle &&
+      input &&
+      typeof input === "object" &&
+      !Array.isArray(input)
+    ) {
+      const rec = input as Record<string, unknown>;
+      const hasSummary =
+        (typeof rec.toolSummary === "string" && rec.toolSummary.trim()) ||
+        (typeof rec.description === "string" && rec.description.trim()) ||
+        (typeof rec.summary === "string" && rec.summary.trim()) ||
+        (typeof rec.title === "string" && rec.title.trim());
+      formattedInput = hasSummary
+        ? formatToolArgs(rec)
+        : formatToolArgs({ title: stateTitle, ...rec });
+    } else {
+      formattedInput = formatToolArgs(input);
+    }
     this.sink.addEvent(
       "tool_call",
       `Tool call: ${name}`,
-      typeof input === "string" ? input : formatJsonText(input),
+      formattedInput,
     );
     this.sink.updateActivity(`Calling tool: ${name}`);
   }

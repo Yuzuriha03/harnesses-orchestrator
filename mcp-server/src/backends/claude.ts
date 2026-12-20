@@ -1,6 +1,6 @@
 import type { StreamSink, TokenUsage } from "../types.ts";
 import type { HarnessConfig } from "../user-config.ts";
-import { contentToText, extractErrorDetail, formatJsonText } from "../util.ts";
+import { contentToText, extractErrorDetail, formatToolArgs } from "../util.ts";
 import { mergeUsage, normalizeUsage } from "../usage.ts";
 import { resolveExecutableOrThrow } from "./command.ts";
 
@@ -239,7 +239,7 @@ export class ClaudeStreamParser {
     this.sink.addEvent(
       "tool_call",
       `Tool call: ${name}`,
-      typeof input === "string" ? input : formatJsonText(input),
+      typeof input === "string" ? input : formatToolArgs(input),
     );
     this.sink.updateActivity(`Calling tool: ${name}`);
   }

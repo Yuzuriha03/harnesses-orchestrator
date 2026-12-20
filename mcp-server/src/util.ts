@@ -33,6 +33,11 @@ export function formatJsonText(value: unknown): string {
 }
 
 const TOOL_ARG_PRIORITY_KEYS = [
+  "toolSummary",
+  "toolAction",
+  "description",
+  "summary",
+  "title",
   "path",
   "file_path",
   "filePath",
