@@ -35,6 +35,10 @@ fs.copyFileSync(
   path.join(pluginSrc, 'assets', 'logo.svg'),
   path.join(targetRoot, 'assets', 'logo.svg'),
 );
+fs.copyFileSync(
+  path.join(pluginSrc, 'assets', 'logo-color.svg'),
+  path.join(targetRoot, 'assets', 'logo-color.svg'),
+);
 fs.copyFileSync(serverBundle, path.join(targetRoot, 'bin', 'server.mjs'));
 fs.copyFileSync(uiBundle, path.join(targetRoot, 'ui', 'monitor.html'));
 
