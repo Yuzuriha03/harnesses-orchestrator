@@ -8,23 +8,23 @@
       />
     </mask>
 
-    <!-- Soft silky Gaussian blend for authentic 4-color Gemini lobe transitions -->
+    <!-- Smooth Gaussian lobe blend matching the official 4-color Gemini icon -->
     <filter id="gemini-blend" x="-40%" y="-40%" width="180%" height="180%" color-interpolation-filters="sRGB">
       <feGaussianBlur stdDeviation="24"/>
     </filter>
 
-    <!-- Minimalist planetary orbit gradients -->
-    <linearGradient id="orbit-primary" x1="32" y1="128" x2="224" y2="128" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FBBC05" stop-opacity="0.82"/>
-      <stop offset="36%" stop-color="#34A853" stop-opacity="0.5"/>
-      <stop offset="72%" stop-color="#4285F4" stop-opacity="0.85"/>
-      <stop offset="100%" stop-color="#EA4335" stop-opacity="0.48"/>
+    <!-- Concentric ecliptic orbit gradients (top-down view) -->
+    <linearGradient id="orbit-outer" x1="28" y1="228" x2="228" y2="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F6C013" stop-opacity="0.72"/>
+      <stop offset="35%" stop-color="#14BB69" stop-opacity="0.45"/>
+      <stop offset="70%" stop-color="#3186FF" stop-opacity="0.75"/>
+      <stop offset="100%" stop-color="#FA4340" stop-opacity="0.52"/>
     </linearGradient>
 
-    <linearGradient id="orbit-secondary" x1="38" y1="128" x2="218" y2="128" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#EA4335" stop-opacity="0.72"/>
-      <stop offset="48%" stop-color="#FBBC05" stop-opacity="0.42"/>
-      <stop offset="100%" stop-color="#34A853" stop-opacity="0.72"/>
+    <linearGradient id="orbit-inner" x1="54" y1="54" x2="202" y2="202" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FA4340" stop-opacity="0.62"/>
+      <stop offset="50%" stop-color="#F6C013" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#14BB69" stop-opacity="0.62"/>
     </linearGradient>
 
     <!-- Four minimalist Google-colored orbiting planets -->
@@ -50,32 +50,14 @@
     </radialGradient>
   </defs>
 
-  <!-- Minimalist intersecting planetary orbits -->
-  <ellipse
-    cx="128"
-    cy="128"
-    rx="90"
-    ry="40"
-    transform="rotate(32 128 128)"
-    stroke="url(#orbit-secondary)"
-    stroke-width="4"
-  />
-  <ellipse
-    cx="128"
-    cy="128"
-    rx="96"
-    ry="44"
-    transform="rotate(-26 128 128)"
-    stroke="url(#orbit-primary)"
-    stroke-width="4.5"
-  />
+  <!-- Top-down ecliptic plane: two clean concentric circular orbits -->
+  <circle cx="128" cy="128" r="100" stroke="url(#orbit-outer)" stroke-width="3.2"/>
+  <circle cx="128" cy="128" r="74" stroke="url(#orbit-inner)" stroke-width="2.6"/>
 
-  <!-- Exact official Google Gemini 4-color sparkle centered at (128, 128) -->
-  <g transform="translate(70.39 70) scale(0.38926)">
+  <!-- Exact official Google Gemini 4-color sparkle centered at (128, 128), ~104px diameter -->
+  <g transform="translate(76.35 76.00) scale(0.34899)">
     <g mask="url(#gemini-star-mask)">
-      <!-- Base Blue (right & center) -->
       <rect x="-20" y="-20" width="336" height="338" fill="#3186FF"/>
-      <!-- Blended Red (top), Yellow (left), Green (bottom) lobes matching official Gemini -->
       <g filter="url(#gemini-blend)">
         <ellipse cx="144" cy="24" rx="118" ry="86" fill="#FA4340"/>
         <ellipse cx="26" cy="148" rx="84" ry="88" fill="#F6C013"/>
@@ -85,9 +67,9 @@
     </g>
   </g>
 
-  <!-- Four minimalist planets revolving along the two orbits -->
-  <circle cx="216.3" cy="97.6" r="11" fill="url(#planet-blue)"/>
-  <circle cx="89.0" cy="70.3" r="9.5" fill="url(#planet-red)"/>
-  <circle cx="39.7" cy="158.4" r="8.5" fill="url(#planet-yellow)"/>
-  <circle cx="160.8" cy="184.6" r="8" fill="url(#planet-green)"/>
+  <!-- Four minimalist planets on the outer (r=100) and inner (r=74) ecliptic orbits -->
+  <circle cx="212.8" cy="75.0" r="10.5" fill="url(#planet-blue)"/>
+  <circle cx="39.7" cy="174.9" r="9" fill="url(#planet-yellow)"/>
+  <circle cx="82.4" cy="69.7" r="8.5" fill="url(#planet-red)"/>
+  <circle cx="167.2" cy="190.8" r="8" fill="url(#planet-green)"/>
 </svg>
