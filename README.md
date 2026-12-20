@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="plugin/assets/logo.svg" alt="Harnesses Orchestrator Logo" width="96" height="96" />
+  <img src="plugin/assets/logo-color.svg" alt="Harnesses Orchestrator Logo" width="96" height="96" />
 </p>
 
 <h1 align="center">Harnesses Orchestrator</h1>
