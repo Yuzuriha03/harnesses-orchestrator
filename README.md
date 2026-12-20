@@ -40,11 +40,11 @@
 Antigravity Main Model (Orchestrator)
   │
   ├── Model-Visible MCP Tools (harnesses-orchestrator_workers)
-  │     ├── worker_start / worker_wait / worker_status  (Async parallel pool, mode=all|any, tail_events)
-  │     ├── worker_steer / worker_cancel                (Mid-run followup/interrupt steering & pool cancellation)
-  │     ├── worker_exec / worker_resume                 (Sync/async single-task & auto-routed session resume)
-  │     ├── worker_list_harnesses                       (Live discovery of enabled harnesses & models)
-  │     └── open_monitor                                (Opens Workers Monitor side pane)
+  │     ├── StartTask / WaitTasks / CheckTasks          (Async parallel pool, mode=all|any, tail_events, live progress)
+  │     ├── SteerTask / CancelTask                      (Mid-run followup/interrupt steering & pool cancellation)
+  │     ├── RunTask / ResumeTask                        (Sync/async single-task & auto-routed session resume)
+  │     ├── ListHarnesses                               (Live discovery of enabled harnesses & models)
+  │     └── OpenMonitor                                 (Opens Workers Monitor side pane; legacy worker_* aliases supported)
   │
   ├── 3-Tier Harness Backends (Native → ACP → Custom, LF-framed streaming)
   │     ├── Tier 1 · Native (13)  Pi, Codex, DSH, Claude, Gemini, OpenCode, Copilot, Cursor, Qwen, Kimi, Droid, Amp, Goose
@@ -87,8 +87,8 @@ npm run setup
 
 After installation:
 1. Open **Plugins / Customizations** in Antigravity and verify **Harnesses Orchestrator** is enabled.
-2. Open **Workers Monitor** from the side pane `+` menu (or ask the agent to call `open_monitor`).
-3. Switch to the **Settings** tab, click **Probe CLIs** to detect installed harnesses, and click **Discover Models** to automatically pull configured models (with supported reasoning efforts) from your local CLI catalogs and selectively import them.
+2. Open **Workers Monitor** from the side pane `+` menu (or ask the agent to call `OpenMonitor`).
+3. Switch to the **Settings** tab — detected CLIs and local models are probed automatically (undetected built-in CLIs stay hidden until you add them via **+ Add**), and you can click **Discover** to selectively import additional models from your local CLI catalogs.
 
 ---
 
@@ -98,15 +98,15 @@ After installation:
 
 | Tool | Purpose |
 | --- | --- |
-| `worker_start` | Launch an async background worker (supports `role: "execution" \| "advisor"`, `harness`, `model`, `reasoning_effort`, `sandbox`, `worktree`, `context_files`, `idle_timeout_seconds`) and return `job_id` immediately. |
-| `worker_wait` | Wait for one or more `job_ids` with configurable `timeout_seconds` and `mode: "all" \| "any"` (collect all results or process each worker as soon as it finishes). |
-| `worker_status` | Poll current status (`queued` / `running` / `done` / `error` / `cancelled`), elapsed time, and optional `tail_events` (last N redacted events) to inspect live progress. |
-| `worker_exec` | Run a single fast task synchronously while still streaming live in Workers Monitor. |
-| `worker_resume` | Resume a prior session by `session_id` (supports `async: true` for long follow-ups; auto-routes back to the original harness & model). |
-| `worker_steer` | Steer an active, queued, or finished worker (`mode: "followup"` queues an automatic follow-up resume once the current turn finishes; `mode: "interrupt"` stops cleanly and immediately resumes the session while preserving its worktree). |
-| `worker_cancel` | Cancel one or more queued or running worker jobs (terminates process trees, clears queued follow-ups, and frees pool slots immediately). |
-| `worker_list_harnesses` | Inspect currently enabled harnesses, model profiles, `defaultExecutionProfile` / `defaultAdvisorProfile`, live `policy`, and concurrency limits (credentials/env strictly redacted). |
-| `open_monitor` | Open or focus the **Workers Monitor** MCP App side pane (`aux_pane` & `global`). |
+| `StartTask` *(alias: `worker_start`)* | Launch an async background worker (supports `role: "execution" \| "advisor"`, `harness`, `model`, `reasoning_effort`, `sandbox`, `worktree`, `context_files`, `idle_timeout_seconds`) and return `job_id` immediately. |
+| `WaitTasks` *(alias: `worker_wait`)* | Wait for one or more `job_ids` with configurable `timeout_seconds`, `mode: "all" \| "any"`, and live MCP `notifications/progress` updates. |
+| `CheckTasks` *(alias: `worker_status`)* | Poll current status (`queued` / `running` / `done` / `error` / `cancelled`), elapsed time, and optional `tail_events` (last N redacted events) to inspect live progress. |
+| `RunTask` *(alias: `worker_exec`)* | Run a single fast task synchronously while streaming live in Workers Monitor and via MCP progress notifications. |
+| `ResumeTask` *(alias: `worker_resume`)* | Resume a prior session by `session_id` (supports `async: true` for long follow-ups; auto-routes back to the original harness & model). |
+| `SteerTask` *(alias: `worker_steer`)* | Steer an active, queued, or finished worker (`mode: "followup"` queues an automatic follow-up resume once the current turn finishes; `mode: "interrupt"` stops cleanly and immediately resumes the session while preserving its worktree). |
+| `CancelTask` *(alias: `worker_cancel`)* | Cancel one or more queued or running worker jobs (terminates process trees, clears queued follow-ups, and frees pool slots immediately). |
+| `ListHarnesses` *(alias: `worker_list_harnesses`)* | Inspect currently enabled harnesses, model profiles, `defaultExecutionProfile` / `defaultAdvisorProfile`, live `policy`, and concurrency limits (credentials/env strictly redacted). |
+| `OpenMonitor` *(alias: `open_monitor`)* | Open or focus the **Workers Monitor** MCP App side pane (`aux_pane` & `global`). |
 
 ### App-Only Tools (`visibility: ["app"]`, Hidden from Model)
 
@@ -154,14 +154,14 @@ Settings are persisted to `config.json` (resolution order: `HARNESSES_CONFIG_PAT
 
 ## Compatibility with Antigravity's Built-in Orchestrator
 
-**Harnesses Orchestrator is fully compatible with Antigravity's built-in Orchestrator model mode** (which dynamically hands off turns between a planner model such as Gemini 4 Neon / Carbon and a faster executor model such as Gemini 4 Hydrogen / Helium). All MCP tools (`worker_start`, `worker_wait`, `worker_steer`, `open_monitor`, etc.), the **Workers Monitor** side pane, and plugin rules work normally without conflicts.
+**Harnesses Orchestrator is fully compatible with Antigravity's built-in Orchestrator model mode** (which dynamically hands off turns between a planner model such as Gemini 4 Neon / Carbon and a faster executor model such as Gemini 4 Hydrogen / Helium). All MCP tools (`StartTask`, `WaitTasks`, `SteerTask`, `OpenMonitor`, etc.), the **Workers Monitor** side pane, and plugin rules work normally without conflicts.
 
 Because both systems coordinate planning and execution, combining them creates a **two-layer orchestration stack**:
 
 - **Where they complement each other**: By default, Harnesses Orchestrator keeps frontend/UI edits, pure text/docs, trivial changes, diff inspection, and test verification local (`skipFrontend` / `skipPureText` / `skipTrivial`). When paired with Antigravity's built-in Orchestrator, the built-in fast executor (e.g., Hydrogen) handles those local tasks and verification loops cheaply, while heavy backend implementation, isolated Git `worktree` parallelism, and cross-model Advisor reviews (e.g., Codex `gpt-6.3-astra`) continue to route through your external CLI harnesses.
 - **Trade-offs to keep in mind**:
-  - **Double handoff**: Antigravity's planner may hand off to its built-in executor, which then delegates again to an external CLI via `worker_start`.
-  - **Rule-adherence variance**: Lightweight built-in executor models occasionally adhere less strictly to complex multi-worker dispatch rules (such as emitting parallel `worker_start` calls in one turn) than running a single frontier model (Neon / Carbon) directly as the main agent.
+  - **Double handoff**: Antigravity's planner may hand off to its built-in executor, which then delegates again to an external CLI via `StartTask`.
+  - **Rule-adherence variance**: Lightweight built-in executor models occasionally adhere less strictly to complex multi-worker dispatch rules (such as emitting parallel `StartTask` calls in one turn) than running a single frontier model (Neon / Carbon) directly as the main agent.
 - **Recommended usage**:
   - Use **Antigravity Orchestrator + Harnesses Orchestrator** when you want to conserve frontier quota on local frontend/docs/testing work while still offloading backend work and cross-model reviews to external CLIs.
   - Switch to a **single frontier model (Neon / Carbon)** when you want the strictest parallel dispatch control with zero extra handoff layer.

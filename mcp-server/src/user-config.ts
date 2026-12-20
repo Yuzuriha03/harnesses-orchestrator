@@ -69,6 +69,7 @@ export interface HarnessConfig {
   resumeArgsTemplate?: string[];
   promptMode?: PromptMode;
   outputMode?: OutputMode;
+  userAdded?: boolean;
 }
 
 export interface ModelProfile {
@@ -82,6 +83,7 @@ export interface ModelProfile {
   defaultEffort?: string;
   userGatedEfforts?: string[];
   defaultSandbox?: SandboxMode;
+  userAdded?: boolean;
 }
 
 export interface UserConfig {
@@ -363,6 +365,7 @@ function cloneHarness(harness: HarnessConfig): HarnessConfig {
   }
   if (harness.promptMode !== undefined) copy.promptMode = harness.promptMode;
   if (harness.outputMode !== undefined) copy.outputMode = harness.outputMode;
+  if (harness.userAdded !== undefined) copy.userAdded = harness.userAdded;
   return copy;
 }
 
@@ -385,6 +388,7 @@ function cloneModel(model: ModelProfile): ModelProfile {
   if (model.defaultSandbox !== undefined) {
     copy.defaultSandbox = model.defaultSandbox;
   }
+  if (model.userAdded !== undefined) copy.userAdded = model.userAdded;
   return copy;
 }
 
@@ -730,6 +734,7 @@ function validateHarnessConfig(
       "resumeArgsTemplate",
       "promptMode",
       "outputMode",
+      "userAdded",
     ],
     pathLabel,
   );
@@ -807,6 +812,12 @@ function validateHarnessConfig(
     }
     harness.outputMode = record.outputMode;
   }
+  if (record.userAdded !== undefined) {
+    if (typeof record.userAdded !== "boolean") {
+      schemaError(`${pathLabel}.userAdded`, "expected a boolean.");
+    }
+    harness.userAdded = record.userAdded;
+  }
 
   return harness;
 }
@@ -831,6 +842,7 @@ function validateModelProfile(
       "defaultEffort",
       "userGatedEfforts",
       "defaultSandbox",
+      "userAdded",
     ],
     pathLabel,
   );
@@ -940,6 +952,12 @@ function validateModelProfile(
       );
     }
     profile.defaultSandbox = sandbox;
+  }
+  if (record.userAdded !== undefined) {
+    if (typeof record.userAdded !== "boolean") {
+      schemaError(`${pathLabel}.userAdded`, "expected a boolean.");
+    }
+    profile.userAdded = record.userAdded;
   }
 
   void index;

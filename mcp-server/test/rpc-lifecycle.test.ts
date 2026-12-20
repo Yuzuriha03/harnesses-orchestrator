@@ -72,7 +72,7 @@ test("JSON-RPC lifecycle: initialize, initialized notification, ping", async () 
   }
 });
 
-test("tools/list exposes worker tools, open_monitor entrypoints, and app-only visibility", async () => {
+test("tools/list exposes action tool names, titles/annotations, OpenMonitor entrypoints, and app-only visibility", async () => {
   const server = new OrchestratorServer({ env: { ...process.env } });
   try {
     const response = await rpc(server, 1, "tools/list");
@@ -81,12 +81,15 @@ test("tools/list exposes worker tools, open_monitor entrypoints, and app-only vi
 
     const names = tools.map((tool) => tool.name);
     for (const expected of [
-      "worker_exec",
-      "worker_start",
-      "worker_status",
-      "worker_wait",
-      "worker_resume",
-      "open_monitor",
+      "RunTask",
+      "StartTask",
+      "CheckTasks",
+      "WaitTasks",
+      "ResumeTask",
+      "SteerTask",
+      "CancelTask",
+      "ListHarnesses",
+      "OpenMonitor",
       "app_list_jobs",
       "app_get_job",
       "app_cancel_job",
@@ -94,8 +97,39 @@ test("tools/list exposes worker tools, open_monitor entrypoints, and app-only vi
     ]) {
       assert.ok(names.includes(expected), `missing tool ${expected}`);
     }
+    for (const legacy of [
+      "worker_exec",
+      "worker_start",
+      "worker_status",
+      "worker_wait",
+      "worker_resume",
+      "worker_steer",
+      "worker_cancel",
+      "worker_list_harnesses",
+      "open_monitor",
+    ]) {
+      assert.ok(!names.includes(legacy), `legacy alias should not be listed: ${legacy}`);
+    }
 
-    const openMonitor = tools.find((tool) => tool.name === "open_monitor");
+    const expectedMeta: Record<string, { title: string; annotations: Record<string, unknown> }> = {
+      RunTask: { title: "Run task", annotations: { title: "Run task", openWorldHint: true } },
+      StartTask: { title: "Start background task", annotations: { title: "Start background task", openWorldHint: true } },
+      WaitTasks: { title: "Wait for tasks", annotations: { title: "Wait for tasks", readOnlyHint: true } },
+      CheckTasks: { title: "Check task status", annotations: { title: "Check task status", readOnlyHint: true } },
+      ResumeTask: { title: "Resume task", annotations: { title: "Resume task", openWorldHint: true } },
+      SteerTask: { title: "Steer task", annotations: { title: "Steer task", openWorldHint: true } },
+      CancelTask: { title: "Cancel task", annotations: { title: "Cancel task", destructiveHint: true } },
+      ListHarnesses: { title: "List harnesses & policy", annotations: { title: "List harnesses & policy", readOnlyHint: true } },
+      OpenMonitor: { title: "Open Workers Monitor", annotations: { title: "Open Workers Monitor", readOnlyHint: true } },
+    };
+    for (const [name, meta] of Object.entries(expectedMeta)) {
+      const tool = tools.find((entry) => entry.name === name);
+      assert.ok(tool, `missing tool ${name}`);
+      assert.equal(tool.title, meta.title);
+      assert.deepEqual(tool.annotations, meta.annotations);
+    }
+
+    const openMonitor = tools.find((tool) => tool.name === "OpenMonitor");
     assert.ok(openMonitor);
     const meta = openMonitor._meta as Record<string, any>;
     assert.equal(meta.ui.resourceUri, MONITOR_URI);

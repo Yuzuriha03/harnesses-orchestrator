@@ -40,11 +40,11 @@
 Antigravity 主模型（Orchestrator）
   │
   ├── 模型可见 MCP 工具（harnesses-orchestrator_workers）
-  │     ├── worker_start / worker_wait / worker_status  （信号量并发任务池，支持 mode=all|any 与 tail_events）
-  │     ├── worker_steer / worker_cancel                （运行中排队续接 / 打断纠偏与主模型主动取消）
-  │     ├── worker_exec / worker_resume                 （单任务同步/异步执行与按 session_id 自动路由续接）
-  │     ├── worker_list_harnesses                       （动态查询已启用 Harness 与模型清单）
-  │     └── open_monitor                                （打开 Workers Monitor 侧栏面板）
+  │     ├── StartTask / WaitTasks / CheckTasks          （信号量并发任务池，支持 mode=all|any、tail_events 与实时进度通知）
+  │     ├── SteerTask / CancelTask                      （运行中排队续接 / 打断纠偏与主模型主动取消）
+  │     ├── RunTask / ResumeTask                        （单任务同步/异步执行与按 session_id 自动路由续接）
+  │     ├── ListHarnesses                               （动态查询已启用 Harness 与模型清单）
+  │     └── OpenMonitor                                 （打开 Workers Monitor 侧栏面板；完全兼容旧版 worker_* 别名）
   │
   ├── 三层 Harness 驱动层（原生 → ACP 协议 → 自定义模板，严格 LF 分帧流式解析）
   │     ├── Tier 1 · 原生驱动 (13)  Pi、Codex、DSH、Claude、Gemini、OpenCode、Copilot、Cursor、Qwen、Kimi、Droid、Amp、Goose
@@ -87,8 +87,8 @@ npm run setup
 
 安装完成后：
 1. 在 Antigravity 的 **Plugins / Customizations** 中确认 **Harnesses Orchestrator** 已启用；
-2. 从侧栏 `+` 菜单打开 **Workers Monitor**（或让主模型调用 `open_monitor`）；
-3. 切到 **Settings** 标签页点击 **Probe CLIs** 探测本机已装 CLI，点击 **Discover Models** 自动拉取各 CLI 已配置的模型与思考深度清单，按需勾选导入即可使用。
+2. 从侧栏 `+` 菜单打开 **Workers Monitor**（或让主模型调用 `OpenMonitor`）；
+3. 切到 **Settings** 标签页会自动探测本机已装 CLI 与本地模型（未探测到的内置 CLI 与模型默认隐藏，需要时可通过 **+ Add** 手动添加），也可点击 **Discover** 勾选导入更多本地模型。
 
 ---
 
@@ -98,15 +98,15 @@ npm run setup
 
 | 工具名 | 说明 |
 | --- | --- |
-| `worker_start` | 异步启动后台子任务（支持 `role: "execution" \| "advisor"`、`harness`、`model`、`reasoning_effort`、`sandbox`、`worktree`、`context_files`、`idle_timeout_seconds`），立即返回 `job_id`。 |
-| `worker_wait` | 批量等待一个或多个 `job_ids`（支持 `timeout_seconds` 与 `mode: "all" \| "any"`，可全等或先完先收）。 |
-| `worker_status` | 查询任务实时状态、耗时及可选 `tail_events`（最近 N 条已脱敏过程事件，便于编排模型决策插话或取消）。 |
-| `worker_exec` | 同步执行单个快速任务，同时实时流式展示在 Workers Monitor 中。 |
-| `worker_resume` | 按 `session_id` 自动路由回原 Harness 与模型续接会话（支持 `async: true` 异步后台续跑）。 |
-| `worker_steer` | 对运行中、排队中或已结束的任务插话（`mode: "followup"` 排队等本轮结束自动续接；`mode: "interrupt"` 立即优雅中止当前轮次并沿原 `session_id` 与 worktree 纠偏续跑），由编排模型自主决策模式。 |
-| `worker_cancel` | 由主模型主动取消一个或多个排队/运行中的子任务，终止进程树、清空排队续接并立即释放并发槽位。 |
-| `worker_list_harnesses` | 列出当前已启用的 Harness、模型 Profile、`defaultExecutionProfile` / `defaultAdvisorProfile`、实时调度 `policy` 与并发上限（严格过滤环境变量与敏感参数）。 |
-| `open_monitor` | 打开或聚焦 **Workers Monitor** 侧栏面板（`aux_pane` 与 `global` 入口）。 |
+| `StartTask` *（兼容别名 `worker_start`）* | 异步启动后台子任务（支持 `role: "execution" \| "advisor"`、`harness`、`model`、`reasoning_effort`、`sandbox`、`worktree`、`context_files`、`idle_timeout_seconds`），立即返回 `job_id`。 |
+| `WaitTasks` *（兼容别名 `worker_wait`）* | 批量等待一个或多个 `job_ids`（支持 `timeout_seconds`、`mode: "all" \| "any"` 与 MCP 实时 `notifications/progress` 进度通知）。 |
+| `CheckTasks` *（兼容别名 `worker_status`）* | 查询任务实时状态、耗时及可选 `tail_events`（最近 N 条已脱敏过程事件，便于编排模型决策插话或取消）。 |
+| `RunTask` *（兼容别名 `worker_exec`）* | 同步执行单个快速任务，同时在 Workers Monitor 与主对话进度条实时流式展示。 |
+| `ResumeTask` *（兼容别名 `worker_resume`）* | 按 `session_id` 自动路由回原 Harness 与模型续接会话（支持 `async: true` 异步后台续跑）。 |
+| `SteerTask` *（兼容别名 `worker_steer`）* | 对运行中、排队中或已结束的任务插话（`mode: "followup"` 排队等本轮结束自动续接；`mode: "interrupt"` 立即优雅中止当前轮次并沿原 `session_id` 与 worktree 纠偏续跑），由编排模型自主决策模式。 |
+| `CancelTask` *（兼容别名 `worker_cancel`）* | 由主模型主动取消一个或多个排队/运行中的子任务，终止进程树、清空排队续接并立即释放并发槽位。 |
+| `ListHarnesses` *（兼容别名 `worker_list_harnesses`）* | 列出当前已启用的 Harness、模型 Profile、`defaultExecutionProfile` / `defaultAdvisorProfile`、实时调度 `policy` 与并发上限（严格过滤环境变量与敏感参数）。 |
+| `OpenMonitor` *（兼容别名 `open_monitor`）* | 打开或聚焦 **Workers Monitor** 侧栏面板（`aux_pane` 与 `global` 入口）。 |
 
 ### 面板专属工具（`visibility: ["app"]`，对模型隐藏）
 
@@ -154,14 +154,14 @@ npm run setup
 
 ## 与 Antigravity 自带 Orchestrator 的兼容性
 
-**本插件与 Antigravity 自带的 Orchestrator 模式技术上完全兼容**（AGY 自带 Orchestrator 是在同一会话内由规划模型如 Gemini 4 Neon / Carbon 与轻量执行模型如 Gemini 4 Hydrogen / Helium 动态交接）。所有 MCP 工具（`worker_start`、`worker_wait`、`worker_steer`、`open_monitor` 等）、**Workers Monitor** 侧栏和插件规则都会正常加载与运行，不会冲突。
+**本插件与 Antigravity 自带的 Orchestrator 模式技术上完全兼容**（AGY 自带 Orchestrator 是在同一会话内由规划模型如 Gemini 4 Neon / Carbon 与轻量执行模型如 Gemini 4 Hydrogen / Helium 动态交接）。所有 MCP 工具（`StartTask`、`WaitTasks`、`SteerTask`、`OpenMonitor` 等）、**Workers Monitor** 侧栏和插件规则都会正常加载与运行，不会冲突。
 
 由于两者都包含“规划 + 执行”的分工机制，同时启用属于**两层编排叠加**：
 
 - **互补优势**：本插件默认把前端 UI、纯文字/文档、简单改动以及本地 `git diff` / 测试验收保留在主代理本地处理（`skipFrontend` / `skipPureText` / `skipTrivial`）。搭配 AGY 自带 Orchestrator 时，这些本地工作可由轻量执行模型（如 Hydrogen）低成本承担，而后端重实现、隔离 Git `worktree` 多路并发与跨模型顾问审查（如 Codex `gpt-6.3-astra`）继续由外部 CLI 承接。
 - **需要注意的权衡**：
-  - **两级转包**：AGY 规划模型可能先切给内置执行模型，再由其调用 `worker_start` 委派给外部 CLI，多一层中转。
-  - **规则遵从度差异**：当对话切换到轻量执行模型处理工具循环时，对同轮多路并发 `worker_start` 等复杂调度细则的遵循度，有时不如直接单选前沿模型（Neon / Carbon）当主代理稳定。
+  - **两级转包**：AGY 规划模型可能先切给内置执行模型，再由其调用 `StartTask` 委派给外部 CLI，多一层中转。
+  - **规则遵从度差异**：当对话切换到轻量执行模型处理工具循环时，对同轮多路并发 `StartTask` 等复杂调度细则的遵循度，有时不如直接单选前沿模型（Neon / Carbon）当主代理稳定。
 - **使用建议**：
   - 希望最大限度节省前沿模型配额（让 Hydrogen 负责本地前端/文档/测试，外部 CLI 负责后端实现与跨模型审查）时，可直接搭配使用 **AGY Orchestrator + 本插件**。
   - 追求多路并行调度最稳、少一层中转时，建议直接单选 **Neon / Carbon** 作为主代理。

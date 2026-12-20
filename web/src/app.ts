@@ -94,6 +94,7 @@ interface HarnessConfig {
   type: HarnessType;
   displayName: string;
   enabled: boolean;
+  userAdded?: boolean;
   command?: string;
   extraArgs?: string[];
   env?: Record<string, string>;
@@ -110,6 +111,7 @@ interface ModelProfile {
   model: string;
   aliases?: string[];
   role: ModelRole;
+  userAdded?: boolean;
   supportedEfforts?: string[];
   defaultEffort?: string | null;
   userGatedEfforts?: string[];
@@ -197,6 +199,8 @@ let lastPromptChromeKey = '';
 let currentConfig: UserConfig | null = null;
 let currentConfigPath = '';
 let probesById = new Map<string, ProbeResult>();
+let probesLoaded = false;
+let discoveryLoaded = false;
 let discoveredModels: DiscoveredModel[] = [];
 let discoveredHarnesses: HarnessDiscoverySummary[] = [];
 let discoverHarnessFilter = 'all';
@@ -2351,7 +2355,100 @@ function parseArgsText(val: string): string[] {
     .filter(Boolean);
 }
 
+const STOCK_NATIVE_HARNESS_IDS = new Set<string>([
+  'pi',
+  'codex',
+  'claude',
+  'gemini',
+  'opencode',
+  'dsh',
+  'copilot',
+  'cursor',
+  'qwen',
+  'kimi',
+  'droid',
+  'amp',
+  'goose',
+]);
+
+const STOCK_MODEL_KEYS = new Set<string>([
+  'pi-deepseek-flash\0pi\0magpie/deepseek-flash',
+  'codex-astra\0codex\0gpt-6.3-astra',
+  'codex-sol\0codex\0gpt-6.2-sol',
+  'claude-sonnet\0claude\0sonnet',
+  'gemini-pro\0gemini\0gemini-2.5-pro',
+  'opencode-default\0opencode\0default',
+  'dsh-deepseek-flash\0dsh\0deepseek-official/deepseek-flash',
+  'copilot-default\0copilot\0default',
+  'cursor-auto\0cursor\0auto',
+  'qwen-coder\0qwen\0default',
+  'kimi-default\0kimi\0default',
+  'droid-default\0droid\0default',
+  'amp-smart\0amp\0smart',
+  'goose-default\0goose\0default',
+]);
+
+function isHarnessManual(h: HarnessConfig): boolean {
+  return (
+    h.userAdded === true ||
+    h.type === 'acp' ||
+    h.type === 'custom' ||
+    !STOCK_NATIVE_HARNESS_IDS.has(h.id) ||
+    Boolean(
+      h.command?.trim() ||
+        (h.extraArgs && h.extraArgs.length > 0) ||
+        (h.env && Object.keys(h.env).length > 0),
+    )
+  );
+}
+
+function isHarnessVisible(h: HarnessConfig): boolean {
+  if (isHarnessManual(h)) return true;
+  const probe = probesById.get(h.id);
+  if (probe) return probe.installed;
+  return probesLoaded ? false : h.enabled;
+}
+
+function isModelManual(m: ModelProfile): boolean {
+  if (m.userAdded === true) return true;
+  return !STOCK_MODEL_KEYS.has(`${m.id}\0${m.harness}\0${m.model}`);
+}
+
+function isModelReferencedAsDefault(cfg: UserConfig, modelId: string): boolean {
+  return (
+    cfg.defaultExecutionProfile === modelId ||
+    cfg.defaultAdvisorProfile === modelId ||
+    cfg.fallbackExecutionProfile === modelId ||
+    cfg.fallbackAdvisorProfile === modelId
+  );
+}
+
+function isModelDetectedLocally(m: ModelProfile): boolean {
+  if (!discoveryLoaded) return true;
+  const harnessModels = discoveredModels.filter((d) => d.harness === m.harness);
+  if (harnessModels.length === 0) {
+    return probesById.get(m.harness)?.installed === true;
+  }
+  const candidates = new Set<string>([
+    m.model.toLowerCase(),
+    ...(m.aliases || []).map((a) => a.toLowerCase()),
+  ]);
+  return harnessModels.some((d) => candidates.has(d.model.toLowerCase()));
+}
+
+function isModelVisible(cfg: UserConfig, m: ModelProfile): boolean {
+  if (isModelManual(m)) return true;
+  const harness = cfg.harnesses[m.harness];
+  if (!harness || !isHarnessVisible(harness)) {
+    return isModelReferencedAsDefault(cfg, m.id);
+  }
+  if (isModelReferencedAsDefault(cfg, m.id)) return true;
+  if (isHarnessManual(harness)) return true;
+  return isModelDetectedLocally(m);
+}
+
 function renderProfileSelects(cfg: UserConfig): void {
+  const visibleModels = cfg.models.filter((m) => isModelVisible(cfg, m));
   const fill = (select: HTMLSelectElement, current: string, allowEmpty = false) => {
     select.replaceChildren();
     if (allowEmpty) {
@@ -2360,7 +2457,12 @@ function renderProfileSelects(cfg: UserConfig): void {
       noneOpt.textContent = 'None';
       select.append(noneOpt);
     }
-    for (const m of cfg.models) {
+    const list = [...visibleModels];
+    if (current && !list.some((m) => m.id === current)) {
+      const fallback = cfg.models.find((m) => m.id === current);
+      if (fallback) list.push(fallback);
+    }
+    for (const m of list) {
       const opt = document.createElement('option');
       opt.value = m.id;
       opt.textContent = m.label || `${m.harness} · ${m.model}`;
@@ -2572,9 +2674,15 @@ const FALLBACK_HARNESS_PRESETS: readonly HarnessPreset[] = [
   },
 ];
 
+function addableNativePresets(cfg: UserConfig): HarnessPreset[] {
+  return NATIVE_HARNESS_PRESETS.filter((p) => {
+    const existing = cfg.harnesses[p.idBase];
+    return !existing || !isHarnessVisible(existing);
+  });
+}
+
 function allHarnessPresets(cfg: UserConfig): HarnessPreset[] {
-  const missingNative = NATIVE_HARNESS_PRESETS.filter((p) => !(p.idBase in cfg.harnesses));
-  return [...missingNative, ...FALLBACK_HARNESS_PRESETS];
+  return [...addableNativePresets(cfg), ...FALLBACK_HARNESS_PRESETS];
 }
 
 function renderHarnessPresetSelect(cfg: UserConfig): void {
@@ -2583,7 +2691,7 @@ function renderHarnessPresetSelect(cfg: UserConfig): void {
   const prev = sel.value;
   sel.replaceChildren();
 
-  const missingNative = NATIVE_HARNESS_PRESETS.filter((p) => !(p.idBase in cfg.harnesses));
+  const missingNative = addableNativePresets(cfg);
   const acpPresets = FALLBACK_HARNESS_PRESETS.filter((p) => p.tier === 'acp');
   const customPresets = FALLBACK_HARNESS_PRESETS.filter((p) => p.tier === 'custom');
 
@@ -2624,7 +2732,9 @@ function harnessTierLabel(type: HarnessType): string {
 
 function renderHarnessesEditor(cfg: UserConfig): void {
   el.harnessesEditor.replaceChildren();
-  const entries = Object.values(cfg.harnesses);
+  const allEntries = Object.values(cfg.harnesses);
+  const entries = allEntries.filter((h) => isHarnessVisible(h));
+  const hiddenCount = allEntries.length - entries.length;
 
   for (const h of entries) {
     const row = document.createElement('details');
@@ -2806,16 +2916,26 @@ function renderHarnessesEditor(cfg: UserConfig): void {
 
     body.append(grid);
 
-    if (h.type === 'custom' || h.type === 'acp') {
+    const canRemove = h.type === 'custom' || h.type === 'acp' || h.userAdded === true;
+    if (canRemove) {
       const foot = document.createElement('div');
       foot.className = 'accordion-body-footer';
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'danger-btn';
-      delBtn.textContent = 'Remove harness';
+      const isStockNative = STOCK_NATIVE_HARNESS_IDS.has(h.id) && h.type !== 'custom' && h.type !== 'acp';
+      delBtn.textContent = isStockNative && probesById.get(h.id)?.installed !== true ? 'Hide harness' : 'Remove harness';
       delBtn.addEventListener('click', () => {
         openHarnessIds.delete(h.id);
-        delete cfg.harnesses[h.id];
+        if (isStockNative && cfg.models.some((m) => m.harness === h.id)) {
+          h.userAdded = undefined;
+          h.enabled = false;
+          h.command = undefined;
+          h.extraArgs = undefined;
+          h.env = undefined;
+        } else {
+          delete cfg.harnesses[h.id];
+        }
         renderSettings(cfg);
       });
       foot.append(delBtn);
@@ -2825,13 +2945,24 @@ function renderHarnessesEditor(cfg: UserConfig): void {
     row.append(body);
     el.harnessesEditor.append(row);
   }
+
+  if (hiddenCount > 0) {
+    const note = document.createElement('p');
+    note.className = 'hidden-summary-note';
+    note.textContent = `${hiddenCount} undetected built-in CLI${hiddenCount === 1 ? '' : 's'} hidden · use + Add to add manually`;
+    el.harnessesEditor.append(note);
+  }
 }
 
 function renderModelsEditor(cfg: UserConfig): void {
   el.modelsEditor.replaceChildren();
-  const harnessIds = Object.keys(cfg.harnesses);
+  const visibleHarnessIds = Object.values(cfg.harnesses)
+    .filter((h) => isHarnessVisible(h))
+    .map((h) => h.id);
+  const visibleModels = cfg.models.filter((m) => isModelVisible(cfg, m));
+  const hiddenModelCount = cfg.models.length - visibleModels.length;
 
-  cfg.models.forEach((m, idx) => {
+  visibleModels.forEach((m, idx) => {
     const row = document.createElement('details');
     row.className = 'accordion-row';
     row.open = openModelIds.has(m.id);
@@ -2906,7 +3037,10 @@ function renderModelsEditor(cfg: UserConfig): void {
     hl.textContent = 'Harness';
     const hSel = document.createElement('select');
     hSel.id = `m-harness-${idx}`;
-    for (const hid of harnessIds) {
+    const harnessChoices = visibleHarnessIds.includes(m.harness)
+      ? visibleHarnessIds
+      : [...visibleHarnessIds, ...(cfg.harnesses[m.harness] ? [m.harness] : [])];
+    for (const hid of harnessChoices) {
       const o = document.createElement('option');
       o.value = hid;
       o.textContent = `${cfg.harnesses[hid].displayName} (${hid})`;
@@ -2978,7 +3112,8 @@ function renderModelsEditor(cfg: UserConfig): void {
     delBtn.textContent = 'Delete profile';
     delBtn.addEventListener('click', () => {
       openModelIds.delete(m.id);
-      cfg.models.splice(idx, 1);
+      const realIdx = cfg.models.indexOf(m);
+      if (realIdx !== -1) cfg.models.splice(realIdx, 1);
       renderSettings(cfg);
       if (!el.discoverPanel.hidden) renderDiscoverPanel();
     });
@@ -2988,6 +3123,13 @@ function renderModelsEditor(cfg: UserConfig): void {
     row.append(body);
     el.modelsEditor.append(row);
   });
+
+  if (hiddenModelCount > 0) {
+    const note = document.createElement('p');
+    note.className = 'hidden-summary-note';
+    note.textContent = `${hiddenModelCount} undetected built-in model${hiddenModelCount === 1 ? '' : 's'} hidden · use Discover or + Add profile`;
+    el.modelsEditor.append(note);
+  }
 }
 
 function syncRawJson(): void {
@@ -3033,10 +3175,23 @@ function renderSettings(cfg: UserConfig): void {
 }
 
 async function loadSettings(): Promise<void> {
-  const data = await callAppTool<{ config?: UserConfig; config_path?: string }>('app_get_config', {});
-  if (data?.config) {
-    currentConfig = structuredClone(data.config);
-    currentConfigPath = data.config_path || '';
+  const [cfgRes, probeRes, discRes] = await Promise.allSettled([
+    callAppTool<{ config?: UserConfig; config_path?: string }>('app_get_config', {}),
+    callAppTool<{ probes?: ProbeResult[] }>('app_probe_harnesses', {}),
+    callAppTool<ModelDiscoveryResult>('app_discover_models', {}),
+  ]);
+  if (probeRes.status === 'fulfilled' && probeRes.value?.probes) {
+    probesById = new Map(probeRes.value.probes.map((p) => [p.id, p]));
+    probesLoaded = true;
+  }
+  if (discRes.status === 'fulfilled' && discRes.value && Array.isArray(discRes.value.models)) {
+    discoveredModels = discRes.value.models;
+    discoveredHarnesses = Array.isArray(discRes.value.harnesses) ? discRes.value.harnesses : [];
+    discoveryLoaded = true;
+  }
+  if (cfgRes.status === 'fulfilled' && cfgRes.value?.config) {
+    currentConfig = structuredClone(cfgRes.value.config);
+    currentConfigPath = cfgRes.value.config_path || '';
     renderSettings(currentConfig);
   }
 }
@@ -3048,7 +3203,9 @@ async function runProbes(): Promise<void> {
     const data = await callAppTool<{ probes?: ProbeResult[] }>('app_probe_harnesses', {});
     if (data?.probes) {
       probesById = new Map(data.probes.map((p) => [p.id, p]));
-      if (currentConfig) renderHarnessesEditor(currentConfig);
+      probesLoaded = true;
+      if (currentConfig) renderSettings(currentConfig);
+      if (!el.discoverPanel.hidden) renderDiscoverPanel();
       const okCount = data.probes.filter((p) => p.installed).length;
       showBanner(`Probed ${data.probes.length} harnesses: ${okCount} installed.`, 'info');
     }
@@ -3072,8 +3229,18 @@ function isModelAlreadyConfigured(cfg: UserConfig | null, m: DiscoveredModel): b
   });
 }
 
+function isDiscoveredHarnessVisible(harnessId: string): boolean {
+  if (!currentConfig) return true;
+  const h = currentConfig.harnesses[harnessId];
+  return h ? isHarnessVisible(h) : true;
+}
+
+function visibleDiscoveredModels(): DiscoveredModel[] {
+  return discoveredModels.filter((m) => isDiscoveredHarnessVisible(m.harness));
+}
+
 function filteredDiscoveredModels(): DiscoveredModel[] {
-  return discoveredModels.filter((m) => {
+  return visibleDiscoveredModels().filter((m) => {
     if (discoverHarnessFilter !== 'all' && m.harness !== discoverHarnessFilter) return false;
     if (discoverSearchQuery) {
       const hay = `${m.label} ${m.model} ${m.harness} ${m.source}`.toLowerCase();
@@ -3090,11 +3257,17 @@ function updateDiscoverImportButton(): void {
 }
 
 function renderDiscoverPanel(): void {
-  const withModels = discoveredHarnesses.filter((h) => h.count > 0);
-  el.discoverSummary.textContent = `Discovered ${discoveredModels.length} models`;
+  const allVisibleDiscovered = visibleDiscoveredModels();
+  const withModels = discoveredHarnesses.filter(
+    (h) => h.count > 0 && isDiscoveredHarnessVisible(h.harness),
+  );
+  if (discoverHarnessFilter !== 'all' && !withModels.some((h) => h.harness === discoverHarnessFilter)) {
+    discoverHarnessFilter = 'all';
+  }
+  el.discoverSummary.textContent = `Discovered ${allVisibleDiscovered.length} models`;
   el.discoverSub.textContent =
     withModels.length > 0
-      ? `Across ${withModels.length} CLI harness${withModels.length === 1 ? '' : 'es'}`
+      ? `Across ${withModels.length} detected CLI harness${withModels.length === 1 ? '' : 'es'}`
       : 'No local CLI catalogs found';
 
   el.discoverHarnessFilters.replaceChildren();
@@ -3110,7 +3283,7 @@ function renderDiscoverPanel(): void {
     });
     return b;
   };
-  el.discoverHarnessFilters.append(makePill('all', `All (${discoveredModels.length})`));
+  el.discoverHarnessFilters.append(makePill('all', `All (${allVisibleDiscovered.length})`));
   for (const h of withModels) {
     el.discoverHarnessFilters.append(makePill(h.harness, `${h.displayName} (${h.count})`));
   }
@@ -3209,15 +3382,18 @@ async function runModelDiscovery(): Promise<void> {
     if (data && Array.isArray(data.models)) {
       discoveredModels = data.models;
       discoveredHarnesses = Array.isArray(data.harnesses) ? data.harnesses : [];
+      discoveryLoaded = true;
       discoverHarnessFilter = 'all';
       discoverSearchQuery = '';
       el.discoverSearch.value = '';
       selectedDiscoveredKeys.clear();
       el.discoverPanel.hidden = false;
+      if (currentConfig) renderSettings(currentConfig);
       renderDiscoverPanel();
       el.discoverPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      const newCount = discoveredModels.filter((m) => !isModelAlreadyConfigured(currentConfig, m)).length;
-      showBanner(`Discovered ${discoveredModels.length} models (${newCount} new).`, 'info');
+      const visibleDisc = visibleDiscoveredModels();
+      const newCount = visibleDisc.filter((m) => !isModelAlreadyConfigured(currentConfig, m)).length;
+      showBanner(`Discovered ${visibleDisc.length} models (${newCount} new).`, 'info');
     }
   } finally {
     el.discoverModelsBtn.disabled = false;
@@ -3244,6 +3420,7 @@ function importSelectedDiscoveredModels(): void {
       harness: m.harness,
       model: m.model,
       role: 'both',
+      userAdded: true,
     };
     if (m.supportedEfforts.length > 0) {
       profile.supportedEfforts = [...m.supportedEfforts];
@@ -3784,18 +3961,51 @@ el.addHarnessBtn.addEventListener('click', () => {
   const preset =
     presets.find((p) => p.key === selectedKey) ||
     FALLBACK_HARNESS_PRESETS[FALLBACK_HARNESS_PRESETS.length - 1];
-  const id = uniqueHarnessId(currentConfig, preset.idBase);
-  currentConfig.harnesses[id] = {
-    id,
-    ...structuredClone(preset.harness),
-  };
-  if (preset.model) {
-    const profileId = uniqueProfileId(currentConfig, preset.model.id);
-    currentConfig.models.push({
-      ...structuredClone(preset.model),
-      id: profileId,
-      harness: id,
-    });
+
+  let id: string;
+  const existingHidden =
+    preset.tier === 'native' &&
+    currentConfig.harnesses[preset.idBase] &&
+    !isHarnessVisible(currentConfig.harnesses[preset.idBase])
+      ? currentConfig.harnesses[preset.idBase]
+      : null;
+
+  if (existingHidden) {
+    id = existingHidden.id;
+    existingHidden.userAdded = true;
+    existingHidden.enabled = true;
+    if (preset.model) {
+      const existingModel = currentConfig.models.find(
+        (m) => m.harness === id && (m.id === preset.model!.id || m.model === preset.model!.model),
+      );
+      if (existingModel) {
+        existingModel.userAdded = true;
+      } else {
+        const profileId = uniqueProfileId(currentConfig, preset.model.id);
+        currentConfig.models.push({
+          ...structuredClone(preset.model),
+          id: profileId,
+          harness: id,
+          userAdded: true,
+        });
+      }
+    }
+  } else {
+    id = uniqueHarnessId(currentConfig, preset.idBase);
+    currentConfig.harnesses[id] = {
+      id,
+      ...structuredClone(preset.harness),
+      userAdded: true,
+    };
+    if (preset.model) {
+      const profileId = uniqueProfileId(currentConfig, preset.model.id);
+      currentConfig.models.push({
+        ...structuredClone(preset.model),
+        id: profileId,
+        harness: id,
+        userAdded: true,
+      });
+    }
   }
   openHarnessIds.add(id);
   renderSettings(currentConfig);
@@ -3804,7 +4014,8 @@ el.addHarnessBtn.addEventListener('click', () => {
 
 el.addModelBtn.addEventListener('click', () => {
   if (!currentConfig) return;
-  const firstHarness = Object.keys(currentConfig.harnesses)[0] || 'pi';
+  const firstVisible = Object.values(currentConfig.harnesses).find((h) => isHarnessVisible(h));
+  const firstHarness = firstVisible?.id || Object.keys(currentConfig.harnesses)[0] || 'pi';
   const idx = currentConfig.models.length + 1;
   const id = uniqueProfileId(currentConfig, `model-${idx}`);
   currentConfig.models.push({
@@ -3813,6 +4024,7 @@ el.addModelBtn.addEventListener('click', () => {
     harness: firstHarness,
     model: 'model-slug',
     role: 'both',
+    userAdded: true,
     supportedEfforts: ['low', 'medium', 'high'],
     defaultEffort: 'medium',
   });
@@ -3868,8 +4080,14 @@ app.ontoolresult = (result) => {
   }
 };
 
+function syncHostTheme(theme: 'light' | 'dark'): void {
+  applyDocumentTheme(theme);
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.style.colorScheme = theme;
+}
+
 app.onhostcontextchanged = (ctx) => {
-  if (ctx.theme) applyDocumentTheme(ctx.theme);
+  if (ctx.theme) syncHostTheme(ctx.theme);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
 
@@ -3878,7 +4096,7 @@ async function init(): Promise<void> {
   const caps = app.getHostCapabilities();
   canSendChat = Boolean(caps?.message);
   const ctx = app.getHostContext();
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.theme) syncHostTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   await refreshAll();
 }

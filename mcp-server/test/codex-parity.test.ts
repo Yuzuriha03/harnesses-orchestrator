@@ -160,7 +160,7 @@ function readLog(logPath: string): Array<Record<string, any>> {
     .map((line) => JSON.parse(line) as Record<string, any>);
 }
 
-test("tools/list exposes worker_cancel, worker_wait.mode, and worker_status.tail_events", async () => {
+test("tools/list exposes CancelTask, WaitTasks.mode, CheckTasks.tail_events, titles, and annotations", async () => {
   const server = new OrchestratorServer({ env: { ...process.env } });
   try {
     const response = asSingle(
@@ -174,9 +174,14 @@ test("tools/list exposes worker_cancel, worker_wait.mode, and worker_status.tail
     const tools = (response.result as { tools: Array<Record<string, any>> })
       .tools;
 
-    const cancelTool = tools.find((tool) => tool.name === "worker_cancel");
-    assert.ok(cancelTool, "missing worker_cancel");
+    const cancelTool = tools.find((tool) => tool.name === "CancelTask");
+    assert.ok(cancelTool, "missing CancelTask");
     assert.equal(cancelTool._meta, undefined);
+    assert.equal(cancelTool.title, "Cancel task");
+    assert.deepEqual(cancelTool.annotations, {
+      title: "Cancel task",
+      destructiveHint: true,
+    });
     assert.equal(
       cancelTool.description,
       "Cancel one or more queued or running worker jobs (terminating child process trees, clearing queued follow-ups, and releasing worker pool slots immediately).",
@@ -187,25 +192,35 @@ test("tools/list exposes worker_cancel, worker_wait.mode, and worker_status.tail
     assert.equal(cancelProps.job_ids.items.type, "string");
     assert.equal(cancelProps.reason.type, "string");
 
-    const waitTool = tools.find((tool) => tool.name === "worker_wait");
-    assert.ok(waitTool, "missing worker_wait");
+    const waitTool = tools.find((tool) => tool.name === "WaitTasks");
+    assert.ok(waitTool, "missing WaitTasks");
+    assert.equal(waitTool.title, "Wait for tasks");
+    assert.deepEqual(waitTool.annotations, {
+      title: "Wait for tasks",
+      readOnlyHint: true,
+    });
     const waitProps = waitTool.inputSchema.properties as Record<string, any>;
     assert.equal(waitProps.mode.type, "string");
     assert.deepEqual(waitProps.mode.enum, ["all", "any"]);
     assert.equal(waitProps.mode.default, "all");
 
-    const statusTool = tools.find((tool) => tool.name === "worker_status");
-    assert.ok(statusTool, "missing worker_status");
+    const statusTool = tools.find((tool) => tool.name === "CheckTasks");
+    assert.ok(statusTool, "missing CheckTasks");
+    assert.equal(statusTool.title, "Check task status");
+    assert.deepEqual(statusTool.annotations, {
+      title: "Check task status",
+      readOnlyHint: true,
+    });
     const statusProps = statusTool.inputSchema.properties as Record<string, any>;
     assert.equal(statusProps.tail_events.type, "integer");
     assert.equal(statusProps.tail_events.minimum, 0);
     assert.equal(statusProps.tail_events.maximum, 50);
 
-    // worker_cancel is model-visible, not app-only.
+    // CancelTask is model-visible, not app-only.
     assert.ok(
       TOOL_DEFINITIONS.some(
         (definition) =>
-          definition.name === "worker_cancel" &&
+          definition.name === "CancelTask" &&
           definition._meta === undefined,
       ),
     );

@@ -591,9 +591,9 @@ test("explicit cancel and shutdown clear queued follow-ups without spawning orph
 
 test("app_steer_job is app-only, works via RPC, and preserves worktree paths across resumes", async () => {
   const toolNames = TOOL_DEFINITIONS.map((tool) => tool.name);
-  assert.ok(toolNames.includes("worker_steer"));
+  assert.ok(toolNames.includes("SteerTask"));
   assert.ok(toolNames.includes("app_steer_job"));
-  const workerSteer = TOOL_DEFINITIONS.find((tool) => tool.name === "worker_steer");
+  const workerSteer = TOOL_DEFINITIONS.find((tool) => tool.name === "SteerTask");
   const appSteer = TOOL_DEFINITIONS.find((tool) => tool.name === "app_steer_job");
   assert.ok(workerSteer);
   assert.ok(appSteer);

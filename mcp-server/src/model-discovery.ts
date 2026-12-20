@@ -335,8 +335,64 @@ function harnessCommand(
   }
 }
 
+const STUB_SHIM_CONTENT_RE = /was not found|run copilot in a terminal to install/i;
+
+function pathLooksLikeStubShim(resolvedPath: string): boolean {
+  const normalized = resolvedPath.replace(/\\/g, "/").toLowerCase();
+  const segments = normalized.split("/").filter(Boolean);
+  if (
+    segments.some((segment) =>
+      /(?:^|[-_.])copilot-shim(?:$|[-_.])/.test(segment),
+    )
+  ) {
+    return true;
+  }
+  const tail = segments.slice(-2);
+  return tail.some((segment) =>
+    /(?:^|[-_.])shim(?:$|[-_.])/.test(segment),
+  );
+}
+
+function fileLooksLikeStubShim(filePath: string): boolean {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size > 512 * 1024) return false;
+    const text = fs.readFileSync(filePath, "utf8");
+    return STUB_SHIM_CONTENT_RE.test(text);
+  } catch {
+    return false;
+  }
+}
+
+type HarnessInstallState = "installed" | "stub" | "missing";
+
+function harnessInstallState(
+  harness: HarnessConfig,
+  env: NodeJS.ProcessEnv,
+): HarnessInstallState {
+  let resolved: { command: string[]; resolvedPath: string };
+  try {
+    resolved = resolveHarnessCommand(harness, env);
+  } catch {
+    return "missing";
+  }
+  for (const entry of [resolved.resolvedPath, ...resolved.command]) {
+    if (entry && pathLooksLikeStubShim(entry)) return "stub";
+  }
+  if (fileLooksLikeStubShim(resolved.resolvedPath)) return "stub";
+  for (const entry of resolved.command) {
+    if (
+      entry !== resolved.resolvedPath &&
+      fileLooksLikeStubShim(entry)
+    ) {
+      return "stub";
+    }
+  }
+  return "installed";
+}
+
 function isHarnessInstalled(harness: HarnessConfig, env: NodeJS.ProcessEnv): boolean {
-  return harnessCommand(harness, env) !== null;
+  return harnessInstallState(harness, env) === "installed";
 }
 
 // ---------------------------------------------------------------------------
@@ -2031,7 +2087,13 @@ function addDefaultPresets(
   sources: string[],
   modelsByKey: Map<string, ParsedDiscoveryModel>,
 ): void {
-  if (!configFound && !isHarnessInstalled(harness, env)) return;
+  const installState = harnessInstallState(harness, env);
+  if (installState === "stub") return;
+  if (installState === "missing") {
+    // Only fall back to presets for a local config that already yielded real
+    // models; an empty config file alone must not create phantom presets.
+    if (!configFound || modelsByKey.size === 0) return;
+  }
   for (const preset of presets) {
     const key = preset.model.toLowerCase();
     if (!modelsByKey.has(key)) modelsByKey.set(key, preset);

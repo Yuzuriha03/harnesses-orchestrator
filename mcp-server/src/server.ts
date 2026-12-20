@@ -8,7 +8,11 @@ import {
   SERVER_INFO,
   SUPPORTED_PROTOCOL_VERSIONS,
 } from "./config.ts";
-import { TOOL_DEFINITIONS, getToolDefinition } from "./tool-definitions.ts";
+import {
+  TOOL_DEFINITIONS,
+  getToolDefinition,
+  resolveCanonicalToolName,
+} from "./tool-definitions.ts";
 import { validateToolArguments } from "./validation.ts";
 import {
   JobManager,
@@ -191,7 +195,16 @@ interface InflightRequest {
   jobs: Set<Job>;
   cancelled: boolean;
   detached: boolean;
+  progressToken?: string | number;
   cancel: (reason?: string) => void;
+}
+
+function extractProgressToken(meta: unknown): string | number | undefined {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return undefined;
+  const raw = (meta as Record<string, unknown>).progressToken;
+  if (typeof raw === "string") return raw;
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  return undefined;
 }
 
 const WORKTREE_DIFF_LIMIT = 16 * 1024;
@@ -342,6 +355,8 @@ export class OrchestratorServer {
   private readonly scriptDir: string | undefined;
   private readonly inflight = new Map<string, InflightRequest>();
   private readonly steeringJobs = new Set<string>();
+  private notificationSink: ((notification: Record<string, unknown>) => void) | null =
+    null;
   private pinnedMaxWorkers: boolean;
 
   constructor(options: McpServerOptions = {}) {
@@ -398,6 +413,37 @@ export class OrchestratorServer {
     this.manager.setJobTerminalHandler((job) => this.handleJobTerminal(job));
     if (!this.pinnedMaxWorkers) {
       this.syncSemaphore(config.maxWorkers);
+    }
+  }
+
+  setNotificationSink(
+    sink: ((notification: Record<string, unknown>) => void) | null,
+  ): void {
+    this.notificationSink = sink;
+  }
+
+  private emitProgressNotification(
+    progressToken: string | number,
+    progress: number,
+    message: string,
+    total?: number,
+  ): void {
+    const sink = this.notificationSink;
+    if (!sink) return;
+    const params: Record<string, unknown> = {
+      progressToken,
+      progress,
+      message,
+    };
+    if (total !== undefined) params.total = total;
+    try {
+      sink({
+        jsonrpc: "2.0",
+        method: "notifications/progress",
+        params,
+      });
+    } catch {
+      // Notification delivery failures must never break the tool call.
     }
   }
 
@@ -629,13 +675,8 @@ export class OrchestratorServer {
         return {};
       case "tools/list":
         return { tools: TOOL_DEFINITIONS };
-      case "tools/call": {
-        const name = params.name;
-        if (typeof name !== "string" || !name.trim()) {
-          throw new RpcError(-32602, "Invalid params: 'name' must be a string.");
-        }
-        return this.callTool(name, params.arguments, inflight);
-      }
+      case "tools/call":
+        return this.handleToolsCall(params, inflight);
       case "resources/list":
         return { resources: [monitorResourceDescriptor()] };
       case "resources/templates/list":
@@ -654,6 +695,21 @@ export class OrchestratorServer {
       default:
         throw new RpcError(-32601, `Method not found: ${method}`);
     }
+  }
+
+  private async handleToolsCall(
+    params: Record<string, unknown>,
+    inflight?: InflightRequest,
+  ): Promise<ToolResult> {
+    const name = params.name;
+    if (typeof name !== "string" || !name.trim()) {
+      throw new RpcError(-32602, "Invalid params: 'name' must be a string.");
+    }
+    const progressToken = extractProgressToken(params._meta);
+    if (inflight && progressToken !== undefined) {
+      inflight.progressToken = progressToken;
+    }
+    return this.callTool(name, params.arguments, inflight);
   }
 
   private readResource(uri: string): Record<string, unknown> {
@@ -1013,6 +1069,50 @@ export class OrchestratorServer {
     return result;
   }
 
+  private describeJobProgress(job: Job): string {
+    const config = this.configStore.getConfig();
+    const harness =
+      config.harnesses[job.harness_id] ?? config.harnesses[job.backend];
+    const backendName = (harness?.displayName ?? job.backend)
+      .replace(/\s+CLI$/i, "")
+      .trim();
+    const profile = config.models.find(
+      (candidate) =>
+        candidate.harness === job.harness_id &&
+        candidate.model.trim().toLowerCase() === job.model.trim().toLowerCase(),
+    );
+    const modelLabel = profile?.label?.trim() || job.model;
+    const prefix = backendName || job.backend;
+    const workerLabel =
+      modelLabel.toLowerCase().startsWith(prefix.toLowerCase()) &&
+      modelLabel.includes("·")
+        ? modelLabel
+        : `${prefix} · ${modelLabel}`;
+    return `${workerLabel} — ${job.last_activity}`;
+  }
+
+  private monitorJobProgress(
+    job: Job,
+    progressToken: string | number,
+  ): () => void {
+    let progress = 0;
+    const emit = (): void => {
+      this.emitProgressNotification(
+        progressToken,
+        progress,
+        this.describeJobProgress(job),
+      );
+      progress += 1;
+    };
+    emit();
+    const timer = setInterval(emit, 500);
+    timer.unref?.();
+    return () => {
+      clearInterval(timer);
+      emit();
+    };
+  }
+
   private async runJobSync(
     args: Record<string, unknown>,
     inflight?: InflightRequest,
@@ -1020,9 +1120,18 @@ export class OrchestratorServer {
     const prep = prepareExec(args, this.env, this.configStore);
     const job = this.createJobFromPrep(prep);
     inflight?.jobs.add(job);
-    const runPromise = this.manager.startJob(job, prep);
-    await this.waitForSyncJob(job, runPromise, inflight);
-    return this.formatSyncJobResult(job);
+    const progressToken = inflight?.progressToken;
+    const stopProgress =
+      progressToken !== undefined
+        ? this.monitorJobProgress(job, progressToken)
+        : undefined;
+    try {
+      const runPromise = this.manager.startJob(job, prep);
+      await this.waitForSyncJob(job, runPromise, inflight);
+      return this.formatSyncJobResult(job);
+    } finally {
+      stopProgress?.();
+    }
   }
 
   private startJobAsync(args: Record<string, unknown>): ToolResult {
@@ -1074,14 +1183,70 @@ export class OrchestratorServer {
     );
     const job = this.createJobFromPrep(prep);
     inflight?.jobs.add(job);
-    const runPromise = this.manager.startJob(job, prep);
-    await this.waitForSyncJob(job, runPromise, inflight);
-    return this.formatSyncJobResult(job);
+    const progressToken = inflight?.progressToken;
+    const stopProgress =
+      progressToken !== undefined
+        ? this.monitorJobProgress(job, progressToken)
+        : undefined;
+    try {
+      const runPromise = this.manager.startJob(job, prep);
+      await this.waitForSyncJob(job, runPromise, inflight);
+      return this.formatSyncJobResult(job);
+    } finally {
+      stopProgress?.();
+    }
+  }
+
+  private monitorWaitProgress(
+    jobs: Job[],
+    totalRequested: number,
+    progressToken: string | number,
+  ): () => void {
+    let lastEmitAt = 0;
+    let lastSignature = "";
+    const snapshot = () => {
+      const doneCount = jobs.filter((job) => isTerminalStatus(job.status)).length;
+      const active = jobs.filter((job) => !isTerminalStatus(job.status));
+      const latest = active
+        .slice()
+        .sort((a, b) => b.last_event_at_ms - a.last_event_at_ms)[0];
+      const base = `Waiting for ${totalRequested} task${totalRequested === 1 ? "" : "s"} (${doneCount}/${totalRequested} done)`;
+      const message = latest ? `${base} — ${latest.last_activity}` : base;
+      const signature = jobs
+        .map(
+          (job) =>
+            `${job.job_id}:${job.status}:${job.last_event_at_ms}:${job.lastSeq}:${job.last_activity}`,
+        )
+        .join("|");
+      return { doneCount, message, signature };
+    };
+    const emit = (force: boolean): void => {
+      const state = snapshot();
+      const now = Date.now();
+      if (!force && state.signature === lastSignature) return;
+      if (!force && now - lastEmitAt < 500) return;
+      this.emitProgressNotification(
+        progressToken,
+        state.doneCount,
+        state.message,
+        totalRequested,
+      );
+      lastSignature = state.signature;
+      lastEmitAt = now;
+    };
+    emit(true);
+    const timer = setInterval(() => emit(false), 250);
+    timer.unref?.();
+    return () => {
+      clearInterval(timer);
+      emit(true);
+    };
   }
 
   private async waitForJobs(
     args: Record<string, unknown>,
     signal?: AbortSignal,
+    progressToken?: string | number,
   ): Promise<ToolResult> {
     const jobIds = Array.isArray(args.job_ids)
       ? (args.job_ids as string[])
@@ -1103,12 +1268,21 @@ export class OrchestratorServer {
       }
     }
 
-    const outcome = await waitForJobsDone(
-      found,
-      timeoutSeconds * 1000,
-      signal,
-      mode,
-    );
+    const stopProgress =
+      progressToken !== undefined
+        ? this.monitorWaitProgress(found, jobIds.length, progressToken)
+        : undefined;
+    let outcome: WaitOutcome;
+    try {
+      outcome = await waitForJobsDone(
+        found,
+        timeoutSeconds * 1000,
+        signal,
+        mode,
+      );
+    } finally {
+      stopProgress?.();
+    }
     const timedOut = outcome === "timeout";
     const cancelled = outcome === "cancelled";
     const completedIds = found
@@ -1918,13 +2092,14 @@ export class OrchestratorServer {
     rawArgs: unknown,
     inflight?: InflightRequest,
   ): Promise<ToolResult> {
-    const definition = getToolDefinition(name);
+    const canonicalName = resolveCanonicalToolName(name);
+    const definition = getToolDefinition(canonicalName);
     if (!definition) {
       throw new RpcError(-32602, `Unknown tool: ${name}`);
     }
 
     if (
-      (name === "worker_steer" || name === "app_steer_job") &&
+      (canonicalName === "SteerTask" || canonicalName === "app_steer_job") &&
       rawArgs &&
       typeof rawArgs === "object" &&
       !Array.isArray(rawArgs)
@@ -1937,34 +2112,38 @@ export class OrchestratorServer {
 
     let args: Record<string, unknown>;
     try {
-      args = validateToolArguments(name, rawArgs);
+      args = validateToolArguments(canonicalName, rawArgs);
     } catch (error) {
       return errorResult(errorMessage(error));
     }
 
     try {
       this.currentConfig();
-      switch (name) {
-        case "worker_exec":
+      switch (canonicalName) {
+        case "RunTask":
           return await this.runJobSync(args, inflight);
-        case "worker_start":
+        case "StartTask":
           return this.startJobAsync(args);
-        case "worker_status":
+        case "CheckTasks":
           return this.jobStatus(args);
-        case "worker_wait":
-          return await this.waitForJobs(args, inflight?.controller.signal);
-        case "worker_cancel":
+        case "WaitTasks":
+          return await this.waitForJobs(
+            args,
+            inflight?.controller.signal,
+            inflight?.progressToken,
+          );
+        case "CancelTask":
           return this.cancelJobs(args);
-        case "worker_resume":
+        case "ResumeTask":
           return args.async === true
             ? this.startResumeAsync(args)
             : await this.resumeJobSync(args, inflight);
-        case "worker_steer":
+        case "SteerTask":
         case "app_steer_job":
           return await this.steerJob(args);
-        case "worker_list_harnesses":
+        case "ListHarnesses":
           return this.workerListHarnesses();
-        case "open_monitor":
+        case "OpenMonitor":
           return this.openMonitor();
         case "app_list_jobs":
           return this.appListJobs();
@@ -2041,6 +2220,14 @@ export function attachStdio(
       // Ignore serialization/write failures.
     }
   };
+
+  server.setNotificationSink((notification) => {
+    try {
+      enqueueWrite(`${JSON.stringify(notification)}\n`);
+    } catch {
+      // Ignore serialization/write failures for notifications.
+    }
+  });
 
   const processParsed = (parsed: unknown): void => {
     let promise: Promise<void>;

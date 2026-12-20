@@ -3,8 +3,16 @@ import { MONITOR_URI } from "./config.ts";
 
 export interface ToolDefinition {
   name: string;
+  title?: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: {
+    title?: string;
+    readOnlyHint?: boolean;
+    destructiveHint?: boolean;
+    idempotentHint?: boolean;
+    openWorldHint?: boolean;
+  };
   _meta?: Record<string, unknown>;
 }
 
@@ -143,19 +151,25 @@ const WORKER_STEER_SCHEMA: Record<string, unknown> = {
 
 export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
-    name: "worker_exec",
+    name: "RunTask",
+    title: "Run task",
+    annotations: { title: "Run task", openWorldHint: true },
     description:
       "Run a coding, debugging, or analysis task synchronously via Pi CLI (default magpie/deepseek-flash) or Codex CLI (gpt-6.3-astra, gpt-6.2-sol, etc.). Also appears live in Workers Monitor.",
     inputSchema: WORKER_EXEC_SCHEMA,
   },
   {
-    name: "worker_start",
+    name: "StartTask",
+    title: "Start background task",
+    annotations: { title: "Start background task", openWorldHint: true },
     description:
-      "Start a Pi CLI or Codex CLI task asynchronously in the bounded background worker pool and immediately return a job summary. Use with worker_wait for parallel execution.",
+      "Start a Pi CLI or Codex CLI task asynchronously in the bounded background worker pool and immediately return a job summary. Use with WaitTasks for parallel execution.",
     inputSchema: WORKER_EXEC_SCHEMA,
   },
   {
-    name: "worker_status",
+    name: "CheckTasks",
+    title: "Check task status",
+    annotations: { title: "Check task status", readOnlyHint: true },
     description:
       "Return JSON summaries for specified tracked jobs, or all tracked jobs when job_ids is omitted.",
     inputSchema: {
@@ -177,7 +191,9 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     },
   },
   {
-    name: "worker_wait",
+    name: "WaitTasks",
+    title: "Wait for tasks",
+    annotations: { title: "Wait for tasks", readOnlyHint: true },
     description:
       "Wait up to timeout_seconds for the specified jobs to finish, then return formatted output blocks including [session_id: ...] and [worktree: ...] when present.",
     inputSchema: {
@@ -205,7 +221,9 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     },
   },
   {
-    name: "worker_cancel",
+    name: "CancelTask",
+    title: "Cancel task",
+    annotations: { title: "Cancel task", destructiveHint: true },
     description:
       "Cancel one or more queued or running worker jobs (terminating child process trees, clearing queued follow-ups, and releasing worker pool slots immediately).",
     inputSchema: {
@@ -229,7 +247,9 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     },
   },
   {
-    name: "worker_resume",
+    name: "ResumeTask",
+    title: "Resume task",
+    annotations: { title: "Resume task", openWorldHint: true },
     description:
       "Resume a previous worker session with a follow-up prompt across the 13 native CLI harnesses (Pi, Codex, Claude, Gemini, OpenCode, DeepSeek Harness, Copilot, Cursor, Qwen, Kimi, Droid, Amp, Goose — using each CLI's native resume flag/continue mode), the universal 'acp' harness (session/load with an explicit session_id), or custom harnesses (resumeArgsTemplate). DeepSeek Harness and Droid require an explicit session_id. Routes to the originally recorded backend/model when model is omitted.",
     inputSchema: {
@@ -283,20 +303,24 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           type: "boolean",
           default: false,
           description:
-            "When true, start the resumed session asynchronously in the background worker pool and return the job summary immediately (pair with worker_wait). Recommended for non-trivial follow-up work.",
+            "When true, start the resumed session asynchronously in the background worker pool and return the job summary immediately (pair with WaitTasks). Recommended for non-trivial follow-up work.",
         },
       },
       required: ["prompt"],
     },
   },
   {
-    name: "worker_steer",
+    name: "SteerTask",
+    title: "Steer task",
+    annotations: { title: "Steer task", openWorldHint: true },
     description:
       "Steer a running, queued, or finished worker session. Use mode='followup' (default) to queue a follow-up instruction that automatically resumes the same session once the current turn finishes without interrupting active edits, or mode='interrupt' to immediately stop the current turn and resume the session with the new instruction (requires an already-emitted session_id for running jobs). The Orchestrator decides which mode fits best.",
     inputSchema: WORKER_STEER_SCHEMA,
   },
   {
-    name: "worker_list_harnesses",
+    name: "ListHarnesses",
+    title: "List harnesses & policy",
+    annotations: { title: "List harnesses & policy", readOnlyHint: true },
     description:
       "List enabled CLI harnesses, configured model profiles (roles, aliases, supported/default/user-gated efforts), default execution/advisor profiles, dispatch policy, and maxWorkers. Never returns harness environment secrets.",
     inputSchema: {
@@ -305,7 +329,9 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     },
   },
   {
-    name: "open_monitor",
+    name: "OpenMonitor",
+    title: "Open Workers Monitor",
+    annotations: { title: "Open Workers Monitor", readOnlyHint: true },
     description:
       "Open the real-time Workers Monitor side pane showing all running and finished worker jobs.",
     inputSchema: {
@@ -469,8 +495,24 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
 ];
 
+export const LEGACY_TOOL_ALIASES: Readonly<Record<string, string>> = {
+  worker_exec: "RunTask",
+  worker_start: "StartTask",
+  worker_wait: "WaitTasks",
+  worker_status: "CheckTasks",
+  worker_resume: "ResumeTask",
+  worker_steer: "SteerTask",
+  worker_cancel: "CancelTask",
+  worker_list_harnesses: "ListHarnesses",
+  open_monitor: "OpenMonitor",
+};
+
+export function resolveCanonicalToolName(name: string): string {
+  return LEGACY_TOOL_ALIASES[name] ?? name;
+}
+
 const TOOL_MAP = new Map(TOOL_DEFINITIONS.map((tool) => [tool.name, tool]));
 
 export function getToolDefinition(name: string): ToolDefinition | undefined {
-  return TOOL_MAP.get(name);
+  return TOOL_MAP.get(resolveCanonicalToolName(name));
 }

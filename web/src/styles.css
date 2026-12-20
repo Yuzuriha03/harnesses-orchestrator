@@ -89,6 +89,14 @@
     scrollbar-color: var(--fallback-scroll-thumb) var(--fallback-scroll-track);
   }
 
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+  }
+
+  :root[data-theme="light"] {
+    color-scheme: light;
+  }
+
   @media (pointer: coarse) {
     :root {
       --target-size: 40px;
@@ -122,6 +130,22 @@
   textarea {
     font: inherit;
     color: inherit;
+  }
+
+  select {
+    background-color: var(--bg-secondary);
+    color: var(--text-primary);
+  }
+
+  select option {
+    background-color: var(--bg-secondary);
+    color: var(--text-primary);
+  }
+
+  select optgroup {
+    background-color: var(--bg-primary);
+    color: var(--text-secondary);
+    font-weight: 600;
   }
 }
 
@@ -311,18 +335,29 @@
     min-block-size: 26px;
     max-inline-size: 210px;
     padding: 2px 24px 2px 8px;
-    border: 1px solid var(--hairline-strong);
+    border: 1px solid var(--border-primary);
     border-radius: var(--radius-xs);
-    background: var(--surface-card);
+    background-color: var(--bg-secondary);
     color: var(--text-primary);
     font-family: inherit;
     font-size: 12px;
     cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+
+  .compact-select:hover {
+    border-color: var(--text-tertiary);
   }
 
   .compact-select:focus-visible {
     outline: 2px solid var(--ring-primary);
     outline-offset: -1px;
+  }
+
+  .hidden-summary-note {
+    margin: 6px 2px 0;
+    font-size: 11.5px;
+    color: var(--text-tertiary);
   }
 
   .danger-btn {

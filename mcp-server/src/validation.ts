@@ -1,4 +1,4 @@
-import { getToolDefinition } from "./tool-definitions.ts";
+import { getToolDefinition, resolveCanonicalToolName } from "./tool-definitions.ts";
 
 interface PropertySchema {
   type?: string;
@@ -16,7 +16,8 @@ export function validateToolArguments(
   name: string,
   rawArgs: unknown,
 ): Record<string, unknown> {
-  const definition = getToolDefinition(name);
+  const canonicalName = resolveCanonicalToolName(name);
+  const definition = getToolDefinition(canonicalName);
   if (!definition) {
     throw new Error(`Unknown tool: ${name}`);
   }
@@ -87,7 +88,7 @@ export function validateToolArguments(
         for (const item of value) {
           if (
             typeof item !== "string" ||
-            (!item.trim() && name !== "worker_cancel" && key !== "context_files")
+            (!item.trim() && canonicalName !== "CancelTask" && key !== "context_files")
           ) {
             throw new Error(`'${key}' must be an array of non-empty strings.`);
           }
