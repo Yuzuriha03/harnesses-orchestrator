@@ -155,7 +155,6 @@ interface ModelDiscoveryResult {
 }
 
 type FilterMode = 'all' | 'active' | 'done' | 'error';
-type ViewMode = 'timeline' | 'final';
 type MainTab = 'workers' | 'settings';
 
 const ACTIVE_POLL_MS = 850;
@@ -171,19 +170,12 @@ let loadedEvents: StreamEvent[] = [];
 let nextSeq = 0;
 let filterMode: FilterMode = 'all';
 let searchQuery = '';
-let viewMode: ViewMode = 'timeline';
 let autoFollow = true;
 let pollTimer: number | null = null;
 let pollingInFlight = false;
 let canSendChat = false;
-let contextDrawerOpen = false;
-
-const kindVisible = {
-  thinking: true,
-  tools: true,
-  message: true,
-  error: true,
-};
+let promptExpanded = false;
+let lastRenderedSignature = '';
 
 let currentConfig: UserConfig | null = null;
 let currentConfigPath = '';
@@ -195,6 +187,8 @@ let discoverSearchQuery = '';
 const selectedDiscoveredKeys = new Set<string>();
 const openHarnessIds = new Set<string>();
 const openModelIds = new Set<string>();
+const openGroupKeys = new Set<string>();
+const openStepKeys = new Set<string>();
 
 const el = {
   tabWorkers: document.getElementById('tab-workers') as HTMLButtonElement,
@@ -203,7 +197,6 @@ const el = {
   panelSettings: document.getElementById('panel-settings') as HTMLDivElement,
   runningPill: document.getElementById('running-pill') as HTMLSpanElement,
   runningCount: document.getElementById('running-count') as HTMLSpanElement,
-  totalCount: document.getElementById('total-count') as HTMLSpanElement,
   refreshBtn: document.getElementById('refresh-btn') as HTMLButtonElement,
   clearBtn: document.getElementById('clear-btn') as HTMLButtonElement,
   jobSearch: document.getElementById('job-search') as HTMLInputElement,
@@ -211,35 +204,30 @@ const el = {
   emptyList: document.getElementById('empty-list') as HTMLDivElement,
   detailEmpty: document.getElementById('detail-empty') as HTMLDivElement,
   detailBody: document.getElementById('detail-body') as HTMLDivElement,
-  detailStatusBadge: document.getElementById('detail-status-badge') as HTMLSpanElement,
+  detailStatusDot: document.getElementById('detail-status-dot') as HTMLSpanElement,
   detailTitle: document.getElementById('detail-title') as HTMLHeadingElement,
   detailMetaSummary: document.getElementById('detail-meta-summary') as HTMLSpanElement,
   detailIdle: document.getElementById('detail-idle') as HTMLSpanElement,
   detailFallback: document.getElementById('detail-fallback') as HTMLSpanElement,
-  contextToggleBtn: document.getElementById('context-toggle-btn') as HTMLButtonElement,
   moreActionsMenu: document.getElementById('more-actions-menu') as HTMLDetailsElement,
-  togglePromptBtn: document.getElementById('toggle-prompt-btn') as HTMLButtonElement,
   copySessionBtn: document.getElementById('copy-session-btn') as HTMLButtonElement,
   copyOutputBtn: document.getElementById('copy-output-btn') as HTMLButtonElement,
   exportMdBtn: document.getElementById('export-md-btn') as HTMLButtonElement,
   sendChatBtn: document.getElementById('send-chat-btn') as HTMLButtonElement,
   cancelBtn: document.getElementById('cancel-btn') as HTMLButtonElement,
-  filtersMenu: document.getElementById('filters-menu') as HTMLDetailsElement,
-  filtersTrigger: document.getElementById('filters-trigger') as HTMLElement,
+  promptBubble: document.getElementById('prompt-bubble') as HTMLDivElement,
+  detailPromptText: document.getElementById('detail-prompt-text') as HTMLDivElement,
+  promptExpandBtn: document.getElementById('prompt-expand-btn') as HTMLButtonElement,
+  contextFilesBar: document.getElementById('context-files-bar') as HTMLDivElement,
   worktreeBar: document.getElementById('worktree-bar') as HTMLDivElement,
   detailWorktree: document.getElementById('detail-worktree') as HTMLSpanElement,
   wtDiffBtn: document.getElementById('wt-diff-btn') as HTMLButtonElement,
   wtApplyBtn: document.getElementById('wt-apply-btn') as HTMLButtonElement,
   wtRemoveBtn: document.getElementById('wt-remove-btn') as HTMLButtonElement,
-  contextFilesBar: document.getElementById('context-files-bar') as HTMLDivElement,
   wtDiffDetails: document.getElementById('wt-diff-details') as HTMLDetailsElement,
   wtDiffPre: document.getElementById('wt-diff-pre') as HTMLPreElement,
-  promptDetails: document.getElementById('prompt-details') as HTMLDetailsElement,
-  detailPrompt: document.getElementById('detail-prompt') as HTMLPreElement,
   timelinePane: document.getElementById('timeline-pane') as HTMLDivElement,
-  finalPane: document.getElementById('final-pane') as HTMLDivElement,
   eventStream: document.getElementById('event-stream') as HTMLDivElement,
-  finalOutput: document.getElementById('final-output') as HTMLPreElement,
   jumpBottomBtn: document.getElementById('jump-bottom-btn') as HTMLButtonElement,
   steerBar: document.getElementById('steer-bar') as HTMLDivElement,
   steerLinksRow: document.getElementById('steer-links-row') as HTMLDivElement,
@@ -328,21 +316,9 @@ function formatTokens(usage?: JobUsage | null): string {
   return `${fmt(total)} tok`;
 }
 
-function formatTime(tsMs: number): string {
-  try {
-    return new Date(tsMs).toLocaleTimeString([], {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    });
-  } catch {
-    return '';
-  }
-}
-
 function backendLabel(backend: string): string {
   const map: Record<string, string> = {
-    pi: 'Pi CLI',
+    pi: 'Pi',
     codex: 'Codex',
     claude: 'Claude',
     gemini: 'Gemini',
@@ -360,10 +336,21 @@ function shortPath(raw: string): string {
   return parts.slice(-2).join('/');
 }
 
-function oneLine(raw: string, maxLen = 78): string {
+function baseName(raw: string): string {
+  const clean = raw.replace(/\\/g, '/').replace(/\/+$/, '');
+  const parts = clean.split('/').filter(Boolean);
+  return parts[parts.length - 1] || raw;
+}
+
+function oneLine(raw: string, maxLen = 72): string {
   const collapsed = raw.replace(/\s+/g, ' ').trim();
   if (collapsed.length <= maxLen) return collapsed;
   return `${collapsed.slice(0, maxLen - 1)}…`;
+}
+
+function stripContextHeader(prompt: string): string {
+  const match = prompt.match(/^\[Attached Context Files[^\]]*\]\r?\n(?:- [^\r\n]*\r?\n)+\r?\n([\s\S]*)$/);
+  return match ? match[1].trim() : prompt.trim();
 }
 
 function summarizeToolCall(ev: StreamEvent): string {
@@ -374,7 +361,7 @@ function summarizeToolCall(ev: StreamEvent): string {
     try {
       const obj = JSON.parse(text) as Record<string, unknown>;
       const cmd = typeof obj.command === 'string' ? obj.command : typeof obj.cmd === 'string' ? obj.cmd : '';
-      if (cmd) return `Ran ${oneLine(cmd, 68)}`;
+      if (cmd) return `Ran ${oneLine(cmd, 64)}`;
       const filePath =
         (typeof obj.path === 'string' && obj.path) ||
         (typeof obj.file_path === 'string' && obj.file_path) ||
@@ -382,62 +369,401 @@ function summarizeToolCall(ev: StreamEvent): string {
         (typeof obj.Path === 'string' && obj.Path) ||
         '';
       if (filePath) {
-        if (/edit|write|patch|replace/i.test(toolName)) return `Edited ${shortPath(filePath)}`;
-        if (/read|view|open|cat/i.test(toolName)) return `Read ${shortPath(filePath)}`;
-        if (/list|ls|dir/i.test(toolName)) return `Listed ${shortPath(filePath)}`;
-        return `${title || 'Tool'} · ${shortPath(filePath)}`;
+        if (/edit|write|patch|replace/i.test(toolName)) return `Edited ${baseName(filePath)}`;
+        if (/read|view|open|cat/i.test(toolName)) return `Read ${baseName(filePath)}`;
+        if (/list|ls|dir/i.test(toolName)) return `Listed ${baseName(filePath)}`;
+        return `${title.replace(/^Tool call:\s*/i, '') || 'Tool'} ${baseName(filePath)}`;
       }
       const pattern =
         (typeof obj.pattern === 'string' && obj.pattern) ||
         (typeof obj.query === 'string' && obj.query) ||
         '';
-      if (pattern) return `Searched "${oneLine(pattern, 56)}"`;
+      if (pattern) return `Searched "${oneLine(pattern, 52)}"`;
     } catch {
-      // fall through to plain text preview
+      // fall through
     }
   }
-  const cleanTitle = title.replace(/^Tool call:\s*/i, '') || 'Tool call';
+  const cleanTitle = title.replace(/^Tool call:\s*/i, '') || 'Action';
   if (!text) return cleanTitle;
-  return `${cleanTitle} · ${oneLine(text, 62)}`;
+  return `${cleanTitle} · ${oneLine(text, 56)}`;
 }
 
-function summarizeToolResult(ev: StreamEvent): { label: string; isError: boolean } {
-  const title = (ev.title || '').trim();
-  const isError = /^tool error/i.test(title) || /\berror\b/i.test(title);
-  const firstLine = (ev.text || '')
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .find(Boolean);
-  const base = title.replace(/^Tool result:\s*/i, '').trim() || 'Result';
-  if (isError) {
-    return {
-      label: firstLine ? `${title || 'Tool error'}: ${oneLine(firstLine, 64)}` : (title || 'Tool error'),
-      isError: true,
-    };
+/* Safe Pure-DOM Inline & Block Prose Renderer (Zero innerHTML) */
+function appendInlineFormatted(parent: HTMLElement, text: string): void {
+  const tokenRegex = /(`[^`]+`|\*\*[^*]+\*\*)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRegex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parent.append(document.createTextNode(text.slice(lastIndex, match.index)));
+    }
+    const tok = match[0];
+    if (tok.startsWith('`') && tok.endsWith('`')) {
+      const code = document.createElement('code');
+      code.textContent = tok.slice(1, -1);
+      parent.append(code);
+    } else if (tok.startsWith('**') && tok.endsWith('**')) {
+      const strong = document.createElement('strong');
+      strong.textContent = tok.slice(2, -2);
+      parent.append(strong);
+    }
+    lastIndex = match.index + tok.length;
   }
-  return {
-    label: firstLine ? `${base} · ${oneLine(firstLine, 64)}` : base,
-    isError: false,
+  if (lastIndex < text.length) {
+    parent.append(document.createTextNode(text.slice(lastIndex)));
+  }
+}
+
+function buildAssistantTurn(text: string): HTMLElement {
+  const container = document.createElement('div');
+  container.className = 'assistant-turn';
+
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // Fenced code block
+    if (/^\s*```/.test(line)) {
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !/^\s*```/.test(lines[i])) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      const pre = document.createElement('pre');
+      pre.className = 'assistant-code';
+      pre.textContent = codeLines.join('\n');
+      container.append(pre);
+      continue;
+    }
+
+    // Blank line
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+
+    // Heading
+    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if (headingMatch) {
+      const h = document.createElement(headingMatch[1].length <= 2 ? 'h3' : 'h4');
+      appendInlineFormatted(h, headingMatch[2].trim());
+      container.append(h);
+      i += 1;
+      continue;
+    }
+
+    // Bullet / numbered list
+    if (/^\s*(?:[-*•]|\d+[.)])\s+/.test(line)) {
+      const ul = document.createElement('ul');
+      while (i < lines.length && /^\s*(?:[-*•]|\d+[.)])\s+/.test(lines[i])) {
+        const li = document.createElement('li');
+        const cleaned = lines[i].replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '');
+        appendInlineFormatted(li, cleaned);
+        ul.append(li);
+        i += 1;
+      }
+      container.append(ul);
+      continue;
+    }
+
+    // Paragraph (join contiguous plain lines)
+    const paraLines: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^\s*```/.test(lines[i]) &&
+      !/^#{1,4}\s+/.test(lines[i]) &&
+      !/^\s*(?:[-*•]|\d+[.)])\s+/.test(lines[i])
+    ) {
+      paraLines.push(lines[i]);
+      i += 1;
+    }
+    const p = document.createElement('p');
+    appendInlineFormatted(p, paraLines.join('\n'));
+    container.append(p);
+  }
+
+  return container;
+}
+
+interface PairedStep {
+  key: string;
+  label: string;
+  inputText?: string;
+  outputText?: string;
+  isError: boolean;
+}
+
+type ThreadBlock =
+  | { kind: 'activity'; key: string; steps: PairedStep[] }
+  | { kind: 'message'; seq: number; text: string }
+  | { kind: 'error'; seq: number; text: string };
+
+/**
+ * Transform raw stream events into a clean Antigravity-style conversation:
+ * - Thinking chains are completely omitted (never shown).
+ * - Consecutive tool calls + results are paired into single steps and collapsed
+ *   into one quiet expandable activity group between assistant messages.
+ * - Routine status/stderr chatter stays tucked inside the activity group.
+ */
+function buildThreadBlocks(events: StreamEvent[]): ThreadBlock[] {
+  const blocks: ThreadBlock[] = [];
+  let currentSteps: PairedStep[] = [];
+  let currentGroupKey = '';
+
+  const flushActivity = () => {
+    if (currentSteps.length === 0) return;
+    blocks.push({ kind: 'activity', key: currentGroupKey, steps: currentSteps });
+    currentSteps = [];
+    currentGroupKey = '';
   };
+
+  for (const ev of events) {
+    // Strictly hide thinking chains
+    if (ev.kind === 'thinking') continue;
+
+    if (ev.kind === 'message') {
+      const txt = (ev.text || '').trim();
+      if (!txt) continue;
+      flushActivity();
+      blocks.push({ kind: 'message', seq: ev.seq, text: txt });
+      continue;
+    }
+
+    if (ev.kind === 'error') {
+      const txt = (ev.text || ev.title || '').trim();
+      if (!txt) continue;
+      flushActivity();
+      blocks.push({ kind: 'error', seq: ev.seq, text: txt });
+      continue;
+    }
+
+    if (ev.kind === 'tool_call') {
+      if (!currentGroupKey) currentGroupKey = `g-${ev.seq}`;
+      currentSteps.push({
+        key: `s-${ev.seq}`,
+        label: summarizeToolCall(ev),
+        inputText: (ev.text || '').trim() || undefined,
+        isError: false,
+      });
+      continue;
+    }
+
+    if (ev.kind === 'tool_result') {
+      const title = (ev.title || '').trim();
+      const isErr = /^tool error/i.test(title) || /\berror\b/i.test(title);
+      const out = (ev.text || '').trim();
+      const prev = currentSteps[currentSteps.length - 1];
+      // Pair directly with the preceding tool_call that has no output yet
+      if (prev && prev.outputText === undefined) {
+        prev.outputText = out;
+        if (isErr) prev.isError = true;
+      } else {
+        if (!currentGroupKey) currentGroupKey = `g-${ev.seq}`;
+        const firstLine = out.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+        currentSteps.push({
+          key: `s-${ev.seq}`,
+          label: firstLine ? oneLine(firstLine, 64) : (title || 'Step output'),
+          outputText: out || undefined,
+          isError: isErr,
+        });
+      }
+      continue;
+    }
+
+    if (ev.kind === 'stderr') {
+      const out = (ev.text || '').trim();
+      if (!out) continue;
+      if (!currentGroupKey) currentGroupKey = `g-${ev.seq}`;
+      currentSteps.push({
+        key: `s-${ev.seq}`,
+        label: `stderr · ${oneLine(out, 58)}`,
+        outputText: out,
+        isError: false,
+      });
+      continue;
+    }
+
+    // Quietly ignore routine status events like "Started" / "Completed" / "Queued"
+    // unless it's a meaningful transition like Fallback or Worktree applied
+    if (ev.kind === 'status') {
+      const t = (ev.title || '').toLowerCase();
+      if (t.includes('fallback') || t.includes('worktree') || t.includes('follow-up')) {
+        if (!currentGroupKey) currentGroupKey = `g-${ev.seq}`;
+        currentSteps.push({
+          key: `s-${ev.seq}`,
+          label: ev.text ? `${ev.title}: ${oneLine(ev.text, 64)}` : (ev.title || 'Update'),
+          isError: false,
+        });
+      }
+    }
+  }
+
+  flushActivity();
+  return blocks;
 }
 
-function eventGroupForKind(kind: string): keyof typeof kindVisible | null {
-  if (kind === 'thinking') return 'thinking';
-  if (kind === 'tool_call' || kind === 'tool_result') return 'tools';
-  if (kind === 'message') return 'message';
-  if (kind === 'error' || kind === 'stderr') return 'error';
-  return null;
+function buildActivityGroupElement(
+  block: Extract<ThreadBlock, { kind: 'activity' }>,
+  isLiveTail: boolean,
+): HTMLElement {
+  const details = document.createElement('details');
+  details.className = 'activity-group';
+  details.open = openGroupKeys.has(block.key);
+  details.addEventListener('toggle', () => {
+    if (details.open) openGroupKeys.add(block.key);
+    else openGroupKeys.delete(block.key);
+  });
+
+  const summary = document.createElement('summary');
+  summary.className = 'activity-summary';
+
+  const chevron = document.createElement('span');
+  chevron.className = 'activity-chevron';
+  chevron.setAttribute('aria-hidden', 'true');
+  chevron.textContent = '▸';
+
+  const textSpan = document.createElement('span');
+  textSpan.className = 'activity-summary-text';
+  const count = block.steps.length;
+  const lastStep = block.steps[count - 1];
+
+  if (isLiveTail) {
+    const dot = document.createElement('span');
+    dot.className = 'pulse-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    textSpan.textContent = `${lastStep.label} (${count} step${count === 1 ? '' : 's'})`;
+    summary.append(chevron, dot, textSpan);
+  } else {
+    const errCount = block.steps.filter((s) => s.isError).length;
+    const suffix = errCount > 0 ? ` · ${errCount} error${errCount === 1 ? '' : 's'}` : '';
+    textSpan.textContent = `${count} step${count === 1 ? '' : 's'}${suffix}`;
+    summary.append(chevron, textSpan);
+  }
+
+  const list = document.createElement('div');
+  list.className = 'activity-steps';
+
+  for (const step of block.steps) {
+    const hasBody = Boolean(step.inputText || step.outputText);
+    if (!hasBody) {
+      const simple = document.createElement('div');
+      simple.className = 'step-summary';
+      const dot = document.createElement('span');
+      dot.className = 'status-dot';
+      dot.dataset.status = step.isError ? 'error' : 'done';
+      const lbl = document.createElement('span');
+      lbl.className = 'step-label';
+      lbl.textContent = step.label;
+      simple.append(dot, lbl);
+      list.append(simple);
+      continue;
+    }
+
+    const row = document.createElement('details');
+    row.className = 'step-row';
+    if (step.isError) row.dataset.isError = 'true';
+    row.open = openStepKeys.has(step.key);
+    row.addEventListener('toggle', () => {
+      if (row.open) openStepKeys.add(step.key);
+      else openStepKeys.delete(step.key);
+    });
+
+    const rowSummary = document.createElement('summary');
+    rowSummary.className = 'step-summary';
+    const dot = document.createElement('span');
+    dot.className = 'status-dot';
+    dot.dataset.status = step.isError ? 'error' : 'done';
+    const lbl = document.createElement('span');
+    lbl.className = 'step-label';
+    lbl.textContent = step.label;
+    rowSummary.append(dot, lbl);
+    row.append(rowSummary);
+
+    const body = document.createElement('div');
+    body.className = 'step-body';
+    if (step.inputText) {
+      const preIn = document.createElement('pre');
+      preIn.className = 'step-pre';
+      preIn.textContent = step.inputText;
+      body.append(preIn);
+    }
+    if (step.outputText) {
+      const preOut = document.createElement('pre');
+      preOut.className = 'step-pre';
+      preOut.textContent = step.outputText;
+      body.append(preOut);
+    }
+    row.append(body);
+    list.append(row);
+  }
+
+  details.append(summary, list);
+  return details;
 }
 
-function isEventVisible(kind: string): boolean {
-  const g = eventGroupForKind(kind);
-  return g ? kindVisible[g] : true;
-}
+function renderThread(job: JobDetail, force = false): void {
+  const isActive = job.status === 'running' || job.status === 'queued';
+  const sig = `${job.job_id}:${job.status}:${loadedEvents.length}:${job.final_output?.length ?? 0}:${job.error ?? ''}`;
+  if (!force && sig === lastRenderedSignature) return;
+  lastRenderedSignature = sig;
 
-function updateFiltersBadge(): void {
-  const hiddenCount = Object.values(kindVisible).filter((v) => !v).length;
-  el.filtersTrigger.textContent = hiddenCount > 0 ? `Filters (${4 - hiddenCount}/4)` : 'Filters';
-  el.filtersTrigger.classList.toggle('has-active-filter', hiddenCount > 0);
+  const shouldStick = autoFollow;
+  const blocks = buildThreadBlocks(loadedEvents);
+  const frag = document.createDocumentFragment();
+
+  let hasMessage = false;
+  let hasError = false;
+  blocks.forEach((block, idx) => {
+    if (block.kind === 'activity') {
+      const isLiveTail = isActive && idx === blocks.length - 1;
+      frag.append(buildActivityGroupElement(block, isLiveTail));
+    } else if (block.kind === 'message') {
+      hasMessage = true;
+      frag.append(buildAssistantTurn(block.text));
+    } else if (block.kind === 'error') {
+      hasError = true;
+      const errDiv = document.createElement('div');
+      errDiv.className = 'error-callout';
+      errDiv.textContent = block.text;
+      frag.append(errDiv);
+    }
+  });
+
+  // Fallback when final_output or error exists without a streamed message/error event
+  if (!hasMessage && job.final_output?.trim()) {
+    frag.append(buildAssistantTurn(job.final_output.trim()));
+  }
+  if (!hasError && job.error?.trim()) {
+    const errDiv = document.createElement('div');
+    errDiv.className = 'error-callout';
+    errDiv.textContent = job.error.trim();
+    frag.append(errDiv);
+  }
+
+  // Quiet working indicator when active and no steps have arrived yet
+  if (isActive && blocks.length === 0) {
+    const working = document.createElement('div');
+    working.className = 'working-line';
+    const dot = document.createElement('span');
+    dot.className = 'pulse-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    const txt = document.createElement('span');
+    txt.textContent = job.status === 'queued' ? 'Waiting for a worker slot...' : 'Working...';
+    working.append(dot, txt);
+    frag.append(working);
+  }
+
+  el.eventStream.replaceChildren(frag);
+  if (shouldStick) {
+    scrollToBottom();
+  } else {
+    el.jumpBottomBtn.hidden = false;
+  }
 }
 
 function matchesFilter(job: JobSummary): boolean {
@@ -507,7 +833,6 @@ function renderCounters(): void {
   const finished = jobs.length - running;
   el.runningCount.textContent = String(running);
   el.runningPill.hidden = running === 0;
-  el.totalCount.textContent = String(jobs.length);
   el.clearBtn.hidden = finished === 0;
 }
 
@@ -610,12 +935,11 @@ function buildJobCardButton(
   titleWrap.append(dot, title);
 
   const elapsed = document.createElement('span');
-  elapsed.className = 'mono muted';
+  elapsed.className = 'mono';
   elapsed.textContent = formatElapsed(job.elapsed_seconds);
 
   top.append(titleWrap, elapsed);
 
-  // Clean 2nd line: short model + at most one high-signal badge (AGY minimal style)
   const sub = document.createElement('div');
   sub.className = 'job-card-sub';
   const modelSpan = document.createElement('span');
@@ -681,13 +1005,11 @@ function renderDetailHeader(job: JobDetail): void {
   el.detailEmpty.hidden = true;
   el.detailBody.hidden = false;
 
-  el.detailStatusBadge.textContent = job.status;
-  el.detailStatusBadge.dataset.status = job.status;
+  el.detailStatusDot.dataset.status = job.status;
   el.detailTitle.textContent = job.label || job.job_id;
 
   const metaParts = [
-    backendLabel(job.backend),
-    job.model,
+    `${backendLabel(job.backend)} · ${job.model}`,
     job.reasoning_effort || null,
     formatElapsed(job.elapsed_seconds),
     formatTokens(job.usage) || null,
@@ -717,31 +1039,34 @@ function renderDetailHeader(job: JobDetail): void {
 
   el.sendChatBtn.hidden = !canSendChat;
 
+  // Compact user prompt bubble
+  const cleanPrompt = stripContextHeader(job.prompt || job.prompt_preview || '');
+  const ctxFiles = Array.isArray(job.context_files) ? job.context_files : [];
+  el.promptBubble.hidden = !cleanPrompt && ctxFiles.length === 0;
+  el.detailPromptText.textContent = cleanPrompt;
+  el.detailPromptText.classList.toggle('clamped', !promptExpanded);
+  const isLongPrompt = cleanPrompt.length > 180 || cleanPrompt.split('\n').length > 3;
+  el.promptExpandBtn.hidden = !isLongPrompt;
+  el.promptExpandBtn.textContent = promptExpanded ? 'Show less' : 'Show more';
+
+  el.contextFilesBar.hidden = ctxFiles.length === 0;
+  el.contextFilesBar.replaceChildren();
+  for (const f of ctxFiles) {
+    const pill = document.createElement('span');
+    pill.className = 'file-pill';
+    pill.textContent = baseName(f);
+    pill.title = f;
+    el.contextFilesBar.append(pill);
+  }
+
+  // Worktree dock above composer
   if (job.worktree) {
     el.worktreeBar.hidden = false;
-    el.detailWorktree.textContent = `worktree · ${shortPath(job.worktree)}`;
+    el.detailWorktree.textContent = `Isolated worktree · ${baseName(job.worktree)}`;
     el.detailWorktree.title = job.worktree;
   } else {
     el.worktreeBar.hidden = true;
     el.wtDiffDetails.hidden = true;
-  }
-
-  const ctxFiles = Array.isArray(job.context_files) ? job.context_files : [];
-  el.contextToggleBtn.hidden = ctxFiles.length === 0;
-  if (ctxFiles.length > 0) {
-    el.contextToggleBtn.textContent = `${ctxFiles.length} context file${ctxFiles.length === 1 ? '' : 's'}`;
-  } else {
-    contextDrawerOpen = false;
-  }
-  el.contextFilesBar.hidden = !contextDrawerOpen || ctxFiles.length === 0;
-  el.contextFilesBar.replaceChildren();
-  if (ctxFiles.length > 0) {
-    for (const f of ctxFiles) {
-      const chip = document.createElement('span');
-      chip.className = 'meta-chip mono';
-      chip.textContent = f;
-      el.contextFilesBar.append(chip);
-    }
   }
 
   const isActive = job.status === 'running' || job.status === 'queued';
@@ -749,188 +1074,10 @@ function renderDetailHeader(job: JobDetail): void {
   el.cancelBtn.disabled = false;
   el.wtApplyBtn.disabled = isActive;
   el.wtApplyBtn.title = isActive
-    ? 'Wait for the worker to finish before applying worktree changes'
-    : 'Run conflict check and safely apply worktree changes to main workspace';
+    ? 'Wait for the worker to finish before applying changes'
+    : 'Check for conflicts and apply worktree changes to main workspace';
 
   renderSteerBar(job);
-
-  el.detailPrompt.textContent = job.prompt || job.prompt_preview || '(no prompt)';
-  el.togglePromptBtn.textContent = el.promptDetails.hidden ? 'Show Prompt' : 'Hide Prompt';
-
-  const finalText = job.final_output || job.error || (isActive ? '(Worker still running...)' : '(No output)');
-  el.finalOutput.textContent = finalText;
-}
-
-function buildStepDetails(
-  kind: string,
-  label: string,
-  bodyText: string,
-  tsMs: number,
-  options: { isError?: boolean } = {},
-): HTMLElement {
-  const details = document.createElement('details');
-  details.className = 'step-row';
-  details.dataset.kind = kind;
-  if (options.isError) details.dataset.isError = 'true';
-
-  const summary = document.createElement('summary');
-  summary.className = 'step-summary';
-
-  const chevron = document.createElement('span');
-  chevron.className = 'step-chevron';
-  chevron.setAttribute('aria-hidden', 'true');
-  chevron.textContent = '▸';
-
-  const dot = document.createElement('span');
-  dot.className = 'step-dot';
-  dot.setAttribute('aria-hidden', 'true');
-
-  const textSpan = document.createElement('span');
-  textSpan.className = 'step-label';
-  textSpan.textContent = label;
-
-  const ts = document.createElement('span');
-  ts.className = 'step-time mono';
-  ts.textContent = formatTime(tsMs);
-
-  summary.append(chevron, dot, textSpan, ts);
-  details.append(summary);
-
-  if (bodyText) {
-    const body = document.createElement('div');
-    body.className = 'step-body';
-    const pre = document.createElement('pre');
-    pre.className = 'event-pre';
-    pre.textContent = bodyText;
-    body.append(pre);
-    details.append(body);
-  }
-
-  return details;
-}
-
-function buildEventElement(ev: StreamEvent): HTMLElement {
-  const wrap = document.createElement('article');
-  wrap.className = 'event-item';
-  wrap.dataset.kind = ev.kind;
-  wrap.dataset.seq = String(ev.seq);
-  wrap.hidden = !isEventVisible(ev.kind);
-
-  // Quiet inline status caption (no box)
-  if (ev.kind === 'status') {
-    const line = document.createElement('div');
-    line.className = 'event-status-line';
-    const dot = document.createElement('span');
-    dot.className = 'step-dot';
-    dot.setAttribute('aria-hidden', 'true');
-    const txt = document.createElement('span');
-    txt.className = 'event-status-text';
-    const caption = ev.text ? `${ev.title ? `${ev.title} · ` : ''}${oneLine(ev.text, 96)}` : (ev.title || 'Status');
-    txt.textContent = caption;
-    const ts = document.createElement('span');
-    ts.className = 'step-time mono';
-    ts.textContent = formatTime(ev.ts_ms);
-    line.append(dot, txt, ts);
-    wrap.append(line);
-    return wrap;
-  }
-
-  // Collapsed 1-line thinking row
-  if (ev.kind === 'thinking') {
-    const preview = oneLine(ev.text || '', 68);
-    const label = preview ? `Thought · ${preview}` : 'Thought';
-    wrap.append(buildStepDetails('thinking', label, ev.text || '', ev.ts_ms));
-    return wrap;
-  }
-
-  // Collapsed 1-line human-readable tool call
-  if (ev.kind === 'tool_call') {
-    const label = summarizeToolCall(ev);
-    wrap.append(buildStepDetails('tool_call', label, ev.text || '', ev.ts_ms));
-    return wrap;
-  }
-
-  // Collapsed 1-line tool result (errors highlighted)
-  if (ev.kind === 'tool_result') {
-    const { label, isError } = summarizeToolResult(ev);
-    wrap.append(buildStepDetails('tool_result', label, ev.text || '', ev.ts_ms, { isError }));
-    return wrap;
-  }
-
-  // Collapsed 1-line stderr warning
-  if (ev.kind === 'stderr') {
-    const label = `stderr · ${oneLine(ev.text || '', 68)}`;
-    wrap.append(buildStepDetails('stderr', label, ev.text || '', ev.ts_ms));
-    return wrap;
-  }
-
-  // Always-visible error callout
-  if (ev.kind === 'error') {
-    const card = document.createElement('div');
-    card.className = 'event-error-card';
-    const head = document.createElement('div');
-    head.className = 'event-error-head';
-    const title = document.createElement('span');
-    title.textContent = ev.title || 'Error';
-    const ts = document.createElement('span');
-    ts.className = 'mono';
-    ts.textContent = formatTime(ev.ts_ms);
-    head.append(title, ts);
-    card.append(head);
-    if (ev.text) {
-      const pre = document.createElement('pre');
-      pre.className = 'event-error-pre';
-      pre.textContent = ev.text;
-      card.append(pre);
-    }
-    wrap.append(card);
-    return wrap;
-  }
-
-  // Hero assistant message
-  const card = document.createElement('div');
-  card.className = 'event-message-card';
-  const head = document.createElement('div');
-  head.className = 'event-message-head';
-  const title = document.createElement('span');
-  title.textContent = ev.title || 'Assistant';
-  const ts = document.createElement('span');
-  ts.className = 'mono';
-  ts.textContent = formatTime(ev.ts_ms);
-  head.append(title, ts);
-  card.append(head);
-
-  if (ev.text) {
-    const body = document.createElement('div');
-    body.className = 'event-message-text';
-    body.textContent = ev.text;
-    card.append(body);
-  }
-  wrap.append(card);
-  return wrap;
-}
-
-function applyEventVisibility(): void {
-  for (const node of el.eventStream.querySelectorAll<HTMLElement>('.event-item')) {
-    node.hidden = !isEventVisible(node.dataset.kind || '');
-  }
-  updateFiltersBadge();
-}
-
-function appendEvents(events: StreamEvent[]): void {
-  if (events.length === 0) return;
-  const shouldStick = autoFollow && viewMode === 'timeline';
-  const frag = document.createDocumentFragment();
-  for (const ev of events) {
-    loadedEvents.push(ev);
-    frag.append(buildEventElement(ev));
-  }
-  el.eventStream.append(frag);
-  if (shouldStick) {
-    scrollToBottom();
-  } else if (viewMode === 'timeline') {
-    el.jumpBottomBtn.hidden = false;
-  }
 }
 
 async function selectJob(jobId: string): Promise<void> {
@@ -939,16 +1086,16 @@ async function selectJob(jobId: string): Promise<void> {
     loadedEvents = [];
     nextSeq = 0;
     autoFollow = true;
-    contextDrawerOpen = false;
+    promptExpanded = false;
+    lastRenderedSignature = '';
+    openGroupKeys.clear();
+    openStepKeys.clear();
     el.eventStream.replaceChildren();
     el.jumpBottomBtn.hidden = true;
     el.wtDiffDetails.hidden = true;
-    el.promptDetails.hidden = true;
-    el.promptDetails.open = false;
     el.steerFeedback.hidden = true;
     el.steerFeedback.textContent = '';
     el.moreActionsMenu.open = false;
-    el.filtersMenu.open = false;
     renderJobList();
   }
   await refreshSelectedJob();
@@ -964,11 +1111,18 @@ async function refreshSelectedJob(): Promise<void> {
   selectedDetail = data.job;
   renderDetailHeader(data.job);
   if (Array.isArray(data.events) && data.events.length > 0) {
-    appendEvents(data.events);
+    const existingSeqs = new Set(loadedEvents.map((e) => e.seq));
+    for (const ev of data.events) {
+      if (!existingSeqs.has(ev.seq)) {
+        existingSeqs.add(ev.seq);
+        loadedEvents.push(ev);
+      }
+    }
   }
   if (typeof data.next_seq === 'number') {
     nextSeq = Math.max(nextSeq, data.next_seq);
   }
+  renderThread(data.job);
 }
 
 function applyJobList(nextJobs: JobSummary[]): void {
@@ -980,6 +1134,7 @@ function applyJobList(nextJobs: JobSummary[]): void {
     selectedJobId = jobs.length > 0 ? jobs[0].job_id : null;
     loadedEvents = [];
     nextSeq = 0;
+    lastRenderedSignature = '';
     el.eventStream.replaceChildren();
     if (!selectedJobId) {
       selectedDetail = null;
@@ -1019,7 +1174,7 @@ function scheduleNextPoll(): void {
   }, hasActive ? ACTIVE_POLL_MS : IDLE_POLL_MS);
 }
 
-/* ==================== Settings & Probes (AGY Compact Accordions) ==================== */
+/* ==================== Flat AGY Settings ==================== */
 
 function parseCsv(val: string): string[] {
   return val
@@ -1041,13 +1196,13 @@ function renderProfileSelects(cfg: UserConfig): void {
     if (allowEmpty) {
       const noneOpt = document.createElement('option');
       noneOpt.value = '';
-      noneOpt.textContent = 'None (disabled)';
+      noneOpt.textContent = 'None';
       select.append(noneOpt);
     }
     for (const m of cfg.models) {
       const opt = document.createElement('option');
       opt.value = m.id;
-      opt.textContent = `${m.label || m.id} (${m.harness} · ${m.model})`;
+      opt.textContent = m.label || `${m.harness} · ${m.model}`;
       select.append(opt);
     }
     select.value = current || '';
@@ -1078,15 +1233,6 @@ function renderHarnessesEditor(cfg: UserConfig): void {
     const left = document.createElement('div');
     left.className = 'accordion-left';
 
-    const cb = document.createElement('input');
-    cb.type = 'checkbox';
-    cb.className = 'toggle-switch';
-    cb.checked = h.enabled;
-    cb.setAttribute('aria-label', `Enable ${h.displayName}`);
-    cb.addEventListener('click', (e) => {
-      e.stopPropagation();
-    });
-
     const titleStack = document.createElement('div');
     titleStack.className = 'accordion-title-stack';
     const titleSpan = document.createElement('span');
@@ -1096,27 +1242,32 @@ function renderHarnessesEditor(cfg: UserConfig): void {
     subSpan.className = 'accordion-sub mono';
     subSpan.textContent = h.id === h.type ? h.id : `${h.id} · ${h.type}`;
     titleStack.append(titleSpan, subSpan);
-    left.append(cb, titleStack);
+    left.append(titleStack);
+
+    const right = document.createElement('div');
+    right.className = 'accordion-right';
 
     const probe = probesById.get(h.id);
-    const badge = document.createElement('span');
-    badge.className = 'status-badge';
-    const syncBadge = () => {
-      if (probe) {
-        badge.dataset.status = probe.installed ? 'installed' : 'missing';
-        badge.textContent = probe.installed
-          ? (probe.version ? `OK · ${probe.version.slice(0, 18)}` : 'Installed')
-          : 'Not Found';
-      } else {
-        badge.dataset.status = h.enabled ? 'enabled' : '';
-        badge.textContent = h.enabled ? 'Enabled' : 'Disabled';
-      }
-    };
-    syncBadge();
+    if (probe) {
+      const badge = document.createElement('span');
+      badge.className = 'status-badge';
+      badge.dataset.status = probe.installed ? 'installed' : 'missing';
+      badge.textContent = probe.installed
+        ? (probe.version ? probe.version.slice(0, 18) : 'Installed')
+        : 'Not found';
+      right.append(badge);
+    }
 
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'toggle-switch';
+    cb.checked = h.enabled;
+    cb.setAttribute('aria-label', `Enable ${h.displayName}`);
+    cb.addEventListener('click', (e) => {
+      e.stopPropagation();
+    });
     cb.addEventListener('change', () => {
       h.enabled = cb.checked;
-      syncBadge();
       syncRawJson();
     });
 
@@ -1125,10 +1276,7 @@ function renderHarnessesEditor(cfg: UserConfig): void {
     chevron.setAttribute('aria-hidden', 'true');
     chevron.textContent = '▸';
 
-    const right = document.createElement('div');
-    right.className = 'accordion-right';
-    right.append(badge, chevron);
-
+    right.append(cb, chevron);
     summary.append(left, right);
     row.append(summary);
 
@@ -1173,10 +1321,10 @@ function renderHarnessesEditor(cfg: UserConfig): void {
     };
 
     grid.append(
-      makeTextField(`h-cmd-${h.id}`, 'Command Override', h.command || '', 'Auto-detect if blank', (v) => {
+      makeTextField(`h-cmd-${h.id}`, 'Command override', h.command || '', 'Auto-detect if blank', (v) => {
         h.command = v.trim() || undefined;
       }),
-      makeTextField(`h-args-${h.id}`, 'Extra Args', (h.extraArgs || []).join(' '), '--flag value', (v) => {
+      makeTextField(`h-args-${h.id}`, 'Extra args', (h.extraArgs || []).join(' '), '--flag value', (v) => {
         const parsed = parseArgsText(v);
         h.extraArgs = parsed.length ? parsed : undefined;
       }),
@@ -1184,10 +1332,10 @@ function renderHarnessesEditor(cfg: UserConfig): void {
 
     if (h.type === 'custom') {
       grid.append(
-        makeTextField(`h-tpl-${h.id}`, 'Args Template', (h.argsTemplate || []).join(' '), '--model {{model}} {{prompt}}', (v) => {
+        makeTextField(`h-tpl-${h.id}`, 'Args template', (h.argsTemplate || []).join(' '), '--model {{model}} {{prompt}}', (v) => {
           h.argsTemplate = parseArgsText(v);
         }),
-        makeTextField(`h-rtpl-${h.id}`, 'Resume Args Template', (h.resumeArgsTemplate || []).join(' '), '--resume {{session_id}}', (v) => {
+        makeTextField(`h-rtpl-${h.id}`, 'Resume template', (h.resumeArgsTemplate || []).join(' '), '--resume {{session_id}}', (v) => {
           const parsed = parseArgsText(v);
           h.resumeArgsTemplate = parsed.length ? parsed : undefined;
         }),
@@ -1197,7 +1345,7 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       modeField.className = 'field';
       const ml = document.createElement('label');
       ml.htmlFor = `h-pmode-${h.id}`;
-      ml.textContent = 'Prompt Delivery';
+      ml.textContent = 'Prompt delivery';
       const sel = document.createElement('select');
       sel.id = `h-pmode-${h.id}`;
       for (const optVal of ['stdin', 'arg'] as const) {
@@ -1223,7 +1371,7 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'danger-btn';
-      delBtn.textContent = 'Remove Harness';
+      delBtn.textContent = 'Remove harness';
       delBtn.addEventListener('click', () => {
         openHarnessIds.delete(h.id);
         delete cfg.harnesses[h.id];
@@ -1264,12 +1412,12 @@ function renderModelsEditor(cfg: UserConfig): void {
     titleSpan.textContent = m.label || m.id;
     const subSpan = document.createElement('span');
     subSpan.className = 'accordion-sub mono';
-    subSpan.textContent = `${m.harness} · ${m.model}`;
+    subSpan.textContent = m.model;
     titleStack.append(titleSpan, subSpan);
     left.append(titleStack);
 
     const roleBadge = document.createElement('span');
-    roleBadge.className = 'meta-chip';
+    roleBadge.className = 'status-badge';
     roleBadge.textContent = (m.role as string) === 'review' ? 'advisor' : m.role;
 
     const chevron = document.createElement('span');
@@ -1326,7 +1474,6 @@ function renderModelsEditor(cfg: UserConfig): void {
     hSel.value = m.harness;
     hSel.addEventListener('change', () => {
       m.harness = hSel.value;
-      subSpan.textContent = `${m.harness} · ${m.model}`;
       syncRawJson();
     });
     harnessField.append(hl, hSel);
@@ -1359,21 +1506,21 @@ function renderModelsEditor(cfg: UserConfig): void {
         if (openModelIds.delete(prev) && m.id) openModelIds.add(m.id);
         renderProfileSelects(cfg);
       }),
-      addInput('label', 'Display Label', m.label, (v) => {
+      addInput('label', 'Label', m.label, (v) => {
         m.label = v;
         titleSpan.textContent = m.label || m.id;
       }),
       harnessField,
-      addInput('slug', 'CLI Model Slug', m.model, (v) => {
+      addInput('slug', 'Model slug', m.model, (v) => {
         m.model = v.trim();
-        subSpan.textContent = `${m.harness} · ${m.model}`;
+        subSpan.textContent = m.model;
       }),
       roleField,
-      addInput('efforts', 'Supported Efforts (CSV)', (m.supportedEfforts || []).join(', '), (v) => {
+      addInput('efforts', 'Efforts (CSV)', (m.supportedEfforts || []).join(', '), (v) => {
         const list = parseCsv(v);
         m.supportedEfforts = list.length ? list : undefined;
       }),
-      addInput('defeff', 'Default Effort', m.defaultEffort || '', (v) => {
+      addInput('defeff', 'Default effort', m.defaultEffort || '', (v) => {
         m.defaultEffort = v.trim() || null;
       }),
       addInput('aliases', 'Aliases (CSV)', (m.aliases || []).join(', '), (v) => {
@@ -1387,7 +1534,7 @@ function renderModelsEditor(cfg: UserConfig): void {
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
     delBtn.className = 'danger-btn';
-    delBtn.textContent = 'Delete Profile';
+    delBtn.textContent = 'Delete profile';
     delBtn.addEventListener('click', () => {
       openModelIds.delete(m.id);
       cfg.models.splice(idx, 1);
@@ -1496,7 +1643,7 @@ function filteredDiscoveredModels(): DiscoveredModel[] {
 
 function updateDiscoverImportButton(): void {
   const count = selectedDiscoveredKeys.size;
-  el.discoverImportBtn.textContent = `Import Selected (${count})`;
+  el.discoverImportBtn.textContent = `Import (${count})`;
   el.discoverImportBtn.disabled = count === 0;
 }
 
@@ -1505,8 +1652,8 @@ function renderDiscoverPanel(): void {
   el.discoverSummary.textContent = `Discovered ${discoveredModels.length} models`;
   el.discoverSub.textContent =
     withModels.length > 0
-      ? `Across ${withModels.length} CLI harness${withModels.length === 1 ? '' : 'es'} — select models to import`
-      : 'No local CLI model catalogs found';
+      ? `Across ${withModels.length} CLI harness${withModels.length === 1 ? '' : 'es'}`
+      : 'No local CLI catalogs found';
 
   el.discoverHarnessFilters.replaceChildren();
   const makePill = (id: string, text: string) => {
@@ -1562,7 +1709,7 @@ function renderDiscoverPanel(): void {
     labelSpan.textContent = m.label;
 
     const harnessChip = document.createElement('span');
-    harnessChip.className = 'meta-chip';
+    harnessChip.className = 'status-badge';
     harnessChip.textContent = backendLabel(m.harnessType);
 
     top.append(labelSpan, harnessChip);
@@ -1628,13 +1775,13 @@ async function runModelDiscovery(): Promise<void> {
       renderDiscoverPanel();
       el.discoverPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       const newCount = discoveredModels.filter((m) => !isModelAlreadyConfigured(currentConfig, m)).length;
-      showBanner(`Discovered ${discoveredModels.length} models (${newCount} new). Select models to import.`, 'info');
+      showBanner(`Discovered ${discoveredModels.length} models (${newCount} new).`, 'info');
     }
   } finally {
     el.discoverModelsBtn.disabled = false;
     el.discoverModelsBtnInline.disabled = false;
-    el.discoverModelsBtn.textContent = 'Discover Models';
-    el.discoverModelsBtnInline.textContent = 'Discover from CLIs';
+    el.discoverModelsBtn.textContent = 'Discover';
+    el.discoverModelsBtnInline.textContent = 'Discover';
   }
 }
 
@@ -1677,9 +1824,9 @@ function importSelectedDiscoveredModels(): void {
     renderDiscoverPanel();
     const hint =
       disabledHarnesses.size > 0
-        ? ` Remember to enable ${[...disabledHarnesses].join(', ')} in CLI Harnesses and click Save.`
+        ? ` Enable ${[...disabledHarnesses].join(', ')} and click Save.`
         : ' Click Save to apply.';
-    showBanner(`Imported ${imported} model profile${imported === 1 ? '' : 's'}.${hint}`, 'success');
+    showBanner(`Imported ${imported} profile${imported === 1 ? '' : 's'}.${hint}`, 'success');
   }
 }
 
@@ -1693,7 +1840,7 @@ async function saveConfig(cfg: UserConfig): Promise<void> {
       currentConfig = structuredClone(saved.config);
       currentConfigPath = saved.config_path || currentConfigPath;
       renderSettings(currentConfig);
-      showBanner('Settings saved and hot-reloaded.', 'success');
+      showBanner('Settings saved.', 'success');
     }
   } finally {
     el.saveConfigBtn.disabled = false;
@@ -1702,20 +1849,16 @@ async function saveConfig(cfg: UserConfig): Promise<void> {
 
 /* ==================== Event Wiring ==================== */
 
-// Light-dismiss dropdown menus on outside click or Escape
 document.addEventListener('click', (e) => {
   const target = e.target as Node | null;
-  for (const menu of [el.moreActionsMenu, el.filtersMenu]) {
-    if (menu.open && target && !menu.contains(target)) {
-      menu.open = false;
-    }
+  if (el.moreActionsMenu.open && target && !el.moreActionsMenu.contains(target)) {
+    el.moreActionsMenu.open = false;
   }
 });
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     el.moreActionsMenu.open = false;
-    el.filtersMenu.open = false;
   }
 });
 
@@ -1748,39 +1891,10 @@ for (const btn of document.querySelectorAll<HTMLButtonElement>('.sidebar .filter
   });
 }
 
-for (const btn of document.querySelectorAll<HTMLButtonElement>('.view-btn')) {
-  btn.addEventListener('click', () => {
-    viewMode = (btn.dataset.view as ViewMode) || 'timeline';
-    for (const s of document.querySelectorAll<HTMLButtonElement>('.view-btn')) {
-      s.setAttribute('aria-pressed', String(s === btn));
-    }
-    el.timelinePane.hidden = viewMode !== 'timeline';
-    el.finalPane.hidden = viewMode !== 'final';
-    if (viewMode === 'timeline' && autoFollow) scrollToBottom();
-    else if (viewMode !== 'timeline') el.jumpBottomBtn.hidden = true;
-  });
-}
-
-for (const btn of document.querySelectorAll<HTMLButtonElement>('.kind-chip')) {
-  btn.addEventListener('click', () => {
-    const kind = btn.dataset.kind as keyof typeof kindVisible;
-    kindVisible[kind] = !kindVisible[kind];
-    btn.setAttribute('aria-pressed', String(kindVisible[kind]));
-    applyEventVisibility();
-  });
-}
-
-el.togglePromptBtn.addEventListener('click', () => {
-  const show = el.promptDetails.hidden;
-  el.promptDetails.hidden = !show;
-  el.promptDetails.open = show;
-  el.togglePromptBtn.textContent = show ? 'Hide Prompt' : 'Show Prompt';
-  el.moreActionsMenu.open = false;
-});
-
-el.contextToggleBtn.addEventListener('click', () => {
-  contextDrawerOpen = !contextDrawerOpen;
-  el.contextFilesBar.hidden = !contextDrawerOpen;
+el.promptExpandBtn.addEventListener('click', () => {
+  promptExpanded = !promptExpanded;
+  el.detailPromptText.classList.toggle('clamped', !promptExpanded);
+  el.promptExpandBtn.textContent = promptExpanded ? 'Show less' : 'Show more';
 });
 
 el.timelinePane.addEventListener('scroll', () => {
@@ -1796,7 +1910,7 @@ el.refreshBtn.addEventListener('click', () => {
 
 el.clearBtn.addEventListener('click', async () => {
   await callAppTool('app_clear_finished', {});
-  announce('Cleared finished worker sessions');
+  announce('Cleared finished sessions');
   await refreshAll();
 });
 
@@ -1812,7 +1926,7 @@ async function copyText(text: string, btn: HTMLButtonElement, label: string): Pr
   try {
     await navigator.clipboard.writeText(text);
     const prev = btn.textContent;
-    btn.textContent = 'Copied!';
+    btn.textContent = 'Copied';
     announce(`${label} copied`);
     window.setTimeout(() => {
       btn.textContent = prev;
@@ -1845,10 +1959,7 @@ el.exportMdBtn.addEventListener('click', () => {
     '## Prompt',
     selectedDetail.prompt || selectedDetail.prompt_preview || '',
     '',
-    '## Timeline',
-    ...loadedEvents.map((e) => `### [${e.kind}] ${e.title || ''}\n\`\`\`\n${e.text}\n\`\`\``),
-    '',
-    '## Final Output',
+    '## Output',
     selectedDetail.final_output || selectedDetail.error || '(none)',
   ].filter(Boolean);
   void copyText(lines.join('\n'), el.exportMdBtn, 'Markdown transcript');
@@ -1938,7 +2049,7 @@ el.wtRemoveBtn.addEventListener('click', async () => {
   try {
     await callAppTool('app_worktree_action', { job_id: selectedJobId, action: 'remove' });
     el.wtDiffDetails.hidden = true;
-    announce('Worktree removed');
+    announce('Worktree discarded');
     await refreshAll();
   } finally {
     el.wtRemoveBtn.disabled = false;
@@ -1984,17 +2095,17 @@ function renderSteerBar(job: JobDetail): void {
   el.steerLinksRow.hidden = !hasMeta;
 
   if (isActive) {
-    el.steerInput.placeholder = 'Queue follow-up or interrupt & steer...';
+    el.steerInput.placeholder = 'Queue follow-up or interrupt...';
     el.steerFollowupBtn.textContent = 'Queue';
     el.steerInterruptBtn.hidden = false;
     const waitingSession = job.status === 'running' && !job.session_id;
     el.steerInterruptBtn.disabled = waitingSession;
     el.steerInterruptBtn.title = waitingSession
       ? 'Waiting for worker to emit session_id before interrupt-resume'
-      : 'Stop current turn and immediately resume with this steering prompt';
+      : 'Stop current turn and immediately resume with this instruction';
   } else if (canResume) {
-    el.steerInput.placeholder = 'Send a follow-up to resume this session...';
-    el.steerFollowupBtn.textContent = 'Resume';
+    el.steerInput.placeholder = 'Follow up with this worker...';
+    el.steerFollowupBtn.textContent = 'Send';
     el.steerInterruptBtn.hidden = true;
   }
 }
@@ -2003,7 +2114,7 @@ async function submitSteer(mode: 'followup' | 'interrupt'): Promise<void> {
   if (!selectedJobId || !selectedDetail) return;
   const prompt = el.steerInput.value.trim();
   if (!prompt) {
-    showSteerFeedback('Enter a steering or follow-up instruction first.', 'error');
+    showSteerFeedback('Enter a message first.', 'error');
     el.steerInput.focus();
     return;
   }
@@ -2028,11 +2139,11 @@ async function submitSteer(mode: 'followup' | 'interrupt'): Promise<void> {
     el.steerInput.value = '';
     if (data.status === 'queued_followup') {
       await refreshAll();
-      showSteerFeedback(`Follow-up queued (#${data.queued_count ?? 1}).`, 'success');
+      showSteerFeedback(`Queued (#${data.queued_count ?? 1}).`, 'success');
     } else if (data.status === 'started' && data.job_id) {
       await refreshAll();
       await selectJob(data.job_id);
-      showSteerFeedback(`Started steered job ${data.job_id}.`, 'success');
+      showSteerFeedback(`Continued in ${data.job_id}.`, 'success');
     } else {
       await refreshAll();
     }
@@ -2044,7 +2155,6 @@ async function submitSteer(mode: 'followup' | 'interrupt'): Promise<void> {
   }
 }
 
-// IME-safe Enter handling for Chinese/Japanese/Korean input methods
 el.steerInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     e.preventDefault();
@@ -2123,7 +2233,7 @@ el.resetConfigBtn.addEventListener('click', async () => {
     openHarnessIds.clear();
     openModelIds.clear();
     renderSettings(currentConfig);
-    showBanner('Reset to default harnesses and models.', 'success');
+    showBanner('Reset to defaults.', 'success');
   }
 });
 
@@ -2203,7 +2313,6 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) void refreshAll();
 });
 
-// Register MCP App handlers BEFORE connect()
 app.ontoolresult = (result) => {
   const sc = result?.structuredContent as { jobs?: JobSummary[] } | undefined;
   if (sc?.jobs) {

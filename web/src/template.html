@@ -13,7 +13,6 @@
     <div id="app" class="shell">
       <header class="topbar">
         <div class="topbar-left">
-          <h1 class="title">Workers Monitor</h1>
           <div class="main-tablist" role="tablist" aria-label="Monitor views">
             <button type="button" id="tab-workers" class="main-tab" role="tab" aria-selected="true" tabindex="0">
               Workers
@@ -22,17 +21,14 @@
               Settings
             </button>
           </div>
+          <span id="running-pill" class="running-indicator" hidden>
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span id="running-count">0</span> active
+          </span>
         </div>
         <div class="topbar-right">
-          <span id="running-pill" class="count-pill" hidden>
-            <span class="pulse-dot" aria-hidden="true"></span>
-            <span id="running-count">0</span> running
-          </span>
-          <span id="total-pill" class="count-pill muted">
-            <span id="total-count">0</span>
-          </span>
           <button type="button" id="refresh-btn" class="ghost-btn" title="Refresh">Refresh</button>
-          <button type="button" id="clear-btn" class="ghost-btn" title="Clear finished jobs" hidden>Clear</button>
+          <button type="button" id="clear-btn" class="ghost-btn" title="Clear finished sessions" hidden>Clear</button>
         </div>
       </header>
 
@@ -43,232 +39,242 @@
             <aside class="sidebar" aria-label="Worker sessions">
               <div class="sidebar-controls">
                 <search class="search-box">
-                  <label for="job-search" class="visually-hidden">Filter workers</label>
+                  <label for="job-search" class="visually-hidden">Search workers</label>
                   <input
                     id="job-search"
                     name="job-search"
                     type="search"
-                    placeholder="Search workers..."
+                    placeholder="Search..."
                     autocorrect="off"
                     autocapitalize="none"
                     spellcheck="false"
                   />
                 </search>
-                <div class="filter-group" role="group" aria-label="Filter workers by status">
+                <div class="filter-pills" role="group" aria-label="Filter workers by status">
                   <button type="button" class="filter-btn" data-filter="all" aria-pressed="true">All</button>
                   <button type="button" class="filter-btn" data-filter="active" aria-pressed="false">Active</button>
                   <button type="button" class="filter-btn" data-filter="done" aria-pressed="false">Done</button>
-                  <button type="button" class="filter-btn" data-filter="error" aria-pressed="false">Error</button>
+                  <button type="button" class="filter-btn" data-filter="error" aria-pressed="false">Failed</button>
                 </div>
               </div>
               <ul id="job-list" class="job-list" role="list"></ul>
               <div id="empty-list" class="empty-state" hidden>
-                <p class="empty-title">No worker sessions</p>
-                <p class="empty-hint">Launch a task via the orchestrator to watch live progress here.</p>
+                <p class="empty-title">No workers yet</p>
+                <p class="empty-hint">Delegated tasks will appear here automatically.</p>
               </div>
             </aside>
 
-            <section class="detail" aria-label="Selected worker details">
+            <section class="detail" aria-label="Selected worker">
               <div id="detail-empty" class="empty-state detail-empty">
                 <p class="empty-title">Select a worker</p>
-                <p class="empty-hint">Live activity, collapsed tool steps, worktree diffs, and final outputs appear here.</p>
+                <p class="empty-hint">Live progress, file changes, and responses appear here.</p>
               </div>
 
               <div id="detail-body" class="detail-body" hidden>
+                <!-- Minimal 1-row AGY header -->
                 <div class="detail-header">
-                  <!-- Row 1: Title + Primary Actions + Overflow Menu -->
-                  <div class="detail-heading-row">
-                    <span id="detail-status-badge" class="status-badge">running</span>
-                    <h2 id="detail-title" class="detail-title">Worker</h2>
-                    <div class="detail-head-actions">
-                      <button type="button" id="cancel-btn" class="danger-btn" hidden>Cancel</button>
-                      <button type="button" id="copy-output-btn" class="ghost-btn">Copy</button>
-                      <details id="more-actions-menu" class="menu-dropdown">
-                        <summary class="ghost-btn menu-trigger" aria-label="More worker actions" title="More actions">⋯</summary>
-                        <div class="menu-popover" role="menu">
-                          <button type="button" id="toggle-prompt-btn" class="menu-item" role="menuitem">Show Prompt</button>
-                          <button type="button" id="copy-session-btn" class="menu-item mono" role="menuitem" hidden>Copy Session ID</button>
-                          <button type="button" id="export-md-btn" class="menu-item" role="menuitem">Export Markdown</button>
-                          <button type="button" id="send-chat-btn" class="menu-item" role="menuitem" hidden>Send to Chat</button>
-                        </div>
-                      </details>
-                    </div>
-                  </div>
-
-                  <!-- Row 2: Compact Meta Summary + View Switch + Collapsible Filters -->
-                  <div class="detail-sub-row">
-                    <div class="detail-meta-inline">
-                      <span id="detail-meta-summary" class="meta-summary"></span>
-                      <span id="detail-idle" class="inline-alert warn mono" hidden></span>
-                      <span id="detail-fallback" class="inline-alert info mono" hidden></span>
-                      <button type="button" id="context-toggle-btn" class="meta-link" hidden></button>
-                    </div>
-
-                    <div class="detail-sub-controls">
-                      <div class="view-tabs" role="group" aria-label="Output view">
-                        <button type="button" class="view-btn" data-view="timeline" aria-pressed="true">Timeline</button>
-                        <button type="button" class="view-btn" data-view="final" aria-pressed="false">Output</button>
+                  <div class="detail-heading-left">
+                    <span id="detail-status-dot" class="status-dot" aria-hidden="true"></span>
+                    <div class="detail-title-group">
+                      <h2 id="detail-title" class="detail-title">Worker</h2>
+                      <div class="detail-meta-line">
+                        <span id="detail-meta-summary" class="meta-summary"></span>
+                        <span id="detail-idle" class="inline-pill warn mono" hidden></span>
+                        <span id="detail-fallback" class="inline-pill info mono" hidden></span>
                       </div>
-                      <details id="filters-menu" class="menu-dropdown">
-                        <summary id="filters-trigger" class="ghost-btn menu-trigger" title="Filter timeline events">Filters</summary>
-                        <div class="menu-popover filter-popover" role="group" aria-label="Event visibility">
-                          <button type="button" class="kind-chip" data-kind="thinking" aria-pressed="true">Thinking</button>
-                          <button type="button" class="kind-chip" data-kind="tools" aria-pressed="true">Tools</button>
-                          <button type="button" class="kind-chip" data-kind="message" aria-pressed="true">Messages</button>
-                          <button type="button" class="kind-chip" data-kind="error" aria-pressed="true">Errors</button>
-                        </div>
-                      </details>
                     </div>
                   </div>
 
-                  <!-- Conditional Compact Worktree Strip (only shown when job has a worktree) -->
-                  <div id="worktree-bar" class="worktree-bar" hidden>
-                    <span id="detail-worktree" class="worktree-path mono"></span>
-                    <div class="worktree-actions">
-                      <button type="button" id="wt-diff-btn" class="ghost-btn">Diff</button>
-                      <button type="button" id="wt-apply-btn" class="primary-btn compact-btn">Apply</button>
-                      <button type="button" id="wt-remove-btn" class="danger-btn">Remove</button>
-                    </div>
+                  <div class="detail-head-actions">
+                    <button type="button" id="cancel-btn" class="danger-btn" hidden>Stop</button>
+                    <button type="button" id="copy-output-btn" class="ghost-btn">Copy</button>
+                    <details id="more-actions-menu" class="menu-dropdown">
+                      <summary class="ghost-btn menu-trigger" aria-label="More actions" title="More actions">⋯</summary>
+                      <div class="menu-popover" role="menu">
+                        <button type="button" id="copy-session-btn" class="menu-item mono" role="menuitem" hidden>Copy Session ID</button>
+                        <button type="button" id="export-md-btn" class="menu-item" role="menuitem">Export Markdown</button>
+                        <button type="button" id="send-chat-btn" class="menu-item" role="menuitem" hidden>Send to Chat</button>
+                      </div>
+                    </details>
                   </div>
-
-                  <!-- On-Demand Collapsible Drawers (0px when closed) -->
-                  <div id="context-files-bar" class="drawer-strip" hidden></div>
-
-                  <details id="wt-diff-details" class="drawer-box" hidden>
-                    <summary class="drawer-summary">Worktree Diff</summary>
-                    <pre id="wt-diff-pre" class="drawer-pre"></pre>
-                  </details>
-
-                  <details id="prompt-details" class="drawer-box" hidden>
-                    <summary class="drawer-summary">Prompt</summary>
-                    <pre id="detail-prompt" class="drawer-pre"></pre>
-                  </details>
                 </div>
 
+                <!-- Clean AGY Conversation Canvas -->
                 <div class="stream-wrap">
                   <div id="timeline-pane" class="stream-pane">
-                    <div id="event-stream" class="event-stream"></div>
-                  </div>
-                  <div id="final-pane" class="stream-pane" hidden>
-                    <div class="final-output-wrap">
-                      <pre id="final-output" class="final-output"></pre>
+                    <div class="thread-container">
+                      <!-- User prompt bubble (compact, click to expand) -->
+                      <div id="prompt-bubble" class="user-bubble-wrap" hidden>
+                        <div class="user-bubble">
+                          <div id="detail-prompt-text" class="user-bubble-text clamped"></div>
+                          <div class="user-bubble-foot">
+                            <div id="context-files-bar" class="bubble-files" hidden></div>
+                            <button type="button" id="prompt-expand-btn" class="subtle-link" hidden>Show more</button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <!-- Grouped AGY steps + clean assistant responses -->
+                      <div id="event-stream" class="event-stream"></div>
                     </div>
                   </div>
                   <button type="button" id="jump-bottom-btn" class="jump-bottom" hidden>↓ Latest</button>
                 </div>
 
-                <div id="steer-bar" class="steer-bar" hidden>
-                  <div id="steer-links-row" class="steer-meta-row" hidden>
-                    <span id="steer-queued-pill" class="count-pill" hidden>0 queued</span>
-                    <button type="button" id="steer-from-btn" class="meta-link mono" hidden></button>
-                    <button type="button" id="steer-to-btn" class="meta-link mono" hidden></button>
-                    <span id="steer-feedback" class="steer-feedback" hidden></span>
+                <!-- AGY-style bottom dock: Worktree review bar + Floating Composer -->
+                <div class="bottom-dock">
+                  <div class="bottom-dock-inner">
+                    <!-- Conditional Worktree Changes Bar (like AGY Files Changed pill) -->
+                    <div id="worktree-bar" class="worktree-dock" hidden>
+                      <div class="worktree-dock-row">
+                        <span id="detail-worktree" class="worktree-label"></span>
+                        <div class="worktree-actions">
+                          <button type="button" id="wt-diff-btn" class="ghost-btn compact-btn">Diff</button>
+                          <button type="button" id="wt-apply-btn" class="primary-btn compact-btn">Apply</button>
+                          <button type="button" id="wt-remove-btn" class="ghost-btn compact-btn danger-text">Discard</button>
+                        </div>
+                      </div>
+                      <details id="wt-diff-details" class="wt-diff-drawer" hidden>
+                        <summary class="wt-diff-summary">Changes preview</summary>
+                        <pre id="wt-diff-pre" class="wt-diff-pre"></pre>
+                      </details>
+                    </div>
+
+                    <!-- Floating AGY Composer -->
+                    <div id="steer-bar" class="steer-bar" hidden>
+                      <div id="steer-links-row" class="steer-meta-row" hidden>
+                        <span id="steer-queued-pill" class="inline-pill info" hidden>0 queued</span>
+                        <button type="button" id="steer-from-btn" class="subtle-link mono" hidden></button>
+                        <button type="button" id="steer-to-btn" class="subtle-link mono" hidden></button>
+                        <span id="steer-feedback" class="steer-feedback" hidden></span>
+                      </div>
+                      <form id="steer-form" class="composer-box">
+                        <label for="steer-input" class="visually-hidden">Follow up or steer worker</label>
+                        <input
+                          id="steer-input"
+                          name="steer-input"
+                          type="text"
+                          placeholder="Follow up with this worker..."
+                          autocomplete="off"
+                          spellcheck="false"
+                        />
+                        <div class="composer-actions">
+                          <button type="button" id="steer-interrupt-btn" class="ghost-btn compact-btn" hidden>Interrupt</button>
+                          <button type="submit" id="steer-followup-btn" class="primary-btn compact-btn">Send</button>
+                        </div>
+                      </form>
+                    </div>
                   </div>
-                  <form id="steer-form" class="steer-form">
-                    <label for="steer-input" class="visually-hidden">Steer or follow up with worker</label>
-                    <input
-                      id="steer-input"
-                      name="steer-input"
-                      type="text"
-                      placeholder="Follow up or steer this worker..."
-                      autocomplete="off"
-                      spellcheck="false"
-                    />
-                    <button type="button" id="steer-interrupt-btn" class="ghost-btn steer-btn" hidden>Interrupt</button>
-                    <button type="submit" id="steer-followup-btn" class="primary-btn steer-btn">Queue</button>
-                  </form>
                 </div>
               </div>
             </section>
           </div>
         </div>
 
-        <!-- Settings Tab Panel -->
+        <!-- Settings Tab Panel (Flat AGY Settings aesthetic) -->
         <div id="panel-settings" class="tabpanel" role="tabpanel" aria-labelledby="tab-settings" hidden>
           <div class="settings-scroll">
             <div id="settings-banner" class="banner" role="status" hidden></div>
 
             <form id="settings-form" class="settings-form" aria-labelledby="settings-heading">
               <div class="settings-top-bar">
-                <div class="settings-heading-group">
-                  <h2 id="settings-heading" class="section-heading">Settings</h2>
-                  <p class="section-subtitle">Choose default models, enable CLIs, and expand advanced options only when needed.</p>
-                </div>
+                <h2 id="settings-heading" class="section-heading">Settings</h2>
                 <div class="settings-actions">
                   <button type="button" id="probe-all-btn" class="ghost-btn">Probe CLIs</button>
-                  <button type="button" id="discover-models-btn" class="ghost-btn">Discover Models</button>
+                  <button type="button" id="discover-models-btn" class="ghost-btn">Discover</button>
                   <button type="submit" id="save-config-btn" class="primary-btn">Save</button>
                 </div>
               </div>
 
-              <!-- Essentials Card: only the 4 primary controls visible by default -->
-              <fieldset class="card-fieldset">
-                <legend>Defaults</legend>
-                <div class="grid-fields">
-                  <div class="field field-wide">
-                    <label for="cfg-default-exec">Execution Model</label>
-                    <select id="cfg-default-exec" name="defaultExecutionProfile"></select>
+              <!-- Flat Preference Rows: Defaults -->
+              <section class="pref-section" aria-label="Defaults">
+                <h3 class="pref-heading">Defaults</h3>
+                <div class="pref-list">
+                  <div class="pref-row">
+                    <div class="pref-info">
+                      <label for="cfg-default-exec" class="pref-label">Execution model</label>
+                      <span class="pref-desc">Default worker for implementation, fixes, and tests</span>
+                    </div>
+                    <div class="pref-control">
+                      <select id="cfg-default-exec" name="defaultExecutionProfile"></select>
+                    </div>
                   </div>
-                  <div class="field field-wide">
-                    <label for="cfg-default-advisor">Advisor Model</label>
-                    <select id="cfg-default-advisor" name="defaultAdvisorProfile"></select>
+
+                  <div class="pref-row">
+                    <div class="pref-info">
+                      <label for="cfg-default-advisor" class="pref-label">Advisor model</label>
+                      <span class="pref-desc">Second-opinion model for reviews and escalations</span>
+                    </div>
+                    <div class="pref-control">
+                      <select id="cfg-default-advisor" name="defaultAdvisorProfile"></select>
+                    </div>
                   </div>
-                  <div class="field field-wide">
-                    <label for="pol-review-mode">Advisor Review Frequency</label>
-                    <select id="pol-review-mode" name="advisorReviewMode">
-                      <option value="selective">Selective (High-risk / Complex / Milestones)</option>
-                      <option value="always">Always (After every implementation)</option>
-                      <option value="off">Off (Explicit user request only)</option>
-                    </select>
+
+                  <div class="pref-row">
+                    <div class="pref-info">
+                      <label for="pol-review-mode" class="pref-label">Advisor reviews</label>
+                      <span class="pref-desc">When the orchestrator requests an independent audit</span>
+                    </div>
+                    <div class="pref-control">
+                      <select id="pol-review-mode" name="advisorReviewMode">
+                        <option value="selective">Selective (High-risk &amp; milestones)</option>
+                        <option value="always">Always</option>
+                        <option value="off">Off (Manual only)</option>
+                      </select>
+                    </div>
                   </div>
-                  <div class="field field-wide">
-                    <label for="cfg-max-workers">Max Parallel Workers (1–32)</label>
-                    <input id="cfg-max-workers" name="maxWorkers" type="number" min="1" max="32" required />
+
+                  <div class="pref-row">
+                    <div class="pref-info">
+                      <label for="cfg-max-workers" class="pref-label">Max parallel workers</label>
+                      <span class="pref-desc">Concurrent background CLI slots (1–32)</span>
+                    </div>
+                    <div class="pref-control pref-control-sm">
+                      <input id="cfg-max-workers" name="maxWorkers" type="number" min="1" max="32" required />
+                    </div>
                   </div>
                 </div>
 
                 <!-- Progressive Disclosure: Fallbacks & Timeouts -->
-                <details class="sub-disclosure">
-                  <summary class="sub-disclosure-summary">Fallbacks, Timeouts &amp; History</summary>
-                  <div class="sub-disclosure-body">
+                <details class="flat-disclosure">
+                  <summary class="flat-disclosure-summary">Fallbacks, timeouts &amp; history</summary>
+                  <div class="flat-disclosure-body">
                     <div class="grid-fields">
                       <div class="field field-wide">
-                        <label for="cfg-fallback-exec">Execution Fallback Model</label>
+                        <label for="cfg-fallback-exec">Execution fallback</label>
                         <select id="cfg-fallback-exec" name="fallbackExecutionProfile"></select>
                       </div>
                       <div class="field field-wide">
-                        <label for="cfg-fallback-advisor">Advisor Fallback Model</label>
+                        <label for="cfg-fallback-advisor">Advisor fallback</label>
                         <select id="cfg-fallback-advisor" name="fallbackAdvisorProfile"></select>
                       </div>
                       <div class="field">
-                        <label for="cfg-timeout">Default Timeout (sec)</label>
+                        <label for="cfg-timeout">Default timeout (s)</label>
                         <input id="cfg-timeout" name="defaultTimeoutSeconds" type="number" min="10" max="86400" required />
                       </div>
                       <div class="field">
-                        <label for="cfg-persistent-timeout">Persistent Timeout (sec)</label>
+                        <label for="cfg-persistent-timeout">Persistent timeout (s)</label>
                         <input id="cfg-persistent-timeout" name="persistentTimeoutSeconds" type="number" min="60" max="86400" required />
                       </div>
                       <div class="field">
-                        <label for="cfg-idle-timeout">Idle Watchdog (sec, 0 = off)</label>
+                        <label for="cfg-idle-timeout">Idle watchdog (s, 0 = off)</label>
                         <input id="cfg-idle-timeout" name="defaultIdleTimeoutSeconds" type="number" min="0" max="86400" required />
                       </div>
                     </div>
-                    <div class="checkbox-grid field-spaced">
-                      <div class="field field-checkbox">
-                        <input id="cfg-persist-history" name="persistHistory" type="checkbox" />
-                        <label for="cfg-persist-history">Persist finished job history across restarts</label>
-                      </div>
-                    </div>
+                    <label class="inline-switch-row">
+                      <span>Persist finished job history across restarts</span>
+                      <input id="cfg-persist-history" name="persistHistory" type="checkbox" class="toggle-switch" />
+                    </label>
                   </div>
                 </details>
 
                 <!-- Progressive Disclosure: Dispatch Policy -->
-                <details class="sub-disclosure">
-                  <summary class="sub-disclosure-summary">Orchestrator Dispatch Policy</summary>
-                  <div class="sub-disclosure-body">
+                <details class="flat-disclosure">
+                  <summary class="flat-disclosure-summary">Dispatch rules &amp; effort limits</summary>
+                  <div class="flat-disclosure-body">
                     <div class="grid-fields">
                       <div class="field">
-                        <label for="pol-advisor-effort">Advisor Default Effort</label>
+                        <label for="pol-advisor-effort">Advisor default effort</label>
                         <select id="pol-advisor-effort" name="advisorDefaultEffort">
                           <option value="low">low</option>
                           <option value="medium">medium</option>
@@ -277,7 +283,7 @@
                         </select>
                       </div>
                       <div class="field">
-                        <label for="pol-advisor-max-effort">Max Proactive Effort</label>
+                        <label for="pol-advisor-max-effort">Max proactive effort</label>
                         <select id="pol-advisor-max-effort" name="advisorMaxProactiveEffort">
                           <option value="low">low</option>
                           <option value="medium">medium</option>
@@ -288,59 +294,65 @@
                         </select>
                       </div>
                       <div class="field">
-                        <label for="pol-advisor-retries">Advisor Retries (0–3)</label>
+                        <label for="pol-advisor-retries">Advisor retries (0–3)</label>
                         <input id="pol-advisor-retries" name="advisorMaxRetries" type="number" min="0" max="3" required />
                       </div>
                       <div class="field">
-                        <label for="pol-gated-efforts">User-Gated Efforts (CSV)</label>
+                        <label for="pol-gated-efforts">User-gated efforts</label>
                         <input id="pol-gated-efforts" name="advisorUserGatedEfforts" type="text" placeholder="max, ultra, persistent" autocapitalize="none" spellcheck="false" />
                       </div>
                     </div>
-                    <div class="checkbox-grid field-spaced">
-                      <div class="field field-checkbox">
-                        <input id="pol-parallel" name="enableParallel" type="checkbox" />
-                        <label for="pol-parallel">Enable parallel subtask fan-out</label>
-                      </div>
-                      <div class="field field-checkbox">
-                        <input id="pol-skip-frontend" name="skipFrontend" type="checkbox" />
-                        <label for="pol-skip-frontend">Handle frontend / UI tasks locally</label>
-                      </div>
-                      <div class="field field-checkbox">
-                        <input id="pol-skip-text" name="skipPureText" type="checkbox" />
-                        <label for="pol-skip-text">Handle pure text / docs locally</label>
-                      </div>
-                      <div class="field field-checkbox">
-                        <input id="pol-skip-trivial" name="skipTrivial" type="checkbox" />
-                        <label for="pol-skip-trivial">Handle trivial Q&amp;A / 1-line tweaks locally</label>
-                      </div>
+                    <div class="switch-stack">
+                      <label class="inline-switch-row">
+                        <span>Enable parallel subtask fan-out</span>
+                        <input id="pol-parallel" name="enableParallel" type="checkbox" class="toggle-switch" />
+                      </label>
+                      <label class="inline-switch-row">
+                        <span>Handle frontend / UI tasks locally</span>
+                        <input id="pol-skip-frontend" name="skipFrontend" type="checkbox" class="toggle-switch" />
+                      </label>
+                      <label class="inline-switch-row">
+                        <span>Handle pure text / docs locally</span>
+                        <input id="pol-skip-text" name="skipPureText" type="checkbox" class="toggle-switch" />
+                      </label>
+                      <label class="inline-switch-row">
+                        <span>Handle trivial Q&amp;A / 1-line tweaks locally</span>
+                        <input id="pol-skip-trivial" name="skipTrivial" type="checkbox" class="toggle-switch" />
+                      </label>
                     </div>
                     <div class="field field-spaced">
-                      <label for="pol-custom-notes">Custom Dispatch Notes</label>
-                      <textarea id="pol-custom-notes" name="customNotes" rows="3" placeholder="e.g. Always consult Advisor for Rust unsafe/FFI or DB schema migrations."></textarea>
+                      <label for="pol-custom-notes">Custom dispatch notes</label>
+                      <textarea id="pol-custom-notes" name="customNotes" rows="3" placeholder="Optional extra instructions for the orchestrator..."></textarea>
                     </div>
                   </div>
                 </details>
-              </fieldset>
+              </section>
 
-              <!-- Compact Accordion CLI Harnesses -->
-              <fieldset class="card-fieldset">
-                <legend>CLI Harnesses</legend>
-                <div id="harnesses-editor" class="accordion-stack"></div>
-                <div class="stack-footer">
-                  <button type="button" id="add-harness-btn" class="ghost-btn">+ Add Custom Harness</button>
+              <!-- Flat Harnesses Section -->
+              <section class="pref-section" aria-label="CLI Harnesses">
+                <div class="pref-section-head">
+                  <h3 class="pref-heading">CLI Harnesses</h3>
+                  <button type="button" id="add-harness-btn" class="ghost-btn compact-btn">+ Add custom</button>
                 </div>
-              </fieldset>
+                <div id="harnesses-editor" class="flat-accordion-list"></div>
+              </section>
 
-              <!-- Compact Accordion Model Profiles -->
-              <fieldset class="card-fieldset">
-                <legend>Model Profiles</legend>
+              <!-- Flat Model Profiles Section -->
+              <section class="pref-section" aria-label="Model Profiles">
+                <div class="pref-section-head">
+                  <h3 class="pref-heading">Model Profiles</h3>
+                  <div class="pref-head-actions">
+                    <button type="button" id="discover-models-btn-inline" class="ghost-btn compact-btn">Discover</button>
+                    <button type="button" id="add-model-btn" class="ghost-btn compact-btn">+ Add profile</button>
+                  </div>
+                </div>
                 <div id="discover-panel" class="discover-panel" hidden>
                   <div class="discover-head">
                     <div class="discover-title-wrap">
                       <strong id="discover-summary">Discovered Models</strong>
                       <span id="discover-sub" class="muted">Select models to import</span>
                     </div>
-                    <button type="button" id="discover-close-btn" class="ghost-btn">Close</button>
+                    <button type="button" id="discover-close-btn" class="ghost-btn compact-btn">Close</button>
                   </div>
                   <div class="discover-toolbar">
                     <input
@@ -351,51 +363,49 @@
                       autocapitalize="none"
                       spellcheck="false"
                     />
-                    <div id="discover-harness-filters" class="filter-group" role="group" aria-label="Filter discovered models by harness"></div>
+                    <div id="discover-harness-filters" class="filter-pills" role="group" aria-label="Filter discovered models by harness"></div>
                   </div>
                   <ul id="discover-list" class="discover-list" role="list"></ul>
                   <div id="discover-empty" class="discover-empty" hidden>No matching models discovered.</div>
                   <div class="discover-footer">
                     <div class="discover-footer-left">
-                      <button type="button" id="discover-select-new-btn" class="ghost-btn">Select Visible New</button>
-                      <button type="button" id="discover-clear-sel-btn" class="ghost-btn">Clear Selection</button>
+                      <button type="button" id="discover-select-new-btn" class="ghost-btn compact-btn">Select visible new</button>
+                      <button type="button" id="discover-clear-sel-btn" class="ghost-btn compact-btn">Clear</button>
                     </div>
-                    <button type="button" id="discover-import-btn" class="primary-btn" disabled>Import Selected (0)</button>
+                    <button type="button" id="discover-import-btn" class="primary-btn compact-btn" disabled>Import (0)</button>
                   </div>
                 </div>
-                <div id="models-editor" class="accordion-stack"></div>
-                <div class="stack-footer">
-                  <button type="button" id="add-model-btn" class="ghost-btn">+ Add Model Profile</button>
-                  <button type="button" id="discover-models-btn-inline" class="ghost-btn">Discover from CLIs</button>
-                </div>
-              </fieldset>
+                <div id="models-editor" class="flat-accordion-list"></div>
+              </section>
 
-              <!-- Advanced Footer: Config Path + Raw JSON + Reset -->
-              <details class="card-fieldset raw-json-details">
-                <summary class="sub-disclosure-summary">Advanced &amp; Raw config.json</summary>
-                <div class="raw-json-body">
-                  <p class="section-hint">
-                    Config file:
-                    <button type="button" id="copy-config-path-btn" class="inline-code-btn mono">loading...</button>
-                  </p>
-                  <div class="field field-spaced">
-                    <label for="raw-json-textarea">Edit raw JSON directly and click Apply JSON</label>
-                    <textarea
-                      id="raw-json-textarea"
-                      name="rawJson"
-                      rows="14"
-                      class="mono"
-                      autocorrect="off"
-                      autocapitalize="none"
-                      spellcheck="false"
-                    ></textarea>
+              <!-- Advanced / Raw JSON -->
+              <section class="pref-section">
+                <details class="flat-disclosure flat-disclosure-plain">
+                  <summary class="flat-disclosure-summary">Advanced &amp; config.json</summary>
+                  <div class="flat-disclosure-body">
+                    <p class="section-hint">
+                      Config file:
+                      <button type="button" id="copy-config-path-btn" class="inline-code-btn mono">loading...</button>
+                    </p>
+                    <div class="field field-spaced">
+                      <label for="raw-json-textarea">Raw JSON</label>
+                      <textarea
+                        id="raw-json-textarea"
+                        name="rawJson"
+                        rows="12"
+                        class="mono"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                      ></textarea>
+                    </div>
+                    <div class="stack-footer stack-footer-between">
+                      <button type="button" id="apply-raw-json-btn" class="ghost-btn">Apply JSON &amp; Save</button>
+                      <button type="button" id="reset-config-btn" class="danger-btn">Reset Defaults</button>
+                    </div>
                   </div>
-                  <div class="stack-footer stack-footer-between">
-                    <button type="button" id="apply-raw-json-btn" class="ghost-btn">Apply JSON &amp; Save</button>
-                    <button type="button" id="reset-config-btn" class="danger-btn">Reset Defaults</button>
-                  </div>
-                </div>
-              </details>
+                </details>
+              </section>
             </form>
           </div>
         </div>
