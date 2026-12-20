@@ -2464,7 +2464,7 @@ function isModelDetectedLocally(m: ModelProfile): boolean {
 function isModelVisible(cfg: UserConfig, m: ModelProfile): boolean {
   if (isModelManual(m)) return true;
   const harness = cfg.harnesses[m.harness];
-  if (!harness || !isHarnessVisible(harness)) {
+  if (!harness || !isHarnessVisible(harness) || !harness.enabled) {
     return isModelReferencedAsDefault(cfg, m.id);
   }
   if (isModelReferencedAsDefault(cfg, m.id)) return true;
@@ -2473,7 +2473,10 @@ function isModelVisible(cfg: UserConfig, m: ModelProfile): boolean {
 }
 
 function renderProfileSelects(cfg: UserConfig): void {
-  const visibleModels = cfg.models.filter((m) => isModelVisible(cfg, m));
+  const selectableModels = cfg.models.filter((m) => {
+    const harness = cfg.harnesses[m.harness];
+    return Boolean(harness?.enabled) && isModelVisible(cfg, m);
+  });
   const fill = (select: HTMLSelectElement, current: string, allowEmpty = false) => {
     select.replaceChildren();
     if (allowEmpty) {
@@ -2482,7 +2485,7 @@ function renderProfileSelects(cfg: UserConfig): void {
       noneOpt.textContent = 'None';
       select.append(noneOpt);
     }
-    const list = [...visibleModels];
+    const list = [...selectableModels];
     if (current && !list.some((m) => m.id === current)) {
       const fallback = cfg.models.find((m) => m.id === current);
       if (fallback) list.push(fallback);
@@ -2490,7 +2493,9 @@ function renderProfileSelects(cfg: UserConfig): void {
     for (const m of list) {
       const opt = document.createElement('option');
       opt.value = m.id;
-      opt.textContent = m.label || `${m.harness} · ${m.model}`;
+      const baseLabel = m.label || `${m.harness} · ${m.model}`;
+      const isDisabledHarness = !cfg.harnesses[m.harness]?.enabled;
+      opt.textContent = isDisabledHarness ? `${baseLabel} (disabled)` : baseLabel;
       select.append(opt);
     }
     select.value = current || '';
@@ -2818,6 +2823,8 @@ function renderHarnessesEditor(cfg: UserConfig): void {
     });
     cb.addEventListener('change', () => {
       h.enabled = cb.checked;
+      renderProfileSelects(cfg);
+      renderModelsEditor(cfg);
       syncRawJson();
     });
 
@@ -3152,7 +3159,7 @@ function renderModelsEditor(cfg: UserConfig): void {
   if (hiddenModelCount > 0) {
     const note = document.createElement('p');
     note.className = 'hidden-summary-note';
-    note.textContent = `${hiddenModelCount} undetected built-in model${hiddenModelCount === 1 ? '' : 's'} hidden · use Discover or + Add profile`;
+    note.textContent = `${hiddenModelCount} disabled or undetected built-in model${hiddenModelCount === 1 ? '' : 's'} hidden · enable a CLI, Discover, or + Add profile`;
     el.modelsEditor.append(note);
   }
 }
@@ -4039,7 +4046,9 @@ el.addHarnessBtn.addEventListener('click', () => {
 
 el.addModelBtn.addEventListener('click', () => {
   if (!currentConfig) return;
-  const firstVisible = Object.values(currentConfig.harnesses).find((h) => isHarnessVisible(h));
+  const firstVisible =
+    Object.values(currentConfig.harnesses).find((h) => isHarnessVisible(h) && h.enabled) ||
+    Object.values(currentConfig.harnesses).find((h) => isHarnessVisible(h));
   const firstHarness = firstVisible?.id || Object.keys(currentConfig.harnesses)[0] || 'pi';
   const idx = currentConfig.models.length + 1;
   const id = uniqueProfileId(currentConfig, `model-${idx}`);
