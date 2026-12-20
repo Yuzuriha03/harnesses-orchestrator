@@ -161,14 +161,14 @@
               </div>
 
               <fieldset class="card-fieldset">
-                <legend>Execution & Advisor Models</legend>
+                <legend>Execution &amp; Advisor Models</legend>
                 <div class="grid-fields">
-                  <div class="field">
+                  <div class="field field-wide">
                     <label for="cfg-default-exec">Execution Model (Default Worker)</label>
                     <select id="cfg-default-exec" name="defaultExecutionProfile"></select>
                   </div>
-                  <div class="field">
-                    <label for="cfg-default-advisor">Advisor Model (Review & Consultation)</label>
+                  <div class="field field-wide">
+                    <label for="cfg-default-advisor">Advisor Model (Review &amp; Consultation)</label>
                     <select id="cfg-default-advisor" name="defaultAdvisorProfile"></select>
                   </div>
                   <div class="field">
@@ -183,6 +183,8 @@
                     <label for="cfg-persistent-timeout">Persistent Timeout (sec)</label>
                     <input id="cfg-persistent-timeout" name="persistentTimeoutSeconds" type="number" min="60" max="86400" required />
                   </div>
+                </div>
+                <div class="checkbox-grid field-spaced">
                   <div class="field field-checkbox">
                     <input id="cfg-persist-history" name="persistHistory" type="checkbox" />
                     <label for="cfg-persist-history">Persist finished job history across restarts</label>
@@ -193,7 +195,7 @@
               <fieldset class="card-fieldset">
                 <legend>Dispatch Policy (Orchestrator Rules)</legend>
                 <div class="grid-fields">
-                  <div class="field">
+                  <div class="field field-wide">
                     <label for="pol-review-mode">Advisor Review Frequency</label>
                     <select id="pol-review-mode" name="advisorReviewMode">
                       <option value="selective">Selective (High-risk / Complex / Milestones)</option>
@@ -221,7 +223,7 @@
                       <option value="ultra">ultra</option>
                     </select>
                   </div>
-                  <div class="field">
+                  <div class="field field-wide">
                     <label for="pol-gated-efforts">User-Gated Efforts (CSV)</label>
                     <input id="pol-gated-efforts" name="advisorUserGatedEfforts" type="text" placeholder="max, ultra, persistent" autocapitalize="none" spellcheck="false" />
                   </div>
@@ -229,6 +231,8 @@
                     <label for="pol-advisor-retries">Advisor Max Retries on Failure (0–3)</label>
                     <input id="pol-advisor-retries" name="advisorMaxRetries" type="number" min="0" max="3" required />
                   </div>
+                </div>
+                <div class="checkbox-grid field-spaced">
                   <div class="field field-checkbox">
                     <input id="pol-parallel" name="enableParallel" type="checkbox" />
                     <label for="pol-parallel">Enable parallel subtask fan-out</label>

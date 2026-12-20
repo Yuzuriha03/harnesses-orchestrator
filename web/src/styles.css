@@ -147,6 +147,13 @@
     flex-shrink: 0;
   }
 
+  /* Leave clear room for Antigravity's top-right floating overlay control in wide/global panes */
+  @container shell (min-width: 680px) {
+    .topbar {
+      padding-inline-end: 60px;
+    }
+  }
+
   .topbar-left,
   .topbar-right {
     display: flex;
@@ -899,8 +906,8 @@
     display: inline-block;
     max-inline-size: 100%;
     text-align: start;
-    word-break: break-all;
-    overflow-wrap: anywhere;
+    overflow-wrap: break-word;
+    word-break: normal;
     border: 0;
     background: var(--bg-secondary);
     padding: 2px 6px;
@@ -941,35 +948,59 @@
     border: 1px solid var(--border-secondary);
     border-radius: var(--radius-md);
     background: var(--bg-secondary);
-    padding: 12px;
+    padding: 14px 16px 16px;
     margin: 0;
     inline-size: 100%;
     min-inline-size: 0;
   }
 
   .card-fieldset > legend {
-    font-size: 12px;
+    font-size: 12.5px;
     font-weight: 600;
     color: var(--text-primary);
-    padding: 0 6px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    background: var(--bg-secondary);
+    line-height: 1.3;
   }
 
   .grid-fields {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
-    gap: 10px;
+    grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
+    gap: 12px;
+    min-inline-size: 0;
+  }
+
+  @container shell (min-width: 680px) {
+    .grid-fields {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+
+    .sub-card .grid-fields {
+      grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+    }
+
+    .field-wide {
+      grid-column: span 2;
+    }
+  }
+
+  .checkbox-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+    gap: 8px 16px;
     min-inline-size: 0;
   }
 
   .field {
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 5px;
     min-inline-size: 0;
   }
 
   .field > label {
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 500;
     color: var(--text-secondary);
     line-height: 1.35;
@@ -982,12 +1013,17 @@
   .field textarea {
     inline-size: 100%;
     min-inline-size: 0;
-    padding: 5px 8px;
-    min-block-size: 30px;
+    padding: 6px 9px;
+    min-block-size: 32px;
     border: 1px solid var(--border-primary);
     border-radius: var(--radius-sm);
     background: var(--bg-primary);
     font-size: 12px;
+  }
+
+  .field select {
+    padding-inline-end: 28px;
+    text-overflow: ellipsis;
   }
 
   .field textarea {

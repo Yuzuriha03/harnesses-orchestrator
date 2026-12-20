@@ -151,7 +151,7 @@ const ACTIVE_POLL_MS = 850;
 const IDLE_POLL_MS = 3000;
 const HARNESS_TYPES: HarnessType[] = ['pi', 'codex', 'claude', 'gemini', 'opencode', 'dsh', 'custom'];
 
-const app = new App({ name: 'Workers Monitor', version: '0.4.2' }, {});
+const app = new App({ name: 'Workers Monitor', version: '0.4.3' }, {});
 
 let activeTab: MainTab = 'workers';
 let jobs: JobSummary[] = [];
