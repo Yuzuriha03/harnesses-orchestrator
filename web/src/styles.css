@@ -700,7 +700,9 @@
   /* AGY Borderless Right-Aligned User Bubble */
   .user-bubble-wrap {
     display: flex;
-    justify-content: flex-end;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 2px;
   }
 
   .user-bubble {
@@ -713,16 +715,41 @@
     line-height: 1.55;
   }
 
+  .user-bubble[data-expandable="true"] {
+    cursor: pointer;
+  }
+
   .user-bubble-text {
     white-space: pre-wrap;
     word-break: break-word;
   }
 
   .user-bubble-text.clamped {
-    display: -webkit-box;
-    -webkit-line-clamp: 3;
-    -webkit-box-orient: vertical;
+    max-block-size: calc(1.55em * 4);
     overflow: hidden;
+    -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 1.55em), transparent);
+    mask-image: linear-gradient(to bottom, #000 calc(100% - 1.55em), transparent);
+  }
+
+  .user-bubble-text.expanded {
+    max-block-size: 50dvh;
+    overflow: auto;
+  }
+
+  .user-bubble-meta {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11.5px;
+    color: var(--text-tertiary);
+    opacity: 0;
+    transition: opacity 140ms ease;
+    padding-inline-end: 4px;
+  }
+
+  .user-bubble-wrap:hover .user-bubble-meta,
+  .user-bubble-wrap:focus-within .user-bubble-meta {
+    opacity: 1;
   }
 
   .user-bubble-foot {

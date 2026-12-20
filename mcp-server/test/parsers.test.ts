@@ -301,3 +301,23 @@ test("parser event types conform to StreamEvent expectations", () => {
   };
   assert.equal(sample.seq, 1);
 });
+
+test("PiStreamParser preserves write path ahead of large content via formatToolArgs", () => {
+  const sink = new FakeSink();
+  const parser = new PiStreamParser(sink);
+  parser.feedLine(
+    JSON.stringify({
+      type: "tool_execution_start",
+      toolCallId: "tw1",
+      toolName: "write",
+      args: { content: "x".repeat(20000), path: "src/big.ts" },
+    }),
+  );
+  const tc = sink.events.find((event) => event.kind === "tool_call");
+  assert.ok(tc);
+  assert.ok(tc.text.startsWith("{"));
+  const pathIdx = tc.text.indexOf('"path"');
+  const contentIdx = tc.text.indexOf('"content"');
+  assert.ok(pathIdx >= 0 && contentIdx > pathIdx);
+  assert.ok(tc.text.includes("src/big.ts"));
+});

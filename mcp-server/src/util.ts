@@ -32,6 +32,52 @@ export function formatJsonText(value: unknown): string {
   }
 }
 
+const TOOL_ARG_PRIORITY_KEYS = [
+  "path",
+  "file_path",
+  "filePath",
+  "Path",
+  "command",
+  "CommandLine",
+  "cmd",
+  "pattern",
+  "query",
+  "glob",
+  "offset",
+  "limit",
+  "StartLine",
+  "EndLine",
+  "timeout",
+];
+
+export function formatToolArgs(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    const ordered: Record<string, unknown> = {};
+    for (const key of TOOL_ARG_PRIORITY_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(record, key)) {
+        ordered[key] = record[key];
+      }
+    }
+    for (const key of Object.keys(record)) {
+      if (!Object.prototype.hasOwnProperty.call(ordered, key)) {
+        ordered[key] = record[key];
+      }
+    }
+    try {
+      return JSON.stringify(ordered, null, 2);
+    } catch {
+      return String(value);
+    }
+  }
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
 export function contentToText(value: unknown): string {
   if (typeof value === "string") return value;
   if (Array.isArray(value)) {

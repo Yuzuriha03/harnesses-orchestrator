@@ -5,6 +5,7 @@ import { isFile } from "../discovery.ts";
 import { resolveExecutable } from "./command.ts";
 import type { TokenUsage } from "../types.ts";
 import { mergeUsage, normalizeUsage } from "../usage.ts";
+import { formatToolArgs } from "../util.ts";
 
 export function findPiCommand(
   env: NodeJS.ProcessEnv = process.env,
@@ -465,7 +466,7 @@ export class PiStreamParser {
     if (id) this.seenToolCallIds.add(id);
     if (id) this.toolNames.set(id, name);
     const args = tc.arguments === undefined ? {} : tc.arguments;
-    this.sink.addEvent("tool_call", `Tool call: ${name}`, formatToolResult(args));
+    this.sink.addEvent("tool_call", `Tool call: ${name}`, formatToolArgs(args));
     this.sink.updateActivity(`Calling tool: ${name}`);
   }
 
@@ -479,7 +480,7 @@ export class PiStreamParser {
     if (id && this.seenToolCallIds.has(id)) return;
     if (id) this.seenToolCallIds.add(id);
     const args = event.args === undefined ? {} : event.args;
-    this.sink.addEvent("tool_call", `Tool call: ${name}`, formatToolResult(args));
+    this.sink.addEvent("tool_call", `Tool call: ${name}`, formatToolArgs(args));
     this.sink.updateActivity(`Calling tool: ${name}`);
   }
 

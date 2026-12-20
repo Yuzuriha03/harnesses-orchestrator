@@ -4,7 +4,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import type { StreamSink, TokenUsage } from "../types.ts";
 import { isFile } from "../discovery.ts";
-import { extractErrorDetail, formatJsonText } from "../util.ts";
+import { extractErrorDetail, formatJsonText, formatToolArgs } from "../util.ts";
 import { normalizeUsage } from "../usage.ts";
 import { findExecutablePath } from "./command.ts";
 import type { ResolvedCommand } from "./command.ts";
@@ -732,7 +732,7 @@ export class DshStreamParser {
     this.sink.addEvent(
       "tool_call",
       `Tool call: ${name}`,
-      typeof input === "string" ? input : formatJsonText(input),
+      typeof input === "string" ? input : formatToolArgs(input),
     );
     this.sink.updateActivity(`Calling tool: ${name}`);
   }

@@ -174,6 +174,7 @@ let pollTimer: number | null = null;
 let pollingInFlight = false;
 let canSendChat = false;
 let promptExpanded = false;
+let currentCleanPrompt = '';
 let lastRenderedSignature = '';
 
 let currentConfig: UserConfig | null = null;
@@ -220,7 +221,8 @@ const el = {
   promptBubble: document.getElementById('prompt-bubble') as HTMLDivElement,
   detailPromptText: document.getElementById('detail-prompt-text') as HTMLDivElement,
   promptBubbleFoot: document.getElementById('prompt-bubble-foot') as HTMLDivElement,
-  promptExpandBtn: document.getElementById('prompt-expand-btn') as HTMLButtonElement,
+  promptTime: document.getElementById('prompt-time') as HTMLSpanElement,
+  copyPromptBtn: document.getElementById('copy-prompt-btn') as HTMLButtonElement,
   contextFilesBar: document.getElementById('context-files-bar') as HTMLDivElement,
   detailAlerts: document.getElementById('detail-alerts') as HTMLDivElement,
   detailIdle: document.getElementById('detail-idle') as HTMLSpanElement,
@@ -567,6 +569,7 @@ interface AgyStep {
   key: string;
   category: StepCategory;
   verb: string;
+  toolName?: string;
   fileName?: string;
   filePath?: string;
   lineRange?: string;
@@ -604,152 +607,231 @@ function countLines(text: string): number {
   return text.replace(/\r\n/g, '\n').split('\n').length;
 }
 
+function extractJsonString(text: string, keys: string[]): string {
+  for (const key of keys) {
+    const re = new RegExp(`"${key}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)("|$)`);
+    const match = text.match(re);
+    if (!match) continue;
+    const raw = match[1];
+    try {
+      return JSON.parse(`"${raw}"`) as string;
+    } catch {
+      return raw.replace(/\\n/g, '\n').replace(/\\r/g, '\r').replace(/\\t/g, '\t').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    }
+  }
+  return '';
+}
+
+function cleanCommandForDisplay(cmd: string): string {
+  let s = cmd.trim();
+  let prev = '';
+  while (s !== prev) {
+    prev = s;
+    s = s
+      .replace(/^(?:cd|Set-Location)\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/i, '')
+      .trim();
+  }
+  s = s
+    .replace(/\s+2>&1\s*\|\s*(?:tail|head)\s+(?:-n\s*)?-?\d+\s*$/i, '')
+    .replace(/\s*\|\s*(?:tail|head)\s+(?:-n\s*)?-?\d+\s*$/i, '')
+    .replace(/\s+2>&1\s*$/, '')
+    .trim();
+  return oneLine(s || cmd, 72);
+}
+
+function classifyToolName(toolName: string): 'read' | 'edit' | 'command' | 'search' | 'list' | 'unknown' {
+  const n = toolName.trim().toLowerCase();
+  if (/^(?:read|read_file|view_file|cat)$/.test(n)) return 'read';
+  if (/^(?:edit|write|apply_patch|edit_file|write_file|replace_file)$/.test(n) || /^str_replace/.test(n) || /edit|write|patch|replace|create/.test(n)) return 'edit';
+  if (/^(?:bash|shell|sh|powershell|run_command)$/.test(n) || /^exec/.test(n) || /command|terminal/.test(n)) return 'command';
+  if (/^(?:grep|find|glob|search|ripgrep|rg)$/.test(n) || /^search/.test(n) || /grep|find|glob/.test(n)) return 'search';
+  if (/^(?:ls|list|list_dir)$/.test(n) || /^list/.test(n)) return 'list';
+  return 'unknown';
+}
+
 function parseStepFromToolCall(ev: StreamEvent): AgyStep {
   const rawTitle = (ev.title || '').trim();
-  const toolName = rawTitle.replace(/^Tool call:\s*/i, '').trim().toLowerCase();
+  const cleanTitle = rawTitle.replace(/^Tool call:\s*/i, '').trim();
+  const toolName = cleanTitle.toLowerCase();
+  const toolKind = classifyToolName(toolName);
   const text = (ev.text || '').trim();
   const key = `s-${ev.seq}`;
 
+  let parsed: Record<string, unknown> | null = null;
   if (text.startsWith('{')) {
     try {
-      const obj = JSON.parse(text) as Record<string, unknown>;
-
-      // Command execution
-      const summary = typeof obj.toolSummary === 'string' && obj.toolSummary.trim()
-        ? obj.toolSummary.trim()
-        : '';
-      const cmd =
-        (typeof obj.command === 'string' && obj.command) ||
-        (typeof obj.CommandLine === 'string' && obj.CommandLine) ||
-        (typeof obj.cmd === 'string' && obj.cmd) ||
-        '';
-      if (cmd || /bash|shell|exec|command|terminal/.test(toolName)) {
-        const display = summary ? summary.charAt(0).toLowerCase() + summary.slice(1) : oneLine(cmd || toolName, 58);
-        return {
-          key,
-          category: 'command',
-          verb: 'Ran',
-          summaryText: display,
-          commandText: cmd || undefined,
-          livePhrase: `Running ${oneLine(display, 48)}…`,
-          inputText: text,
-          isError: false,
-          tsMs: ev.ts_ms,
-        };
-      }
-
-      // File path operations (read / edit / write)
-      const filePath =
-        (typeof obj.path === 'string' && obj.path) ||
-        (typeof obj.file_path === 'string' && obj.file_path) ||
-        (typeof obj.filePath === 'string' && obj.filePath) ||
-        (typeof obj.Path === 'string' && obj.Path) ||
-        '';
-      if (filePath) {
-        const fname = baseName(filePath);
-        if (/edit|write|patch|replace|create/.test(toolName)) {
-          let diffAdd: number | undefined;
-          let diffDel: number | undefined;
-          if (typeof obj.oldText === 'string' && typeof obj.newText === 'string') {
-            diffDel = countLines(obj.oldText);
-            diffAdd = countLines(obj.newText);
-          } else if (typeof obj.Target === 'string' && typeof obj.Replacement === 'string') {
-            diffDel = countLines(obj.Target);
-            diffAdd = countLines(obj.Replacement);
-          } else if (Array.isArray(obj.edits)) {
-            let a = 0;
-            let d = 0;
-            for (const ed of obj.edits as Array<Record<string, unknown>>) {
-              if (typeof ed.oldText === 'string') d += countLines(ed.oldText);
-              if (typeof ed.newText === 'string') a += countLines(ed.newText);
-              if (typeof ed.Target === 'string') d += countLines(ed.Target);
-              if (typeof ed.Replacement === 'string') a += countLines(ed.Replacement);
-            }
-            if (a > 0 || d > 0) {
-              diffAdd = a;
-              diffDel = d;
-            }
-          } else if (typeof obj.Content === 'string' || typeof obj.content === 'string') {
-            const c = (obj.Content || obj.content) as string;
-            diffAdd = countLines(c);
-            diffDel = 0;
-          }
-          return {
-            key,
-            category: 'edit',
-            verb: 'Edited',
-            fileName: fname,
-            filePath,
-            diffAdd,
-            diffDel,
-            livePhrase: `Editing ${fname}…`,
-            inputText: text,
-            isError: false,
-            tsMs: ev.ts_ms,
-          };
-        }
-
-        // Read / Analyze file
-        const startLine =
-          (typeof obj.StartLine === 'number' && obj.StartLine) ||
-          (typeof obj.start === 'number' && obj.start) ||
-          (typeof obj.offset === 'number' && obj.offset) ||
-          undefined;
-        const endLine =
-          (typeof obj.EndLine === 'number' && obj.EndLine) ||
-          (typeof obj.end === 'number' && obj.end) ||
-          (typeof obj.limit === 'number' && startLine !== undefined ? startLine + obj.limit - 1 : undefined);
-        const lineRange =
-          startLine !== undefined && endLine !== undefined
-            ? `#L${startLine}-${endLine}`
-            : startLine !== undefined
-              ? `#L${startLine}`
-              : undefined;
-        return {
-          key,
-          category: 'read',
-          verb: 'Analyzed',
-          fileName: fname,
-          filePath,
-          lineRange,
-          livePhrase: `Analyzing ${fname}…`,
-          inputText: text,
-          isError: false,
-          tsMs: ev.ts_ms,
-        };
-      }
-
-      // Search / Grep
-      const pattern =
-        (typeof obj.pattern === 'string' && obj.pattern) ||
-        (typeof obj.query === 'string' && obj.query) ||
-        '';
-      if (pattern || /grep|search|find/.test(toolName)) {
-        const cleanPat = oneLine(pattern || toolName, 52);
-        return {
-          key,
-          category: 'search',
-          verb: 'Searched',
-          summaryText: cleanPat,
-          livePhrase: `Searching ${oneLine(cleanPat, 44)}…`,
-          inputText: text,
-          isError: false,
-          tsMs: ev.ts_ms,
-        };
+      const val = JSON.parse(text);
+      if (val && typeof val === 'object' && !Array.isArray(val)) {
+        parsed = val as Record<string, unknown>;
       }
     } catch {
-      // fall through
+      parsed = null;
     }
   }
 
-  const cleanTitle = rawTitle.replace(/^Tool call:\s*/i, '') || 'Action';
-  const summaryText = text ? `${cleanTitle} ${oneLine(text, 50)}` : cleanTitle;
+  const pickStr = (keys: string[]): string => {
+    if (parsed) {
+      for (const k of keys) {
+        const v = parsed[k];
+        if (typeof v === 'string' && v) return v;
+      }
+    }
+    if (text.startsWith('{')) {
+      return extractJsonString(text, keys);
+    }
+    return '';
+  };
+
+  // Command execution
+  const cmd = pickStr(['command', 'CommandLine', 'cmd']);
+  const summary = pickStr(['toolSummary']).trim();
+  if (cmd || toolKind === 'command') {
+    const display = summary
+      ? summary.charAt(0).toLowerCase() + summary.slice(1)
+      : cmd
+        ? cleanCommandForDisplay(cmd)
+        : cleanTitle || 'command';
+    return {
+      key,
+      category: 'command',
+      verb: 'Ran',
+      toolName,
+      summaryText: display,
+      commandText: cmd || undefined,
+      livePhrase: `Running ${oneLine(display, 48)}…`,
+      inputText: text || undefined,
+      isError: false,
+      tsMs: ev.ts_ms,
+    };
+  }
+
+  // Edit / write operations (also handles clipped JSON or legacy raw-content write text)
+  if (toolKind === 'edit') {
+    const filePath = pickStr(['path', 'file_path', 'filePath', 'Path']);
+    const fname = filePath ? baseName(filePath) : undefined;
+    let diffAdd: number | undefined;
+    let diffDel: number | undefined;
+    // Only compute diffs when JSON.parse succeeded completely
+    if (parsed) {
+      if (typeof parsed.oldText === 'string' && typeof parsed.newText === 'string') {
+        diffDel = countLines(parsed.oldText);
+        diffAdd = countLines(parsed.newText);
+      } else if (typeof parsed.Target === 'string' && typeof parsed.Replacement === 'string') {
+        diffDel = countLines(parsed.Target);
+        diffAdd = countLines(parsed.Replacement);
+      } else if (Array.isArray(parsed.edits)) {
+        let a = 0;
+        let d = 0;
+        for (const ed of parsed.edits as Array<Record<string, unknown>>) {
+          if (typeof ed.oldText === 'string') d += countLines(ed.oldText);
+          if (typeof ed.newText === 'string') a += countLines(ed.newText);
+          if (typeof ed.Target === 'string') d += countLines(ed.Target);
+          if (typeof ed.Replacement === 'string') a += countLines(ed.Replacement);
+        }
+        if (a > 0 || d > 0) {
+          diffAdd = a;
+          diffDel = d;
+        }
+      } else if (typeof parsed.Content === 'string' || typeof parsed.content === 'string') {
+        const c = (parsed.Content || parsed.content) as string;
+        diffAdd = countLines(c);
+        diffDel = 0;
+      }
+    }
+    return {
+      key,
+      category: 'edit',
+      verb: 'Edited',
+      toolName,
+      fileName: fname,
+      filePath: filePath || undefined,
+      diffAdd,
+      diffDel,
+      livePhrase: fname ? `Editing ${fname}…` : 'Editing…',
+      inputText: text || undefined,
+      isError: false,
+      tsMs: ev.ts_ms,
+    };
+  }
+
+  // Read / analyze file
+  const filePath = pickStr(['path', 'file_path', 'filePath', 'Path']);
+  if (toolKind === 'read' || (toolKind === 'unknown' && filePath)) {
+    const fname = filePath ? baseName(filePath) : undefined;
+    const startLine = parsed
+      ? (typeof parsed.StartLine === 'number' && parsed.StartLine) ||
+        (typeof parsed.start === 'number' && parsed.start) ||
+        (typeof parsed.offset === 'number' && parsed.offset) ||
+        undefined
+      : undefined;
+    const endLine = parsed
+      ? (typeof parsed.EndLine === 'number' && parsed.EndLine) ||
+        (typeof parsed.end === 'number' && parsed.end) ||
+        (typeof parsed.limit === 'number' && startLine !== undefined ? startLine + parsed.limit - 1 : undefined)
+      : undefined;
+    const lineRange =
+      startLine !== undefined && endLine !== undefined
+        ? `#L${startLine}-${endLine}`
+        : startLine !== undefined
+          ? `#L${startLine}`
+          : undefined;
+    return {
+      key,
+      category: 'read',
+      verb: 'Analyzed',
+      toolName,
+      fileName: fname,
+      filePath: filePath || undefined,
+      lineRange,
+      livePhrase: fname ? `Analyzing ${fname}…` : 'Analyzing…',
+      inputText: text || undefined,
+      isError: false,
+      tsMs: ev.ts_ms,
+    };
+  }
+
+  // Search / grep
+  const pattern = pickStr(['pattern', 'query', 'glob']);
+  if (pattern || toolKind === 'search') {
+    const cleanPat = oneLine(pattern || cleanTitle || toolName, 52);
+    return {
+      key,
+      category: 'search',
+      verb: 'Searched',
+      toolName,
+      summaryText: cleanPat,
+      livePhrase: `Searching ${oneLine(cleanPat, 44)}…`,
+      inputText: text || undefined,
+      isError: false,
+      tsMs: ev.ts_ms,
+    };
+  }
+
+  // Directory listing
+  if (toolKind === 'list') {
+    const dirLabel = filePath ? baseName(filePath) : '.';
+    return {
+      key,
+      category: 'other',
+      verb: 'Listed',
+      toolName,
+      summaryText: dirLabel,
+      livePhrase: `Listing ${dirLabel}…`,
+      inputText: text || undefined,
+      isError: false,
+      tsMs: ev.ts_ms,
+    };
+  }
+
+  const label = cleanTitle || 'Action';
+  const summaryText = text && !text.startsWith('{') ? `${label} ${oneLine(text, 50)}` : label;
   return {
     key,
     category: 'other',
     verb: 'Ran',
+    toolName,
     summaryText,
-    livePhrase: `Working…`,
+    livePhrase: 'Working…',
     inputText: text || undefined,
     isError: false,
     tsMs: ev.ts_ms,
@@ -762,6 +844,18 @@ function attachResultToStep(step: AgyStep, ev: StreamEvent): void {
   const isErr = /^tool error/i.test(title) || /\berror\b/i.test(title);
   step.outputText = out;
   if (isErr) step.isError = true;
+
+  // Recover missing file path from tool result (e.g. Pi clipped edits / legacy write content)
+  if ((step.category === 'edit' || step.category === 'read') && !step.fileName && out) {
+    const pathMatch =
+      out.match(/(?:Successfully (?:wrote to|replaced \d+ block\(s\) in|created)|in)\s+([^\s]+?)\.?$/m) ||
+      out.match(/(?:to|in)\s+([A-Za-z]:[\\/][^\s]+|\/[^\s]+)/);
+    if (pathMatch?.[1]) {
+      const recovered = pathMatch[1].replace(/\.+$/, '');
+      step.filePath = recovered;
+      step.fileName = baseName(recovered);
+    }
+  }
 
   // Extract (+9/-2 lines) from edit tool output when available
   if (step.category === 'edit' && out) {
@@ -912,6 +1006,21 @@ function buildThreadBlocks(events: StreamEvent[], job: JobDetail): ThreadBlock[]
   let startMs = job.started_at_ms;
   let endMs = job.started_at_ms;
 
+  const pendingByTool = new Map<string, AgyStep[]>();
+  const pendingAll: AgyStep[] = [];
+
+  const removeFromPending = (step: AgyStep) => {
+    const allIdx = pendingAll.indexOf(step);
+    if (allIdx >= 0) pendingAll.splice(allIdx, 1);
+    const tName = step.toolName || '';
+    const queue = pendingByTool.get(tName);
+    if (queue) {
+      const idx = queue.indexOf(step);
+      if (idx >= 0) queue.splice(idx, 1);
+      if (queue.length === 0) pendingByTool.delete(tName);
+    }
+  };
+
   const flushWork = () => {
     if (currentSteps.length === 0) return;
     blocks.push({ kind: 'work', key: currentKey, steps: currentSteps, startMs, endMs });
@@ -946,27 +1055,43 @@ function buildThreadBlocks(events: StreamEvent[], job: JobDetail): ThreadBlock[]
         startMs = ev.ts_ms;
       }
       endMs = Math.max(endMs, ev.ts_ms);
-      currentSteps.push(parseStepFromToolCall(ev));
+      const step = parseStepFromToolCall(ev);
+      currentSteps.push(step);
+      const tName = step.toolName || '';
+      const q = pendingByTool.get(tName);
+      if (q) q.push(step);
+      else pendingByTool.set(tName, [step]);
+      pendingAll.push(step);
       continue;
     }
 
     if (ev.kind === 'tool_result') {
       endMs = Math.max(endMs, ev.ts_ms);
-      const prev = currentSteps[currentSteps.length - 1];
-      if (prev && prev.outputText === undefined) {
-        attachResultToStep(prev, ev);
+      const resToolMatch = (ev.title || '').match(/^Tool\s+(?:result|error):\s*(.+)$/i);
+      const resToolName = resToolMatch ? resToolMatch[1].trim().toLowerCase() : '';
+      let matched: AgyStep | undefined;
+      if (resToolName) {
+        const q = pendingByTool.get(resToolName);
+        if (q && q.length > 0) matched = q[0];
+      }
+      if (!matched) {
+        matched = pendingAll.find((s) => s.outputText === undefined);
+      }
+      if (matched) {
+        attachResultToStep(matched, ev);
+        removeFromPending(matched);
       } else {
         if (!currentKey) {
           currentKey = `w-${ev.seq}`;
           startMs = ev.ts_ms;
         }
         const out = (ev.text || '').trim();
-        const firstLine = out.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+        const labelTool = resToolMatch ? resToolMatch[1].trim() : (ev.title || 'step');
         currentSteps.push({
           key: `s-${ev.seq}`,
-          category: 'command',
-          verb: 'Ran',
-          summaryText: firstLine ? oneLine(firstLine, 56) : (ev.title || 'step'),
+          category: 'other',
+          verb: 'Completed',
+          summaryText: labelTool,
           livePhrase: 'Working…',
           outputText: out || undefined,
           isError: /^tool error/i.test(ev.title || ''),
@@ -1023,7 +1148,7 @@ function buildThreadBlocks(events: StreamEvent[], job: JobDetail): ThreadBlock[]
 }
 
 function buildStepRowElement(step: AgyStep, isNew = false): HTMLElement {
-  const isFileRow = (step.category === 'read' || step.category === 'edit') && Boolean(step.fileName);
+  const isFileRow = step.category === 'read' || step.category === 'edit';
   const expandable = !isFileRow && Boolean(step.commandText || step.inputText || step.outputText);
   const displayVerb = step.pending ? presentVerb(step.category, step.verb) : step.verb;
 
@@ -1061,6 +1186,11 @@ function buildStepRowElement(step: AgyStep, isNew = false): HTMLElement {
           target.append(del);
         }
       }
+    } else if (isFileRow) {
+      const lineSpan = document.createElement('span');
+      lineSpan.className = step.isError ? 'step-verb step-error-text' : 'step-verb';
+      lineSpan.textContent = `${displayVerb} file`;
+      target.append(lineSpan);
     } else {
       const lineSpan = document.createElement('span');
       lineSpan.className = step.isError ? 'step-verb step-error-text' : 'step-verb';
@@ -1690,15 +1820,49 @@ function renderDetailChrome(job: JobDetail): void {
   el.sendChatBtn.hidden = !canSendChat;
   el.inlineSendBtn.hidden = !canSendChat;
 
-  // User prompt bubble
+  // User prompt bubble (AGY 4-line fade clamp + click-to-expand + hover meta row)
   const cleanPrompt = stripContextHeader(job.prompt || job.prompt_preview || '');
+  currentCleanPrompt = cleanPrompt;
   const ctxFiles = Array.isArray(job.context_files) ? job.context_files : [];
   el.promptBubble.hidden = !cleanPrompt && ctxFiles.length === 0;
   el.detailPromptText.textContent = cleanPrompt;
-  el.detailPromptText.classList.toggle('clamped', !promptExpanded);
-  const isLongPrompt = cleanPrompt.length > 180 || cleanPrompt.split('\n').length > 3;
-  el.promptExpandBtn.hidden = !isLongPrompt;
-  el.promptExpandBtn.textContent = promptExpanded ? 'Show less' : 'Show more';
+  el.promptTime.textContent = formatRelativeTime(job.started_at_ms);
+
+  const bubbleEl = el.promptBubble.querySelector('.user-bubble') as HTMLElement | null;
+  if (promptExpanded) {
+    el.detailPromptText.classList.remove('clamped');
+    el.detailPromptText.classList.add('expanded');
+    if (bubbleEl) {
+      bubbleEl.setAttribute('data-expandable', 'true');
+      bubbleEl.setAttribute('role', 'button');
+      bubbleEl.setAttribute('tabindex', '0');
+      bubbleEl.setAttribute('aria-expanded', 'true');
+    }
+  } else {
+    el.detailPromptText.classList.remove('expanded');
+    el.detailPromptText.classList.add('clamped');
+    requestAnimationFrame(() => {
+      if (promptExpanded) return;
+      const overflows = el.detailPromptText.scrollHeight > el.detailPromptText.clientHeight + 2;
+      if (overflows) {
+        el.detailPromptText.classList.add('clamped');
+        if (bubbleEl) {
+          bubbleEl.setAttribute('data-expandable', 'true');
+          bubbleEl.setAttribute('role', 'button');
+          bubbleEl.setAttribute('tabindex', '0');
+          bubbleEl.setAttribute('aria-expanded', 'false');
+        }
+      } else {
+        el.detailPromptText.classList.remove('clamped');
+        if (bubbleEl) {
+          bubbleEl.removeAttribute('data-expandable');
+          bubbleEl.removeAttribute('role');
+          bubbleEl.removeAttribute('tabindex');
+          bubbleEl.removeAttribute('aria-expanded');
+        }
+      }
+    });
+  }
 
   el.contextFilesBar.hidden = ctxFiles.length === 0;
   el.contextFilesBar.replaceChildren();
@@ -1709,7 +1873,7 @@ function renderDetailChrome(job: JobDetail): void {
     pill.title = f;
     el.contextFilesBar.append(pill);
   }
-  el.promptBubbleFoot.hidden = ctxFiles.length === 0 && !isLongPrompt;
+  el.promptBubbleFoot.hidden = ctxFiles.length === 0;
 
   // Composer footer model indicator
   const modelPillParts = [
@@ -2530,10 +2694,33 @@ el.jobSearch.addEventListener('input', () => {
   renderJobList();
 });
 
-el.promptExpandBtn.addEventListener('click', () => {
+const userBubbleEl = el.promptBubble.querySelector('.user-bubble') as HTMLElement | null;
+
+function togglePromptExpanded(): void {
+  if (!userBubbleEl || userBubbleEl.getAttribute('data-expandable') !== 'true') return;
   promptExpanded = !promptExpanded;
   el.detailPromptText.classList.toggle('clamped', !promptExpanded);
-  el.promptExpandBtn.textContent = promptExpanded ? 'Show less' : 'Show more';
+  el.detailPromptText.classList.toggle('expanded', promptExpanded);
+  userBubbleEl.setAttribute('aria-expanded', String(promptExpanded));
+}
+
+if (userBubbleEl) {
+  userBubbleEl.addEventListener('click', (e) => {
+    const sel = window.getSelection()?.toString();
+    if (sel && sel.length > 0) return;
+    if ((e.target as HTMLElement | null)?.closest('.bubble-files')) return;
+    togglePromptExpanded();
+  });
+  userBubbleEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      togglePromptExpanded();
+    }
+  });
+}
+
+el.copyPromptBtn.addEventListener('click', () => {
+  if (currentCleanPrompt) void copyText(currentCleanPrompt, el.copyPromptBtn, 'Prompt');
 });
 
 el.timelinePane.addEventListener('scroll', () => {
