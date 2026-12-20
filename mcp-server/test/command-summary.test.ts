@@ -254,3 +254,37 @@ test("regression: Codex POSIX mixed quotes, sed -i script skipping, regex \\b, a
   );
   assert.ok(!c75.summaryText?.includes("……"), c75.summaryText);
 });
+
+test("leading shell # comment extraction and fail-safe sanitization guard", () => {
+  const bashComment = summarizeCommandStep(
+    "# Verify git working tree\ngit status --short",
+  );
+  assert.equal(bashComment.category, "command");
+  assert.equal(bashComment.verb, "Ran");
+  assert.equal(bashComment.summaryText, "verify git working tree");
+
+  const pwshComment = summarizeCommandStep(
+    `"C:\\\\Program Files\\\\PowerShell\\\\pwsh.exe" -Command "# Check TypeScript build\nnpm run build"`,
+  );
+  assert.equal(pwshComment.category, "command");
+  assert.equal(pwshComment.verb, "Ran");
+  assert.equal(pwshComment.summaryText, "check TypeScript build");
+
+  const shebang = summarizeCommandStep(
+    "#!/usr/bin/env bash\ngit status --short",
+  );
+  assert.equal(shebang.summaryText, "git status check");
+
+  const region = summarizeCommandStep("#region test\nnpm test");
+  assert.equal(region.summaryText, "npm tests");
+
+  const dirtySed = summarizeCommandStep(`sed -n '1,5p' '";"'`);
+  assert.equal(dirtySed.category, "command");
+  assert.equal(dirtySed.verb, "Ran");
+  assert.ok(!dirtySed.fileName);
+
+  const dirtyGc = summarizeCommandStep(`Get-Content '"""'`);
+  assert.equal(dirtyGc.category, "command");
+  assert.equal(dirtyGc.verb, "Ran");
+  assert.ok(!dirtyGc.fileName);
+});

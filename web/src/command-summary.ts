@@ -732,6 +732,7 @@ function trySummarizePowerShellReadScript(cmd: string): ClauseResult | null {
 function isIgnorableClause(clause: string): boolean {
   const c = stripRedirections(clause).trim();
   if (!c) return true;
+  if (c.startsWith('#')) return true;
   if (/^(?:cd|Set-Location|sl|pushd|popd)\b/i.test(c)) return true;
   if (/^(?:command\s+-v|which|true|:)\b/i.test(c)) return true;
   if (/^(?:echo|Write-Output)\b/i.test(c)) return true;
@@ -1574,6 +1575,96 @@ function aggregateClauses(clauses: ClauseResult[]): CommandSummaryResult {
   };
 }
 
+function tryExtractLeadingShellComment(unwrapped: string): CommandSummaryResult | null {
+  const lines = unwrapped.replace(/\r\n/g, '\n').split('\n');
+  let firstIdx = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i].trim()) {
+      firstIdx = i;
+      break;
+    }
+  }
+  if (firstIdx < 0) return null;
+
+  const first = lines[firstIdx].trim();
+  if (!first.startsWith('#')) return null;
+  if (first.startsWith('#!')) return null;
+  if (/^#(?:region|endregion|pragma|include|define|ifdef|ifndef|endif|if|else)\b/i.test(first)) {
+    return null;
+  }
+
+  const hasCodeAfter = lines
+    .slice(firstIdx + 1)
+    .some((l) => {
+      const t = l.trim();
+      return t.length > 0 && !t.startsWith('#');
+    });
+  if (!hasCodeAfter) return null;
+
+  const comment = first
+    .replace(/^#+\s*/, '')
+    .replace(/\s+/g, ' ')
+    .replace(/\.+$/, '')
+    .trim();
+  if (
+    comment.length < 4 ||
+    comment.length > 96 ||
+    !/[A-Za-z\u4e00-\u9fff]/.test(comment) ||
+    /^[-=*#_~]+$/.test(comment)
+  ) {
+    return null;
+  }
+
+  const formatted = formatExplicitSummary(comment);
+  return {
+    category: 'command',
+    verb: 'Ran',
+    summaryText: formatted,
+    livePhrase: liveText('Running', formatted, 48),
+  };
+}
+
+function isSafeFileName(name?: string): boolean {
+  if (!name) return false;
+  const trimmed = name.trim();
+  if (trimmed.length < 1 || trimmed.length > 120) return false;
+  if (trimmed === '.' || trimmed === '..') return false;
+  if (/[\x00-\x1f\x7f"'`;|&<>$(){}]/.test(trimmed)) return false;
+  return /[A-Za-z0-9\u4e00-\u9fff]/.test(trimmed);
+}
+
+function isSafeSummaryText(text?: string): boolean {
+  if (!text) return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (/^(?:""|"|')(?:\s|$)/.test(trimmed)) return false;
+  return /[A-Za-z0-9\u4e00-\u9fff]/.test(trimmed);
+}
+
+function sanitizeSummaryResult(
+  res: CommandSummaryResult,
+  unwrapped: string,
+): CommandSummaryResult {
+  const safeFallback = (): CommandSummaryResult => {
+    const fb = cleanCommandForDisplay(unwrapped);
+    return {
+      category: 'command',
+      verb: 'Ran',
+      summaryText: fb,
+      livePhrase: liveText('Running', fb, 48),
+    };
+  };
+
+  if (res.category === 'read') {
+    if (!isSafeFileName(res.fileName)) return safeFallback();
+  } else if (!isSafeSummaryText(res.summaryText)) {
+    return safeFallback();
+  }
+
+  const cleanLive = res.livePhrase.replace(/…{2,}/g, '…');
+  return cleanLive === res.livePhrase ? res : { ...res, livePhrase: cleanLive };
+}
+
 export function summarizeCommandStep(
   rawCommand: string,
   explicitSummary?: string,
@@ -1597,20 +1688,26 @@ export function summarizeCommandStep(
       category: 'command',
       verb: 'Ran',
       summaryText: fb,
-      livePhrase: `Running ${fb}…`,
+      livePhrase: liveText('Running', fb, 48),
     };
   }
 
   const unwrapped = unwrapShellCommand(trimmedRaw);
 
+  // Respect explicit leading `# comment` on multi-line bash / PowerShell commands
+  const leadingComment = tryExtractLeadingShellComment(unwrapped);
+  if (leadingComment) {
+    return sanitizeSummaryResult(leadingComment, unwrapped);
+  }
+
   // Check whole-command scripts BEFORE splitting on `;` or `\n`
   const wholeInline = trySummarizeInlineScript(unwrapped);
   if (wholeInline) {
-    return aggregateClauses([wholeInline]);
+    return sanitizeSummaryResult(aggregateClauses([wholeInline]), unwrapped);
   }
   const wholePsRead = trySummarizePowerShellReadScript(unwrapped);
   if (wholePsRead) {
-    return aggregateClauses([wholePsRead]);
+    return sanitizeSummaryResult(aggregateClauses([wholePsRead]), unwrapped);
   }
 
   const rawClauses = splitTopLevelClauses(unwrapped);
@@ -1624,5 +1721,5 @@ export function summarizeCommandStep(
         : [unwrapped];
 
   const classified = chosen.map((c) => classifyClause(stripBenignTail(c)));
-  return aggregateClauses(classified);
+  return sanitizeSummaryResult(aggregateClauses(classified), unwrapped);
 }

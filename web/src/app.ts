@@ -3,7 +3,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
-import { summarizeCommandStep } from './command-summary.ts';
+import { summarizeCommandStep, unwrapShellCommand } from './command-summary.ts';
 
 type JobStatus = 'queued' | 'running' | 'done' | 'error' | 'cancelled';
 type HarnessType = 'pi' | 'codex' | 'claude' | 'gemini' | 'opencode' | 'dsh' | 'custom';
@@ -1312,6 +1312,12 @@ function buildStepRowElement(step: AgyStep, isNew = false): HTMLElement {
 
   const head = document.createElement('div');
   head.className = 'agy-step-head';
+  if (step.commandText) {
+    const hoverCmd = unwrapShellCommand(step.commandText).trim() || step.commandText.trim();
+    head.title = hoverCmd.length > 500 ? `${hoverCmd.slice(0, 499).trimEnd()}…` : hoverCmd;
+  } else if (step.filePath) {
+    head.title = step.filePath;
+  }
 
   const titleInner = document.createElement('span');
   titleInner.className = step.isError ? 'agy-step-title step-error-text' : 'agy-step-title';
