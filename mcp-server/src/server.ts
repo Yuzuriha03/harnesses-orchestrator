@@ -21,6 +21,7 @@ import { errorMessage, formatJsonText } from "./util.ts";
 import { ConfigStore, collectHarnessEnvSecrets } from "./user-config.ts";
 import { HistoryStore, HISTORY_FILENAME } from "./history.ts";
 import { probeHarnesses } from "./probe.ts";
+import { discoverModels } from "./model-discovery.ts";
 import type {
   JobSummary,
   JsonRpcResponse,
@@ -882,6 +883,22 @@ export class OrchestratorServer {
     return textResult(formatJsonText(structured), structured);
   }
 
+  private async appDiscoverModels(
+    args: Record<string, unknown>,
+  ): Promise<ToolResult> {
+    const harnessIds = Array.isArray(args.harness_ids)
+      ? (args.harness_ids as string[])
+      : undefined;
+    const result = await discoverModels(this.configStore.getConfig(), {
+      harnessIds,
+      env: this.env,
+    });
+    return textResult(
+      formatJsonText(result),
+      result as unknown as Record<string, unknown>,
+    );
+  }
+
   private appWorktreeAction(args: Record<string, unknown>): ToolResult {
     const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
     if (!jobId) return errorResult("'job_id' is required.");
@@ -1024,6 +1041,8 @@ export class OrchestratorServer {
           return this.appResetConfig();
         case "app_probe_harnesses":
           return await this.appProbeHarnesses(args);
+        case "app_discover_models":
+          return await this.appDiscoverModels(args);
         case "app_worktree_action":
           return this.appWorktreeAction(args);
         default:

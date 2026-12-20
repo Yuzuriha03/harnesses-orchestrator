@@ -60,7 +60,7 @@ Antigravity Main Model (Orchestrator)
   └── MCP App UI (ui://harnesses-orchestrator/monitor.html)
         └── Single-file HTML (@modelcontextprotocol/ext-apps)
             ├── Workers Tab  (app_list_jobs / app_get_job / app_cancel_job / app_clear_finished / app_worktree_action)
-            └── Settings Tab (app_get_config / app_save_config / app_reset_config / app_probe_harnesses)
+            └── Settings Tab (app_get_config / app_save_config / app_reset_config / app_probe_harnesses / app_discover_models)
 ```
 
 ---
@@ -90,7 +90,7 @@ npm run setup
 After installation:
 1. Open **Plugins / Customizations** in Antigravity and verify **Harnesses Orchestrator** is enabled.
 2. Open **Workers Monitor** from the side pane `+` menu (or ask the agent to call `open_monitor`).
-3. Switch to the **Settings** tab and click **Probe CLIs** to detect installed harnesses, enable the ones you want, and customize model profiles.
+3. Switch to the **Settings** tab, click **Probe CLIs** to detect installed harnesses, and click **Discover Models** to automatically pull configured models (with supported reasoning efforts) from your local CLI catalogs and selectively import them.
 
 ---
 
@@ -120,6 +120,7 @@ After installation:
 | `app_save_config` | Validate, atomically write, and hot-reload `config.json` (updates semaphore `maxWorkers` live). |
 | `app_reset_config` | Reset `config.json` back to built-in defaults. |
 | `app_probe_harnesses` | Cross-platform probe of configured CLI executables and versions. |
+| `app_discover_models` | Automatically scan local CLI configs/catalogs (`pi`, `codex`, `dsh`, `claude`, `gemini`, `opencode`) for non-secret model metadata & reasoning efforts for selective import in Settings. |
 | `app_worktree_action` | Safely view `git status`/`git diff` or remove a tracked detached temp worktree (`harnesses-worktrees/`). |
 
 ---
@@ -174,6 +175,7 @@ harnesses-orchestrator/
 │   ├── src/backends/        # Drivers: pi, codex, dsh, claude, gemini, opencode, custom
 │   ├── src/user-config.ts   # Persistent hot-reloaded config store & schema validation
 │   ├── src/probe.ts         # Cross-platform CLI health & version prober
+│   ├── src/model-discovery.ts # Secret-free automatic CLI model & effort discovery
 │   ├── src/history.ts       # Secret-redacted, multi-instance-safe job history store
 │   └── src/usage.ts         # Unified token usage extractor across harnesses
 ├── web/                     # Workers Monitor & Settings MCP App UI (@modelcontextprotocol/ext-apps + esbuild)

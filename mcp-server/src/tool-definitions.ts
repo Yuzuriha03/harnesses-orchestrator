@@ -325,6 +325,22 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     _meta: APP_ONLY_META,
   },
   {
+    name: "app_discover_models",
+    description:
+      "App-only tool: discover locally available models from harness config files and read-only CLI listing commands. Never returns credentials.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        harness_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of harness ids to discover. Defaults to all configured harnesses.",
+        },
+      },
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
     name: "app_worktree_action",
     description:
       "App-only tool: inspect a tracked job worktree diff or safely remove it (only paths inside <tmpdir>/harnesses-worktrees/).",

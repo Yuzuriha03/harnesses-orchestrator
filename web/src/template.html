@@ -154,6 +154,7 @@
                 </div>
                 <div class="settings-actions">
                   <button type="button" id="probe-all-btn" class="icon-btn">Probe CLIs</button>
+                  <button type="button" id="discover-models-btn" class="icon-btn">Discover Models</button>
                   <button type="button" id="reset-config-btn" class="icon-btn">Reset Defaults</button>
                   <button type="submit" id="save-config-btn" class="primary-btn">Save Settings</button>
                 </div>
@@ -261,9 +262,39 @@
 
               <fieldset class="card-fieldset">
                 <legend>Model Profiles</legend>
+                <div id="discover-panel" class="discover-panel" hidden>
+                  <div class="discover-head">
+                    <div class="discover-title-wrap">
+                      <strong id="discover-summary">Discovered Models</strong>
+                      <span id="discover-sub" class="muted">Select models to import into your profiles</span>
+                    </div>
+                    <button type="button" id="discover-close-btn" class="icon-btn">Close</button>
+                  </div>
+                  <div class="discover-toolbar">
+                    <input
+                      id="discover-search"
+                      type="search"
+                      placeholder="Filter discovered models..."
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck="false"
+                    />
+                    <div id="discover-harness-filters" class="filter-group" role="group" aria-label="Filter discovered models by harness"></div>
+                  </div>
+                  <ul id="discover-list" class="discover-list" role="list"></ul>
+                  <div id="discover-empty" class="discover-empty" hidden>No matching models discovered.</div>
+                  <div class="discover-footer">
+                    <div class="discover-footer-left">
+                      <button type="button" id="discover-select-new-btn" class="icon-btn">Select Visible New</button>
+                      <button type="button" id="discover-clear-sel-btn" class="icon-btn">Clear Selection</button>
+                    </div>
+                    <button type="button" id="discover-import-btn" class="primary-btn" disabled>Import Selected (0)</button>
+                  </div>
+                </div>
                 <div id="models-editor" class="card-stack"></div>
-                <div class="stack-footer">
+                <div class="stack-footer stack-footer-gap">
                   <button type="button" id="add-model-btn" class="icon-btn">+ Add Model Profile</button>
+                  <button type="button" id="discover-models-btn-inline" class="icon-btn">Discover from CLIs</button>
                 </div>
               </fieldset>
 

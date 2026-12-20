@@ -116,6 +116,33 @@ interface ProbeResult {
   error?: string | null;
 }
 
+interface DiscoveredModel {
+  harness: string;
+  harnessType: HarnessType;
+  model: string;
+  label: string;
+  suggestedId: string;
+  supportedEfforts: string[];
+  defaultEffort: string | null;
+  source: string;
+  alreadyConfigured: boolean;
+}
+
+interface HarnessDiscoverySummary {
+  harness: string;
+  harnessType: HarnessType;
+  displayName: string;
+  enabled: boolean;
+  count: number;
+  sources: string[];
+  error: string | null;
+}
+
+interface ModelDiscoveryResult {
+  models: DiscoveredModel[];
+  harnesses: HarnessDiscoverySummary[];
+}
+
 type FilterMode = 'all' | 'active' | 'done' | 'error';
 type ViewMode = 'timeline' | 'final';
 type MainTab = 'workers' | 'settings';
@@ -124,7 +151,7 @@ const ACTIVE_POLL_MS = 850;
 const IDLE_POLL_MS = 3000;
 const HARNESS_TYPES: HarnessType[] = ['pi', 'codex', 'claude', 'gemini', 'opencode', 'dsh', 'custom'];
 
-const app = new App({ name: 'Workers Monitor', version: '0.3.0' }, {});
+const app = new App({ name: 'Workers Monitor', version: '0.4.0' }, {});
 
 let activeTab: MainTab = 'workers';
 let jobs: JobSummary[] = [];
@@ -150,6 +177,11 @@ const kindVisible = {
 let currentConfig: UserConfig | null = null;
 let currentConfigPath = '';
 let probesById = new Map<string, ProbeResult>();
+let discoveredModels: DiscoveredModel[] = [];
+let discoveredHarnesses: HarnessDiscoverySummary[] = [];
+let discoverHarnessFilter = 'all';
+let discoverSearchQuery = '';
+const selectedDiscoveredKeys = new Set<string>();
 
 const el = {
   tabWorkers: document.getElementById('tab-workers') as HTMLButtonElement,
@@ -194,8 +226,21 @@ const el = {
   settingsForm: document.getElementById('settings-form') as HTMLFormElement,
   copyConfigPathBtn: document.getElementById('copy-config-path-btn') as HTMLButtonElement,
   probeAllBtn: document.getElementById('probe-all-btn') as HTMLButtonElement,
+  discoverModelsBtn: document.getElementById('discover-models-btn') as HTMLButtonElement,
+  discoverModelsBtnInline: document.getElementById('discover-models-btn-inline') as HTMLButtonElement,
   resetConfigBtn: document.getElementById('reset-config-btn') as HTMLButtonElement,
   saveConfigBtn: document.getElementById('save-config-btn') as HTMLButtonElement,
+  discoverPanel: document.getElementById('discover-panel') as HTMLDivElement,
+  discoverSummary: document.getElementById('discover-summary') as HTMLElement,
+  discoverSub: document.getElementById('discover-sub') as HTMLSpanElement,
+  discoverCloseBtn: document.getElementById('discover-close-btn') as HTMLButtonElement,
+  discoverSearch: document.getElementById('discover-search') as HTMLInputElement,
+  discoverHarnessFilters: document.getElementById('discover-harness-filters') as HTMLDivElement,
+  discoverList: document.getElementById('discover-list') as HTMLUListElement,
+  discoverEmpty: document.getElementById('discover-empty') as HTMLDivElement,
+  discoverSelectNewBtn: document.getElementById('discover-select-new-btn') as HTMLButtonElement,
+  discoverClearSelBtn: document.getElementById('discover-clear-sel-btn') as HTMLButtonElement,
+  discoverImportBtn: document.getElementById('discover-import-btn') as HTMLButtonElement,
   cfgMaxWorkers: document.getElementById('cfg-max-workers') as HTMLInputElement,
   cfgDefaultExec: document.getElementById('cfg-default-exec') as HTMLSelectElement,
   cfgDefaultAdvisor: document.getElementById('cfg-default-advisor') as HTMLSelectElement,
@@ -820,6 +865,7 @@ function renderModelsEditor(cfg: UserConfig): void {
     delBtn.addEventListener('click', () => {
       cfg.models.splice(idx, 1);
       renderSettings(cfg);
+      if (!el.discoverPanel.hidden) renderDiscoverPanel();
     });
 
     head.append(title, delBtn);
@@ -982,6 +1028,221 @@ async function runProbes(): Promise<void> {
   } finally {
     el.probeAllBtn.disabled = false;
     el.probeAllBtn.textContent = 'Probe CLIs';
+  }
+}
+
+function discoveredKey(m: DiscoveredModel): string {
+  return `${m.harness}\0${m.model.toLowerCase()}`;
+}
+
+function isModelAlreadyConfigured(cfg: UserConfig | null, m: DiscoveredModel): boolean {
+  if (!cfg) return m.alreadyConfigured;
+  const target = m.model.toLowerCase();
+  return cfg.models.some((existing) => {
+    if (existing.harness !== m.harness) return false;
+    if (existing.model.toLowerCase() === target) return true;
+    return (existing.aliases || []).some((a) => a.toLowerCase() === target);
+  });
+}
+
+function filteredDiscoveredModels(): DiscoveredModel[] {
+  return discoveredModels.filter((m) => {
+    if (discoverHarnessFilter !== 'all' && m.harness !== discoverHarnessFilter) return false;
+    if (discoverSearchQuery) {
+      const hay = `${m.label} ${m.model} ${m.harness} ${m.source}`.toLowerCase();
+      if (!hay.includes(discoverSearchQuery)) return false;
+    }
+    return true;
+  });
+}
+
+function updateDiscoverImportButton(): void {
+  const count = selectedDiscoveredKeys.size;
+  el.discoverImportBtn.textContent = `Import Selected (${count})`;
+  el.discoverImportBtn.disabled = count === 0;
+}
+
+function renderDiscoverPanel(): void {
+  const withModels = discoveredHarnesses.filter((h) => h.count > 0);
+  el.discoverSummary.textContent = `Discovered ${discoveredModels.length} models`;
+  el.discoverSub.textContent =
+    withModels.length > 0
+      ? `Across ${withModels.length} CLI harness${withModels.length === 1 ? '' : 'es'} — check models to import`
+      : 'No local CLI model catalogs found';
+
+  // Render harness filter pills
+  el.discoverHarnessFilters.replaceChildren();
+  const makePill = (id: string, text: string) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'filter-btn';
+    b.textContent = text;
+    b.setAttribute('aria-pressed', String(discoverHarnessFilter === id));
+    b.addEventListener('click', () => {
+      discoverHarnessFilter = id;
+      renderDiscoverPanel();
+    });
+    return b;
+  };
+  el.discoverHarnessFilters.append(makePill('all', `All (${discoveredModels.length})`));
+  for (const h of withModels) {
+    el.discoverHarnessFilters.append(makePill(h.harness, `${h.displayName} (${h.count})`));
+  }
+
+  const visible = filteredDiscoveredModels();
+  el.discoverEmpty.hidden = visible.length > 0;
+  el.discoverList.hidden = visible.length === 0;
+  el.discoverList.replaceChildren();
+
+  for (const m of visible) {
+    const key = discoveredKey(m);
+    const configured = isModelAlreadyConfigured(currentConfig, m);
+    if (configured) selectedDiscoveredKeys.delete(key);
+
+    const li = document.createElement('li');
+    const row = document.createElement('label');
+    row.className = 'discover-row';
+    row.dataset.configured = String(configured);
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = configured || selectedDiscoveredKeys.has(key);
+    cb.disabled = configured;
+    cb.addEventListener('change', () => {
+      if (cb.checked) selectedDiscoveredKeys.add(key);
+      else selectedDiscoveredKeys.delete(key);
+      updateDiscoverImportButton();
+    });
+
+    const main = document.createElement('div');
+    main.className = 'discover-row-main';
+
+    const top = document.createElement('div');
+    top.className = 'discover-row-top';
+
+    const labelSpan = document.createElement('span');
+    labelSpan.className = 'discover-row-label';
+    labelSpan.textContent = m.label;
+
+    const harnessChip = document.createElement('span');
+    harnessChip.className = 'meta-chip';
+    harnessChip.textContent = backendLabel(m.harnessType);
+
+    top.append(labelSpan, harnessChip);
+
+    if (configured) {
+      const addedBadge = document.createElement('span');
+      addedBadge.className = 'status-badge';
+      addedBadge.dataset.status = 'installed';
+      addedBadge.textContent = 'Added';
+      top.append(addedBadge);
+    }
+
+    const slug = document.createElement('div');
+    slug.className = 'discover-row-slug mono';
+    slug.textContent = m.model;
+
+    const meta = document.createElement('div');
+    meta.className = 'discover-row-meta';
+    if (m.supportedEfforts.length > 0) {
+      const eff = document.createElement('span');
+      const defSuffix = m.defaultEffort ? ` (default: ${m.defaultEffort})` : '';
+      eff.textContent = `Efforts: ${m.supportedEfforts.join(', ')}${defSuffix}`;
+      meta.append(eff);
+    }
+    const src = document.createElement('span');
+    src.className = 'mono';
+    src.textContent = m.source;
+    meta.append(src);
+
+    main.append(top, slug, meta);
+    row.append(cb, main);
+    li.append(row);
+    el.discoverList.append(li);
+  }
+
+  updateDiscoverImportButton();
+}
+
+function uniqueProfileId(cfg: UserConfig, base: string): string {
+  const existing = new Set(cfg.models.map((m) => m.id));
+  const clean = base.trim() || 'model';
+  if (!existing.has(clean)) return clean;
+  let n = 2;
+  while (existing.has(`${clean}-${n}`)) n += 1;
+  return `${clean}-${n}`;
+}
+
+async function runModelDiscovery(): Promise<void> {
+  el.discoverModelsBtn.disabled = true;
+  el.discoverModelsBtnInline.disabled = true;
+  el.discoverModelsBtn.textContent = 'Discovering...';
+  el.discoverModelsBtnInline.textContent = 'Discovering...';
+  try {
+    const data = await callAppTool<ModelDiscoveryResult>('app_discover_models', {});
+    if (data && Array.isArray(data.models)) {
+      discoveredModels = data.models;
+      discoveredHarnesses = Array.isArray(data.harnesses) ? data.harnesses : [];
+      discoverHarnessFilter = 'all';
+      discoverSearchQuery = '';
+      el.discoverSearch.value = '';
+      selectedDiscoveredKeys.clear();
+      el.discoverPanel.hidden = false;
+      renderDiscoverPanel();
+      el.discoverPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      const newCount = discoveredModels.filter((m) => !isModelAlreadyConfigured(currentConfig, m)).length;
+      showBanner(`Discovered ${discoveredModels.length} models (${newCount} new). Select models to import.`, 'info');
+    }
+  } finally {
+    el.discoverModelsBtn.disabled = false;
+    el.discoverModelsBtnInline.disabled = false;
+    el.discoverModelsBtn.textContent = 'Discover Models';
+    el.discoverModelsBtnInline.textContent = 'Discover from CLIs';
+  }
+}
+
+function importSelectedDiscoveredModels(): void {
+  if (!currentConfig || selectedDiscoveredKeys.size === 0) return;
+  let imported = 0;
+  const disabledHarnesses = new Set<string>();
+
+  for (const m of discoveredModels) {
+    const key = discoveredKey(m);
+    if (!selectedDiscoveredKeys.has(key)) continue;
+    if (isModelAlreadyConfigured(currentConfig, m)) continue;
+
+    const id = uniqueProfileId(currentConfig, m.suggestedId);
+    const profile: ModelProfile = {
+      id,
+      label: m.label,
+      harness: m.harness,
+      model: m.model,
+      role: 'both',
+    };
+    if (m.supportedEfforts.length > 0) {
+      profile.supportedEfforts = [...m.supportedEfforts];
+    }
+    if (m.defaultEffort) {
+      profile.defaultEffort = m.defaultEffort;
+    }
+    currentConfig.models.push(profile);
+    imported += 1;
+
+    const h = currentConfig.harnesses[m.harness];
+    if (h && !h.enabled) {
+      disabledHarnesses.add(h.displayName || h.id);
+    }
+  }
+
+  selectedDiscoveredKeys.clear();
+  if (imported > 0) {
+    renderSettings(currentConfig);
+    renderDiscoverPanel();
+    const hint =
+      disabledHarnesses.size > 0
+        ? ` Remember to enable ${[...disabledHarnesses].join(', ')} in CLI Harnesses and click Save Settings.`
+        : ' Click Save Settings to apply.';
+    showBanner(`Imported ${imported} model profile${imported === 1 ? '' : 's'}.${hint}`, 'success');
   }
 }
 
@@ -1173,6 +1434,41 @@ el.copyConfigPathBtn.addEventListener('click', () => {
 
 el.probeAllBtn.addEventListener('click', () => {
   void runProbes();
+});
+
+el.discoverModelsBtn.addEventListener('click', () => {
+  void runModelDiscovery();
+});
+
+el.discoverModelsBtnInline.addEventListener('click', () => {
+  void runModelDiscovery();
+});
+
+el.discoverCloseBtn.addEventListener('click', () => {
+  el.discoverPanel.hidden = true;
+});
+
+el.discoverSearch.addEventListener('input', () => {
+  discoverSearchQuery = el.discoverSearch.value.trim().toLowerCase();
+  renderDiscoverPanel();
+});
+
+el.discoverSelectNewBtn.addEventListener('click', () => {
+  for (const m of filteredDiscoveredModels()) {
+    if (!isModelAlreadyConfigured(currentConfig, m)) {
+      selectedDiscoveredKeys.add(discoveredKey(m));
+    }
+  }
+  renderDiscoverPanel();
+});
+
+el.discoverClearSelBtn.addEventListener('click', () => {
+  selectedDiscoveredKeys.clear();
+  renderDiscoverPanel();
+});
+
+el.discoverImportBtn.addEventListener('click', () => {
+  importSelectedDiscoveredModels();
 });
 
 el.resetConfigBtn.addEventListener('click', async () => {

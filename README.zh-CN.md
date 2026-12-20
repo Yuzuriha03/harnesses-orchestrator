@@ -60,7 +60,7 @@ Antigravity 主模型（Orchestrator）
   └── MCP App 前端（ui://harnesses-orchestrator/monitor.html）
         └── 单文件自包含 HTML（内联 @modelcontextprotocol/ext-apps SDK）
             ├── Workers 标签页  （app_list_jobs / app_get_job / app_cancel_job / app_clear_finished / app_worktree_action）
-            └── Settings 标签页 （app_get_config / app_save_config / app_reset_config / app_probe_harnesses）
+            └── Settings 标签页 （app_get_config / app_save_config / app_reset_config / app_probe_harnesses / app_discover_models）
 ```
 
 ---
@@ -90,7 +90,7 @@ npm run setup
 安装完成后：
 1. 在 Antigravity 的 **Plugins / Customizations** 中确认 **Harnesses Orchestrator** 已启用；
 2. 从侧栏 `+` 菜单打开 **Workers Monitor**（或让主模型调用 `open_monitor`）；
-3. 切到 **Settings** 标签页点击 **Probe CLIs**，即可自动探测本机已装 CLI，勾选启用并自由增改模型配置。
+3. 切到 **Settings** 标签页点击 **Probe CLIs** 探测本机已装 CLI，点击 **Discover Models** 自动拉取各 CLI 已配置的模型与思考深度清单，按需勾选导入即可使用。
 
 ---
 
@@ -120,6 +120,7 @@ npm run setup
 | `app_save_config` | 校验、原子写入并热重载 `config.json`（即时调整信号量 `maxWorkers`）。 |
 | `app_reset_config` | 一键恢复内置默认配置。 |
 | `app_probe_harnesses` | 跨平台探测所有配置 Harness 的安装状态、路径与版本。 |
+| `app_discover_models` | 自动扫描本机各 CLI 配置与模型目录（`pi`、`codex`、`dsh`、`claude`、`gemini`、`opencode`），提取非敏感模型元数据与支持的思考深度供 Settings 勾选导入。 |
 | `app_worktree_action` | 安全查看隔离临时 worktree（`harnesses-worktrees/`）的 `git status`/`git diff` 或一键移除。 |
 
 ---
@@ -174,6 +175,7 @@ harnesses-orchestrator/
 │   ├── src/backends/        # 驱动：pi、codex、dsh、claude、gemini、opencode、custom
 │   ├── src/user-config.ts   # 持久化热重载配置存储与严格校验
 │   ├── src/probe.ts         # 跨平台 CLI 安装状态与版本探测器
+│   ├── src/model-discovery.ts # 零密钥的各 CLI 模型与思考深度自动发现引擎
 │   ├── src/history.ts       # 自动脱敏、多实例安全合并的任务历史存储
 │   └── src/usage.ts         # 跨 Harness 统一的 Token 用量解析器
 ├── web/                     # Workers Monitor 与 Settings MCP App 前端（@modelcontextprotocol/ext-apps + esbuild）
