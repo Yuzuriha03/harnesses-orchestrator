@@ -72,6 +72,9 @@ interface JobSummary {
   idle_seconds?: number;
   fallback_used?: boolean;
   fallback_from?: string | null;
+  conversation_id?: string | null;
+  conversation_title?: string | null;
+  role?: 'execution' | 'advisor' | null;
 }
 
 interface JobDetail extends JobSummary {
@@ -173,6 +176,7 @@ interface ModelDiscoveryResult {
 }
 
 type MainTab = 'workers' | 'settings';
+type RailViewMode = 'tree' | 'list';
 
 const ACTIVE_POLL_MS = 850;
 const IDLE_POLL_MS = 3000;
@@ -181,6 +185,7 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const app = new App({ name: 'Workers Monitor', version: '0.7.0' }, {});
 
 let activeTab: MainTab = 'workers';
+let railViewMode: RailViewMode = 'tree';
 let jobs: JobSummary[] = [];
 let selectedJobId: string | null = null;
 let selectedDetail: JobDetail | null = null;
@@ -209,6 +214,7 @@ let discoverSearchQuery = '';
 const selectedDiscoveredKeys = new Set<string>();
 const openHarnessIds = new Set<string>();
 const openModelIds = new Set<string>();
+const collapsedOrgNodes = new Set<string>();
 const collapsibleState = new Map<string, boolean>();
 const openSteps = new Set<string>();
 const renderedStepKeys = new Set<string>();
@@ -229,6 +235,9 @@ const el = {
   exportMdBtn: document.getElementById('export-md-btn') as HTMLButtonElement,
   sendChatBtn: document.getElementById('send-chat-btn') as HTMLButtonElement,
   jobSearch: document.getElementById('job-search') as HTMLInputElement,
+  railViewTree: document.getElementById('rail-view-tree') as HTMLButtonElement,
+  railViewList: document.getElementById('rail-view-list') as HTMLButtonElement,
+  orgTreeSection: document.getElementById('org-tree-section') as HTMLDivElement,
   activeSection: document.getElementById('active-section') as HTMLDivElement,
   activeCountBadge: document.getElementById('active-count-badge') as HTMLSpanElement,
   activeJobList: document.getElementById('active-job-list') as HTMLUListElement,
@@ -238,6 +247,7 @@ const el = {
   emptyList: document.getElementById('empty-list') as HTMLDivElement,
   detailEmpty: document.getElementById('detail-empty') as HTMLDivElement,
   detailBody: document.getElementById('detail-body') as HTMLDivElement,
+  detailLineage: document.getElementById('detail-lineage') as HTMLElement,
   promptBubble: document.getElementById('prompt-bubble') as HTMLDivElement,
   detailPromptText: document.getElementById('detail-prompt-text') as HTMLDivElement,
   promptBubbleFoot: document.getElementById('prompt-bubble-foot') as HTMLDivElement,
@@ -1899,7 +1909,19 @@ function renderThread(job: JobDetail, force = false): void {
 
 function matchesSearch(job: JobSummary): boolean {
   if (!searchQuery) return true;
-  const hay = [job.label, job.job_id, job.model, job.backend, job.harness_id, job.last_activity, job.prompt_preview]
+  const hay = [
+    job.label,
+    job.job_id,
+    job.model,
+    job.backend,
+    job.harness_id,
+    job.role,
+    job.conversation_title,
+    job.conversation_id,
+    job.workdir,
+    job.last_activity,
+    job.prompt_preview,
+  ]
     .filter(Boolean)
     .join(' ')
     .toLowerCase();
@@ -2028,9 +2050,74 @@ function groupJobChains(visible: JobSummary[]): JobSummary[][] {
   return chains;
 }
 
+function workspaceBasename(dir?: string | null): string {
+  if (!dir) return '';
+  const clean = dir.replace(/\\/g, '/').replace(/\/+$/, '');
+  const idx = clean.lastIndexOf('/');
+  return idx === -1 ? clean : clean.slice(idx + 1);
+}
+
+function inferJobRole(job: JobSummary): 'execution' | 'advisor' | 'agent' {
+  if (job.role === 'advisor' || job.role === 'execution') return job.role;
+  const modelLower = (job.model || '').toLowerCase();
+  const harnessId = job.harness_id || job.backend;
+  if (currentConfig) {
+    const advisorIds = new Set(
+      [currentConfig.defaultAdvisorProfile, currentConfig.fallbackAdvisorProfile].filter(Boolean),
+    );
+    const execIds = new Set(
+      [currentConfig.defaultExecutionProfile, currentConfig.fallbackExecutionProfile].filter(Boolean),
+    );
+    const matched = currentConfig.models.find(
+      (m) =>
+        m.harness === harnessId &&
+        (m.model.toLowerCase() === modelLower ||
+          (m.aliases || []).some((a) => a.toLowerCase() === modelLower)),
+    );
+    if (matched) {
+      if (advisorIds.has(matched.id) || matched.role === 'advisor') return 'advisor';
+      if (execIds.has(matched.id) || matched.role === 'execution') return 'execution';
+    }
+  }
+  const labelLower = (job.label || '').toLowerCase();
+  if (/\b(?:advisor|astra|review|audit)\b/.test(labelLower) || modelLower.includes('astra')) {
+    return 'advisor';
+  }
+  return 'execution';
+}
+
+function createConvSvg(kind: 'chat' | 'folder'): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', '13');
+  svg.setAttribute('height', '13');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.4');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS(SVG_NS, 'path');
+  if (kind === 'chat') {
+    p.setAttribute('d', 'M3 4.2A1.7 1.7 0 0 1 4.7 2.5h6.6A1.7 1.7 0 0 1 13 4.2v4.6a1.7 1.7 0 0 1-1.7 1.7H7.2L4.2 13v-2.5H4.7A1.7 1.7 0 0 1 3 8.8V4.2z');
+  } else {
+    p.setAttribute('d', 'M2.2 4.5A1.3 1.3 0 0 1 3.5 3.2h2.8l1.3 1.3h4.9A1.3 1.3 0 0 1 13.8 5.8v5.7a1.3 1.3 0 0 1-1.3 1.3h-9a1.3 1.3 0 0 1-1.3-1.3V4.5z');
+  }
+  svg.append(p);
+  return svg;
+}
+
+function makeRolePill(role: 'execution' | 'advisor' | 'agent'): HTMLSpanElement {
+  const pill = document.createElement('span');
+  pill.className = 'org-role-pill';
+  pill.dataset.role = role;
+  pill.textContent = role === 'advisor' ? 'Advisor' : role === 'execution' ? 'Exec' : 'Agent';
+  return pill;
+}
+
 function buildRailItemButton(
   job: JobSummary,
-  options: { childTurn?: number } = {},
+  options: { childTurn?: number; showRole?: boolean } = {},
 ): HTMLButtonElement {
   const btn = document.createElement('button');
   btn.type = 'button';
@@ -2051,17 +2138,33 @@ function buildRailItemButton(
 
   const title = document.createElement('span');
   title.className = 'job-card-title';
-  const prefix = options.childTurn ? `↳ #${options.childTurn} ` : '';
-  title.textContent = `${prefix}${job.label || job.job_id}`;
+  if (options.childTurn) {
+    const turnPill = document.createElement('span');
+    turnPill.className = 'org-turn-pill mono';
+    turnPill.textContent = `#${options.childTurn}`;
+    title.append(turnPill, document.createTextNode(job.label || job.job_id));
+  } else {
+    title.textContent = job.label || job.job_id;
+  }
 
   const sub = document.createElement('span');
-  sub.className = 'job-card-sub';
+  sub.className = 'job-card-sub org-worker-meta';
+  if (options.showRole) {
+    sub.append(makeRolePill(inferJobRole(job)));
+  }
   const subParts = [job.model];
+  if (options.childTurn) {
+    subParts.push(job.steered_from_job_id ? 'steer' : 'resume');
+  }
+  if (job.worktree) subParts.push('wt');
   if (job.fallback_used) subParts.push('fallback');
   else if (job.status === 'running' && (job.idle_seconds ?? 0) >= 60) {
     subParts.push(`idle ${formatShortDuration(job.idle_seconds ?? 0)}`);
   }
-  sub.textContent = subParts.join(' · ');
+  const metaText = document.createElement('span');
+  metaText.className = 'job-card-sub';
+  metaText.textContent = subParts.join(' · ');
+  sub.append(metaText);
 
   textWrap.append(title, sub);
   left.append(textWrap);
@@ -2074,28 +2177,277 @@ function buildRailItemButton(
   return btn;
 }
 
-function appendChainsToList(target: HTMLUListElement, chains: JobSummary[][]): void {
+function appendChainsToList(
+  target: HTMLUListElement,
+  chains: JobSummary[][],
+  options: { showRole?: boolean } = {},
+): void {
   target.replaceChildren();
   for (const chain of chains) {
     const li = document.createElement('li');
     if (chain.length === 1) {
-      li.append(buildRailItemButton(chain[0]));
+      li.append(buildRailItemButton(chain[0], { showRole: options.showRole }));
       target.append(li);
       continue;
     }
     li.className = 'job-chain';
-    li.append(buildRailItemButton(chain[0]));
+    li.append(buildRailItemButton(chain[0], { showRole: options.showRole }));
     const childrenList = document.createElement('ul');
     childrenList.className = 'job-chain-children';
     childrenList.setAttribute('role', 'list');
     for (let i = 1; i < chain.length; i += 1) {
       const childLi = document.createElement('li');
-      childLi.append(buildRailItemButton(chain[i], { childTurn: i + 1 }));
+      childLi.append(
+        buildRailItemButton(chain[i], {
+          childTurn: i + 1,
+          showRole: options.showRole,
+        }),
+      );
       childrenList.append(childLi);
     }
     li.append(childrenList);
     target.append(li);
   }
+}
+
+interface ConversationGroup {
+  key: string;
+  kind: 'chat' | 'folder';
+  conversationId: string | null;
+  title: string;
+  subtitle: string;
+  jobs: JobSummary[];
+  hasActive: boolean;
+  latestAt: number;
+}
+
+function groupByMainConversation(visible: JobSummary[]): ConversationGroup[] {
+  const map = new Map<string, ConversationGroup>();
+
+  for (const job of visible) {
+    const convId = job.conversation_id?.trim() || null;
+    const wsName = workspaceBasename(job.workdir);
+    const key = convId
+      ? `conv:${convId}`
+      : job.workdir
+        ? `ws:${job.workdir.replace(/\\/g, '/').toLowerCase()}`
+        : 'unlinked';
+
+    let group = map.get(key);
+    if (!group) {
+      const title = convId
+        ? (job.conversation_title?.trim() || `Conversation ${convId.slice(0, 8)}`)
+        : wsName || 'Unlinked Workers';
+      const subtitle = convId
+        ? [convId.slice(0, 8), wsName].filter(Boolean).join(' · ')
+        : 'Workspace · unlinked';
+      group = {
+        key,
+        kind: convId ? 'chat' : 'folder',
+        conversationId: convId,
+        title,
+        subtitle,
+        jobs: [],
+        hasActive: false,
+        latestAt: 0,
+      };
+      map.set(key, group);
+    }
+    if (convId && job.conversation_title?.trim() && group.title.startsWith('Conversation ')) {
+      group.title = job.conversation_title.trim();
+    }
+    group.jobs.push(job);
+    if (job.status === 'running' || job.status === 'queued') {
+      group.hasActive = true;
+    }
+    if (job.started_at_ms > group.latestAt) {
+      group.latestAt = job.started_at_ms;
+    }
+  }
+
+  return [...map.values()].sort((a, b) => {
+    if (a.hasActive !== b.hasActive) return a.hasActive ? -1 : 1;
+    return b.latestAt - a.latestAt;
+  });
+}
+
+function renderOrgTree(visible: JobSummary[]): void {
+  el.orgTreeSection.replaceChildren();
+  const groups = groupByMainConversation(visible);
+  if (groups.length === 0) return;
+
+  const activeTotal = visible.filter((j) => j.status === 'running' || j.status === 'queued').length;
+  const maxSlots = currentConfig?.maxWorkers ?? 10;
+
+  // Compact summary header showing conversations & pool slots
+  const root = document.createElement('div');
+  root.className = 'org-root';
+  const rootLeft = document.createElement('div');
+  rootLeft.className = 'org-root-left';
+  const rootIcon = document.createElement('span');
+  rootIcon.className = 'org-root-icon';
+  rootIcon.append(createConvSvg('chat'));
+  const rootTitle = document.createElement('span');
+  rootTitle.className = 'org-root-title';
+  rootTitle.textContent = `${groups.length} Conversation${groups.length === 1 ? '' : 's'}`;
+  rootLeft.append(rootIcon, rootTitle);
+
+  const rootMeta = document.createElement('span');
+  rootMeta.className = 'org-root-meta mono';
+  rootMeta.textContent =
+    activeTotal > 0 ? `${activeTotal}/${maxSlots} active` : `${visible.length} workers`;
+  root.append(rootLeft, rootMeta);
+  el.orgTreeSection.append(root);
+
+  const convList = document.createElement('ul');
+  convList.className = 'org-conv-list';
+  convList.setAttribute('role', 'list');
+
+  for (const group of groups) {
+    const li = document.createElement('li');
+    li.className = 'org-agent-node';
+    const hasSelected = group.jobs.some((j) => j.job_id === selectedJobId);
+    if (hasSelected) li.dataset.selectedBranch = 'true';
+
+    const collapsed = collapsedOrgNodes.has(group.key);
+
+    const head = document.createElement('button');
+    head.type = 'button';
+    head.className = 'org-agent-head';
+    head.setAttribute('aria-expanded', String(!collapsed));
+    head.title = group.conversationId
+      ? `${group.title} (${group.conversationId})`
+      : group.title;
+    head.addEventListener('click', () => {
+      if (collapsedOrgNodes.has(group.key)) collapsedOrgNodes.delete(group.key);
+      else collapsedOrgNodes.add(group.key);
+      renderJobList();
+    });
+
+    const left = document.createElement('div');
+    left.className = 'org-agent-left';
+
+    const dot = document.createElement('span');
+    dot.className = 'org-dot';
+    dot.dataset.active = String(group.hasActive);
+
+    const icon = document.createElement('span');
+    icon.className = 'org-conv-icon';
+    icon.append(createConvSvg(group.kind));
+
+    const textCol = document.createElement('div');
+    textCol.className = 'org-conv-text';
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'org-agent-name';
+    nameSpan.textContent = group.title;
+    const subSpan = document.createElement('span');
+    subSpan.className = 'org-conv-sub mono';
+    subSpan.textContent = group.subtitle;
+    textCol.append(nameSpan, subSpan);
+
+    left.append(dot, icon, textCol);
+
+    const right = document.createElement('div');
+    right.className = 'org-agent-right';
+    const countBadge = document.createElement('span');
+    countBadge.className = 'rail-count';
+    countBadge.textContent = String(group.jobs.length);
+    const chevron = document.createElement('span');
+    chevron.className = 'org-chevron';
+    chevron.setAttribute('aria-hidden', 'true');
+    chevron.textContent = '›';
+    right.append(countBadge, chevron);
+
+    head.append(left, right);
+    li.append(head);
+
+    const childrenUl = document.createElement('ul');
+    childrenUl.className = 'org-sessions';
+    childrenUl.setAttribute('role', 'list');
+    childrenUl.hidden = collapsed;
+
+    const chains = groupJobChains(group.jobs);
+    chains.sort((a, b) => {
+      const aActive = a.some((j) => j.status === 'running' || j.status === 'queued');
+      const bActive = b.some((j) => j.status === 'running' || j.status === 'queued');
+      if (aActive !== bActive) return aActive ? -1 : 1;
+      const maxA = Math.max(...a.map((j) => j.started_at_ms));
+      const maxB = Math.max(...b.map((j) => j.started_at_ms));
+      return maxB - maxA;
+    });
+    appendChainsToList(childrenUl, chains, { showRole: true });
+    li.append(childrenUl);
+    convList.append(li);
+  }
+
+  el.orgTreeSection.append(convList);
+}
+
+function renderDetailLineage(job: JobSummary): void {
+  el.detailLineage.replaceChildren();
+
+  const convId = job.conversation_id?.trim() || null;
+  const wsName = workspaceBasename(job.workdir);
+  const convLabel = convId
+    ? (job.conversation_title?.trim() || `Conversation ${convId.slice(0, 8)}`)
+    : wsName || 'Main Conversation';
+
+  const convNode = document.createElement('span');
+  convNode.className = 'lineage-node';
+  convNode.append(createConvSvg(convId ? 'chat' : 'folder'));
+  const convText = document.createElement('span');
+  convText.textContent = convLabel;
+  if (convId) convNode.title = `Conversation ID: ${convId}`;
+  convNode.append(convText);
+
+  const sep1 = document.createElement('span');
+  sep1.className = 'lineage-sep';
+  sep1.textContent = '›';
+
+  const workerNode = document.createElement('span');
+  workerNode.className = 'lineage-node';
+  workerNode.append(makeRolePill(inferJobRole(job)));
+  const modelSpan = document.createElement('span');
+  modelSpan.textContent = `${backendLabel(job.backend)} · ${job.model}`;
+  workerNode.append(modelSpan);
+
+  el.detailLineage.append(convNode, sep1, workerNode);
+
+  // Find sibling turns in the same session chain
+  const allChains = groupJobChains(jobs);
+  const myChain = allChains.find((c) => c.some((j) => j.job_id === job.job_id));
+  if (myChain && myChain.length > 1) {
+    const sep2 = document.createElement('span');
+    sep2.className = 'lineage-sep';
+    sep2.textContent = '›';
+    const turnsWrap = document.createElement('span');
+    turnsWrap.className = 'lineage-turns';
+    myChain.forEach((turn, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'lineage-turn-btn mono';
+      btn.textContent = `#${idx + 1}`;
+      btn.title = turn.label || turn.job_id;
+      if (turn.job_id === job.job_id) {
+        btn.setAttribute('aria-current', 'true');
+      }
+      btn.addEventListener('click', () => {
+        if (turn.job_id !== selectedJobId) void selectJob(turn.job_id);
+      });
+      turnsWrap.append(btn);
+    });
+    el.detailLineage.append(sep2, turnsWrap);
+  } else if (job.session_id) {
+    const sep2 = document.createElement('span');
+    sep2.className = 'lineage-sep';
+    sep2.textContent = '›';
+    const sess = document.createElement('span');
+    sess.className = 'mono';
+    sess.textContent = `Session ${job.session_id.slice(0, 8)}`;
+    el.detailLineage.append(sep2, sess);
+  }
+
+  el.detailLineage.hidden = false;
 }
 
 function renderJobList(): void {
@@ -2105,30 +2457,47 @@ function renderJobList(): void {
   const visible = jobs.filter(matchesSearch);
   el.emptyList.hidden = visible.length > 0;
 
-  const chains = groupJobChains(visible);
-  const activeChains: JobSummary[][] = [];
-  const recentChains: JobSummary[][] = [];
-  for (const chain of chains) {
-    const hasActive = chain.some((j) => j.status === 'running' || j.status === 'queued');
-    if (hasActive) activeChains.push(chain);
-    else recentChains.push(chain);
+  const isTree = railViewMode === 'tree';
+  el.railViewTree.setAttribute('aria-pressed', String(isTree));
+  el.railViewList.setAttribute('aria-pressed', String(!isTree));
+
+  if (isTree) {
+    el.orgTreeSection.hidden = visible.length === 0;
+    el.activeSection.hidden = true;
+    el.recentSection.hidden = true;
+    renderOrgTree(visible);
+  } else {
+    el.orgTreeSection.hidden = true;
+    const chains = groupJobChains(visible);
+    const activeChains: JobSummary[][] = [];
+    const recentChains: JobSummary[][] = [];
+    for (const chain of chains) {
+      const hasActive = chain.some((j) => j.status === 'running' || j.status === 'queued');
+      if (hasActive) activeChains.push(chain);
+      else recentChains.push(chain);
+    }
+
+    const activeJobCount = activeChains.reduce((sum, c) => sum + c.length, 0);
+    const recentJobCount = recentChains.reduce((sum, c) => sum + c.length, 0);
+
+    el.activeSection.hidden = activeChains.length === 0;
+    el.activeCountBadge.textContent = String(activeJobCount);
+    appendChainsToList(el.activeJobList, activeChains, { showRole: true });
+
+    el.recentSection.hidden = recentChains.length === 0;
+    el.recentCountBadge.textContent = String(recentJobCount);
+    appendChainsToList(el.recentJobList, recentChains, { showRole: true });
   }
 
-  const activeJobCount = activeChains.reduce((sum, c) => sum + c.length, 0);
-  const recentJobCount = recentChains.reduce((sum, c) => sum + c.length, 0);
-
-  el.activeSection.hidden = activeChains.length === 0;
-  el.activeCountBadge.textContent = String(activeJobCount);
-  appendChainsToList(el.activeJobList, activeChains);
-
-  el.recentSection.hidden = recentChains.length === 0;
-  el.recentCountBadge.textContent = String(recentJobCount);
-  appendChainsToList(el.recentJobList, recentChains);
+  if (selectedDetail) {
+    renderDetailLineage(selectedDetail);
+  }
 }
 
 function renderDetailChrome(job: JobDetail): void {
   el.detailEmpty.hidden = true;
   el.detailBody.hidden = false;
+  renderDetailLineage(job);
 
   const isWorkers = activeTab === 'workers';
   el.topbarDivider.hidden = !isWorkers;
@@ -4149,6 +4518,30 @@ app.onhostcontextchanged = (ctx) => {
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
 
+el.railViewTree.addEventListener('click', () => {
+  if (railViewMode !== 'tree') {
+    railViewMode = 'tree';
+    renderJobList();
+  }
+});
+
+el.railViewList.addEventListener('click', () => {
+  if (railViewMode !== 'list') {
+    railViewMode = 'list';
+    renderJobList();
+  }
+});
+
+async function bootstrapLightConfig(): Promise<void> {
+  if (currentConfig) return;
+  const data = await callAppTool<{ config?: UserConfig; config_path?: string }>('app_get_config', {});
+  if (data?.config && !currentConfig) {
+    currentConfig = structuredClone(data.config);
+    currentConfigPath = data.config_path || '';
+    renderJobList();
+  }
+}
+
 async function init(): Promise<void> {
   await app.connect();
   const caps = app.getHostCapabilities();
@@ -4156,7 +4549,7 @@ async function init(): Promise<void> {
   const ctx = app.getHostContext();
   if (ctx?.theme) syncHostTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  await refreshAll();
+  await Promise.allSettled([bootstrapLightConfig(), refreshAll()]);
 }
 
 void init();

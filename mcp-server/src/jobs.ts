@@ -72,6 +72,9 @@ export interface JobParams {
   originSandbox?: SandboxMode;
   originWorktreeFlag?: boolean;
   context_files?: string[];
+  conversation_id?: string | null;
+  conversation_title?: string | null;
+  role?: "execution" | "advisor" | null;
   onSession?: (sessionId: string) => void;
 }
 
@@ -103,6 +106,9 @@ export class Job implements StreamSink {
   fallback_used = false;
   fallback_from: string | null = null;
   context_files?: string[];
+  conversation_id: string | null = null;
+  conversation_title: string | null = null;
+  role: "execution" | "advisor" | null = null;
   child: ChildProcess | null = null;
   cancelled = false;
   pendingFollowups: PendingFollowup[] = [];
@@ -135,6 +141,9 @@ export class Job implements StreamSink {
     if (params.context_files !== undefined) {
       this.context_files = [...params.context_files];
     }
+    this.conversation_id = params.conversation_id?.trim() || null;
+    this.conversation_title = params.conversation_title?.trim() || null;
+    this.role = params.role ?? null;
     this.from_history = params.from_history === true;
     this.originSandbox = params.originSandbox;
     this.originWorktreeFlag = params.originWorktreeFlag;
@@ -249,6 +258,9 @@ export class Job implements StreamSink {
       steered_from_job_id: this.steered_from_job_id,
       fallback_used: this.fallback_used,
       fallback_from: this.fallback_from,
+      conversation_id: this.conversation_id,
+      conversation_title: this.conversation_title,
+      role: this.role,
     };
   }
 
@@ -297,6 +309,13 @@ export class Job implements StreamSink {
       ...(this.context_files !== undefined
         ? { context_files: [...this.context_files] }
         : {}),
+      ...(this.conversation_id !== null
+        ? { conversation_id: this.conversation_id }
+        : {}),
+      ...(this.conversation_title !== null
+        ? { conversation_title: this.conversation_title }
+        : {}),
+      ...(this.role !== null ? { role: this.role } : {}),
     };
   }
 }
@@ -326,6 +345,9 @@ export interface CreateJobParams {
   originSandbox?: SandboxMode;
   originWorktreeFlag?: boolean;
   context_files?: string[];
+  conversation_id?: string | null;
+  conversation_title?: string | null;
+  role?: "execution" | "advisor" | null;
 }
 
 export class JobManager {
@@ -423,6 +445,9 @@ export class JobManager {
       originSandbox: params.originSandbox,
       originWorktreeFlag: params.originWorktreeFlag,
       context_files: params.context_files,
+      conversation_id: params.conversation_id ?? null,
+      conversation_title: params.conversation_title ?? null,
+      role: params.role ?? null,
       onSession: (sessionId) => {
         this.sessions.set(sessionId, {
           backend: job.backend,
@@ -471,6 +496,18 @@ export class JobManager {
               (entry): entry is string => typeof entry === "string",
             )
           : undefined,
+        conversation_id:
+          typeof snapshot.conversation_id === "string"
+            ? snapshot.conversation_id
+            : null,
+        conversation_title:
+          typeof snapshot.conversation_title === "string"
+            ? snapshot.conversation_title
+            : null,
+        role:
+          snapshot.role === "execution" || snapshot.role === "advisor"
+            ? snapshot.role
+            : null,
       });
       job.status = snapshot.status;
       job.finished_at_ms = snapshot.finished_at_ms ?? null;

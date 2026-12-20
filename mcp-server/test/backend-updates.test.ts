@@ -574,3 +574,85 @@ test("notifications/progress redacts configured harness env secrets and WaitTask
     mock.cleanup();
   }
 });
+
+test("conversation_id, conversation_title, and role persist across history and inherit on ResumeTask", async () => {
+  const mock = makeMockEnv();
+  const server = new OrchestratorServer({ env: mock.env });
+  try {
+    const first = asSingle(
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "RunTask",
+          arguments: {
+            prompt: "initial conversation task",
+            label: "initial-task",
+            role: "execution",
+            harness: "pi",
+            model: "magpie/deepseek-flash",
+            workdir: mock.dir,
+            conversation_id: "conv-main-1111",
+            conversation_title: "Orchestrator Org Tree",
+          },
+        },
+      }),
+    );
+    assert.equal(first.error, undefined);
+    const firstJob = (first.result as Record<string, any>).structuredContent.job;
+    assert.equal(firstJob.conversation_id, "conv-main-1111");
+    assert.equal(firstJob.conversation_title, "Orchestrator Org Tree");
+    assert.equal(firstJob.role, "execution");
+    assert.ok(firstJob.session_id, "expected session_id from mock pi");
+
+    const resumed = asSingle(
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "ResumeTask",
+          arguments: {
+            prompt: "follow-up turn",
+            session_id: firstJob.session_id,
+            workdir: mock.dir,
+          },
+        },
+      }),
+    );
+    assert.equal(resumed.error, undefined);
+    const resumedJob = (resumed.result as Record<string, any>).structuredContent.job;
+    assert.equal(resumedJob.conversation_id, "conv-main-1111");
+    assert.equal(resumedJob.conversation_title, "Orchestrator Org Tree");
+    assert.equal(resumedJob.role, "execution");
+
+    await server.shutdownAndWait(2500);
+
+    const reloaded = new OrchestratorServer({ env: mock.env });
+    try {
+      const list = asSingle(
+        await reloaded.handleMessage({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "app_list_jobs", arguments: {} },
+        }),
+      );
+      const jobs = (list.result as Record<string, any>).structuredContent.jobs as Array<
+        Record<string, any>
+      >;
+      assert.ok(jobs.length >= 2);
+      for (const entry of jobs) {
+        assert.equal(entry.conversation_id, "conv-main-1111");
+        assert.equal(entry.conversation_title, "Orchestrator Org Tree");
+        assert.equal(entry.role, "execution");
+      }
+    } finally {
+      await reloaded.shutdownAndWait(2500);
+    }
+  } finally {
+    await server.shutdownAndWait(2500);
+    mock.cleanup();
+  }
+});

@@ -120,6 +120,16 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
       description:
         "Optional list of workspace-relative (or absolute) file paths inside workdir to mount as structured context hints at the top of the worker prompt.",
     },
+    conversation_id: {
+      type: "string",
+      description:
+        "Optional owning Antigravity main conversation ID (from <user_information> Conversation ID) so Workers Monitor groups workers under their parent conversation.",
+    },
+    conversation_title: {
+      type: "string",
+      description:
+        "Optional short human-readable title (2-8 words) of the owning main conversation for display in Workers Monitor.",
+    },
   },
   required: ["prompt"],
 };
@@ -312,6 +322,16 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           default: false,
           description:
             "When true, start the resumed session asynchronously in the background worker pool and return the job summary immediately (pair with WaitTasks). Recommended for non-trivial follow-up work.",
+        },
+        conversation_id: {
+          type: "string",
+          description:
+            "Optional owning Antigravity main conversation ID. Automatically inherited from the resumed session if omitted.",
+        },
+        conversation_title: {
+          type: "string",
+          description:
+            "Optional short title of the owning main conversation. Automatically inherited from the resumed session if omitted.",
         },
       },
       required: ["prompt"],

@@ -196,6 +196,8 @@ interface InflightRequest {
   cancelled: boolean;
   detached: boolean;
   progressToken?: string | number;
+  conversationId?: string;
+  conversationTitle?: string;
   cancel: (reason?: string) => void;
 }
 
@@ -205,6 +207,30 @@ function extractProgressToken(meta: unknown): string | number | undefined {
   if (typeof raw === "string") return raw;
   if (typeof raw === "number" && Number.isFinite(raw)) return raw;
   return undefined;
+}
+
+function extractMetaConversation(meta: unknown): {
+  conversationId?: string;
+  conversationTitle?: string;
+} {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return {};
+  const rec = meta as Record<string, unknown>;
+  const pickStr = (obj: Record<string, unknown>, keys: string[]): string | undefined => {
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+    return undefined;
+  };
+  let conversationId = pickStr(rec, ["conversationId", "conversation_id", "cascadeId"]);
+  let conversationTitle = pickStr(rec, ["conversationTitle", "conversation_title"]);
+  const agy = rec["com.google.antigravity/conversation"] ?? rec["com.google.antigravity/context"];
+  if (agy && typeof agy === "object" && !Array.isArray(agy)) {
+    const agyRec = agy as Record<string, unknown>;
+    conversationId ??= pickStr(agyRec, ["conversationId", "conversation_id", "cascadeId", "id"]);
+    conversationTitle ??= pickStr(agyRec, ["title", "conversationTitle", "summary"]);
+  }
+  return { conversationId, conversationTitle };
 }
 
 const WORKTREE_DIFF_LIMIT = 16 * 1024;
@@ -359,6 +385,8 @@ export class OrchestratorServer {
     null;
   private focusJobId: string | null = null;
   private focusSeq = 0;
+  private readonly conversationTitles = new Map<string, string>();
+  private readonly resolvingConversationTitles = new Set<string>();
   private pinnedMaxWorkers: boolean;
 
   constructor(options: McpServerOptions = {}) {
@@ -715,8 +743,11 @@ export class OrchestratorServer {
       throw new RpcError(-32602, "Invalid params: 'name' must be a string.");
     }
     const progressToken = extractProgressToken(params._meta);
-    if (inflight && progressToken !== undefined) {
-      inflight.progressToken = progressToken;
+    const metaConv = extractMetaConversation(params._meta);
+    if (inflight) {
+      if (progressToken !== undefined) inflight.progressToken = progressToken;
+      if (metaConv.conversationId) inflight.conversationId = metaConv.conversationId;
+      if (metaConv.conversationTitle) inflight.conversationTitle = metaConv.conversationTitle;
     }
     return this.callTool(name, params.arguments, inflight);
   }
@@ -759,7 +790,145 @@ export class OrchestratorServer {
     throw new RpcError(-32002, `Resource not found: ${uri}`, { uri });
   }
 
-  private createJobFromPrep(prep: PreparedRun): Job {
+  private findLatestJobForSession(sessionId?: string | null): Job | undefined {
+    const trimmed = sessionId?.trim();
+    if (!trimmed) return undefined;
+    let best: Job | undefined;
+    for (const job of this.manager.jobs.values()) {
+      if (job.session_id !== trimmed) continue;
+      if (!best || job.started_at_ms > best.started_at_ms) best = job;
+    }
+    return best;
+  }
+
+  private rememberConversationTitle(conversationId: string, title: string): void {
+    const cleanId = conversationId.trim();
+    const cleanTitle = title.trim();
+    if (!cleanId || !cleanTitle) return;
+    if (this.conversationTitles.size >= 200 && !this.conversationTitles.has(cleanId)) {
+      const oldest = this.conversationTitles.keys().next().value;
+      if (oldest !== undefined) this.conversationTitles.delete(oldest);
+    }
+    this.conversationTitles.set(cleanId, cleanTitle);
+    for (const job of this.manager.jobs.values()) {
+      if (job.conversation_id === cleanId && !job.conversation_title) {
+        job.conversation_title = cleanTitle;
+      }
+    }
+  }
+
+  private maybeResolveConversationTitleFromHost(conversationId: string): void {
+    const cleanId = conversationId.trim();
+    if (!cleanId) return;
+    if (this.conversationTitles.has(cleanId) || this.resolvingConversationTitles.has(cleanId)) {
+      return;
+    }
+    const lsAddress = this.env.ANTIGRAVITY_LS_ADDRESS?.trim();
+    const csrfToken = this.env.ANTIGRAVITY_CSRF_TOKEN?.trim();
+    if (!lsAddress || !csrfToken || typeof fetch !== "function") return;
+    this.resolvingConversationTitles.add(cleanId);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1500);
+    timer.unref?.();
+    void fetch(`http://${lsAddress}/product.v1.ConversationService/GetConversation`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": csrfToken,
+      },
+      body: JSON.stringify({ conversationId: cleanId }),
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: unknown) => {
+        if (!data || typeof data !== "object") return;
+        const conv = (data as Record<string, unknown>).conversation;
+        if (!conv || typeof conv !== "object") return;
+        const rec = conv as Record<string, unknown>;
+        const state = rec.state && typeof rec.state === "object"
+          ? (rec.state as Record<string, unknown>)
+          : undefined;
+        const title =
+          (typeof rec.title === "string" && rec.title.trim()) ||
+          (typeof state?.summary === "string" && state.summary.trim()) ||
+          "";
+        if (title) {
+          this.rememberConversationTitle(cleanId, title);
+        }
+      })
+      .catch(() => {
+        // Best-effort host lookup; silently ignore if unreachable.
+      })
+      .finally(() => {
+        clearTimeout(timer);
+        this.resolvingConversationTitles.delete(cleanId);
+      });
+  }
+
+  private resolveJobConversationAndRole(
+    args: Record<string, unknown>,
+    inflight?: InflightRequest,
+    inherited?: Job,
+  ): {
+    conversation_id: string | null;
+    conversation_title: string | null;
+    role: "execution" | "advisor" | null;
+  } {
+    const argConvId =
+      typeof args.conversation_id === "string" && args.conversation_id.trim()
+        ? args.conversation_id.trim()
+        : null;
+    const argConvTitle =
+      typeof args.conversation_title === "string" && args.conversation_title.trim()
+        ? args.conversation_title.trim()
+        : null;
+    const envConvId = this.env.ANTIGRAVITY_CONVERSATION_ID?.trim() || null;
+
+    const conversation_id =
+      argConvId ??
+      inflight?.conversationId ??
+      inherited?.conversation_id ??
+      envConvId ??
+      null;
+
+    let conversation_title =
+      argConvTitle ??
+      inflight?.conversationTitle ??
+      inherited?.conversation_title ??
+      (conversation_id ? this.conversationTitles.get(conversation_id) ?? null : null);
+
+    if (conversation_id && conversation_title) {
+      this.rememberConversationTitle(conversation_id, conversation_title);
+    } else if (conversation_id && !conversation_title) {
+      for (const existing of this.manager.jobs.values()) {
+        if (existing.conversation_id === conversation_id && existing.conversation_title) {
+          conversation_title = existing.conversation_title;
+          this.conversationTitles.set(conversation_id, conversation_title);
+          break;
+        }
+      }
+      if (!conversation_title) {
+        this.maybeResolveConversationTitleFromHost(conversation_id);
+      }
+    }
+
+    const role: "execution" | "advisor" | null =
+      args.role === "execution" || args.role === "advisor"
+        ? args.role
+        : inherited?.role ?? null;
+
+    return { conversation_id, conversation_title, role };
+  }
+
+  private createJobFromPrep(
+    prep: PreparedRun,
+    meta: {
+      conversation_id?: string | null;
+      conversation_title?: string | null;
+      role?: "execution" | "advisor" | null;
+    } = {},
+  ): Job {
     return this.manager.createJob({
       prompt: prep.prompt,
       label: prep.label,
@@ -772,6 +941,9 @@ export class OrchestratorServer {
       originSandbox: prep.sandbox,
       originWorktreeFlag: prep.useWorktree === true,
       context_files: prep.contextFiles,
+      conversation_id: meta.conversation_id ?? null,
+      conversation_title: meta.conversation_title ?? null,
+      role: meta.role ?? null,
     });
   }
 
@@ -804,7 +976,11 @@ export class OrchestratorServer {
     if (parent.worktree) {
       prep.worktree = parent.worktree;
     }
-    const nextJob = this.createJobFromPrep(prep);
+    const nextJob = this.createJobFromPrep(prep, {
+      conversation_id: parent.conversation_id,
+      conversation_title: parent.conversation_title,
+      role: parent.role,
+    });
     if (parent.worktree) {
       nextJob.worktree = parent.worktree;
     }
@@ -1144,7 +1320,8 @@ export class OrchestratorServer {
     inflight?: InflightRequest,
   ): Promise<ToolResult> {
     const prep = prepareExec(args, this.env, this.configStore);
-    const job = this.createJobFromPrep(prep);
+    const meta = this.resolveJobConversationAndRole(args, inflight);
+    const job = this.createJobFromPrep(prep, meta);
     inflight?.jobs.add(job);
     const progressToken = inflight?.progressToken;
     const stopProgress =
@@ -1160,9 +1337,13 @@ export class OrchestratorServer {
     }
   }
 
-  private startJobAsync(args: Record<string, unknown>): ToolResult {
+  private startJobAsync(
+    args: Record<string, unknown>,
+    inflight?: InflightRequest,
+  ): ToolResult {
     const prep = prepareExec(args, this.env, this.configStore);
-    const job = this.createJobFromPrep(prep);
+    const meta = this.resolveJobConversationAndRole(args, inflight);
+    const job = this.createJobFromPrep(prep, meta);
     const summary = job.summary();
     const summaryRecord = summary as unknown as Record<string, unknown>;
     void this.manager.startJob(job, prep).catch(() => {
@@ -1176,14 +1357,21 @@ export class OrchestratorServer {
     });
   }
 
-  private startResumeAsync(args: Record<string, unknown>): ToolResult {
+  private startResumeAsync(
+    args: Record<string, unknown>,
+    inflight?: InflightRequest,
+  ): ToolResult {
     const prep = prepareResume(
       args,
       this.env,
       this.manager.sessions,
       this.configStore,
     );
-    const job = this.createJobFromPrep(prep);
+    const prior = this.findLatestJobForSession(
+      typeof args.session_id === "string" ? args.session_id : null,
+    );
+    const meta = this.resolveJobConversationAndRole(args, inflight, prior);
+    const job = this.createJobFromPrep(prep, meta);
     const summary = job.summary();
     const summaryRecord = summary as unknown as Record<string, unknown>;
     void this.manager.startJob(job, prep).catch(() => {
@@ -1207,7 +1395,11 @@ export class OrchestratorServer {
       this.manager.sessions,
       this.configStore,
     );
-    const job = this.createJobFromPrep(prep);
+    const prior = this.findLatestJobForSession(
+      typeof args.session_id === "string" ? args.session_id : null,
+    );
+    const meta = this.resolveJobConversationAndRole(args, inflight, prior);
+    const job = this.createJobFromPrep(prep, meta);
     inflight?.jobs.add(job);
     const progressToken = inflight?.progressToken;
     const stopProgress =
@@ -2171,7 +2363,7 @@ export class OrchestratorServer {
         case "RunTask":
           return await this.runJobSync(args, inflight);
         case "StartTask":
-          return this.startJobAsync(args);
+          return this.startJobAsync(args, inflight);
         case "CheckTasks":
           return this.jobStatus(args);
         case "WaitTasks":
@@ -2184,7 +2376,7 @@ export class OrchestratorServer {
           return this.cancelJobs(args);
         case "ResumeTask":
           return args.async === true
-            ? this.startResumeAsync(args)
+            ? this.startResumeAsync(args, inflight)
             : await this.resumeJobSync(args, inflight);
         case "SteerTask":
         case "app_steer_job":

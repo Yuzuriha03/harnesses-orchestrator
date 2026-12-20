@@ -47,24 +47,31 @@
             <!-- Right Rail (AGY Subagents / Background Tasks style; collapses to top on narrow panes) -->
             <aside class="sidebar" aria-label="Worker sessions">
               <div class="sidebar-controls">
-                <search class="search-box">
-                  <label for="job-search" class="visually-hidden">Search workers</label>
-                  <svg class="search-icon" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5">
-                    <circle cx="7" cy="7" r="4.5"></circle>
-                    <path d="M10.5 10.5L14 14" stroke-linecap="round"></path>
-                  </svg>
-                  <input
-                    id="job-search"
-                    name="job-search"
-                    type="search"
-                    placeholder="Search workers..."
-                    autocorrect="off"
-                    autocapitalize="none"
-                    spellcheck="false"
-                  />
-                </search>
+                <div class="sidebar-controls-row">
+                  <search class="search-box">
+                    <label for="job-search" class="visually-hidden">Search workers</label>
+                    <svg class="search-icon" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5">
+                      <circle cx="7" cy="7" r="4.5"></circle>
+                      <path d="M10.5 10.5L14 14" stroke-linecap="round"></path>
+                    </svg>
+                    <input
+                      id="job-search"
+                      name="job-search"
+                      type="search"
+                      placeholder="Search..."
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck="false"
+                    />
+                  </search>
+                  <div class="rail-view-toggle" role="group" aria-label="Sidebar view">
+                    <button type="button" id="rail-view-tree" class="rail-view-btn" aria-pressed="true" title="Agents & sessions hierarchy">Tree</button>
+                    <button type="button" id="rail-view-list" class="rail-view-btn" aria-pressed="false" title="Flat timeline list">List</button>
+                  </div>
+                </div>
               </div>
               <div id="job-list-scroll" class="job-list-scroll">
+                <div id="org-tree-section" class="org-tree-section"></div>
                 <div id="active-section" class="rail-section" hidden>
                   <div class="rail-heading">
                     <span>Active</span>
@@ -98,6 +105,9 @@
                 <div class="stream-wrap">
                   <div id="timeline-pane" class="stream-pane">
                     <div class="thread-container">
+                      <!-- Selected worker hierarchy & session lineage breadcrumb -->
+                      <nav id="detail-lineage" class="detail-lineage" aria-label="Agent and session hierarchy" hidden></nav>
+
                       <!-- User prompt bubble (right-aligned, borderless AGY pill) -->
                       <div id="prompt-bubble" class="user-bubble-wrap" hidden>
                         <div class="user-bubble">

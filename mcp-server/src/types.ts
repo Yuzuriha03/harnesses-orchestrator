@@ -81,6 +81,9 @@ export interface JobSummary {
   steered_from_job_id: string | null;
   fallback_used: boolean;
   fallback_from: string | null;
+  conversation_id?: string | null;
+  conversation_title?: string | null;
+  role?: "execution" | "advisor" | null;
 }
 
 export interface JobDetail extends JobSummary {

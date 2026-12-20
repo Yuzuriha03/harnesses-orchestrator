@@ -45,6 +45,9 @@ export interface JobSnapshot {
   fallback_used?: boolean;
   fallback_from?: string | null;
   context_files?: string[];
+  conversation_id?: string | null;
+  conversation_title?: string | null;
+  role?: "execution" | "advisor" | null;
 }
 
 export function truncateHistoryText(
