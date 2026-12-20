@@ -34,3 +34,7 @@ The main agent acts as the **Orchestrator**, coordinating two configurable worke
    - **Pure text / writing tasks** (documentation, READMEs, prose, summaries, translations, comments, commit/PR descriptions, explanations).
    - **Strictly trivial tasks** (pure Q&A, single-line typo/flag/config tweaks, or simple file lookups).
    Also honor any extra rules in `policy.customNotes`.
+5. **Antigravity-Native Progress & Reporting**:
+   - **Live Progress Sync (`update_focus` / `update_steps`)**: On multi-step or parallel worker tasks, map major subtasks into Antigravity's native `update_steps` checklist and update `update_focus` alongside `worker_start` and each `worker_wait(mode: "any")` completion so the user gets native AGY progress updates without watching raw logs.
+   - **Pause-Ask-Resume on Ambiguity**: Instruct workers to stop and return concrete blocking questions instead of guessing when requirements or destructive choices are ambiguous. Ask the user concisely in chat (use `ask_question` for clear choices), then continue the same worker session via `worker_resume` (or `worker_steer`).
+   - **Concise Outcome Reporting**: Never paste raw worker transcripts, tool JSON, or thinking chains into the user reply—present only verified outcomes, key file links, and test results, leaving full step details inside **Workers Monitor**.
