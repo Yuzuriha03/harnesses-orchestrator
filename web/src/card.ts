@@ -63,6 +63,7 @@ let events: StreamEvent[] = [];
 let nextSeq = 0;
 let pollTimer: number | null = null;
 let elapsedTimer: number | null = null;
+let trackingGen = 0;
 let lastStatusIconState = '';
 let lastReportedHeight = 0;
 let inlineExpanded = false;
@@ -469,6 +470,7 @@ function renderCard(): void {
 }
 
 function stopPolling(): void {
+  trackingGen += 1;
   if (pollTimer !== null) {
     clearTimeout(pollTimer);
     pollTimer = null;
@@ -493,13 +495,15 @@ function ensureElapsedTicker(): void {
   }, 1000);
 }
 
-async function pollJobOnce(): Promise<void> {
-  if (!currentJobId) return;
+async function pollJobOnce(gen: number): Promise<void> {
+  const jobId = currentJobId;
+  if (!jobId || gen !== trackingGen) return;
   try {
     const res = await app.callServerTool({
       name: 'app_get_job',
-      arguments: { job_id: currentJobId, since_seq: nextSeq },
+      arguments: { job_id: jobId, since_seq: nextSeq },
     });
+    if (gen !== trackingGen || currentJobId !== jobId) return;
     const sc = res?.structuredContent as
       | { job?: JobData; events?: StreamEvent[]; next_seq?: number }
       | undefined;
@@ -515,20 +519,24 @@ async function pollJobOnce(): Promise<void> {
     }
     renderCard();
   } catch {
+    if (gen !== trackingGen || currentJobId !== jobId) return;
     // Keep last known state on transient poll error.
   }
 
+  if (gen !== trackingGen || currentJobId !== jobId) return;
   if (currentJob && !isActive(currentJob.status)) {
     stopPolling();
     return;
   }
   pollTimer = window.setTimeout(() => {
-    void pollJobOnce();
+    void pollJobOnce(gen);
   }, POLL_MS);
 }
 
 function startTrackingJob(jobId: string, initialJob?: JobData): void {
   const isNewJob = currentJobId !== jobId;
+  trackingGen += 1;
+  const gen = trackingGen;
   currentJobId = jobId;
   if (isNewJob) {
     events = [];
@@ -546,7 +554,7 @@ function startTrackingJob(jobId: string, initialJob?: JobData): void {
   if (!currentJob || isActive(currentJob.status)) {
     ensureElapsedTicker();
   }
-  void pollJobOnce();
+  void pollJobOnce(gen);
 }
 
 async function openInMonitorOrExpand(): Promise<void> {

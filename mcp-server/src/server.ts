@@ -432,10 +432,12 @@ export class OrchestratorServer {
   ): void {
     const sink = this.notificationSink;
     if (!sink) return;
+    const secrets = collectHarnessEnvSecrets(this.configStore.getConfig());
+    const safeMessage = redactTextSecrets(message, secrets);
     const params: Record<string, unknown> = {
       progressToken,
       progress,
-      message,
+      message: safeMessage,
     };
     if (total !== undefined) params.total = total;
     try {
@@ -1223,18 +1225,21 @@ export class OrchestratorServer {
 
   private monitorWaitProgress(
     jobs: Job[],
-    totalRequested: number,
     progressToken: string | number,
+    missingCount: number = 0,
   ): () => void {
+    const total = jobs.length;
     let lastEmitAt = 0;
     let lastSignature = "";
+    const missingSuffix =
+      missingCount > 0 ? ` (${missingCount} not found)` : "";
     const snapshot = () => {
       const doneCount = jobs.filter((job) => isTerminalStatus(job.status)).length;
       const active = jobs.filter((job) => !isTerminalStatus(job.status));
       const latest = active
         .slice()
         .sort((a, b) => b.last_event_at_ms - a.last_event_at_ms)[0];
-      const base = `Waiting for ${totalRequested} task${totalRequested === 1 ? "" : "s"} (${doneCount}/${totalRequested} done)`;
+      const base = `Waiting for ${total} task${total === 1 ? "" : "s"} (${doneCount}/${total} done)${missingSuffix}`;
       const message = latest ? `${base} — ${latest.last_activity}` : base;
       const signature = jobs
         .map(
@@ -1253,7 +1258,7 @@ export class OrchestratorServer {
         progressToken,
         state.doneCount,
         state.message,
-        totalRequested,
+        total,
       );
       lastSignature = state.signature;
       lastEmitAt = now;
@@ -1292,9 +1297,10 @@ export class OrchestratorServer {
       }
     }
 
+    const missingCount = jobIds.length - found.length;
     const stopProgress =
-      progressToken !== undefined
-        ? this.monitorWaitProgress(found, jobIds.length, progressToken)
+      progressToken !== undefined && found.length > 0
+        ? this.monitorWaitProgress(found, progressToken, missingCount)
         : undefined;
     let outcome: WaitOutcome;
     try {

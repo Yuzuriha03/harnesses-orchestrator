@@ -335,21 +335,14 @@ function harnessCommand(
   }
 }
 
-const STUB_SHIM_CONTENT_RE = /was not found|run copilot in a terminal to install/i;
+const STUB_SHIM_CONTENT_RE =
+  /github copilot cli was not found|run copilot in a terminal to install/i;
 
 function pathLooksLikeStubShim(resolvedPath: string): boolean {
   const normalized = resolvedPath.replace(/\\/g, "/").toLowerCase();
   const segments = normalized.split("/").filter(Boolean);
-  if (
-    segments.some((segment) =>
-      /(?:^|[-_.])copilot-shim(?:$|[-_.])/.test(segment),
-    )
-  ) {
-    return true;
-  }
-  const tail = segments.slice(-2);
-  return tail.some((segment) =>
-    /(?:^|[-_.])shim(?:$|[-_.])/.test(segment),
+  return segments.some((segment) =>
+    /(?:^|[-_.])copilot-shim(?:$|[-_.])/.test(segment),
   );
 }
 

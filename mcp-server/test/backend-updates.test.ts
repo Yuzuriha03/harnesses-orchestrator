@@ -465,7 +465,112 @@ test("Copilot stub shim does not trigger phantom preset discovery", async () => 
       realResult.models.some((model) => model.model === "default"),
       "genuinely installed CLI should still get its preset",
     );
+
+    // A legitimate wrapper inside a generic "shim" directory mentioning
+    // "was not found" in error handling must NOT be falsely classified as a stub.
+    const genericShimDir = path.join(home, "shim");
+    fs.mkdirSync(genericShimDir, { recursive: true });
+    const wrapperCli = path.join(genericShimDir, "copilot-wrapper");
+    fs.writeFileSync(
+      wrapperCli,
+      'if (!process.env.FOO) console.error("optional config was not found");\n',
+      "utf8",
+    );
+    config.harnesses.copilot.command = wrapperCli;
+    const wrapperResult = await discoverModels(config, {
+      harnessIds: ["copilot"],
+      env,
+    });
+    assert.ok(
+      wrapperResult.models.some((model) => model.model === "default"),
+      "legitimate wrapper script in generic shim/ dir should not be misclassified as a stub",
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("notifications/progress redacts configured harness env secrets and WaitTasks excludes missing IDs from total", async () => {
+  const mock = makeMockEnv();
+  const secretToken = "sk-super-secret-progress-token-987654";
+  const cfg = defaultUserConfig(mock.env);
+  cfg.harnesses.pi.env = { CUSTOM_API_KEY: secretToken };
+  const server = new OrchestratorServer({
+    env: mock.env,
+    disableHistory: true,
+  });
+  const notifications: Array<Record<string, any>> = [];
+  server.setNotificationSink((notification) => {
+    notifications.push(notification as Record<string, any>);
+  });
+  try {
+    await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "app_save_config", arguments: { config: cfg } },
+    });
+
+    const startRes = asSingle(
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "StartTask",
+          arguments: {
+            prompt: "[HOLD] progress secret test",
+            harness: "pi",
+            model: "magpie/deepseek-flash",
+            workdir: mock.dir,
+          },
+        },
+      }),
+    );
+    const jobId = (startRes.result as Record<string, any>).structuredContent
+      .job_id as string;
+    const job = server.manager.get(jobId);
+    assert.ok(job);
+    await waitFor(() => job.status === "running");
+    job.addEvent("status", "Step", `Using token ${secretToken} in command`);
+
+    const waitPromise = server.handleMessage({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "WaitTasks",
+        arguments: { job_ids: [jobId, "nonexistent-job-id"], timeout_seconds: 15 },
+        _meta: { progressToken: "redact-and-total" },
+      },
+    });
+
+    await waitFor(() =>
+      notifications.some(
+        (n) => n.params?.progressToken === "redact-and-total",
+      ),
+    );
+    fs.writeFileSync(mock.releasePath, "go", "utf8");
+    const waitRes = asSingle(await waitPromise);
+    assert.equal(waitRes.error, undefined);
+
+    const matching = notifications.filter(
+      (n) => n.params?.progressToken === "redact-and-total",
+    );
+    assert.ok(matching.length >= 2, "expected initial and completion progress");
+    for (const n of matching) {
+      assert.equal(n.params.total, 1, "missing job IDs must not inflate progress total");
+      assert.ok(
+        !String(n.params.message).includes(secretToken),
+        `secret leaked in progress message: ${n.params.message}`,
+      );
+    }
+    const last = matching.at(-1)!;
+    assert.equal(last.params.progress, 1);
+    assert.match(String(last.params.message), /1\/1 done/);
+    assert.match(String(last.params.message), /1 not found/);
+  } finally {
+    await server.shutdownAndWait(2500);
+    mock.cleanup();
   }
 });
