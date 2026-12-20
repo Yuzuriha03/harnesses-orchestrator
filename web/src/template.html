@@ -126,49 +126,54 @@
                       <!-- AGY 3-level collapsed work progress + borderless Assistant prose -->
                       <div id="event-stream" class="event-stream"></div>
 
-                      <!-- AGY-style Worktree Changes Bar (inline below response, like "1 file changed +4 -0 [Review]") -->
-                      <div id="worktree-bar" class="changes-bar" hidden>
-                        <div class="changes-bar-row">
-                          <div class="changes-bar-left">
-                            <span id="detail-worktree" class="changes-bar-label">Worktree changes</span>
-                            <span class="changes-bar-chevron" aria-hidden="true">›</span>
+                      <!-- AGY-style Changed Files Card (inline below response, matching w4d) -->
+                      <div id="worktree-bar" class="changes-card" data-open="false" hidden>
+                        <div id="changes-card-header" class="changes-card-header" role="button" tabindex="0" aria-expanded="false">
+                          <div class="changes-card-left">
+                            <span id="detail-worktree" class="changes-card-label">Worktree changes</span>
+                            <span id="changes-card-diff" class="changes-card-diff" hidden></span>
+                            <svg viewBox="0 0 16 16" width="14" height="14" class="agy-chevron" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                              <path d="M6 3.75L10.25 8L6 12.25"></path>
+                            </svg>
                           </div>
-                          <div class="changes-bar-actions">
-                            <button type="button" id="wt-diff-btn" class="bar-btn bar-btn-icon">
-                              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                                <path d="M4 2.5h5.5L12.5 5.5v8h-8.5z"></path>
-                                <path d="M9.5 2.5v3h3"></path>
-                                <path d="M6 8.5h4M6 10.8h2.5"></path>
+                          <div class="changes-card-actions">
+                            <button type="button" id="wt-diff-btn" class="card-btn card-btn-icon">
+                              <svg viewBox="0 0 16 16" width="14" height="14" class="card-btn-svg" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M5.5 2.5h5.2L13 4.8v6.7H5.5z"></path>
+                                <path d="M10.5 2.5v2.5H13"></path>
+                                <path d="M3 5v8.5h7.5"></path>
+                                <path d="M7.5 7.5h3.5M7.5 9.5h2.2"></path>
                               </svg>
                               <span>Review</span>
                             </button>
-                            <button type="button" id="wt-apply-btn" class="bar-btn bar-btn-accent">Apply</button>
-                            <button type="button" id="wt-remove-btn" class="bar-btn bar-btn-danger">Discard</button>
+                            <button type="button" id="wt-apply-btn" class="card-btn card-btn-accent">Apply</button>
+                            <button type="button" id="wt-remove-btn" class="card-btn card-btn-danger">Discard</button>
                           </div>
                         </div>
+                        <div id="changes-card-files" class="changes-card-files" hidden></div>
                         <details id="wt-diff-details" class="wt-diff-drawer" hidden>
                           <summary class="wt-diff-summary">Changes preview</summary>
                           <pre id="wt-diff-pre" class="wt-diff-pre"></pre>
                         </details>
                       </div>
 
-                      <!-- Subtle AGY message action bar below response (icon-only Copy / Export / Send to Chat + relative time) -->
+                      <!-- Subtle AGY message action bar below response (icon-only Copy / Export / Send to Chat + meta tail) -->
                       <div id="response-actions" class="response-actions" hidden>
                         <button type="button" id="copy-output-btn" class="subtle-action-btn icon-action-btn" title="Copy output" aria-label="Copy output">
-                          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                             <rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5"></rect>
                             <path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"></path>
                           </svg>
                         </button>
                         <button type="button" id="inline-export-btn" class="subtle-action-btn icon-action-btn" title="Export Markdown" aria-label="Export Markdown">
-                          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                             <path d="M8 2.5v7.5"></path>
                             <path d="M5 7l3 3 3-3"></path>
                             <path d="M3 12.5h10"></path>
                           </svg>
                         </button>
                         <button type="button" id="inline-send-btn" class="subtle-action-btn icon-action-btn" title="Send summary to chat" aria-label="Send summary to chat" hidden>
-                          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                             <path d="M9.5 3.5L13 7l-3.5 3.5"></path>
                             <path d="M13 7H6.5A3.5 3.5 0 0 0 3 10.5v2"></path>
                           </svg>

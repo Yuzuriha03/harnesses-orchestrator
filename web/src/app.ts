@@ -187,9 +187,7 @@ let discoverSearchQuery = '';
 const selectedDiscoveredKeys = new Set<string>();
 const openHarnessIds = new Set<string>();
 const openModelIds = new Set<string>();
-const openWorkGroups = new Set<string>();
-const closedLiveGroups = new Set<string>();
-const closedSubgroups = new Set<string>();
+const collapsibleState = new Map<string, boolean>();
 const openSteps = new Set<string>();
 const renderedStepKeys = new Set<string>();
 let liveScroll = { key: '', pinned: true, top: 0 };
@@ -228,7 +226,10 @@ const el = {
   detailIdle: document.getElementById('detail-idle') as HTMLSpanElement,
   detailFallback: document.getElementById('detail-fallback') as HTMLSpanElement,
   worktreeBar: document.getElementById('worktree-bar') as HTMLDivElement,
+  changesCardHeader: document.getElementById('changes-card-header') as HTMLDivElement,
   detailWorktree: document.getElementById('detail-worktree') as HTMLSpanElement,
+  changesCardDiff: document.getElementById('changes-card-diff') as HTMLSpanElement,
+  changesCardFiles: document.getElementById('changes-card-files') as HTMLDivElement,
   wtDiffBtn: document.getElementById('wt-diff-btn') as HTMLButtonElement,
   wtApplyBtn: document.getElementById('wt-apply-btn') as HTMLButtonElement,
   wtRemoveBtn: document.getElementById('wt-remove-btn') as HTMLButtonElement,
@@ -324,18 +325,23 @@ function formatShortDuration(sec: number): string {
   return `${m}m ${s}s`;
 }
 
-function formatLiveDuration(sec: number): string {
-  if (!Number.isFinite(sec) || sec <= 0) return '1s';
-  const total = Math.max(1, Math.floor(sec));
-  if (total < 60) return `${total}s`;
-  if (total < 3600) {
-    const m = Math.floor(total / 60);
-    const s = total % 60;
+function formatGroupTimer(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  if (totalSec < 3600) {
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec % 60;
     return `${m}m ${s}s`;
   }
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  return `${h}h ${m}m`;
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  return `${h}h ${m}m ${s}s`;
+}
+
+function formatLiveDuration(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '1s';
+  return formatGroupTimer(Math.max(1, Math.floor(sec)) * 1000);
 }
 
 function formatWorkedDuration(sec: number): string {
@@ -401,6 +407,8 @@ function stripContextHeader(prompt: string): string {
 function createAgyChevron(): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', '14');
+  svg.setAttribute('height', '14');
   svg.setAttribute('class', 'agy-chevron');
   svg.setAttribute('fill', 'none');
   svg.setAttribute('stroke', 'currentColor');
@@ -412,6 +420,47 @@ function createAgyChevron(): SVGSVGElement {
   p.setAttribute('d', 'M6 3.75L10.25 8L6 12.25');
   svg.append(p);
   return svg;
+}
+
+function createCheckIcon(): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', '16');
+  svg.setAttribute('height', '16');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.6');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS(SVG_NS, 'path');
+  p.setAttribute('d', 'M3.5 8.5L6.5 11.5L12.5 5');
+  svg.append(p);
+  return svg;
+}
+
+function createShimmer(content: string | Node, active = true): HTMLElement {
+  if (!active) {
+    const span = document.createElement('span');
+    span.className = 'agy-trigger-label';
+    if (typeof content === 'string') span.textContent = content;
+    else span.append(content);
+    return span;
+  }
+  const outer = document.createElement('span');
+  outer.className = 'animate-shimmer-text';
+  const mask = document.createElement('span');
+  mask.className = 'shimmer-text-mask';
+  const track = document.createElement('span');
+  track.className = 'shimmer-text-track';
+  const inner = document.createElement('span');
+  inner.className = 'shimmer-text-content';
+  if (typeof content === 'string') inner.textContent = content;
+  else inner.append(content);
+  track.append(inner);
+  mask.append(track);
+  outer.append(mask);
+  return outer;
 }
 
 function createFileBadge(fileName: string): HTMLElement {
@@ -867,31 +916,138 @@ function attachResultToStep(step: AgyStep, ev: StreamEvent): void {
   }
 }
 
-function buildSemanticSummary(steps: AgyStep[]): string {
-  const counts: Record<StepCategory, number> = {
-    read: 0,
-    search: 0,
-    command: 0,
-    edit: 0,
-    other: 0,
-  };
-  const order: StepCategory[] = [];
+function buildGroupSummary(steps: AgyStep[]): string {
+  const readPaths = new Set<string>();
+  let hasRead = false;
+  let commandCount = 0;
+  const editPaths = new Set<string>();
+  let editStepCount = 0;
+
   for (const s of steps) {
-    if (counts[s.category] === 0) order.push(s.category);
-    counts[s.category] += 1;
+    if (s.category === 'read' || s.category === 'search' || s.verb === 'Listed') {
+      hasRead = true;
+      const key = s.filePath ?? s.fileName;
+      if (key) readPaths.add(key);
+    } else if (s.category === 'command') {
+      commandCount += 1;
+    } else if (s.category === 'edit') {
+      editStepCount += 1;
+      const key = s.filePath ?? s.fileName;
+      if (key) editPaths.add(key);
+    }
   }
 
   const phrases: string[] = [];
-  for (const cat of order) {
-    const n = counts[cat];
-    if (cat === 'read') phrases.push(n === 1 ? 'explored file' : 'explored files');
-    else if (cat === 'search') phrases.push('searched codebase');
-    else if (cat === 'command') phrases.push(n === 1 ? 'ran command' : 'ran commands');
-    else if (cat === 'edit') phrases.push(n === 1 ? 'edited file' : 'edited files');
-    else if (phrases.length === 0) phrases.push(n === 1 ? 'ran step' : 'ran steps');
+  if (hasRead) {
+    if (readPaths.size === 1) phrases.push('explored file');
+    else if (readPaths.size > 1) phrases.push('explored files');
+    else phrases.push('explored');
   }
-  const joined = phrases.join(', ') || 'completed steps';
+  if (commandCount > 0) {
+    phrases.push(commandCount === 1 ? 'ran command' : 'ran commands');
+  }
+  if (editStepCount > 0) {
+    const n = editPaths.size > 0 ? editPaths.size : editStepCount;
+    phrases.push(n === 1 ? 'edited file' : 'edited files');
+  }
+  if (phrases.length === 0) return 'Done';
+  const joined = phrases.join(', ');
   return joined.charAt(0).toUpperCase() + joined.slice(1);
+}
+
+function buildRunningLabel(pendingStep: AgyStep | undefined, idleLabel: string): string {
+  if (!pendingStep) return idleLabel === 'Thinking' ? 'Thinking' : 'Working';
+  if (pendingStep.category === 'command') {
+    if (!pendingStep.summaryText) return 'Running command';
+    const cleaned = pendingStep.summaryText.replace(/^run\s+/i, '').trim();
+    return cleaned ? `Running ${oneLine(cleaned, 48)}` : 'Running command';
+  }
+  if (pendingStep.category === 'read') {
+    return pendingStep.fileName ? `Reading ${pendingStep.fileName}` : 'Reading file';
+  }
+  if (pendingStep.verb === 'Listed') {
+    return pendingStep.summaryText ? `Listing ${pendingStep.summaryText}` : 'Listing directory';
+  }
+  if (pendingStep.category === 'search') {
+    return pendingStep.summaryText ? `Searching ${oneLine(pendingStep.summaryText, 44)}` : 'Searching';
+  }
+  if (pendingStep.category === 'edit') {
+    return 'Editing file';
+  }
+  return 'Exploring';
+}
+
+function updateFadeMasks(node: HTMLElement): void {
+  const hasOverflow = node.scrollHeight > node.clientHeight + 2;
+  if (!hasOverflow) {
+    node.classList.remove('has-top', 'has-bottom');
+    return;
+  }
+  node.classList.toggle('has-top', node.scrollTop > 2);
+  node.classList.toggle('has-bottom', node.scrollHeight - node.scrollTop - node.clientHeight > 2);
+}
+
+interface CollapsibleOptions {
+  key: string;
+  defaultOpen: boolean;
+  triggerContent: Node[] | ((open: boolean) => Node[]);
+  body: HTMLElement;
+  maxHeight?: number;
+  testId?: string;
+  className?: string;
+  onToggle?: (open: boolean, contentEl: HTMLDivElement) => void;
+  onContentEl?: (contentEl: HTMLDivElement) => void;
+}
+
+function buildCollapsible(opts: CollapsibleOptions): HTMLElement {
+  const wrap = document.createElement('div');
+  wrap.className = opts.className ? `agy-collapsible ${opts.className}` : 'agy-collapsible';
+  let isOpen = collapsibleState.has(opts.key) ? collapsibleState.get(opts.key)! : opts.defaultOpen;
+  wrap.dataset.open = String(isOpen);
+  if (opts.testId) wrap.dataset.testid = opts.testId;
+
+  const trigger = document.createElement('button');
+  trigger.type = 'button';
+  trigger.className = 'agy-collapsible-trigger';
+  trigger.setAttribute('aria-expanded', String(isOpen));
+
+  const renderTrigger = (open: boolean) => {
+    const nodes = typeof opts.triggerContent === 'function' ? opts.triggerContent(open) : opts.triggerContent;
+    trigger.replaceChildren(...nodes);
+  };
+  renderTrigger(isOpen);
+
+  const content = document.createElement('div');
+  content.className = 'agy-collapsible-content';
+  if (opts.maxHeight !== undefined) {
+    content.style.maxHeight = `${opts.maxHeight}px`;
+  }
+  content.hidden = !isOpen;
+  content.append(opts.body);
+
+  content.addEventListener('scroll', () => {
+    updateFadeMasks(content);
+  });
+
+  trigger.addEventListener('click', () => {
+    isOpen = !isOpen;
+    collapsibleState.set(opts.key, isOpen);
+    wrap.dataset.open = String(isOpen);
+    trigger.setAttribute('aria-expanded', String(isOpen));
+    content.hidden = !isOpen;
+    if (typeof opts.triggerContent === 'function') renderTrigger(isOpen);
+    opts.onToggle?.(isOpen, content);
+    if (isOpen) {
+      requestAnimationFrame(() => updateFadeMasks(content));
+    }
+  });
+
+  wrap.append(trigger, content);
+  opts.onContentEl?.(content);
+  if (isOpen) {
+    requestAnimationFrame(() => updateFadeMasks(content));
+  }
+  return wrap;
 }
 
 /* ==================== Safe Pure-DOM Assistant Prose ==================== */
@@ -1152,79 +1308,81 @@ function buildStepRowElement(step: AgyStep, isNew = false): HTMLElement {
   const expandable = !isFileRow && Boolean(step.commandText || step.inputText || step.outputText);
   const displayVerb = step.pending ? presentVerb(step.category, step.verb) : step.verb;
 
-  const populateContent = (target: HTMLElement) => {
-    if (step.fileName) {
-      const verbSpan = document.createElement('span');
-      verbSpan.className = step.isError ? 'step-verb step-error-text' : 'step-verb';
-      verbSpan.textContent = displayVerb;
-      target.append(verbSpan);
+  const row = document.createElement('div');
+  row.className = 'agy-step';
+  if (step.pending) row.classList.add('is-pending');
+  if (isNew) row.classList.add('is-new');
 
-      target.append(createFileBadge(step.fileName));
-      const nameSpan = document.createElement('span');
-      nameSpan.className = 'step-target';
-      nameSpan.textContent = step.fileName;
-      target.append(nameSpan);
+  const head = document.createElement('div');
+  head.className = 'agy-step-head';
 
-      if (step.lineRange) {
-        const rangeSpan = document.createElement('span');
-        rangeSpan.className = 'step-range';
-        rangeSpan.textContent = step.lineRange;
-        target.append(rangeSpan);
-      }
+  const titleInner = document.createElement('span');
+  titleInner.className = step.isError ? 'agy-step-title step-error-text' : 'agy-step-title';
 
-      if (step.category === 'edit' && (step.diffAdd !== undefined || step.diffDel !== undefined)) {
-        if (step.diffAdd !== undefined && step.diffAdd > 0) {
-          const add = document.createElement('span');
-          add.className = 'step-diff-add';
-          add.textContent = `+${step.diffAdd}`;
-          target.append(add);
-        }
-        if (step.diffDel !== undefined && step.diffDel > 0) {
-          const del = document.createElement('span');
-          del.className = 'step-diff-del';
-          del.textContent = `-${step.diffDel}`;
-          target.append(del);
-        }
-      }
-    } else if (isFileRow) {
-      const lineSpan = document.createElement('span');
-      lineSpan.className = step.isError ? 'step-verb step-error-text' : 'step-verb';
-      lineSpan.textContent = `${displayVerb} file`;
-      target.append(lineSpan);
-    } else {
-      const lineSpan = document.createElement('span');
-      lineSpan.className = step.isError ? 'step-verb step-error-text' : 'step-verb';
-      lineSpan.textContent = step.summaryText ? `${displayVerb} ${step.summaryText}` : displayVerb;
-      target.append(lineSpan);
+  if (step.fileName) {
+    const verbSpan = document.createElement('span');
+    verbSpan.textContent = displayVerb;
+    titleInner.append(verbSpan, createFileBadge(step.fileName));
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'agy-step-name';
+    nameSpan.textContent = step.fileName;
+    titleInner.append(nameSpan);
+    if (step.lineRange) {
+      const rangeSpan = document.createElement('span');
+      rangeSpan.className = 'agy-step-range';
+      rangeSpan.textContent = step.lineRange;
+      titleInner.append(rangeSpan);
     }
-  };
+  } else if (isFileRow) {
+    titleInner.textContent = `${displayVerb} file`;
+  } else {
+    let summary = step.summaryText;
+    if (summary && step.pending && step.category === 'command') {
+      summary = summary.replace(/^run\s+/i, '').trim() || 'command';
+    }
+    titleInner.textContent = summary ? `${displayVerb} ${summary}` : displayVerb;
+  }
+
+  head.append(step.pending ? createShimmer(titleInner, true) : titleInner);
+
+  if (step.fileName && step.category === 'edit' && (step.diffAdd !== undefined || step.diffDel !== undefined)) {
+    const diffWrap = document.createElement('span');
+    diffWrap.className = 'agy-diff';
+    if (step.diffAdd !== undefined && step.diffAdd > 0) {
+      const add = document.createElement('span');
+      add.className = 'agy-add';
+      add.textContent = `+${step.diffAdd}`;
+      diffWrap.append(add);
+    }
+    if (step.diffDel !== undefined && step.diffDel > 0) {
+      const del = document.createElement('span');
+      del.className = 'agy-del';
+      del.textContent = `-${step.diffDel}`;
+      diffWrap.append(del);
+    }
+    if (diffWrap.childNodes.length > 0) {
+      head.append(diffWrap);
+    }
+  }
 
   if (!expandable) {
-    const row = document.createElement('div');
-    row.className = 'work-step-line';
-    if (step.pending) row.classList.add('is-pending');
-    if (isNew) row.classList.add('is-new');
-    populateContent(row);
+    row.append(head);
     return row;
   }
 
-  const details = document.createElement('details');
-  details.className = 'work-step-details';
-  if (step.pending) details.classList.add('is-pending');
-  if (isNew) details.classList.add('is-new');
-  details.open = openSteps.has(step.key);
-  details.addEventListener('toggle', () => {
-    if (details.open) openSteps.add(step.key);
-    else openSteps.delete(step.key);
-  });
-
-  const summary = document.createElement('summary');
-  populateContent(summary);
-  summary.append(createAgyChevron());
-  details.append(summary);
+  let isOpen = openSteps.has(step.key);
+  row.dataset.open = String(isOpen);
+  head.setAttribute('role', 'button');
+  head.setAttribute('tabindex', '0');
+  head.setAttribute('aria-expanded', String(isOpen));
+  head.append(createAgyChevron());
 
   const body = document.createElement('div');
-  body.className = 'step-expand-body';
+  body.className = 'agy-step-body';
+  body.hidden = !isOpen;
+
+  const inner = document.createElement('div');
+  inner.className = 'agy-step-body-inner';
   const term = document.createElement('pre');
   term.className = 'step-terminal';
 
@@ -1253,170 +1411,149 @@ function buildStepRowElement(step: AgyStep, isNew = false): HTMLElement {
     term.append(outSpan);
   }
 
-  body.append(term);
-  details.append(body);
+  inner.append(term);
+  body.append(inner);
 
-  if (step.pending && details.open) {
+  body.addEventListener('scroll', () => {
+    updateFadeMasks(body);
+  });
+
+  const toggle = () => {
+    isOpen = !isOpen;
+    if (isOpen) openSteps.add(step.key);
+    else openSteps.delete(step.key);
+    row.dataset.open = String(isOpen);
+    head.setAttribute('aria-expanded', String(isOpen));
+    body.hidden = !isOpen;
+    if (isOpen) {
+      requestAnimationFrame(() => {
+        if (step.pending) body.scrollTop = body.scrollHeight;
+        updateFadeMasks(body);
+      });
+    }
+  };
+
+  head.addEventListener('click', toggle);
+  head.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      toggle();
+    }
+  });
+
+  row.append(head, body);
+
+  if (isOpen) {
     requestAnimationFrame(() => {
-      term.scrollTop = term.scrollHeight;
+      if (step.pending) body.scrollTop = body.scrollHeight;
+      updateFadeMasks(body);
     });
   }
 
-  return details;
+  return row;
 }
 
-function buildWorkGroupElement(
+function buildToolGroupElement(
   block: Extract<ThreadBlock, { kind: 'work' }>,
   job: JobDetail,
   isLiveTail: boolean,
-  isOnlyWorkBlock: boolean,
+  defaultOpen: boolean,
   idleLabel: string,
   animateNew: boolean,
 ): HTMLElement {
-  const details = document.createElement('details');
-  details.className = 'work-group';
-  if (isLiveTail) {
-    details.open = !closedLiveGroups.has(block.key);
-    details.addEventListener('toggle', () => {
-      if (details.open) closedLiveGroups.delete(block.key);
-      else closedLiveGroups.add(block.key);
-    });
-  } else {
-    details.open = openWorkGroups.has(block.key);
-    details.addEventListener('toggle', () => {
-      if (details.open) openWorkGroups.add(block.key);
-      else openWorkGroups.delete(block.key);
-    });
-  }
-
-  const summary = document.createElement('summary');
-  summary.className = 'work-summary';
-  if (isLiveTail) summary.dataset.live = 'true';
-
-  const labelSpan = document.createElement('span');
-  labelSpan.className = 'work-summary-label';
+  let isPending = false;
+  let pendingStep: AgyStep | undefined;
+  for (const s of block.steps) s.pending = false;
 
   if (isLiveTail) {
     const lastStep = block.steps.at(-1);
-    const isPending = Boolean(
+    isPending = Boolean(
       lastStep &&
         lastStep.outputText === undefined &&
         (lastStep.category !== 'other' ||
           (lastStep.key.startsWith('s-') && Boolean(lastStep.inputText))),
     );
-    if (lastStep) lastStep.pending = isPending;
-
-    const headerLabel = isPending
-      ? (lastStep?.livePhrase || 'Working').replace(/…$/, '')
-      : idleLabel;
-    labelSpan.textContent = headerLabel;
-
-    const timerSpan = document.createElement('span');
-    timerSpan.className = 'work-summary-timer';
-    timerSpan.textContent = formatLiveDuration(job.elapsed_seconds);
-    summary.append(labelSpan, timerSpan, createAgyChevron());
-    details.append(summary);
-
-    // AGY live execution view: flat indented scrollable step window with top fade + sticky header
-    const liveBody = document.createElement('div');
-    liveBody.className = 'work-live-body';
-
-    const liveList = document.createElement('div');
-    liveList.className = 'work-live-list';
-    for (const step of block.steps) {
-      const isNew = animateNew && !renderedStepKeys.has(step.key);
-      renderedStepKeys.add(step.key);
-      liveList.append(buildStepRowElement(step, isNew));
+    if (lastStep && isPending) {
+      lastStep.pending = true;
+      pendingStep = lastStep;
     }
-    liveList.addEventListener('scroll', () => {
-      liveScroll.pinned = liveList.scrollHeight - liveList.scrollTop - liveList.clientHeight < 24;
-      liveScroll.top = liveList.scrollTop;
-    });
-    liveBody.append(liveList);
-
-    if (!isPending) {
-      const liveTail = document.createElement('div');
-      liveTail.className = 'work-live-tail';
-      const liveTailLabel = document.createElement('span');
-      liveTailLabel.className = 'work-live-tail-label';
-      liveTailLabel.textContent = idleLabel;
-      liveTail.append(liveTailLabel);
-      liveBody.append(liveTail);
-    }
-
-    details.append(liveBody);
-
-    const scrollKey = `${job.job_id}:${block.key}`;
-    requestAnimationFrame(() => {
-      if (liveScroll.key !== scrollKey) {
-        liveScroll.key = scrollKey;
-        liveScroll.pinned = true;
-        liveScroll.top = 0;
-      }
-      const hasOverflow = liveList.scrollHeight > liveList.clientHeight + 4;
-      liveList.classList.toggle('has-overflow', hasOverflow);
-      if (hasOverflow) {
-        if (liveScroll.pinned) {
-          liveList.scrollTop = liveList.scrollHeight;
-          liveScroll.top = liveList.scrollTop;
-        } else {
-          liveList.scrollTop = liveScroll.top;
-        }
-      }
-    });
-
-    return details;
   }
 
-  // Completed work block: ensure pending is cleared and render exact 3-level GIF disclosure
-  for (const s of block.steps) {
-    s.pending = false;
-  }
-  const spanSec = isOnlyWorkBlock
-    ? job.elapsed_seconds
-    : Math.max(1, (block.endMs - block.startMs) / 1000);
-  labelSpan.textContent = `Worked for ${formatWorkedDuration(spanSec)}`;
-  summary.append(labelSpan, createAgyChevron());
-  details.append(summary);
-
-  // Level 2: Semantic subgroup ("Explored files, ran commands, edited file ⌄")
-  const subgroupsWrap = document.createElement('div');
-  subgroupsWrap.className = 'work-subgroups';
-
-  const subKey = `${block.key}:sub`;
-  const subgroup = document.createElement('details');
-  subgroup.className = 'work-subgroup';
-  subgroup.open = !closedSubgroups.has(subKey);
-  subgroup.addEventListener('toggle', () => {
-    if (subgroup.open) closedSubgroups.delete(subKey);
-    else closedSubgroups.add(subKey);
-  });
-
-  const subSummary = document.createElement('summary');
-  subSummary.className = 'work-subgroup-summary';
-  const subText = document.createElement('span');
-  subText.textContent = buildSemanticSummary(block.steps);
-  subSummary.append(subText, createAgyChevron());
-  subgroup.append(subSummary);
-
-  // Level 3: Clean indented step list (no dots, no borders)
   const stepList = document.createElement('div');
-  stepList.className = 'work-step-list';
+  stepList.className = 'agy-step-list';
   for (const step of block.steps) {
     const isNew = animateNew && !renderedStepKeys.has(step.key);
     renderedStepKeys.add(step.key);
     stepList.append(buildStepRowElement(step, isNew));
   }
-  subgroup.append(stepList);
-  subgroupsWrap.append(subgroup);
-  details.append(subgroupsWrap);
 
-  return details;
+  if (isLiveTail && !isPending) {
+    const tail = document.createElement('div');
+    tail.className = 'agy-live-tail';
+    tail.append(createShimmer(idleLabel, true));
+    stepList.append(tail);
+  }
+
+  const liveLabelText = isLiveTail ? buildRunningLabel(pendingStep, idleLabel) : '';
+  const summaryLabelText = isLiveTail ? liveLabelText : buildGroupSummary(block.steps);
+  const timerMs = Math.max(0, Date.now() - block.startMs);
+  const scrollKey = `${job.job_id}:${block.key}`;
+
+  return buildCollapsible({
+    key: `group:${block.key}`,
+    defaultOpen,
+    maxHeight: 500,
+    testId: isLiveTail ? 'tool-group-live' : 'tool-group',
+    className: isLiveTail ? 'agy-tool-group is-live' : 'agy-tool-group',
+    triggerContent: (open) => {
+      const nodes: Node[] = [];
+      if (isLiveTail) {
+        nodes.push(createShimmer(liveLabelText, !open));
+        const timer = document.createElement('span');
+        timer.className = 'agy-group-timer';
+        timer.textContent = formatGroupTimer(timerMs);
+        nodes.push(timer);
+      } else {
+        const lbl = document.createElement('span');
+        lbl.className = 'agy-trigger-label';
+        lbl.textContent = summaryLabelText;
+        nodes.push(lbl);
+      }
+      nodes.push(createAgyChevron());
+      return nodes;
+    },
+    body: stepList,
+    onContentEl: (contentEl) => {
+      if (!isLiveTail) return;
+      contentEl.addEventListener('scroll', () => {
+        liveScroll.pinned = contentEl.scrollHeight - contentEl.scrollTop - contentEl.clientHeight < 24;
+        liveScroll.top = contentEl.scrollTop;
+      });
+      requestAnimationFrame(() => {
+        if (liveScroll.key !== scrollKey) {
+          liveScroll.key = scrollKey;
+          liveScroll.pinned = true;
+          liveScroll.top = 0;
+        }
+        if (contentEl.hidden) return;
+        const hasOverflow = contentEl.scrollHeight > contentEl.clientHeight + 2;
+        if (hasOverflow) {
+          if (liveScroll.pinned) {
+            contentEl.scrollTop = contentEl.scrollHeight;
+            liveScroll.top = contentEl.scrollTop;
+          } else {
+            contentEl.scrollTop = liveScroll.top;
+          }
+        }
+        updateFadeMasks(contentEl);
+      });
+    },
+  });
 }
 
 function renderChangesBar(job: JobDetail, blocks: ThreadBlock[]): void {
   const isActive = job.status === 'running' || job.status === 'queued';
-  const editedFiles = new Set<string>();
+  const fileMap = new Map<string, { fileName: string; filePath: string; add: number; del: number }>();
   let totalAdd = 0;
   let totalDel = 0;
   for (const block of blocks) {
@@ -1424,41 +1561,99 @@ function renderChangesBar(job: JobDetail, blocks: ThreadBlock[]): void {
     for (const step of block.steps) {
       if (step.category !== 'edit') continue;
       const key = step.filePath ?? step.fileName;
-      if (key) editedFiles.add(key);
+      if (key) {
+        const existing = fileMap.get(key);
+        const add = step.diffAdd ?? 0;
+        const del = step.diffDel ?? 0;
+        if (existing) {
+          existing.add += add;
+          existing.del += del;
+        } else {
+          fileMap.set(key, {
+            fileName: step.fileName ?? baseName(key),
+            filePath: step.filePath ?? key,
+            add,
+            del,
+          });
+        }
+      }
       totalAdd += step.diffAdd ?? 0;
       totalDel += step.diffDel ?? 0;
     }
   }
 
-  const editCount = editedFiles.size;
+  const editCount = fileMap.size;
   const hasWorktree = Boolean(job.worktree);
   if (isActive || (!hasWorktree && editCount === 0)) {
     el.worktreeBar.hidden = true;
     el.wtDiffDetails.hidden = true;
+    el.changesCardFiles.hidden = true;
+    el.worktreeBar.dataset.open = 'false';
+    el.changesCardHeader.setAttribute('aria-expanded', 'false');
     return;
   }
 
   el.worktreeBar.hidden = false;
-  el.detailWorktree.replaceChildren();
-  if (editCount > 0) {
-    const labelText = document.createTextNode(`${editCount} file${editCount === 1 ? '' : 's'} changed`);
-    el.detailWorktree.append(labelText);
+  el.detailWorktree.textContent = editCount > 0
+    ? `${editCount} file${editCount === 1 ? '' : 's'} changed`
+    : 'Worktree changes';
+  el.detailWorktree.title = job.worktree || '';
+
+  el.changesCardDiff.replaceChildren();
+  if (totalAdd > 0 || totalDel > 0) {
+    el.changesCardDiff.hidden = false;
     if (totalAdd > 0) {
       const addSpan = document.createElement('span');
-      addSpan.className = 'step-diff-add';
+      addSpan.className = 'agy-add';
       addSpan.textContent = `+${totalAdd}`;
-      el.detailWorktree.append(document.createTextNode(' '), addSpan);
+      el.changesCardDiff.append(addSpan);
     }
     if (totalDel > 0) {
       const delSpan = document.createElement('span');
-      delSpan.className = 'step-diff-del';
+      delSpan.className = 'agy-del';
       delSpan.textContent = `-${totalDel}`;
-      el.detailWorktree.append(document.createTextNode(' '), delSpan);
+      el.changesCardDiff.append(delSpan);
     }
   } else {
-    el.detailWorktree.textContent = 'Worktree changes';
+    el.changesCardDiff.hidden = true;
   }
-  el.detailWorktree.title = job.worktree || '';
+
+  // Build expandable changed files list
+  el.changesCardFiles.replaceChildren();
+  for (const entry of fileMap.values()) {
+    const row = document.createElement('div');
+    row.className = 'changes-file-row';
+    row.title = entry.filePath;
+    row.append(createFileBadge(entry.fileName));
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'changes-file-name';
+    nameSpan.textContent = entry.fileName;
+    row.append(nameSpan);
+    if (entry.add > 0 || entry.del > 0) {
+      const diffWrap = document.createElement('span');
+      diffWrap.className = 'agy-diff';
+      if (entry.add > 0) {
+        const a = document.createElement('span');
+        a.className = 'agy-add';
+        a.textContent = `+${entry.add}`;
+        diffWrap.append(a);
+      }
+      if (entry.del > 0) {
+        const d = document.createElement('span');
+        d.className = 'agy-del';
+        d.textContent = `-${entry.del}`;
+        diffWrap.append(d);
+      }
+      row.append(diffWrap);
+    }
+    el.changesCardFiles.append(row);
+  }
+
+  const cardKey = `changes:${job.job_id}`;
+  const isOpen = editCount > 0 && (collapsibleState.get(cardKey) ?? false);
+  el.worktreeBar.dataset.open = String(isOpen);
+  el.changesCardHeader.setAttribute('aria-expanded', String(isOpen));
+  el.changesCardFiles.hidden = !isOpen;
 
   el.wtDiffBtn.hidden = !hasWorktree;
   el.wtApplyBtn.hidden = !hasWorktree;
@@ -1478,7 +1673,6 @@ function renderThread(job: JobDetail, force = false): void {
 
   const shouldStick = autoFollow;
   const blocks = buildThreadBlocks(loadedEvents, job);
-  const workBlockCount = blocks.filter((b) => b.kind === 'work').length;
   const lastRawEvent = loadedEvents.at(-1);
   const idleLabel = lastRawEvent?.kind === 'thinking' ? 'Thinking' : 'Working';
   const animateNew = renderedStepKeys.size > 0;
@@ -1486,59 +1680,115 @@ function renderThread(job: JobDetail, force = false): void {
 
   let hasMessage = false;
   let hasError = false;
-  blocks.forEach((block, idx) => {
-    if (block.kind === 'work') {
-      const isLiveTail = isActive && idx === blocks.length - 1;
-      frag.append(buildWorkGroupElement(block, job, isLiveTail, workBlockCount === 1, idleLabel, animateNew));
-    } else if (block.kind === 'message') {
+
+  if (isActive) {
+    // Active turn: NO "Worked for" wrapper; render tool groups & intermediate prose directly.
+    blocks.forEach((block, idx) => {
+      if (block.kind === 'work') {
+        const isLiveTail = idx === blocks.length - 1;
+        frag.append(buildToolGroupElement(block, job, isLiveTail, isLiveTail, idleLabel, animateNew));
+      } else if (block.kind === 'message') {
+        hasMessage = true;
+        frag.append(buildAssistantTurn(block.text));
+      } else if (block.kind === 'error') {
+        hasError = true;
+        const errDiv = document.createElement('div');
+        errDiv.className = 'error-callout';
+        errDiv.textContent = block.text;
+        frag.append(errDiv);
+      }
+    });
+
+    if (blocks.length === 0) {
+      const line = document.createElement('div');
+      line.className = 'agy-thinking';
+      const elapsedStr = formatLiveDuration(job.elapsed_seconds);
+      line.append(
+        createShimmer(
+          job.status === 'queued'
+            ? `Waiting for a worker slot · ${elapsedStr}`
+            : `Thinking for ${elapsedStr}`,
+          true,
+        ),
+      );
+      frag.append(line);
+    }
+  } else {
+    // Done turn: pop final message as tailMessage outside; wrap all remaining body blocks in ONE "Worked for" collapsible.
+    let bodyBlocks = blocks;
+    let tailMessage: string | null = null;
+    if (blocks.length > 0 && blocks[blocks.length - 1].kind === 'message') {
+      tailMessage = (blocks[blocks.length - 1] as Extract<ThreadBlock, { kind: 'message' }>).text;
+      bodyBlocks = blocks.slice(0, -1);
       hasMessage = true;
-      frag.append(buildAssistantTurn(block.text));
-    } else if (block.kind === 'error') {
+    } else if (job.final_output?.trim()) {
+      tailMessage = job.final_output.trim();
+      hasMessage = true;
+    }
+
+    if (bodyBlocks.length > 0) {
+      const turnBody = document.createElement('div');
+      turnBody.className = 'agy-step-list';
+      let lastWorkIdx = -1;
+      for (let i = bodyBlocks.length - 1; i >= 0; i -= 1) {
+        if (bodyBlocks[i].kind === 'work') {
+          lastWorkIdx = i;
+          break;
+        }
+      }
+      bodyBlocks.forEach((block, idx) => {
+        if (block.kind === 'work') {
+          turnBody.append(buildToolGroupElement(block, job, false, idx === lastWorkIdx, idleLabel, animateNew));
+        } else if (block.kind === 'message') {
+          hasMessage = true;
+          turnBody.append(buildAssistantTurn(block.text));
+        } else if (block.kind === 'error') {
+          hasError = true;
+          const errDiv = document.createElement('div');
+          errDiv.className = 'error-callout';
+          errDiv.textContent = block.text;
+          turnBody.append(errDiv);
+        }
+      });
+
+      const workedLbl = document.createElement('span');
+      workedLbl.className = 'agy-trigger-label';
+      workedLbl.textContent = `Worked for ${formatWorkedDuration(job.elapsed_seconds)}`;
+
+      frag.append(
+        buildCollapsible({
+          key: `turn:${job.job_id}`,
+          defaultOpen: false,
+          testId: 'turn-worked-for',
+          triggerContent: [workedLbl, createAgyChevron()],
+          body: turnBody,
+        }),
+      );
+    }
+
+    if (tailMessage) {
+      frag.append(buildAssistantTurn(tailMessage));
+    }
+    if (!hasError && job.error?.trim()) {
       hasError = true;
       const errDiv = document.createElement('div');
       errDiv.className = 'error-callout';
-      errDiv.textContent = block.text;
+      errDiv.textContent = job.error.trim();
       frag.append(errDiv);
     }
-  });
-
-  if (!hasMessage && job.final_output?.trim()) {
-    hasMessage = true;
-    frag.append(buildAssistantTurn(job.final_output.trim()));
-  }
-  if (!hasError && job.error?.trim()) {
-    const errDiv = document.createElement('div');
-    errDiv.className = 'error-callout';
-    errDiv.textContent = job.error.trim();
-    frag.append(errDiv);
-  }
-
-  // Active job with no tool calls yet -> exact AGY "Thinking for 2s" muted shimmer line (no chevron)
-  if (isActive && blocks.length === 0) {
-    const line = document.createElement('div');
-    line.className = 'work-live-static';
-    const lbl = document.createElement('span');
-    lbl.className = 'work-summary-label';
-    const elapsedStr = formatLiveDuration(job.elapsed_seconds);
-    lbl.textContent =
-      job.status === 'queued'
-        ? `Waiting for a worker slot · ${elapsedStr}`
-        : `Thinking for ${elapsedStr}`;
-    line.append(lbl);
-    frag.append(line);
   }
 
   el.eventStream.replaceChildren(frag);
   renderChangesBar(job, blocks);
 
-  // Show quiet response action footer under finished/answered worker
-  el.responseActions.hidden = !hasMessage && !job.error;
+  // Quiet AGY message action bar below finished response (hidden while still running)
+  el.responseActions.hidden = isActive || (!hasMessage && !hasError);
   const finishTs = job.finished_at_ms ?? job.started_at_ms + job.elapsed_seconds * 1000;
   const tok = formatTokens(job.usage);
   const metaTail = [
-    formatRelativeTime(finishTs),
     job.model || null,
     tok || null,
+    formatRelativeTime(finishTs),
   ].filter(Boolean);
   el.responseMetaTail.textContent = metaTail.join(' · ');
 
@@ -1893,15 +2143,16 @@ async function selectJob(jobId: string): Promise<void> {
     autoFollow = true;
     promptExpanded = false;
     lastRenderedSignature = '';
-    openWorkGroups.clear();
-    closedLiveGroups.clear();
-    closedSubgroups.clear();
+    collapsibleState.clear();
     openSteps.clear();
     renderedStepKeys.clear();
     liveScroll = { key: '', pinned: true, top: 0 };
     el.eventStream.replaceChildren();
     el.jumpBottomBtn.hidden = true;
     el.wtDiffDetails.hidden = true;
+    el.changesCardFiles.hidden = true;
+    el.worktreeBar.dataset.open = 'false';
+    el.changesCardHeader.setAttribute('aria-expanded', 'false');
     el.steerFeedback.hidden = true;
     el.steerFeedback.textContent = '';
     el.moreActionsMenu.open = false;
@@ -2764,11 +3015,17 @@ async function copyText(text: string, btn: HTMLButtonElement, label: string): Pr
     if (btn.classList.contains('icon-action-btn')) {
       const prevTitle = btn.title;
       const prevAria = btn.getAttribute('aria-label');
-      btn.dataset.copied = 'true';
+      const prevIcon = btn.querySelector('svg');
+      const checkIcon = createCheckIcon();
+      if (prevIcon) {
+        prevIcon.replaceWith(checkIcon);
+      }
       btn.title = 'Copied';
       btn.setAttribute('aria-label', 'Copied');
       window.setTimeout(() => {
-        delete btn.dataset.copied;
+        if (prevIcon && checkIcon.parentElement === btn) {
+          checkIcon.replaceWith(prevIcon);
+        }
         btn.title = prevTitle;
         if (prevAria !== null) btn.setAttribute('aria-label', prevAria);
         else btn.removeAttribute('aria-label');
@@ -2843,7 +3100,31 @@ el.inlineSendBtn.addEventListener('click', () => {
   void sendCurrentToChat();
 });
 
-el.wtDiffBtn.addEventListener('click', async () => {
+function toggleChangesCardFiles(): void {
+  if (!selectedJobId || el.changesCardFiles.childElementCount === 0) return;
+  const key = `changes:${selectedJobId}`;
+  const nextOpen = !(collapsibleState.get(key) ?? false);
+  collapsibleState.set(key, nextOpen);
+  el.worktreeBar.dataset.open = String(nextOpen);
+  el.changesCardHeader.setAttribute('aria-expanded', String(nextOpen));
+  el.changesCardFiles.hidden = !nextOpen;
+}
+
+el.changesCardHeader.addEventListener('click', (e) => {
+  if ((e.target as HTMLElement | null)?.closest('.changes-card-actions')) return;
+  toggleChangesCardFiles();
+});
+
+el.changesCardHeader.addEventListener('keydown', (e) => {
+  if (e.target !== el.changesCardHeader) return;
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    toggleChangesCardFiles();
+  }
+});
+
+el.wtDiffBtn.addEventListener('click', async (e) => {
+  e.stopPropagation();
   if (!selectedJobId) return;
   el.wtDiffBtn.disabled = true;
   try {
@@ -2861,7 +3142,8 @@ el.wtDiffBtn.addEventListener('click', async () => {
   }
 });
 
-el.wtApplyBtn.addEventListener('click', async () => {
+el.wtApplyBtn.addEventListener('click', async (e) => {
+  e.stopPropagation();
   if (!selectedJobId) return;
   el.wtApplyBtn.disabled = true;
   el.wtApplyBtn.textContent = 'Applying...';
@@ -2908,7 +3190,8 @@ el.wtApplyBtn.addEventListener('click', async () => {
   }
 });
 
-el.wtRemoveBtn.addEventListener('click', async () => {
+el.wtRemoveBtn.addEventListener('click', async (e) => {
+  e.stopPropagation();
   if (!selectedJobId) return;
   el.wtRemoveBtn.disabled = true;
   try {
