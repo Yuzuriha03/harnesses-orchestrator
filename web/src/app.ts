@@ -2825,6 +2825,7 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       h.enabled = cb.checked;
       renderProfileSelects(cfg);
       renderModelsEditor(cfg);
+      if (!el.discoverPanel.hidden) renderDiscoverPanel();
       syncRawJson();
     });
 
@@ -3264,7 +3265,7 @@ function isModelAlreadyConfigured(cfg: UserConfig | null, m: DiscoveredModel): b
 function isDiscoveredHarnessVisible(harnessId: string): boolean {
   if (!currentConfig) return true;
   const h = currentConfig.harnesses[harnessId];
-  return h ? isHarnessVisible(h) : true;
+  return h ? Boolean(h.enabled) && isHarnessVisible(h) : false;
 }
 
 function visibleDiscoveredModels(): DiscoveredModel[] {
@@ -3299,8 +3300,13 @@ function renderDiscoverPanel(): void {
   el.discoverSummary.textContent = `Discovered ${allVisibleDiscovered.length} models`;
   el.discoverSub.textContent =
     withModels.length > 0
-      ? `Across ${withModels.length} detected CLI harness${withModels.length === 1 ? '' : 'es'}`
-      : 'No local CLI catalogs found';
+      ? `Across ${withModels.length} enabled CLI harness${withModels.length === 1 ? '' : 'es'}`
+      : 'No local catalogs found for enabled CLIs';
+
+  const visibleKeySet = new Set(allVisibleDiscovered.map((m) => discoveredKey(m)));
+  for (const key of [...selectedDiscoveredKeys]) {
+    if (!visibleKeySet.has(key)) selectedDiscoveredKeys.delete(key);
+  }
 
   el.discoverHarnessFilters.replaceChildren();
   const makePill = (id: string, text: string) => {
@@ -3405,12 +3411,27 @@ function uniqueProfileId(cfg: UserConfig, base: string): string {
 }
 
 async function runModelDiscovery(): Promise<void> {
+  const enabledHarnessIds = currentConfig
+    ? Object.values(currentConfig.harnesses)
+        .filter((h) => h.enabled && isHarnessVisible(h))
+        .map((h) => h.id)
+    : [];
+  if (currentConfig && enabledHarnessIds.length === 0) {
+    discoveredModels = [];
+    discoveredHarnesses = [];
+    selectedDiscoveredKeys.clear();
+    el.discoverPanel.hidden = false;
+    renderDiscoverPanel();
+    showBanner('No enabled CLIs to discover models from. Enable a CLI first.', 'info');
+    return;
+  }
   el.discoverModelsBtn.disabled = true;
   el.discoverModelsBtnInline.disabled = true;
   el.discoverModelsBtn.textContent = 'Discovering...';
   el.discoverModelsBtnInline.textContent = 'Discovering...';
   try {
-    const data = await callAppTool<ModelDiscoveryResult>('app_discover_models', {});
+    const args = enabledHarnessIds.length > 0 ? { harness_ids: enabledHarnessIds } : {};
+    const data = await callAppTool<ModelDiscoveryResult>('app_discover_models', args);
     if (data && Array.isArray(data.models)) {
       discoveredModels = data.models;
       discoveredHarnesses = Array.isArray(data.harnesses) ? data.harnesses : [];
@@ -3440,7 +3461,7 @@ function importSelectedDiscoveredModels(): void {
   let imported = 0;
   const disabledHarnesses = new Set<string>();
 
-  for (const m of discoveredModels) {
+  for (const m of visibleDiscoveredModels()) {
     const key = discoveredKey(m);
     if (!selectedDiscoveredKeys.has(key)) continue;
     if (isModelAlreadyConfigured(currentConfig, m)) continue;
