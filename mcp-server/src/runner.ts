@@ -11,6 +11,7 @@ import { CodexStreamParser } from "./backends/codex.ts";
 import { ClaudeStreamParser } from "./backends/claude.ts";
 import { GeminiStreamParser } from "./backends/gemini.ts";
 import { OpenCodeStreamParser } from "./backends/opencode.ts";
+import { DshStreamParser, buildDshOverlayYaml } from "./backends/dsh.ts";
 import { CustomStreamParser, TextStreamParser } from "./backends/custom.ts";
 import { spawnProcess, terminateChild } from "./process-utils.ts";
 import { MAX_STDERR_TAIL_CHARS } from "./config.ts";
@@ -111,6 +112,8 @@ function createParser(prep: PreparedRun, job: Job): ParserLike {
       return new GeminiStreamParser(job);
     case "opencode":
       return new OpenCodeStreamParser(job);
+    case "dsh":
+      return new DshStreamParser(job);
     case "custom":
       return prep.outputMode === "text"
         ? new TextStreamParser(job)
@@ -133,6 +136,8 @@ function labelFor(prep: PreparedRun): string {
       return "Gemini";
     case "opencode":
       return "OpenCode";
+    case "dsh":
+      return "DeepSeek Harness";
     case "custom":
       return "Custom";
     default:
@@ -147,6 +152,9 @@ export function runPreparedJob(
 ): Promise<RunOutcome> {
   let outDir: string | null = null;
   let outFile: string | null = null;
+  const spawnEnv = prep.envOverrides
+    ? { ...env, ...prep.envOverrides }
+    : env;
 
   if (prep.backend === "codex") {
     try {
@@ -156,6 +164,35 @@ export function runPreparedJob(
       return Promise.resolve({
         finalOutput: null,
         error: `Failed to create Codex temp output file: ${errorMessage(error)}`,
+        isError: true,
+        exitCode: null,
+      });
+    }
+  } else if (prep.backend === "dsh") {
+    try {
+      outDir = fs.mkdtempSync(path.join(os.tmpdir(), "harnesses-dsh-"));
+      outFile = path.join(outDir, "cordis.patch.yml");
+      const overlay = buildDshOverlayYaml({
+        model: prep.model,
+        effort: prep.reasoning_effort,
+        env: spawnEnv,
+      });
+      fs.writeFileSync(outFile, overlay, {
+        encoding: "utf8",
+        mode: 0o600,
+        flag: "wx",
+      });
+      try {
+        fs.chmodSync(outFile, 0o600);
+      } catch {
+        // Best-effort on platforms without POSIX permission bits.
+      }
+    } catch (error) {
+      cleanupTempDir(outDir);
+      outDir = null;
+      return Promise.resolve({
+        finalOutput: null,
+        error: `Failed to create DeepSeek Harness temp patch file: ${errorMessage(error)}`,
         isError: true,
         exitCode: null,
       });
@@ -177,9 +214,6 @@ export function runPreparedJob(
 
   const label = labelFor(prep);
   const parser = createParser(prep, job);
-  const spawnEnv = prep.envOverrides
-    ? { ...env, ...prep.envOverrides }
-    : env;
 
   return new Promise<RunOutcome>((resolve) => {
     let settled = false;
@@ -238,7 +272,7 @@ export function runPreparedJob(
       if (parser.usage) job.setUsage(parser.usage);
 
       let fileMessage = "";
-      if (outFile) {
+      if (outFile && prep.backend === "codex") {
         try {
           fileMessage = fs.readFileSync(outFile, "utf8").trim();
         } catch {
@@ -381,6 +415,12 @@ export function runPreparedJob(
     child.once("exit", (code) => {
       observedExitCode = code;
       if (settled || closeGraceTimer) return;
+      if (job.status === "cancelled" || job.cancelled) {
+        // Deterministically clean up temp dirs when cancelled/shutdown even if
+        // an orphaned grandchild keeps stdout/stderr pipes open.
+        completeFromExit(code);
+        return;
+      }
       closeGraceTimer = setTimeout(() => {
         closeGraceTimer = null;
         completeFromExit(observedExitCode ?? null);

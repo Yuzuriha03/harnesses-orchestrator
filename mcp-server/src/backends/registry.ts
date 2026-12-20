@@ -4,6 +4,7 @@ import { findCodexCommand, findCodexExe } from "./codex.ts";
 import { findClaudeCommand } from "./claude.ts";
 import { findGeminiCommand } from "./gemini.ts";
 import { findOpencodeCommand } from "./opencode.ts";
+import { findDshCommand } from "./dsh.ts";
 import { findCustomCommand } from "./custom.ts";
 import type { ResolvedCommand } from "./command.ts";
 
@@ -50,6 +51,9 @@ export function resolveHarnessCommand(
         resolvedPath:
           command.length > 1 ? command[command.length - 1]! : command[0]!,
       };
+    }
+    case "dsh": {
+      return findDshCommand(env, harness.command);
     }
     case "custom": {
       const command = findCustomCommand(harness, env);

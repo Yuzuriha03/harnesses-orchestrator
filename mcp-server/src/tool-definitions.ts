@@ -52,7 +52,7 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
     harness: {
       type: "string",
       description:
-        "Optional harness id override (for example 'pi', 'codex', 'claude', 'gemini', 'opencode', or a custom harness id from config.json). Disabled harnesses must be enabled in Workers Monitor Settings or config.json first.",
+        "Optional harness id override (for example 'pi', 'codex', 'claude', 'gemini', 'opencode', 'dsh', or a custom harness id from config.json). Disabled harnesses must be enabled in Workers Monitor Settings or config.json first.",
     },
     model: {
       type: "string",
@@ -76,12 +76,12 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
       enum: SANDBOX_ENUM,
       default: "danger-full-access",
       description:
-        "Sandbox policy. Codex supports read-only, workspace-write, and danger-full-access. Pi CLI supports only 'read-only' (tools restricted to read,grep,find,ls) and 'danger-full-access' (full OS permissions); requesting 'workspace-write' for Pi is rejected. Defaults to danger-full-access.",
+        "Sandbox policy. Codex and DeepSeek Harness (dsh) support read-only, workspace-write, and danger-full-access. Pi CLI supports only 'read-only' (tools restricted to read,grep,find,ls) and 'danger-full-access' (full OS permissions); requesting 'workspace-write' for Pi is rejected. Defaults to danger-full-access.",
     },
     worktree: {
       type: "boolean",
       description:
-        "Run in an isolated Git worktree (detached temp worktree for Pi CLI, --worktree for Codex CLI).",
+        "Run in an isolated Git worktree (detached temp worktree for Pi CLI, DeepSeek Harness, and universal harnesses, --worktree for Codex CLI).",
     },
     skip_git_repo_check: {
       type: "boolean",
@@ -150,7 +150,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "worker_resume",
     description:
-      "Resume a previous Pi CLI session (--session <id> or --continue) or Codex CLI session (exec resume <id> or --last) with a follow-up prompt. Routes to the originally recorded backend/model when model is omitted.",
+      "Resume a previous Pi CLI session (--session <id> or --continue), Codex CLI session (exec resume <id> or --last), or DeepSeek Harness session (--session-id <id>, requiring an explicit session_id) with a follow-up prompt. Routes to the originally recorded backend/model when model is omitted.",
     inputSchema: {
       type: "object",
       properties: {
@@ -161,7 +161,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         session_id: {
           type: "string",
           description:
-            "Session id to resume. Must not start with '-'. Omit to continue the most recent session (--continue / --last).",
+            "Session id to resume. Must not start with '-'. Omit to continue the most recent session (--continue / --last); DeepSeek Harness (dsh) requires an explicit session_id.",
         },
         label: {
           type: "string",

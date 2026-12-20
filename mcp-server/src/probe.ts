@@ -110,7 +110,11 @@ export async function probeHarness(
     displayName: harness.displayName,
     enabled: harness.enabled,
   };
-  let resolved: { command: string[]; resolvedPath: string };
+  let resolved: {
+    command: string[];
+    resolvedPath: string;
+    env?: Record<string, string>;
+  };
   try {
     resolved = resolveHarnessCommand(harness, env);
   } catch (error) {
@@ -123,7 +127,11 @@ export async function probeHarness(
     };
   }
 
-  const spawnEnv = harness.env ? { ...env, ...harness.env } : env;
+  const spawnEnv = {
+    ...env,
+    ...(resolved.env ?? {}),
+    ...(harness.env ?? {}),
+  };
   const versionResult = await runVersionCommand(resolved.command, spawnEnv);
   return {
     ...base,

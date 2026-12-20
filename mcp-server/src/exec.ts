@@ -40,6 +40,12 @@ import {
   buildOpencodeArgs,
 } from "./backends/opencode.ts";
 import {
+  DSH_RESUME_SESSION_REQUIRED_ERROR,
+  buildDshArgs,
+  findDshCommand,
+  resolveDshWorktreeAddDir,
+} from "./backends/dsh.ts";
+import {
   buildCustomArgs,
   findCustomCommand,
   resolveCustomTemplateValues,
@@ -415,6 +421,14 @@ function envOverridesFor(
   return { ...harness.env };
 }
 
+function mergeResolvedEnv(
+  resolvedEnv: Record<string, string> | undefined,
+  harnessEnv: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  if (!resolvedEnv && !harnessEnv) return undefined;
+  return { ...(resolvedEnv ?? {}), ...(harnessEnv ?? {}) };
+}
+
 export function prepareExec(
   args: Record<string, unknown>,
   env: NodeJS.ProcessEnv = process.env,
@@ -563,6 +577,34 @@ export function prepareExec(
         ...opencodeCommand,
         ...opencodeArgs,
       ]);
+    }
+    case "dsh": {
+      const resolved = findDshCommand(env, harness.command);
+      const dshBase = {
+        ...base,
+        envOverrides: mergeResolvedEnv(resolved.env, harness.env),
+      };
+      return makePreparedRun(dshBase, (self, patchFile) => {
+        if (!patchFile) {
+          throw new Error(
+            "DeepSeek Harness (dsh) execution requires a temporary patch overlay file.",
+          );
+        }
+        const addDirs: string[] = [];
+        if (useWorktree && sandbox !== "read-only") {
+          const commonGitDir = resolveDshWorktreeAddDir(self.cwd);
+          if (commonGitDir) addDirs.push(commonGitDir);
+        }
+        return [
+          ...resolved.command,
+          ...buildDshArgs({
+            patchFile,
+            sandbox,
+            addDirs,
+            extraArgs,
+          }),
+        ];
+      });
     }
     case "custom": {
       const customCommand = findCustomCommand(harness, env);
@@ -734,6 +776,33 @@ export function prepareResume(
         ...opencodeCommand,
         ...opencodeArgs,
       ]);
+    }
+    case "dsh": {
+      if (!sessionId) {
+        throw new Error(DSH_RESUME_SESSION_REQUIRED_ERROR);
+      }
+      const resolved = findDshCommand(env, harness.command);
+      const dshBase = {
+        ...base,
+        envOverrides: mergeResolvedEnv(resolved.env, harness.env),
+      };
+      return makePreparedRun(dshBase, (_self, patchFile) => {
+        if (!patchFile) {
+          throw new Error(
+            "DeepSeek Harness (dsh) resume requires a temporary patch overlay file.",
+          );
+        }
+        return [
+          ...resolved.command,
+          ...buildDshArgs({
+            patchFile,
+            sandbox: "danger-full-access",
+            resume: true,
+            sessionId,
+            extraArgs,
+          }),
+        ];
+      });
     }
     case "custom": {
       const customCommand = findCustomCommand(harness, env);

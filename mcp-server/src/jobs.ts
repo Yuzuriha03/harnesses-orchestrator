@@ -270,6 +270,7 @@ export class JobManager {
   private readonly env: NodeJS.ProcessEnv;
   private isHistoryEnabled: (() => boolean) | undefined;
   private redactSecrets: (() => string[]) | undefined;
+  private readonly activeRuns = new Map<string, Promise<void>>();
   private orderCounter = 0;
 
   constructor(options: JobManagerOptions = {}) {
@@ -433,7 +434,7 @@ export class JobManager {
   }
 
   startJob(job: Job, prep: PreparedRun): Promise<void> {
-    const run = async (): Promise<void> => {
+    const run = (async (): Promise<void> => {
       let release: ReleaseFn | null = null;
       try {
         release = await this.semaphore.acquire(job.cancelSignal);
@@ -470,8 +471,21 @@ export class JobManager {
         release?.();
         job.resolveDone();
       }
-    };
-    return run();
+    })();
+    this.activeRuns.set(job.job_id, run);
+    void run.then(
+      () => {
+        if (this.activeRuns.get(job.job_id) === run) {
+          this.activeRuns.delete(job.job_id);
+        }
+      },
+      () => {
+        if (this.activeRuns.get(job.job_id) === run) {
+          this.activeRuns.delete(job.job_id);
+        }
+      },
+    );
+    return run;
   }
 
   cancelJob(job: Job): { cancelled: boolean; status: JobStatus } {
@@ -518,6 +532,7 @@ export class JobManager {
   }
 
   async shutdownAndWait(timeoutMs = 2500): Promise<void> {
+    const activeRuns = [...this.activeRuns.values()];
     const children: ChildProcess[] = [];
     for (const job of this.jobs.values()) {
       if (job.child) children.push(job.child);
@@ -527,13 +542,27 @@ export class JobManager {
     const live = children.filter(
       (child) => child.exitCode === null && child.signalCode === null,
     );
-    if (live.length === 0) return;
     const deadline = Date.now() + Math.max(0, timeoutMs);
-    await Promise.all(
-      live.map((child) =>
+    const tasks: Array<Promise<unknown>> = [
+      ...activeRuns.map((run) => run.then(() => undefined, () => undefined)),
+      ...live.map((child) =>
         waitForChildExit(child, Math.max(0, deadline - Date.now())),
       ),
-    );
+    ];
+    if (tasks.length === 0) return;
+    const boundedMs = Math.max(0, timeoutMs);
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, boundedMs);
+      timer.unref?.();
+      void Promise.all(tasks).then(finish, finish);
+    });
   }
 
   private finishJob(job: Job, outcome: RunOutcome): void {

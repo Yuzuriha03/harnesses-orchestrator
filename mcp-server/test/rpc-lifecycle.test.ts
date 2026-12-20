@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { OrchestratorServer } from "../src/server.ts";
 import { JobManager } from "../src/jobs.ts";
-import { MONITOR_MIME, MONITOR_URI } from "../src/config.ts";
+import { MONITOR_MIME, MONITOR_URI, SERVER_INFO } from "../src/config.ts";
 import { TOOL_DEFINITIONS } from "../src/tool-definitions.ts";
 import type { JsonRpcResponse } from "../src/types.ts";
 
@@ -48,7 +48,10 @@ test("JSON-RPC lifecycle: initialize, initialized notification, ping", async () 
     const result = init.result as Record<string, unknown>;
     assert.equal(result.protocolVersion, "2024-11-05");
     assert.equal((result.serverInfo as Record<string, unknown>).name, "harnesses-orchestrator");
-    assert.equal((result.serverInfo as Record<string, unknown>).version, "0.2.0");
+    assert.equal(
+      (result.serverInfo as Record<string, unknown>).version,
+      SERVER_INFO.version,
+    );
     const capabilities = result.capabilities as Record<string, unknown>;
     assert.ok(capabilities.tools);
     assert.ok(capabilities.resources);

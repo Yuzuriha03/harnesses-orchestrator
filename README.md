@@ -5,7 +5,7 @@
 <h1 align="center">Harnesses Orchestrator</h1>
 
 <p align="center">
-  <strong>Cross-platform Antigravity Plugin & MCP App for orchestrating any CLI coding harness (Pi, Codex, Claude Code, Gemini CLI, OpenCode, or custom CLIs) with a live Workers Monitor & Settings side pane.</strong>
+  <strong>Cross-platform Antigravity Plugin & MCP App for orchestrating any CLI coding harness (Pi, Codex, DeepSeek Harness, Claude Code, Gemini CLI, OpenCode, or custom CLIs) with a live Workers Monitor & Settings side pane.</strong>
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@
 **Harnesses Orchestrator** turns the Antigravity main model into an engineering **Orchestrator** that delegates coding, debugging, refactoring, review, and investigation tasks across **user-configurable CLI harnesses** with real-time visibility:
 
 - **Universal Harness Compatibility**:
-  - Built-in drivers for **Pi CLI**, **OpenAI Codex CLI**, **Claude Code CLI**, **Gemini CLI**, and **OpenCode CLI**.
+  - Built-in drivers for **Pi CLI**, **OpenAI Codex CLI**, **DeepSeek Harness (`dsh`)**, **Claude Code CLI**, **Gemini CLI**, and **OpenCode CLI**.
   - **Custom CLI Adapter** (`type: "custom"`): plug in any other coding CLI or local script via `command` + `argsTemplate` (`{{prompt}}`, `{{model}}`, `{{effort}}`, `{{workdir}}`, `{{session_id}}`, `{{sandbox}}`) without shell injection (`shell: false`).
 - **Execution / Advisor Role Split & Customizable Dispatch Policy**:
   - **Orchestrator** = Antigravity Main Agent (always frames goals, verifies diffs/tests, and routes dynamically).
@@ -45,12 +45,13 @@ Antigravity Main Model (Orchestrator)
   │     └── open_monitor                                (Opens Workers Monitor side pane)
   │
   ├── Configurable Harness Backends (Real-time LF-framed JSONL streaming)
-  │     ├── Pi CLI       (default execution: magpie/deepseek-flash, low/high/max)
-  │     ├── Codex CLI    (default review: gpt-6.3-astra, low–xhigh + user-gated max/ultra/persistent)
-  │     ├── Claude Code  (stream-json, --permission-mode plan for read-only, --resume)
-  │     ├── Gemini CLI   (stream-json, --resume, token stats)
-  │     ├── OpenCode CLI (run --format json, --session)
-  │     └── Custom CLI   (argsTemplate token substitution, stdin/arg prompt, text/jsonl output)
+  │     ├── Pi CLI           (default execution: magpie/deepseek-flash, low/high/max)
+  │     ├── Codex CLI        (default advisor: gpt-6.3-astra, low–xhigh + user-gated max/ultra/persistent)
+  │     ├── DeepSeek Harness (`dsh --profile headless --json`, native 3-mode sandbox, --session-id, --patch overlay)
+  │     ├── Claude Code      (stream-json, --permission-mode plan for read-only, --resume)
+  │     ├── Gemini CLI       (stream-json, --resume, token stats)
+  │     ├── OpenCode CLI     (run --format json, --session)
+  │     └── Custom CLI       (argsTemplate token substitution, stdin/arg prompt, text/jsonl output)
   │
   ├── Persistent Data Directory (${PLUGIN_DATA} or ~/.gemini/harnesses-orchestrator/)
   │     ├── config.json   (Hot-reloaded harness & model configuration, 0600 permissions)
@@ -67,7 +68,7 @@ Antigravity Main Model (Orchestrator)
 ## Prerequisites
 
 - **Node.js `>= 24`** (native ESM, `node:test`, and built-in TypeScript execution for tests)
-- At least one supported coding CLI installed and authenticated (**Pi CLI**, **Codex CLI**, **Claude Code**, **Gemini CLI**, **OpenCode**, or your own custom CLI)
+- At least one supported coding CLI installed and authenticated (**Pi CLI**, **Codex CLI**, **DeepSeek Harness**, **Claude Code**, **Gemini CLI**, **OpenCode**, or your own custom CLI)
 - **Git** (required only when using `worktree: true` for isolated parallel edits)
 
 ---
@@ -137,6 +138,7 @@ Settings are persisted to `config.json` (resolution order: `HARNESSES_CONFIG_PAT
 | `HARNESSES_MAX_WORKERS` | `10` | Initial concurrency limit when no `config.json` exists yet. |
 | `PI_CLI_JS` / `PI_NODE_EXE` | Auto-detected | Optional override for Pi CLI bundle entrypoint and Node binary. |
 | `CODEX_CLI_PATH` | Auto-detected | Optional override for Codex CLI binary path. |
+| `DSH_CLI_PATH` | Auto-detected | Optional override for DeepSeek Harness (`dsh` / `DeepSeek Harness.exe`) path. |
 | `HARNESSES_APP_HTML` | `<plugin>/ui/monitor.html` | Optional path override for live UI iteration without rebuilding. |
 
 ### Default Built-in Profiles
@@ -144,7 +146,7 @@ Settings are persisted to `config.json` (resolution order: `HARNESSES_CONFIG_PAT
 - **`pi-deepseek-flash`** (Pi CLI · `magpie/deepseek-flash`, default execution): `low`, `high` *(default)*, `max`
 - **`codex-astra`** (Codex CLI · `gpt-6.3-astra`, default review): `low`, `medium` *(default)*, `high`, `xhigh`, `max`, `ultra`, `persistent` *(3600s timeout; `max`/`ultra`/`persistent` user-gated in `rules/AGENTS.md`)*
 - **`codex-sol`** (Codex CLI · `gpt-6.2-sol`): `low`, `medium` *(default)*, `high`, `xhigh`, `max`, `ultra`
-- Starter templates included for **Claude Code**, **Gemini CLI**, and **OpenCode** (enable in Settings with one click once installed).
+- Starter templates included for **DeepSeek Harness (`dsh`)** (use `<provider>/<model>` slugs, e.g. `deepseek-official/deepseek-flash` or `magpie/group/deepseek-v4.1-flash-1214`; automatically enables local `~/.dsh/.credentials.yaml` and inherits desktop `llm-pi-ai` providers via a temporary `--patch` overlay), **Claude Code**, **Gemini CLI**, and **OpenCode** (enable in Settings with one click once installed).
 
 ---
 
@@ -169,7 +171,7 @@ npm run install:plugin
 harnesses-orchestrator/
 ├── plugin/                  # Antigravity plugin manifest, MCP config, AGENTS.md rules, SVG logo
 ├── mcp-server/              # Cross-platform TypeScript MCP server (zero runtime deps) + node:test suite
-│   ├── src/backends/        # Drivers: pi, codex, claude, gemini, opencode, custom
+│   ├── src/backends/        # Drivers: pi, codex, dsh, claude, gemini, opencode, custom
 │   ├── src/user-config.ts   # Persistent hot-reloaded config store & schema validation
 │   ├── src/probe.ts         # Cross-platform CLI health & version prober
 │   ├── src/history.ts       # Secret-redacted, multi-instance-safe job history store

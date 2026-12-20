@@ -5,7 +5,7 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 
 type JobStatus = 'queued' | 'running' | 'done' | 'error' | 'cancelled';
-type HarnessType = 'pi' | 'codex' | 'claude' | 'gemini' | 'opencode' | 'custom';
+type HarnessType = 'pi' | 'codex' | 'claude' | 'gemini' | 'opencode' | 'dsh' | 'custom';
 type ModelRole = 'execution' | 'advisor' | 'both';
 type AdvisorReviewMode = 'off' | 'selective' | 'always';
 
@@ -122,9 +122,9 @@ type MainTab = 'workers' | 'settings';
 
 const ACTIVE_POLL_MS = 850;
 const IDLE_POLL_MS = 3000;
-const HARNESS_TYPES: HarnessType[] = ['pi', 'codex', 'claude', 'gemini', 'opencode', 'custom'];
+const HARNESS_TYPES: HarnessType[] = ['pi', 'codex', 'claude', 'gemini', 'opencode', 'dsh', 'custom'];
 
-const app = new App({ name: 'Workers Monitor', version: '0.2.0' }, {});
+const app = new App({ name: 'Workers Monitor', version: '0.3.0' }, {});
 
 let activeTab: MainTab = 'workers';
 let jobs: JobSummary[] = [];
@@ -274,6 +274,7 @@ function backendLabel(backend: string): string {
     claude: 'Claude Code',
     gemini: 'Gemini CLI',
     opencode: 'OpenCode',
+    dsh: 'DeepSeek Harness',
     custom: 'Custom CLI',
   };
   return map[backend] || backend;

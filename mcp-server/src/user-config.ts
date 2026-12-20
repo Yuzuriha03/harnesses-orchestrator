@@ -109,6 +109,7 @@ export const HARNESS_TYPES: readonly HarnessType[] = [
   "claude",
   "gemini",
   "opencode",
+  "dsh",
   "custom",
 ];
 
@@ -143,6 +144,12 @@ export const DEFAULT_HARNESSES: Readonly<Record<string, HarnessConfig>> = {
     id: "opencode",
     type: "opencode",
     displayName: "OpenCode",
+    enabled: false,
+  },
+  dsh: {
+    id: "dsh",
+    type: "dsh",
+    displayName: "DeepSeek Harness",
     enabled: false,
   },
 };
@@ -214,6 +221,16 @@ export const DEFAULT_MODELS: readonly ModelProfile[] = [
     model: "default",
     aliases: ["opencode-default"],
     role: "both",
+  },
+  {
+    id: "dsh-deepseek-flash",
+    label: "DSH · DeepSeek Flash",
+    harness: "dsh",
+    model: "deepseek-official/deepseek-flash",
+    aliases: ["dsh-flash"],
+    role: "both",
+    supportedEfforts: ["low", "high", "max"],
+    defaultEffort: "high",
   },
 ];
 

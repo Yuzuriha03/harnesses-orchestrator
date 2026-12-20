@@ -4,6 +4,7 @@ export type HarnessType =
   | "claude"
   | "gemini"
   | "opencode"
+  | "dsh"
   | "custom";
 
 export type Backend = HarnessType;

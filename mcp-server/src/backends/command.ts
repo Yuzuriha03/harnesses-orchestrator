@@ -5,6 +5,7 @@ import { resolveWindowsShim } from "../process-utils.ts";
 export interface ResolvedCommand {
   command: string[];
   resolvedPath: string;
+  env?: Record<string, string>;
 }
 
 function candidateNames(name: string): string[] {

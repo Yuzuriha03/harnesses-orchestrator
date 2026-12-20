@@ -1,9 +1,9 @@
 {
   "name": "harnesses-orchestrator",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "Cross-platform Antigravity plugin & MCP App orchestrating Pi CLI (DeepSeek Flash) and Codex CLI (GPT-6.3 Astra) workers with a live Workers Monitor side pane.",
+  "description": "Cross-platform Antigravity plugin & MCP App orchestrating configurable CLI coding harnesses (Pi, Codex, DeepSeek Harness, Claude Code, Gemini CLI, OpenCode, or custom CLIs) with a live Workers Monitor & Settings side pane.",
   "engines": {
     "node": ">=24"
   },

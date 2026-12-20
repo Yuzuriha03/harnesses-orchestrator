@@ -5,7 +5,7 @@
 <h1 align="center">Harnesses Orchestrator</h1>
 
 <p align="center">
-  <strong>跨平台 Antigravity 插件与 MCP App：自由接入并并发编排各类编程 CLI（Pi、Codex、Claude Code、Gemini CLI、OpenCode 及自定义 CLI），内置实时流式 Workers Monitor 与可视化配置面板。</strong>
+  <strong>跨平台 Antigravity 插件与 MCP App：自由接入并并发编排各类编程 CLI（Pi、Codex、DeepSeek Harness、Claude Code、Gemini CLI、OpenCode 及自定义 CLI），内置实时流式 Workers Monitor 与可视化配置面板。</strong>
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@
 **Harnesses Orchestrator** 将 Antigravity 主模型升级为工程 **Orchestrator（总控调度器）**，让你可以按需把编码、排错、重构、代码审查和深度调研委派给任意已接入的外部 CLI Harness，并全程实时掌控运行状态：
 
 - **通用多 Harness 兼容**：
-  - 原生内置 5 大驱动：**Pi CLI**、**OpenAI Codex CLI**、**Claude Code CLI**、**Gemini CLI**、**OpenCode CLI**；
+  - 原生内置 6 大驱动：**Pi CLI**、**OpenAI Codex CLI**、**DeepSeek Harness (`dsh`)**、**Claude Code CLI**、**Gemini CLI**、**OpenCode CLI**；
   - **自定义 CLI 适配器（`type: "custom"`）**：通过 `command` + `argsTemplate`（支持 `{{prompt}}`、`{{model}}`、`{{effort}}`、`{{workdir}}`、`{{session_id}}`、`{{sandbox}}` 占位符，全程 `shell: false` 防注入）接入任意其他编程 CLI 或本地脚本。
 - **执行模型 / 顾问模型分工 + 可定制调度策略**：
   - **Orchestrator（编排总控）** = Antigravity 主代理（始终负责拆解边界、验收 diff 与测试，并按实时策略调度）。
@@ -45,12 +45,13 @@ Antigravity 主模型（Orchestrator）
   │     └── open_monitor                                （打开 Workers Monitor 侧栏面板）
   │
   ├── 可配置 Harness 驱动层（严格 LF 分帧的实时 JSONL 流式解析）
-  │     ├── Pi CLI       （默认执行：magpie/deepseek-flash，low/high/max）
-  │     ├── Codex CLI    （默认审查：gpt-6.3-astra，low–xhigh + 用户指令限定 max/ultra/persistent）
-  │     ├── Claude Code  （stream-json、只读 plan 模式、--resume 续接）
-  │     ├── Gemini CLI   （stream-json、--resume、token stats）
-  │     ├── OpenCode CLI （run --format json、--session）
-  │     └── Custom CLI   （argsTemplate 模板替换、stdin/arg 传参、text/jsonl 输出）
+  │     ├── Pi CLI           （默认执行：magpie/deepseek-flash，low/high/max）
+  │     ├── Codex CLI        （默认顾问：gpt-6.3-astra，low–xhigh + 用户指令限定 max/ultra/persistent）
+  │     ├── DeepSeek Harness （`dsh --profile headless --json`，原生三档沙箱、--session-id、临时 --patch 覆写）
+  │     ├── Claude Code      （stream-json、只读 plan 模式、--resume 续接）
+  │     ├── Gemini CLI       （stream-json、--resume、token stats）
+  │     ├── OpenCode CLI     （run --format json、--session）
+  │     └── Custom CLI       （argsTemplate 模板替换、stdin/arg 传参、text/jsonl 输出）
   │
   ├── 持久化数据目录（${PLUGIN_DATA} 或 ~/.gemini/harnesses-orchestrator/）
   │     ├── config.json   （热重载的 Harness 与模型配置，0600 私有权限）
@@ -67,7 +68,7 @@ Antigravity 主模型（Orchestrator）
 ## 环境要求
 
 - **Node.js `>= 24`**（原生 ESM、`node:test` 以及内置 TypeScript 执行能力）
-- 至少安装并登录了一个受支持的编程 CLI（**Pi CLI**、**Codex CLI**、**Claude Code**、**Gemini CLI**、**OpenCode** 或自定义 CLI）
+- 至少安装并登录了一个受支持的编程 CLI（**Pi CLI**、**Codex CLI**、**DeepSeek Harness**、**Claude Code**、**Gemini CLI**、**OpenCode** 或自定义 CLI）
 - **Git**（仅在并发修改同一仓库启用 `worktree: true` 时需要）
 
 ---
@@ -137,6 +138,7 @@ npm run setup
 | `HARNESSES_MAX_WORKERS` | `10` | 尚无 `config.json` 时的初始并发上限。 |
 | `PI_CLI_JS` / `PI_NODE_EXE` | 自动探测 | 可选覆写 Pi CLI 入口脚本与 Node 路径。 |
 | `CODEX_CLI_PATH` | 自动探测 | 可选覆写 Codex CLI 可执行文件路径。 |
+| `DSH_CLI_PATH` | 自动探测 | 可选覆写 DeepSeek Harness（`dsh` / `DeepSeek Harness.exe`）路径。 |
 | `HARNESSES_APP_HTML` | `<plugin>/ui/monitor.html` | 可选覆写 UI HTML 路径，方便不重编译直接热调面板。 |
 
 ### 内置默认 Profile
@@ -144,7 +146,7 @@ npm run setup
 - **`pi-deepseek-flash`**（Pi CLI · `magpie/deepseek-flash`，默认执行）：`low`、`high` *（默认）*、`max`
 - **`codex-astra`**（Codex CLI · `gpt-6.3-astra`，默认审查）：`low`、`medium` *（默认）*、`high`、`xhigh`、`max`、`ultra`、`persistent` *（默认超时 3600 秒；`max`/`ultra`/`persistent` 在 `rules/AGENTS.md` 中约定仅由用户显式下令启用）*
 - **`codex-sol`**（Codex CLI · `gpt-6.2-sol`）：`low`、`medium` *（默认）*、`high`、`xhigh`、`max`、`ultra`
-- 同时预置了 **Claude Code**、**Gemini CLI** 与 **OpenCode** 模板，装好对应 CLI 后在 Settings 中一键启用即可使用。
+- 同时预置了 **DeepSeek Harness (`dsh`)**（模型格式为 `<provider>/<model>`，例如 `deepseek-official/deepseek-flash` 或 `magpie/group/deepseek-v4.1-flash-1214`，通过临时 `--patch` 自动开启本地凭据并继承桌面端 `llm-pi-ai` 提供商）、**Claude Code**、**Gemini CLI** 与 **OpenCode** 模板，装好对应 CLI 后在 Settings 中一键启用即可使用。
 
 ---
 
@@ -169,7 +171,7 @@ npm run install:plugin
 harnesses-orchestrator/
 ├── plugin/                  # Antigravity 插件清单、MCP 配置、AGENTS.md 规则与 SVG Logo
 ├── mcp-server/              # 跨平台 TypeScript MCP 服务端（零运行时依赖）及 node:test 测试套件
-│   ├── src/backends/        # 驱动：pi、codex、claude、gemini、opencode、custom
+│   ├── src/backends/        # 驱动：pi、codex、dsh、claude、gemini、opencode、custom
 │   ├── src/user-config.ts   # 持久化热重载配置存储与严格校验
 │   ├── src/probe.ts         # 跨平台 CLI 安装状态与版本探测器
 │   ├── src/history.ts       # 自动脱敏、多实例安全合并的任务历史存储
