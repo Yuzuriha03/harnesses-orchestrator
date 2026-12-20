@@ -190,6 +190,8 @@ const openWorkGroups = new Set<string>();
 const closedLiveGroups = new Set<string>();
 const closedSubgroups = new Set<string>();
 const openSteps = new Set<string>();
+const renderedStepKeys = new Set<string>();
+let liveScroll = { key: '', pinned: true, top: 0 };
 
 const el = {
   tabWorkers: document.getElementById('tab-workers') as HTMLButtonElement,
@@ -324,9 +326,34 @@ function formatLiveDuration(sec: number): string {
   if (!Number.isFinite(sec) || sec <= 0) return '1s';
   const total = Math.max(1, Math.floor(sec));
   if (total < 60) return `${total}s`;
-  const m = Math.floor(total / 60);
-  const s = total % 60;
-  return `${m}m ${s}s`;
+  if (total < 3600) {
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return `${m}m ${s}s`;
+  }
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  return `${h}h ${m}m`;
+}
+
+function formatWorkedDuration(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '1s';
+  if (sec < 60) return `${Math.max(1, Math.round(sec))}s`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m`;
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  return `${h}h ${m}m`;
+}
+
+function formatRelativeTime(tsMs: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+  if (diffSec < 60) return 'just now';
+  const m = Math.floor(diffSec / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  return `${d}d ago`;
 }
 
 function formatTokens(usage?: JobUsage | null): string {
@@ -541,15 +568,35 @@ interface AgyStep {
   category: StepCategory;
   verb: string;
   fileName?: string;
+  filePath?: string;
   lineRange?: string;
   diffAdd?: number;
   diffDel?: number;
   summaryText?: string;
+  commandText?: string;
   livePhrase: string;
   inputText?: string;
   outputText?: string;
+  pending?: boolean;
   isError: boolean;
   tsMs: number;
+}
+
+function presentVerb(category: StepCategory, fallback: string): string {
+  if (category === 'command') return 'Running';
+  if (category === 'read') return 'Analyzing';
+  if (category === 'edit') return 'Editing';
+  if (category === 'search') return 'Searching';
+  return fallback;
+}
+
+function prettyJsonIfPossible(raw: string): string {
+  if (!raw.startsWith('{') && !raw.startsWith('[')) return raw;
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
 }
 
 function countLines(text: string): number {
@@ -583,6 +630,7 @@ function parseStepFromToolCall(ev: StreamEvent): AgyStep {
           category: 'command',
           verb: 'Ran',
           summaryText: display,
+          commandText: cmd || undefined,
           livePhrase: `Running ${oneLine(display, 48)}…`,
           inputText: text,
           isError: false,
@@ -631,6 +679,7 @@ function parseStepFromToolCall(ev: StreamEvent): AgyStep {
             category: 'edit',
             verb: 'Edited',
             fileName: fname,
+            filePath,
             diffAdd,
             diffDel,
             livePhrase: `Editing ${fname}…`,
@@ -661,6 +710,7 @@ function parseStepFromToolCall(ev: StreamEvent): AgyStep {
           category: 'read',
           verb: 'Analyzed',
           fileName: fname,
+          filePath,
           lineRange,
           livePhrase: `Analyzing ${fname}…`,
           inputText: text,
@@ -972,15 +1022,16 @@ function buildThreadBlocks(events: StreamEvent[], job: JobDetail): ThreadBlock[]
   return blocks;
 }
 
-function buildStepRowElement(step: AgyStep): HTMLElement {
+function buildStepRowElement(step: AgyStep, isNew = false): HTMLElement {
   const isFileRow = (step.category === 'read' || step.category === 'edit') && Boolean(step.fileName);
-  const expandable = !isFileRow && Boolean(step.inputText || step.outputText);
+  const expandable = !isFileRow && Boolean(step.commandText || step.inputText || step.outputText);
+  const displayVerb = step.pending ? presentVerb(step.category, step.verb) : step.verb;
 
   const populateContent = (target: HTMLElement) => {
     if (step.fileName) {
       const verbSpan = document.createElement('span');
       verbSpan.className = step.isError ? 'step-verb step-error-text' : 'step-verb';
-      verbSpan.textContent = step.verb;
+      verbSpan.textContent = displayVerb;
       target.append(verbSpan);
 
       target.append(createFileBadge(step.fileName));
@@ -1013,7 +1064,7 @@ function buildStepRowElement(step: AgyStep): HTMLElement {
     } else {
       const lineSpan = document.createElement('span');
       lineSpan.className = step.isError ? 'step-verb step-error-text' : 'step-verb';
-      lineSpan.textContent = step.summaryText ? `${step.verb} ${step.summaryText}` : step.verb;
+      lineSpan.textContent = step.summaryText ? `${displayVerb} ${step.summaryText}` : displayVerb;
       target.append(lineSpan);
     }
   };
@@ -1021,12 +1072,16 @@ function buildStepRowElement(step: AgyStep): HTMLElement {
   if (!expandable) {
     const row = document.createElement('div');
     row.className = 'work-step-line';
+    if (step.pending) row.classList.add('is-pending');
+    if (isNew) row.classList.add('is-new');
     populateContent(row);
     return row;
   }
 
   const details = document.createElement('details');
   details.className = 'work-step-details';
+  if (step.pending) details.classList.add('is-pending');
+  if (isNew) details.classList.add('is-new');
   details.open = openSteps.has(step.key);
   details.addEventListener('toggle', () => {
     if (details.open) openSteps.add(step.key);
@@ -1040,19 +1095,43 @@ function buildStepRowElement(step: AgyStep): HTMLElement {
 
   const body = document.createElement('div');
   body.className = 'step-expand-body';
-  if (step.inputText) {
-    const preIn = document.createElement('pre');
-    preIn.className = 'step-pre';
-    preIn.textContent = step.inputText;
-    body.append(preIn);
+  const term = document.createElement('pre');
+  term.className = 'step-terminal';
+
+  const firstPart = step.commandText
+    ? step.commandText
+    : step.inputText
+      ? prettyJsonIfPossible(step.inputText)
+      : '';
+  const secondPart = step.outputText !== undefined
+    ? step.outputText
+    : step.pending
+      ? 'Running…'
+      : '';
+
+  if (firstPart) {
+    const cmdSpan = document.createElement('span');
+    cmdSpan.className = 'step-terminal-cmd';
+    cmdSpan.textContent = firstPart;
+    term.append(cmdSpan);
+    if (secondPart) term.append(document.createTextNode('\n\n'));
   }
-  if (step.outputText) {
-    const preOut = document.createElement('pre');
-    preOut.className = 'step-pre';
-    preOut.textContent = step.outputText;
-    body.append(preOut);
+  if (secondPart) {
+    const outSpan = document.createElement('span');
+    outSpan.className = 'step-terminal-out';
+    outSpan.textContent = secondPart;
+    term.append(outSpan);
   }
+
+  body.append(term);
   details.append(body);
+
+  if (step.pending && details.open) {
+    requestAnimationFrame(() => {
+      term.scrollTop = term.scrollHeight;
+    });
+  }
+
   return details;
 }
 
@@ -1061,6 +1140,8 @@ function buildWorkGroupElement(
   job: JobDetail,
   isLiveTail: boolean,
   isOnlyWorkBlock: boolean,
+  idleLabel: string,
+  animateNew: boolean,
 ): HTMLElement {
   const details = document.createElement('details');
   details.className = 'work-group';
@@ -1086,51 +1167,85 @@ function buildWorkGroupElement(
   labelSpan.className = 'work-summary-label';
 
   if (isLiveTail) {
-    const lastStep = block.steps[block.steps.length - 1];
-    const cleanLive = (lastStep?.livePhrase || 'Working').replace(/…$/, '');
-    labelSpan.textContent = cleanLive;
+    const lastStep = block.steps.at(-1);
+    const isPending = Boolean(
+      lastStep &&
+        lastStep.outputText === undefined &&
+        (lastStep.category !== 'other' ||
+          (lastStep.key.startsWith('s-') && Boolean(lastStep.inputText))),
+    );
+    if (lastStep) lastStep.pending = isPending;
+
+    const headerLabel = isPending
+      ? (lastStep?.livePhrase || 'Working').replace(/…$/, '')
+      : idleLabel;
+    labelSpan.textContent = headerLabel;
+
     const timerSpan = document.createElement('span');
     timerSpan.className = 'work-summary-timer';
     timerSpan.textContent = formatLiveDuration(job.elapsed_seconds);
     summary.append(labelSpan, timerSpan, createAgyChevron());
     details.append(summary);
 
-    // AGY live execution view: flat indented scrollable step window with top fade + quiet live tail line
+    // AGY live execution view: flat indented scrollable step window with top fade + sticky header
     const liveBody = document.createElement('div');
     liveBody.className = 'work-live-body';
 
     const liveList = document.createElement('div');
     liveList.className = 'work-live-list';
     for (const step of block.steps) {
-      liveList.append(buildStepRowElement(step));
+      const isNew = animateNew && !renderedStepKeys.has(step.key);
+      renderedStepKeys.add(step.key);
+      liveList.append(buildStepRowElement(step, isNew));
     }
+    liveList.addEventListener('scroll', () => {
+      liveScroll.pinned = liveList.scrollHeight - liveList.scrollTop - liveList.clientHeight < 24;
+      liveScroll.top = liveList.scrollTop;
+    });
     liveBody.append(liveList);
 
-    const liveTail = document.createElement('div');
-    liveTail.className = 'work-live-tail';
-    const liveTailLabel = document.createElement('span');
-    liveTailLabel.className = 'work-live-tail-label';
-    liveTailLabel.textContent = cleanLive;
-    liveTail.append(liveTailLabel);
-    liveBody.append(liveTail);
+    if (!isPending) {
+      const liveTail = document.createElement('div');
+      liveTail.className = 'work-live-tail';
+      const liveTailLabel = document.createElement('span');
+      liveTailLabel.className = 'work-live-tail-label';
+      liveTailLabel.textContent = idleLabel;
+      liveTail.append(liveTailLabel);
+      liveBody.append(liveTail);
+    }
 
     details.append(liveBody);
 
+    const scrollKey = `${job.job_id}:${block.key}`;
     requestAnimationFrame(() => {
-      if (liveList.scrollHeight > liveList.clientHeight + 4) {
-        liveList.classList.add('has-overflow');
-        liveList.scrollTop = liveList.scrollHeight;
+      if (liveScroll.key !== scrollKey) {
+        liveScroll.key = scrollKey;
+        liveScroll.pinned = true;
+        liveScroll.top = 0;
+      }
+      const hasOverflow = liveList.scrollHeight > liveList.clientHeight + 4;
+      liveList.classList.toggle('has-overflow', hasOverflow);
+      if (hasOverflow) {
+        if (liveScroll.pinned) {
+          liveList.scrollTop = liveList.scrollHeight;
+          liveScroll.top = liveList.scrollTop;
+        } else {
+          liveList.scrollTop = liveScroll.top;
+        }
       }
     });
 
     return details;
   }
 
-  // Completed work block: exact 3-level GIF disclosure (collapsed by default)
+  // Completed work block: ensure pending is cleared and render exact 3-level GIF disclosure
+  for (const s of block.steps) {
+    s.pending = false;
+  }
   const spanSec = isOnlyWorkBlock
     ? job.elapsed_seconds
     : Math.max(1, (block.endMs - block.startMs) / 1000);
-  labelSpan.textContent = `Worked for ${formatShortDuration(spanSec)}`;
+  labelSpan.textContent = `Worked for ${formatWorkedDuration(spanSec)}`;
   summary.append(labelSpan, createAgyChevron());
   details.append(summary);
 
@@ -1158,7 +1273,9 @@ function buildWorkGroupElement(
   const stepList = document.createElement('div');
   stepList.className = 'work-step-list';
   for (const step of block.steps) {
-    stepList.append(buildStepRowElement(step));
+    const isNew = animateNew && !renderedStepKeys.has(step.key);
+    renderedStepKeys.add(step.key);
+    stepList.append(buildStepRowElement(step, isNew));
   }
   subgroup.append(stepList);
   subgroupsWrap.append(subgroup);
@@ -1167,15 +1284,74 @@ function buildWorkGroupElement(
   return details;
 }
 
+function renderChangesBar(job: JobDetail, blocks: ThreadBlock[]): void {
+  const isActive = job.status === 'running' || job.status === 'queued';
+  const editedFiles = new Set<string>();
+  let totalAdd = 0;
+  let totalDel = 0;
+  for (const block of blocks) {
+    if (block.kind !== 'work') continue;
+    for (const step of block.steps) {
+      if (step.category !== 'edit') continue;
+      const key = step.filePath ?? step.fileName;
+      if (key) editedFiles.add(key);
+      totalAdd += step.diffAdd ?? 0;
+      totalDel += step.diffDel ?? 0;
+    }
+  }
+
+  const editCount = editedFiles.size;
+  const hasWorktree = Boolean(job.worktree);
+  if (isActive || (!hasWorktree && editCount === 0)) {
+    el.worktreeBar.hidden = true;
+    el.wtDiffDetails.hidden = true;
+    return;
+  }
+
+  el.worktreeBar.hidden = false;
+  el.detailWorktree.replaceChildren();
+  if (editCount > 0) {
+    const labelText = document.createTextNode(`${editCount} file${editCount === 1 ? '' : 's'} changed`);
+    el.detailWorktree.append(labelText);
+    if (totalAdd > 0) {
+      const addSpan = document.createElement('span');
+      addSpan.className = 'step-diff-add';
+      addSpan.textContent = `+${totalAdd}`;
+      el.detailWorktree.append(document.createTextNode(' '), addSpan);
+    }
+    if (totalDel > 0) {
+      const delSpan = document.createElement('span');
+      delSpan.className = 'step-diff-del';
+      delSpan.textContent = `-${totalDel}`;
+      el.detailWorktree.append(document.createTextNode(' '), delSpan);
+    }
+  } else {
+    el.detailWorktree.textContent = 'Worktree changes';
+  }
+  el.detailWorktree.title = job.worktree || '';
+
+  el.wtDiffBtn.hidden = !hasWorktree;
+  el.wtApplyBtn.hidden = !hasWorktree;
+  el.wtRemoveBtn.hidden = !hasWorktree;
+  el.wtApplyBtn.disabled = isActive;
+  el.wtApplyBtn.title = isActive
+    ? 'Wait for the worker to finish before applying changes'
+    : 'Check for conflicts and apply worktree changes to main workspace';
+}
+
 function renderThread(job: JobDetail, force = false): void {
   const isActive = job.status === 'running' || job.status === 'queued';
-  const sig = `${job.job_id}:${job.status}:${loadedEvents.length}:${Math.floor(job.elapsed_seconds)}:${job.final_output?.length ?? 0}:${job.error ?? ''}`;
+  const minuteBucket = Math.floor(Date.now() / 60000);
+  const sig = `${job.job_id}:${job.status}:${loadedEvents.length}:${Math.floor(job.elapsed_seconds)}:${job.final_output?.length ?? 0}:${job.error ?? ''}:${minuteBucket}`;
   if (!force && sig === lastRenderedSignature) return;
   lastRenderedSignature = sig;
 
   const shouldStick = autoFollow;
   const blocks = buildThreadBlocks(loadedEvents, job);
   const workBlockCount = blocks.filter((b) => b.kind === 'work').length;
+  const lastRawEvent = loadedEvents.at(-1);
+  const idleLabel = lastRawEvent?.kind === 'thinking' ? 'Thinking' : 'Working';
+  const animateNew = renderedStepKeys.size > 0;
   const frag = document.createDocumentFragment();
 
   let hasMessage = false;
@@ -1183,7 +1359,7 @@ function renderThread(job: JobDetail, force = false): void {
   blocks.forEach((block, idx) => {
     if (block.kind === 'work') {
       const isLiveTail = isActive && idx === blocks.length - 1;
-      frag.append(buildWorkGroupElement(block, job, isLiveTail, workBlockCount === 1));
+      frag.append(buildWorkGroupElement(block, job, isLiveTail, workBlockCount === 1, idleLabel, animateNew));
     } else if (block.kind === 'message') {
       hasMessage = true;
       frag.append(buildAssistantTurn(block.text));
@@ -1223,14 +1399,15 @@ function renderThread(job: JobDetail, force = false): void {
   }
 
   el.eventStream.replaceChildren(frag);
+  renderChangesBar(job, blocks);
 
   // Show quiet response action footer under finished/answered worker
   el.responseActions.hidden = !hasMessage && !job.error;
+  const finishTs = job.finished_at_ms ?? job.started_at_ms + job.elapsed_seconds * 1000;
   const tok = formatTokens(job.usage);
   const metaTail = [
-    `${backendLabel(job.backend)} · ${job.model}`,
-    job.reasoning_effort || null,
-    formatShortDuration(job.elapsed_seconds),
+    formatRelativeTime(finishTs),
+    job.model || null,
     tok || null,
   ].filter(Boolean);
   el.responseMetaTail.textContent = metaTail.join(' · ');
@@ -1534,21 +1711,6 @@ function renderDetailChrome(job: JobDetail): void {
   }
   el.promptBubbleFoot.hidden = ctxFiles.length === 0 && !isLongPrompt;
 
-  // Worktree changes bar (shown once worker finishes, matching AGY's post-turn changes bar)
-  if (job.worktree && !isActive) {
-    el.worktreeBar.hidden = false;
-    el.detailWorktree.textContent = `Worktree changes · ${baseName(job.worktree)}`;
-    el.detailWorktree.title = job.worktree;
-  } else {
-    el.worktreeBar.hidden = true;
-    el.wtDiffDetails.hidden = true;
-  }
-
-  el.wtApplyBtn.disabled = isActive;
-  el.wtApplyBtn.title = isActive
-    ? 'Wait for the worker to finish before applying changes'
-    : 'Check for conflicts and apply worktree changes to main workspace';
-
   // Composer footer model indicator
   const modelPillParts = [
     `${backendLabel(job.backend)} · ${job.model}`,
@@ -1571,6 +1733,8 @@ async function selectJob(jobId: string): Promise<void> {
     closedLiveGroups.clear();
     closedSubgroups.clear();
     openSteps.clear();
+    renderedStepKeys.clear();
+    liveScroll = { key: '', pinned: true, top: 0 };
     el.eventStream.replaceChildren();
     el.jumpBottomBtn.hidden = true;
     el.wtDiffDetails.hidden = true;
@@ -2409,9 +2573,23 @@ el.composerStopBtn.addEventListener('click', () => {
 async function copyText(text: string, btn: HTMLButtonElement, label: string): Promise<void> {
   try {
     await navigator.clipboard.writeText(text);
+    announce(`${label} copied`);
+    if (btn.classList.contains('icon-action-btn')) {
+      const prevTitle = btn.title;
+      const prevAria = btn.getAttribute('aria-label');
+      btn.dataset.copied = 'true';
+      btn.title = 'Copied';
+      btn.setAttribute('aria-label', 'Copied');
+      window.setTimeout(() => {
+        delete btn.dataset.copied;
+        btn.title = prevTitle;
+        if (prevAria !== null) btn.setAttribute('aria-label', prevAria);
+        else btn.removeAttribute('aria-label');
+      }, 1200);
+      return;
+    }
     const prev = btn.textContent;
     btn.textContent = 'Copied';
-    announce(`${label} copied`);
     window.setTimeout(() => {
       btn.textContent = prev;
     }, 1200);
