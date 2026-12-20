@@ -66,6 +66,9 @@ export interface JobSummary {
   last_activity: string;
   usage: TokenUsage | null;
   from_history: boolean;
+  pending_followups: number;
+  steered_to_job_id: string | null;
+  steered_from_job_id: string | null;
 }
 
 export interface JobDetail extends JobSummary {
@@ -124,6 +127,7 @@ export interface PreparedRun {
   promptMode?: PromptMode;
   outputMode?: OutputMode;
   envOverrides?: Record<string, string>;
+  useWorktree?: boolean;
   createCommand: (outFile: string | null) => string[];
   /** Optional deferred workspace setup (e.g. git worktree) run after admission. */
   prepareWorkspace?: () => { worktree: string | null; cwd: string };

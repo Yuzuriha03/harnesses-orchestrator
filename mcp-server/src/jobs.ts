@@ -34,6 +34,15 @@ import {
 } from "./history.ts";
 import { mergeUsage } from "./usage.ts";
 
+export const MAX_PENDING_FOLLOWUPS = 10;
+
+export interface PendingFollowup {
+  prompt: string;
+  reasoning_effort?: string | null;
+  label?: string | null;
+  requested_at_ms: number;
+}
+
 export function isTerminalStatus(status: JobStatus): boolean {
   return status === "done" || status === "error" || status === "cancelled";
 }
@@ -60,6 +69,8 @@ export interface JobParams {
   now: () => number;
   started_at_ms?: number;
   from_history?: boolean;
+  originSandbox?: SandboxMode;
+  originWorktreeFlag?: boolean;
   onSession?: (sessionId: string) => void;
 }
 
@@ -89,6 +100,11 @@ export class Job implements StreamSink {
   last_activity = "queued";
   child: ChildProcess | null = null;
   cancelled = false;
+  pendingFollowups: PendingFollowup[] = [];
+  steered_to_job_id: string | null = null;
+  steered_from_job_id: string | null = null;
+  originSandbox?: SandboxMode;
+  originWorktreeFlag?: boolean;
 
   readonly done: Promise<void>;
   private resolveDoneFn: () => void;
@@ -111,6 +127,8 @@ export class Job implements StreamSink {
     this.onSession = params.onSession;
     this.started_at_ms = params.started_at_ms ?? params.now();
     this.from_history = params.from_history === true;
+    this.originSandbox = params.originSandbox;
+    this.originWorktreeFlag = params.originWorktreeFlag;
     this.done = new Promise<void>((resolve) => {
       this.resolveDoneFn = resolve;
     });
@@ -173,6 +191,21 @@ export class Job implements StreamSink {
     this.child = child;
   }
 
+  queueFollowup(followup: PendingFollowup): void {
+    if (this.pendingFollowups.length >= MAX_PENDING_FOLLOWUPS) {
+      throw new Error(
+        `Job ${this.job_id} already has ${MAX_PENDING_FOLLOWUPS} queued follow-ups. Wait for the current turn to finish before queueing more.`,
+      );
+    }
+    this.pendingFollowups.push(followup);
+    const preview = singleLine(followup.prompt).slice(0, PROMPT_PREVIEW_CHARS);
+    this.addEvent(
+      "status",
+      "Follow-up queued",
+      `Queued follow-up: ${preview}`,
+    );
+  }
+
   summary(now: number = this.now()): JobSummary {
     const endMs = this.finished_at_ms ?? now;
     const elapsedSeconds = Math.max(0, (endMs - this.started_at_ms) / 1000);
@@ -195,6 +228,9 @@ export class Job implements StreamSink {
       last_activity: this.last_activity,
       usage: this.usage ? { ...this.usage } : null,
       from_history: this.from_history,
+      pending_followups: this.pendingFollowups.length,
+      steered_to_job_id: this.steered_to_job_id,
+      steered_from_job_id: this.steered_from_job_id,
     };
   }
 
@@ -230,6 +266,9 @@ export class Job implements StreamSink {
       final_output: this.final_output,
       error: this.error,
       events: this.events.map((event) => ({ ...event })),
+      pending_followups: this.pendingFollowups.length,
+      steered_to_job_id: this.steered_to_job_id,
+      steered_from_job_id: this.steered_from_job_id,
     };
   }
 }
@@ -244,6 +283,7 @@ export interface JobManagerOptions {
   isHistoryEnabled?: () => boolean;
   redactSecrets?: () => string[];
   maxHistoryJobs?: number;
+  onJobTerminal?: (job: Job) => void;
 }
 
 export interface CreateJobParams {
@@ -255,6 +295,8 @@ export interface CreateJobParams {
   reasoning_effort: string | null;
   workdir: string | null;
   worktree?: string | null;
+  originSandbox?: SandboxMode;
+  originWorktreeFlag?: boolean;
 }
 
 export class JobManager {
@@ -272,6 +314,8 @@ export class JobManager {
   private redactSecrets: (() => string[]) | undefined;
   private readonly activeRuns = new Map<string, Promise<void>>();
   private orderCounter = 0;
+  private onJobTerminal: ((job: Job) => void) | undefined;
+  private shuttingDown = false;
 
   constructor(options: JobManagerOptions = {}) {
     this.env = options.env ?? process.env;
@@ -287,6 +331,19 @@ export class JobManager {
       this.history.setEnabledPredicate(this.isHistoryEnabled);
     }
     this.maxHistoryJobs = Math.max(1, options.maxHistoryJobs ?? MAX_HISTORY_JOBS);
+    this.onJobTerminal = options.onJobTerminal;
+  }
+
+  setJobTerminalHandler(fn: ((job: Job) => void) | undefined): void {
+    this.onJobTerminal = fn;
+  }
+
+  isShuttingDown(): boolean {
+    return this.shuttingDown;
+  }
+
+  queueFollowup(job: Job, followup: PendingFollowup): void {
+    job.queueFollowup(followup);
   }
 
   attachHistory(
@@ -334,6 +391,8 @@ export class JobManager {
       worktree: params.worktree ?? null,
       order,
       now: this.now,
+      originSandbox: params.originSandbox,
+      originWorktreeFlag: params.originWorktreeFlag,
       onSession: (sessionId) => {
         this.sessions.set(sessionId, {
           backend: job.backend,
@@ -384,6 +443,8 @@ export class JobManager {
       job.error = snapshot.error ?? null;
       job.session_id = snapshot.session_id ?? null;
       job.usage = snapshot.usage ? { ...snapshot.usage } : null;
+      job.steered_to_job_id = snapshot.steered_to_job_id ?? null;
+      job.steered_from_job_id = snapshot.steered_from_job_id ?? null;
       job.last_activity = snapshot.last_activity ?? "Restored from history";
       if (Array.isArray(snapshot.events)) {
         job.events = snapshot.events.map((event) => ({ ...event }));
@@ -434,10 +495,19 @@ export class JobManager {
   }
 
   startJob(job: Job, prep: PreparedRun): Promise<void> {
+    const shutdownReason = "Interrupted by server shutdown / reload.";
+    if (this.shuttingDown) {
+      this.cancelForShutdown(job, shutdownReason);
+      return Promise.resolve();
+    }
     const run = (async (): Promise<void> => {
       let release: ReleaseFn | null = null;
       try {
         release = await this.semaphore.acquire(job.cancelSignal);
+        if (this.shuttingDown) {
+          this.cancelForShutdown(job, shutdownReason);
+          return;
+        }
         if (job.status !== "queued" || job.cancelled) return;
         if (prep.prepareWorkspace) {
           const workspace = prep.prepareWorkspace();
@@ -457,6 +527,7 @@ export class JobManager {
         const outcome = await runPreparedJob(job, prep, this.env);
         if (job.status === "cancelled") return;
         this.finishJob(job, outcome);
+        this.notifyJobTerminal(job);
       } catch (error) {
         if (job.status === "cancelled" || job.cancelled) return;
         const message = errorMessage(error);
@@ -467,6 +538,7 @@ export class JobManager {
           isError: true,
           exitCode: null,
         });
+        this.notifyJobTerminal(job);
       } finally {
         release?.();
         job.resolveDone();
@@ -497,6 +569,7 @@ export class JobManager {
     }
     const normalizedReason = reason?.trim() || "Cancelled by user.";
     job.cancelled = true;
+    job.pendingFollowups = [];
     job.abort();
     job.status = "cancelled";
     job.finished_at_ms = this.now();
@@ -523,18 +596,64 @@ export class JobManager {
     return removed;
   }
 
+  async awaitJobSettled(jobId: string, timeoutMs = 4000): Promise<boolean> {
+    const boundedMs = Math.max(0, timeoutMs);
+    const job = this.jobs.get(jobId);
+    const active = this.activeRuns.get(jobId);
+    const initialChild = job?.child ?? null;
+    const tasks: Array<Promise<unknown>> = [];
+    if (active) {
+      tasks.push(active.then(() => undefined, () => undefined));
+    }
+    if (initialChild) {
+      tasks.push(waitForChildExit(initialChild, boundedMs));
+    }
+    if (tasks.length > 0) {
+      let timedOut = false;
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = (didTimeout: boolean): void => {
+          if (settled) return;
+          settled = true;
+          timedOut = didTimeout;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => finish(true), boundedMs);
+        timer.unref?.();
+        void Promise.all(tasks).then(
+          () => finish(false),
+          () => finish(false),
+        );
+      });
+      if (timedOut) return false;
+    }
+    const child = job?.child ?? initialChild;
+    if (!child) return true;
+    return child.exitCode !== null || child.signalCode !== null;
+  }
+
+  private cancelForShutdown(job: Job, reason: string): void {
+    if (isTerminalStatus(job.status)) return;
+    job.cancelled = true;
+    job.pendingFollowups = [];
+    job.abort();
+    job.status = "cancelled";
+    job.finished_at_ms = this.now();
+    job.error = job.error ?? reason;
+    job.addEvent("status", "Shutdown", reason);
+    job.resolveDone();
+    if (job.child) terminateChild(job.child);
+  }
+
   shutdown(): void {
     const reason = "Interrupted by server shutdown / reload.";
+    this.shuttingDown = true;
     for (const job of this.jobs.values()) {
-      if (isTerminalStatus(job.status)) continue;
-      job.cancelled = true;
-      job.abort();
-      job.status = "cancelled";
-      job.finished_at_ms = this.now();
-      job.error = job.error ?? reason;
-      job.addEvent("status", "Shutdown", reason);
-      job.resolveDone();
-      if (job.child) terminateChild(job.child);
+      job.pendingFollowups = [];
+    }
+    for (const job of this.jobs.values()) {
+      this.cancelForShutdown(job, reason);
     }
   }
 
@@ -570,6 +689,22 @@ export class JobManager {
       timer.unref?.();
       void Promise.all(tasks).then(finish, finish);
     });
+  }
+
+  private notifyJobTerminal(job: Job): void {
+    if (this.shuttingDown) return;
+    if (job.status !== "done" && job.status !== "error") return;
+    if (job.pendingFollowups.length === 0) return;
+    try {
+      this.onJobTerminal?.(job);
+    } catch (error) {
+      job.pendingFollowups = [];
+      job.addEvent(
+        "error",
+        "Follow-up skipped",
+        `Queued follow-up skipped: ${errorMessage(error)}`,
+      );
+    }
   }
 
   private finishJob(job: Job, outcome: RunOutcome): void {

@@ -28,7 +28,7 @@
   - **Configurable Dispatch Policy**: Tune Advisor review frequency (`off` / `selective` / `always`), Advisor default & max proactive effort, user-gated efforts (`max`/`ultra`/`persistent`), max failure retries, parallel fan-out, local-only exceptions (`skipFrontend` / `skipPureText` / `skipTrivial`), and freeform `customNotes`—all editable in **Workers Monitor → Settings** or `config.json` with instant hot reload.
 - **Real-Time Side Pane — Workers Monitor (MCP App)**:
   - Watch up to **10+ concurrent workers** stream live inside Antigravity's side pane (`aux_pane`) or sidebar (`global`).
-  - Features search & status filters, event-kind toggles (`Thinking` / `Tools` / `Messages` / `Errors`), **token usage telemetry** (`input` / `output` / `reasoning`), one-click **Copy Session ID / Output / Export Markdown**, **Send to Chat**, **Worktree Diff & Cleanup**, process-tree cancellation, and **persistent job history** across restarts.
+  - Features search & status filters, event-kind toggles (`Thinking` / `Tools` / `Messages` / `Errors`), **mid-run Steer / Follow-up** (`Queue Follow-up` & `Interrupt & Steer`), **token usage telemetry** (`input` / `output` / `reasoning`), one-click **Copy Session ID / Output / Export Markdown**, **Send to Chat**, **Worktree Diff & Cleanup**, process-tree cancellation, and **persistent job history** across restarts.
 - **Zero-Dependency Cross-Platform Runtime**: Written in strict TypeScript and bundled with `esbuild` into a single `server.mjs` using only Node.js built-ins—runs identically on Windows, macOS, and Linux.
 
 ---
@@ -40,7 +40,8 @@ Antigravity Main Model (Orchestrator)
   │
   ├── Model-Visible MCP Tools (harnesses-orchestrator_workers)
   │     ├── worker_start / worker_wait / worker_status  (Async semaphore-bounded parallel pool)
-  │     ├── worker_exec / worker_resume                 (Sync single-task & auto-routed session resume)
+  │     ├── worker_steer                                (Mid-run queued follow-up or interrupt & resume)
+  │     ├── worker_exec / worker_resume                 (Sync/async single-task & auto-routed session resume)
   │     ├── worker_list_harnesses                       (Live discovery of enabled harnesses & models)
   │     └── open_monitor                                (Opens Workers Monitor side pane)
   │
@@ -104,7 +105,8 @@ After installation:
 | `worker_wait` | Wait for one or more `job_ids` with configurable `timeout_seconds` and collect results. |
 | `worker_status` | Poll current status (`queued` / `running` / `done` / `error` / `cancelled`) and elapsed time. |
 | `worker_exec` | Run a single fast task synchronously while still streaming live in Workers Monitor. |
-| `worker_resume` | Resume a prior session by `session_id` (auto-routes back to the original harness & model). |
+| `worker_resume` | Resume a prior session by `session_id` (supports `async: true` for long follow-ups; auto-routes back to the original harness & model). |
+| `worker_steer` | Steer an active, queued, or finished worker (`mode: "followup"` queues an automatic follow-up resume once the current turn finishes; `mode: "interrupt"` stops cleanly and immediately resumes the session while preserving its worktree). |
 | `worker_list_harnesses` | Inspect currently enabled harnesses, model profiles, `defaultExecutionProfile` / `defaultAdvisorProfile`, live `policy`, and concurrency limits (credentials/env strictly redacted). |
 | `open_monitor` | Open or focus the **Workers Monitor** MCP App side pane (`aux_pane` & `global`). |
 
@@ -115,6 +117,7 @@ After installation:
 | `app_list_jobs` | Fetch structured summaries (including token usage & history) for the monitor sidebar. |
 | `app_get_job` | Incrementally fetch streamed events (`since_seq`) and full detail for a selected job. |
 | `app_cancel_job` | Terminate a running worker's process tree and mark it `cancelled`. |
+| `app_steer_job` | Power the Workers Monitor bottom Steer / Follow-up bar (`Queue Follow-up`, `Interrupt & Steer`, or `Resume Session`). |
 | `app_clear_finished` | Remove finished (`done` / `error` / `cancelled`) jobs from the monitor and history. |
 | `app_get_config` | Load current `UserConfig` and config file path for the Settings tab. |
 | `app_save_config` | Validate, atomically write, and hot-reload `config.json` (updates semaphore `maxWorkers` live). |

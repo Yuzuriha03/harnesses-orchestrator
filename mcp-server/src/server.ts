@@ -10,7 +10,12 @@ import {
 } from "./config.ts";
 import { TOOL_DEFINITIONS, getToolDefinition } from "./tool-definitions.ts";
 import { validateToolArguments } from "./validation.ts";
-import { JobManager, isTerminalStatus, type Job } from "./jobs.ts";
+import {
+  JobManager,
+  isTerminalStatus,
+  type Job,
+  type PendingFollowup,
+} from "./jobs.ts";
 import { prepareExec, prepareResume } from "./exec.ts";
 import {
   monitorResourceDescriptor,
@@ -266,6 +271,7 @@ export class OrchestratorServer {
   readonly historyStore: HistoryStore | undefined;
   private readonly scriptDir: string | undefined;
   private readonly inflight = new Map<string, InflightRequest>();
+  private readonly steeringJobs = new Set<string>();
   private pinnedMaxWorkers: boolean;
 
   constructor(options: McpServerOptions = {}) {
@@ -319,6 +325,7 @@ export class OrchestratorServer {
         this.manager.loadHistory(historyStore.load());
       }
     }
+    this.manager.setJobTerminalHandler((job) => this.handleJobTerminal(job));
     if (!this.pinnedMaxWorkers) {
       this.syncSemaphore(config.maxWorkers);
     }
@@ -610,7 +617,284 @@ export class OrchestratorServer {
       reasoning_effort: prep.reasoning_effort,
       workdir: prep.workdir,
       worktree: prep.worktree,
+      originSandbox: prep.sandbox,
+      originWorktreeFlag: prep.useWorktree === true,
     });
+  }
+
+  private resumeFromJob(
+    parent: Job,
+    args: {
+      prompt: string;
+      reasoning_effort?: string | null;
+      label?: string | null;
+    },
+  ): { job: Job; prep: PreparedRun } {
+    const sessionId = parent.session_id;
+    if (!sessionId) {
+      throw new Error(`Job ${parent.job_id} has no session_id to resume.`);
+    }
+    const prep = prepareResume(
+      {
+        prompt: args.prompt,
+        session_id: sessionId,
+        harness: parent.harness_id,
+        model: parent.model,
+        workdir: parent.worktree ?? parent.workdir ?? undefined,
+        reasoning_effort: args.reasoning_effort ?? undefined,
+        label: args.label ?? undefined,
+      },
+      this.env,
+      this.manager.sessions,
+      this.configStore,
+    );
+    if (parent.worktree) {
+      prep.worktree = parent.worktree;
+    }
+    const nextJob = this.createJobFromPrep(prep);
+    if (parent.worktree) {
+      nextJob.worktree = parent.worktree;
+    }
+    parent.steered_to_job_id = nextJob.job_id;
+    nextJob.steered_from_job_id = parent.job_id;
+    return { job: nextJob, prep };
+  }
+
+  private startInBackground(job: Job, prep: PreparedRun): void {
+    void this.manager.startJob(job, prep).catch(() => {
+      // startJob already records errors on the job.
+    });
+  }
+
+  private handleJobTerminal(job: Job): void {
+    if (job.pendingFollowups.length === 0) return;
+    const first = job.pendingFollowups.shift();
+    if (!first) return;
+    const remaining = job.pendingFollowups.splice(0);
+    if (!job.session_id) {
+      job.pendingFollowups = [];
+      job.addEvent(
+        "status",
+        "Follow-up skipped",
+        `Queued follow-up skipped: job ${job.job_id} has no session_id to resume.`,
+      );
+      this.manager.persistHistorySoon();
+      return;
+    }
+    try {
+      const { job: nextJob, prep } = this.resumeFromJob(job, {
+        prompt: first.prompt,
+        reasoning_effort: first.reasoning_effort,
+        label: first.label,
+      });
+      nextJob.pendingFollowups = remaining;
+      job.addEvent(
+        "status",
+        "Follow-up started",
+        `Automatically resumed session in job ${nextJob.job_id}.`,
+      );
+      this.manager.persistHistorySoon();
+      this.startInBackground(nextJob, prep);
+    } catch (error) {
+      job.pendingFollowups = [];
+      job.addEvent(
+        "status",
+        "Follow-up skipped",
+        `Queued follow-up skipped: ${errorMessage(error)}`,
+      );
+      this.manager.persistHistorySoon();
+    }
+  }
+
+  private async steerJob(args: Record<string, unknown>): Promise<ToolResult> {
+    const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
+    if (!jobId) return errorResult("'job_id' is required.");
+    if (this.manager.isShuttingDown()) {
+      return errorResult("Server is shutting down.");
+    }
+    const job = this.manager.get(jobId);
+    if (!job) return errorResult(`Job not found: ${jobId}`);
+    const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
+    if (!prompt) return errorResult("'prompt' is required.");
+    const mode = args.mode === "interrupt" ? "interrupt" : "followup";
+    const reasoningEffort =
+      typeof args.reasoning_effort === "string" && args.reasoning_effort.trim()
+        ? args.reasoning_effort.trim()
+        : null;
+    const label =
+      typeof args.label === "string" && args.label.trim()
+        ? args.label.trim()
+        : null;
+
+    if (this.steeringJobs.has(jobId)) {
+      return errorResult(
+        `Job ${jobId} is already being steered; wait for steering to complete.`,
+      );
+    }
+    this.steeringJobs.add(jobId);
+    try {
+      if (mode === "followup") {
+        if (job.status === "queued" || job.status === "running") {
+          try {
+            this.manager.queueFollowup(job, {
+              prompt,
+              reasoning_effort: reasoningEffort,
+              label,
+              requested_at_ms: Date.now(),
+            });
+          } catch (error) {
+            return errorResult(errorMessage(error));
+          }
+          this.manager.persistHistorySoon();
+          const structured: Record<string, unknown> = {
+            status: "queued_followup",
+            mode: "followup",
+            job_id: job.job_id,
+            queued_count: job.pendingFollowups.length,
+            job: job.summary() as unknown as Record<string, unknown>,
+          };
+          return textResult(formatJsonText(structured), structured);
+        }
+        if (!job.session_id) {
+          return errorResult(`Job ${job.job_id} has no session_id to resume.`);
+        }
+        return this.startSteeredResume(job, {
+          status: "started",
+          mode: "followup",
+          parent_job_id: job.job_id,
+          prompt,
+          reasoning_effort: reasoningEffort,
+          label,
+        });
+      }
+
+      if (job.status === "queued") {
+        const existing = [...job.pendingFollowups];
+        this.manager.cancelJob(job, "Interrupted for steering.");
+        try {
+          const prep = prepareExec(
+            {
+              prompt: `${job.prompt}\n\n[Updated Steering Instruction]\n${prompt}`,
+              harness: job.harness_id,
+              model: job.model,
+              workdir: job.worktree ?? job.workdir ?? undefined,
+              reasoning_effort:
+                reasoningEffort ?? job.reasoning_effort ?? undefined,
+              sandbox: job.originSandbox ?? "danger-full-access",
+              ...(job.originWorktreeFlag ? { worktree: true } : {}),
+              label: label ?? job.label ?? undefined,
+            },
+            this.env,
+            this.configStore,
+          );
+          const nextJob = this.createJobFromPrep(prep);
+          nextJob.pendingFollowups = existing;
+          job.steered_to_job_id = nextJob.job_id;
+          nextJob.steered_from_job_id = job.job_id;
+          this.manager.persistHistorySoon();
+          this.startInBackground(nextJob, prep);
+          const structured: Record<string, unknown> = {
+            status: "started",
+            mode: "interrupt",
+            interrupted_job_id: job.job_id,
+            job_id: nextJob.job_id,
+            job_ids: [nextJob.job_id],
+            job: nextJob.summary() as unknown as Record<string, unknown>,
+          };
+          return textResult(formatJsonText(structured), structured);
+        } catch (error) {
+          return errorResult(errorMessage(error));
+        }
+      }
+
+      if (job.status === "running") {
+        if (!job.session_id) {
+          return errorResult(
+            `Job ${job.job_id} has not reported a session_id yet; wait briefly for session initialization or use mode='followup' to queue your instruction.`,
+          );
+        }
+        const existing = [...job.pendingFollowups];
+        this.manager.cancelJob(job, "Interrupted for steering.");
+        const settled = await this.manager.awaitJobSettled(job.job_id);
+        if (this.manager.isShuttingDown()) {
+          return errorResult("Server is shutting down.");
+        }
+        if (!settled) {
+          return errorResult(
+            `Job ${job.job_id} did not exit cleanly in time; refusing to resume the session while the previous process may still be running.`,
+          );
+        }
+        return this.startSteeredResume(job, {
+          status: "started",
+          mode: "interrupt",
+          parent_job_id: job.job_id,
+          interrupted_job_id: job.job_id,
+          prompt,
+          reasoning_effort: reasoningEffort,
+          label,
+          pendingFollowups: existing,
+        });
+      }
+
+      if (!job.session_id) {
+        return errorResult(`Job ${job.job_id} has no session_id to resume.`);
+      }
+      return this.startSteeredResume(job, {
+        status: "started",
+        mode: "interrupt",
+        parent_job_id: job.job_id,
+        prompt,
+        reasoning_effort: reasoningEffort,
+        label,
+      });
+    } finally {
+      this.steeringJobs.delete(jobId);
+    }
+  }
+
+  private startSteeredResume(
+    parent: Job,
+    options: {
+      status: "started";
+      mode: "followup" | "interrupt";
+      parent_job_id: string;
+      interrupted_job_id?: string;
+      prompt: string;
+      reasoning_effort?: string | null;
+      label?: string | null;
+      pendingFollowups?: PendingFollowup[];
+    },
+  ): ToolResult {
+    let nextJob: Job;
+    let prep: PreparedRun;
+    try {
+      const resumed = this.resumeFromJob(parent, {
+        prompt: options.prompt,
+        reasoning_effort: options.reasoning_effort,
+        label: options.label,
+      });
+      nextJob = resumed.job;
+      prep = resumed.prep;
+    } catch (error) {
+      return errorResult(errorMessage(error));
+    }
+    if (options.pendingFollowups && options.pendingFollowups.length > 0) {
+      nextJob.pendingFollowups = options.pendingFollowups;
+    }
+    this.manager.persistHistorySoon();
+    this.startInBackground(nextJob, prep);
+    const structured: Record<string, unknown> = {
+      status: options.status,
+      mode: options.mode,
+      parent_job_id: options.parent_job_id,
+      job_id: nextJob.job_id,
+      job_ids: [nextJob.job_id],
+      job: nextJob.summary() as unknown as Record<string, unknown>,
+    };
+    if (options.interrupted_job_id) {
+      structured.interrupted_job_id = options.interrupted_job_id;
+    }
+    return textResult(formatJsonText(structured), structured);
   }
 
   private async waitForSyncJob(
@@ -1070,6 +1354,18 @@ export class OrchestratorServer {
       throw new RpcError(-32602, `Unknown tool: ${name}`);
     }
 
+    if (
+      (name === "worker_steer" || name === "app_steer_job") &&
+      rawArgs &&
+      typeof rawArgs === "object" &&
+      !Array.isArray(rawArgs)
+    ) {
+      const rawPrompt = (rawArgs as Record<string, unknown>).prompt;
+      if (typeof rawPrompt === "string" && !rawPrompt.trim()) {
+        return errorResult("'prompt' is required.");
+      }
+    }
+
     let args: Record<string, unknown>;
     try {
       args = validateToolArguments(name, rawArgs);
@@ -1092,6 +1388,9 @@ export class OrchestratorServer {
           return args.async === true
             ? this.startResumeAsync(args)
             : await this.resumeJobSync(args, inflight);
+        case "worker_steer":
+        case "app_steer_job":
+          return await this.steerJob(args);
         case "worker_list_harnesses":
           return this.workerListHarnesses();
         case "open_monitor":

@@ -845,6 +845,63 @@
     box-shadow: 0 2px 8px color-mix(in srgb, black 22%, transparent);
   }
 
+  /* Worker Steer / Follow-up Bar */
+  .steer-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 12px;
+    border-block-start: 1px solid var(--border-secondary);
+    background: var(--bg-secondary);
+    flex-shrink: 0;
+  }
+
+  .steer-meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+  }
+
+  .steer-feedback {
+    color: var(--text-secondary);
+    font-size: 11px;
+  }
+
+  .steer-feedback[data-tone="error"] {
+    color: var(--tone-danger);
+  }
+
+  .steer-feedback[data-tone="success"] {
+    color: var(--tone-success);
+  }
+
+  .steer-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-inline-size: 0;
+  }
+
+  .steer-form input[type="text"] {
+    flex: 1 1 200px;
+    min-inline-size: 0;
+    padding: 5px 9px;
+    min-block-size: 30px;
+    border: 1px solid var(--border-primary);
+    border-radius: var(--radius-sm);
+    background: var(--bg-primary);
+    font-size: 12px;
+  }
+
+  .steer-btn {
+    min-block-size: 30px;
+    font-size: 11.5px;
+    padding: 4px 10px;
+  }
+
   /* Settings View */
   .settings-scroll {
     flex: 1 1 auto;

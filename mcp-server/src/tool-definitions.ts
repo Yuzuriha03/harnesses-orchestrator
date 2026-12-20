@@ -20,7 +20,7 @@ export const OPEN_MONITOR_META: Record<string, unknown> = {
   },
   "com.google.antigravity/ui": {
     entrypoints: [
-      { type: "aux_pane", title: "Workers Monitor" },
+      { type: "aux_pane", title: "Workers Monitor", hideFloatingComposer: true },
       { type: "global", title: "Workers Monitor" },
     ],
   },
@@ -96,6 +96,37 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
     },
   },
   required: ["prompt"],
+};
+
+const WORKER_STEER_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  properties: {
+    job_id: {
+      type: "string",
+      description: "Tracked job id to steer.",
+    },
+    prompt: {
+      type: "string",
+      description: "Steering instruction to deliver to the worker session.",
+    },
+    mode: {
+      type: "string",
+      enum: ["followup", "interrupt"],
+      default: "followup",
+      description:
+        "'followup' (default) queues the instruction until the current turn finishes; 'interrupt' stops the current turn and resumes immediately with the new instruction.",
+    },
+    reasoning_effort: {
+      type: "string",
+      enum: EFFORT_ENUM,
+      description: "Optional reasoning depth override for the steered instruction.",
+    },
+    label: {
+      type: "string",
+      description: "Optional short human-readable label for the steered job.",
+    },
+  },
+  required: ["job_id", "prompt"],
 };
 
 export const TOOL_DEFINITIONS: ToolDefinition[] = [
@@ -203,6 +234,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     },
   },
   {
+    name: "worker_steer",
+    description:
+      "Steer a running, queued, or finished worker session. Use mode='followup' (default) to queue a follow-up instruction that automatically resumes the same session once the current turn finishes without interrupting active edits, or mode='interrupt' to immediately stop the current turn and resume the session with the new instruction (requires an already-emitted session_id for running jobs). The Orchestrator decides which mode fits best.",
+    inputSchema: WORKER_STEER_SCHEMA,
+  },
+  {
     name: "worker_list_harnesses",
     description:
       "List enabled CLI harnesses, configured model profiles (roles, aliases, supported/default/user-gated efforts), default execution/advisor profiles, dispatch policy, and maxWorkers. Never returns harness environment secrets.",
@@ -266,6 +303,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       },
       required: ["job_id"],
     },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_steer_job",
+    description:
+      "App-only tool: steer a running, queued, or finished worker job with followup or interrupt mode.",
+    inputSchema: WORKER_STEER_SCHEMA,
     _meta: APP_ONLY_META,
   },
   {

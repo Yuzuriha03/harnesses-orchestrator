@@ -28,7 +28,7 @@
   - **可视化调度策略（Dispatch Policy）**：在 **Workers Monitor → Settings** 或 `config.json` 中随时调整顾问审查频率（`off` / `selective` / `always`）、顾问默认/主动最高思考深度、仅限用户指令档位（`max`/`ultra`/`persistent`）、失败最大重试次数、并发开关、本地直出例外（前端 / 纯文字 / 琐碎改动）以及自定义调度备注，保存即热生效，且支持一键 **Probe CLIs** 探测本机各 CLI 安装与版本状态。
 - **实时流式侧栏 — Workers Monitor（MCP App）**：
   - 在 Antigravity 右侧辅助栏（`aux_pane`）或左侧栏（`global`）实时监控最多 **10+ 路并发 Worker**；
-  - 支持关键词搜索、状态筛选、事件类型开关（`Thinking` / `Tools` / `Messages` / `Errors`）、**Token 用量统计**（输入 / 输出 / 思考 token）、一键**复制 Session ID / 复制输出 / 导出 Markdown**、**发送到对话（Send to Chat）**、**Worktree Diff 查看与一键清理**、终止进程树，以及跨重启的**历史任务持久化**。
+  - 支持关键词搜索、状态筛选、事件类型开关（`Thinking` / `Tools` / `Messages` / `Errors`）、**运行中插话（Queue Follow-up / Interrupt & Steer）**、**Token 用量统计**（输入 / 输出 / 思考 token）、一键**复制 Session ID / 复制输出 / 导出 Markdown**、**发送到对话（Send to Chat）**、**Worktree Diff 查看与一键清理**、终止进程树，以及跨重启的**历史任务持久化**。
 - **跨平台零运行时依赖**：采用严格 TypeScript 编写，`esbuild` 打包为单个 `server.mjs`（仅使用 Node.js 内置模块），Windows / macOS / Linux 一致运行。
 
 ---
@@ -40,7 +40,8 @@ Antigravity 主模型（Orchestrator）
   │
   ├── 模型可见 MCP 工具（harnesses-orchestrator_workers）
   │     ├── worker_start / worker_wait / worker_status  （信号量控制的异步并发任务池）
-  │     ├── worker_exec / worker_resume                 （单任务同步执行与按 session_id 自动路由续接）
+  │     ├── worker_steer                                （运行中排队续接或打断纠偏续跑）
+  │     ├── worker_exec / worker_resume                 （单任务同步/异步执行与按 session_id 自动路由续接）
   │     ├── worker_list_harnesses                       （动态查询已启用 Harness 与模型清单）
   │     └── open_monitor                                （打开 Workers Monitor 侧栏面板）
   │
@@ -104,7 +105,8 @@ npm run setup
 | `worker_wait` | 批量等待一个或多个 `job_ids` 完成（支持 `timeout_seconds` 分段等待）并汇总结果。 |
 | `worker_status` | 查询指定或全部任务的实时状态（`queued` / `running` / `done` / `error` / `cancelled`）与耗时。 |
 | `worker_exec` | 同步执行单个快速任务，同时实时流式展示在 Workers Monitor 中。 |
-| `worker_resume` | 按 `session_id` 自动路由回原 Harness 与模型续接会话。 |
+| `worker_resume` | 按 `session_id` 自动路由回原 Harness 与模型续接会话（支持 `async: true` 异步后台续跑）。 |
+| `worker_steer` | 对运行中、排队中或已结束的任务插话（`mode: "followup"` 排队等本轮结束自动续接；`mode: "interrupt"` 立即优雅中止当前轮次并沿原 `session_id` 与 worktree 纠偏续跑），由编排模型自主决策模式。 |
 | `worker_list_harnesses` | 列出当前已启用的 Harness、模型 Profile、`defaultExecutionProfile` / `defaultAdvisorProfile`、实时调度 `policy` 与并发上限（严格过滤环境变量与敏感参数）。 |
 | `open_monitor` | 打开或聚焦 **Workers Monitor** 侧栏面板（`aux_pane` 与 `global` 入口）。 |
 
@@ -115,6 +117,7 @@ npm run setup
 | `app_list_jobs` | 拉取所有任务摘要（含 Token 用量与持久化历史记录）。 |
 | `app_get_job` | 基于 `since_seq` 增量拉取指定任务的实时流式事件与完整详情。 |
 | `app_cancel_job` | 终止运行中的 Worker 进程树并标记为 `cancelled`。 |
+| `app_steer_job` | 驱动 Workers Monitor 底部插话栏（排队续接、打断纠偏或续跑已完成会话）。 |
 | `app_clear_finished` | 清理已完成 / 失败 / 已取消的任务卡片及历史记录。 |
 | `app_get_config` | 读取当前 `UserConfig` 与配置文件路径供 Settings 面板渲染。 |
 | `app_save_config` | 校验、原子写入并热重载 `config.json`（即时调整信号量 `maxWorkers`）。 |

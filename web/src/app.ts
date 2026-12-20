@@ -49,6 +49,9 @@ interface JobSummary {
   last_activity?: string;
   usage?: JobUsage | null;
   from_history?: boolean;
+  pending_followups?: number;
+  steered_to_job_id?: string | null;
+  steered_from_job_id?: string | null;
 }
 
 interface JobDetail extends JobSummary {
@@ -151,7 +154,7 @@ const ACTIVE_POLL_MS = 850;
 const IDLE_POLL_MS = 3000;
 const HARNESS_TYPES: HarnessType[] = ['pi', 'codex', 'claude', 'gemini', 'opencode', 'dsh', 'custom'];
 
-const app = new App({ name: 'Workers Monitor', version: '0.4.3' }, {});
+const app = new App({ name: 'Workers Monitor', version: '0.5.0' }, {});
 
 let activeTab: MainTab = 'workers';
 let jobs: JobSummary[] = [];
@@ -222,6 +225,16 @@ const el = {
   eventStream: document.getElementById('event-stream') as HTMLDivElement,
   finalOutput: document.getElementById('final-output') as HTMLPreElement,
   jumpBottomBtn: document.getElementById('jump-bottom-btn') as HTMLButtonElement,
+  steerBar: document.getElementById('steer-bar') as HTMLDivElement,
+  steerLinksRow: document.getElementById('steer-links-row') as HTMLDivElement,
+  steerQueuedPill: document.getElementById('steer-queued-pill') as HTMLSpanElement,
+  steerFromBtn: document.getElementById('steer-from-btn') as HTMLButtonElement,
+  steerToBtn: document.getElementById('steer-to-btn') as HTMLButtonElement,
+  steerFeedback: document.getElementById('steer-feedback') as HTMLSpanElement,
+  steerForm: document.getElementById('steer-form') as HTMLFormElement,
+  steerInput: document.getElementById('steer-input') as HTMLInputElement,
+  steerFollowupBtn: document.getElementById('steer-followup-btn') as HTMLButtonElement,
+  steerInterruptBtn: document.getElementById('steer-interrupt-btn') as HTMLButtonElement,
   settingsBanner: document.getElementById('settings-banner') as HTMLDivElement,
   settingsForm: document.getElementById('settings-form') as HTMLFormElement,
   copyConfigPathBtn: document.getElementById('copy-config-path-btn') as HTMLButtonElement,
@@ -513,6 +526,8 @@ function renderDetailHeader(job: JobDetail): void {
   el.cancelBtn.hidden = !isActive;
   el.cancelBtn.disabled = false;
 
+  renderSteerBar(job);
+
   el.detailPrompt.textContent = job.prompt || job.prompt_preview || '(no prompt)';
 
   const finalText = job.final_output || job.error || (isActive ? '(Worker still running...)' : '(No output)');
@@ -598,6 +613,8 @@ async function selectJob(jobId: string): Promise<void> {
     el.eventStream.replaceChildren();
     el.jumpBottomBtn.hidden = true;
     el.wtDiffDetails.hidden = true;
+    el.steerFeedback.hidden = true;
+    el.steerFeedback.textContent = '';
     renderJobList();
   }
   await refreshSelectedJob();
@@ -1426,6 +1443,124 @@ el.wtRemoveBtn.addEventListener('click', async () => {
   } finally {
     el.wtRemoveBtn.disabled = false;
   }
+});
+
+function showSteerFeedback(msg: string, tone: 'info' | 'success' | 'error' = 'info'): void {
+  el.steerFeedback.textContent = msg;
+  el.steerFeedback.dataset.tone = tone;
+  el.steerFeedback.hidden = !msg;
+  if (msg) el.steerLinksRow.hidden = false;
+  announce(msg);
+}
+
+function renderSteerBar(job: JobDetail): void {
+  const isActive = job.status === 'running' || job.status === 'queued';
+  const canResume = Boolean(job.session_id);
+  const queued = job.pending_followups ?? 0;
+  const hasFrom = Boolean(job.steered_from_job_id);
+  const hasTo = Boolean(job.steered_to_job_id);
+  const showComposer = isActive || canResume;
+  el.steerBar.hidden = !showComposer && !hasFrom && !hasTo;
+  el.steerForm.hidden = !showComposer;
+
+  el.steerQueuedPill.hidden = queued <= 0;
+  if (queued > 0) {
+    el.steerQueuedPill.textContent = `${queued} follow-up${queued === 1 ? '' : 's'} queued`;
+  }
+
+  el.steerFromBtn.hidden = !hasFrom;
+  if (job.steered_from_job_id) {
+    el.steerFromBtn.textContent = `← From ${job.steered_from_job_id}`;
+    el.steerFromBtn.dataset.targetJobId = job.steered_from_job_id;
+  }
+
+  el.steerToBtn.hidden = !hasTo;
+  if (job.steered_to_job_id) {
+    el.steerToBtn.textContent = `Continued in ${job.steered_to_job_id} →`;
+    el.steerToBtn.dataset.targetJobId = job.steered_to_job_id;
+  }
+
+  const hasMeta = queued > 0 || hasFrom || hasTo || !el.steerFeedback.hidden;
+  el.steerLinksRow.hidden = !hasMeta;
+
+  if (isActive) {
+    el.steerInput.placeholder = 'Queue follow-up or interrupt & steer this worker...';
+    el.steerFollowupBtn.textContent = 'Queue Follow-up';
+    el.steerInterruptBtn.hidden = false;
+    const waitingSession = job.status === 'running' && !job.session_id;
+    el.steerInterruptBtn.disabled = waitingSession;
+    el.steerInterruptBtn.title = waitingSession
+      ? 'Waiting for worker to emit session_id before interrupt-resume'
+      : 'Stop current turn and immediately resume with this steering prompt';
+  } else if (canResume) {
+    el.steerInput.placeholder = 'Send a follow-up prompt to resume this session...';
+    el.steerFollowupBtn.textContent = 'Resume Session';
+    el.steerInterruptBtn.hidden = true;
+  }
+}
+
+async function submitSteer(mode: 'followup' | 'interrupt'): Promise<void> {
+  if (!selectedJobId || !selectedDetail) return;
+  const prompt = el.steerInput.value.trim();
+  if (!prompt) {
+    showSteerFeedback('Enter a steering or follow-up instruction first.', 'error');
+    el.steerInput.focus();
+    return;
+  }
+  el.steerFollowupBtn.disabled = true;
+  el.steerInterruptBtn.disabled = true;
+  try {
+    const raw = await app.callServerTool({
+      name: 'app_steer_job',
+      arguments: {
+        job_id: selectedJobId,
+        prompt,
+        mode,
+      },
+    });
+    if (raw?.isError) {
+      const errBlock = raw.content?.find((b) => b.type === 'text');
+      const msg = errBlock && 'text' in errBlock ? String(errBlock.text) : 'Steer failed.';
+      showSteerFeedback(msg, 'error');
+      return;
+    }
+    const data = (raw?.structuredContent as { status?: string; job_id?: string; queued_count?: number } | undefined) ?? {};
+    el.steerInput.value = '';
+    if (data.status === 'queued_followup') {
+      await refreshAll();
+      showSteerFeedback(`Follow-up queued (#${data.queued_count ?? 1}). Will auto-resume when turn finishes.`, 'success');
+    } else if (data.status === 'started' && data.job_id) {
+      await refreshAll();
+      await selectJob(data.job_id);
+      showSteerFeedback(`Started steered job ${data.job_id}.`, 'success');
+    } else {
+      await refreshAll();
+    }
+  } catch (err) {
+    showSteerFeedback(String(err), 'error');
+  } finally {
+    el.steerFollowupBtn.disabled = false;
+    if (selectedDetail) renderSteerBar(selectedDetail);
+  }
+}
+
+el.steerForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  void submitSteer('followup');
+});
+
+el.steerInterruptBtn.addEventListener('click', () => {
+  void submitSteer('interrupt');
+});
+
+el.steerFromBtn.addEventListener('click', () => {
+  const id = el.steerFromBtn.dataset.targetJobId;
+  if (id) void selectJob(id);
+});
+
+el.steerToBtn.addEventListener('click', () => {
+  const id = el.steerToBtn.dataset.targetJobId;
+  if (id) void selectJob(id);
 });
 
 el.copyConfigPathBtn.addEventListener('click', () => {

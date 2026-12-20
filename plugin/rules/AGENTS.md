@@ -1,6 +1,6 @@
 # Harnesses Orchestrator Workflow
 
-The main agent acts as the **Orchestrator**, coordinating two configurable worker roles via `harnesses-orchestrator_workers` (`worker_start` / `worker_wait` / `worker_status` / `worker_exec` / `worker_resume` / `worker_list_harnesses` / `open_monitor`):
+The main agent acts as the **Orchestrator**, coordinating two configurable worker roles via `harnesses-orchestrator_workers` (`worker_start` / `worker_wait` / `worker_status` / `worker_steer` / `worker_exec` / `worker_resume` / `worker_list_harnesses` / `open_monitor`):
 
 - **Execution Model (`role: "execution"`)**: Default worker for implementation, debugging, refactoring, tests, scripts, and codebase investigations.
 - **Advisor Model (`role: "advisor"`)**: Senior second-opinion model for independent code reviews, architecture consultation, and hard cross-module escalation.
@@ -15,7 +15,10 @@ The main agent acts as the **Orchestrator**, coordinating two configurable worke
    - **Async & Parallel Execution (`worker_start` → `worker_wait`)**:
      - When `policy.enableParallel` is true and a task splits into 2+ independent subtasks (up to `maxWorkers`), **ALWAYS emit all `worker_start` calls in the same turn** (pass `worktree: true` when parallel jobs edit overlapping files in the same Git repo), then collect results with `worker_wait`.
      - Prefer `worker_start` (or `worker_resume` with `async: true`) + `worker_wait` with **`timeout_seconds: 120`** for any non-trivial job that may exceed ~2 minutes so the MCP client's per-call timeout is never hit. When `worker_wait` times out, check `worker_status` / `last_activity` / workspace diffs first to see if the worker is already finishing or making progress before deciding whether to keep waiting or cancel. Reserve synchronous `worker_exec` / `worker_resume` for fast tasks well under 2 minutes.
-     - Use `open_monitor` when the user wants to inspect live streaming outputs or adjust harnesses/models/policy in the **Workers Monitor** side pane.
+     - **Mid-Run Steering (`worker_steer`)**: When new user requirements arrive or a running worker needs guidance, **the Orchestrator decides** the steering mode based on live progress (`worker_status` / `last_activity`):
+       - Use `worker_steer(job_id, prompt, mode: "followup")` when the worker is making good progress or mid-edit so it finishes cleanly and automatically resumes the same session with your follow-up.
+       - Use `worker_steer(job_id, prompt, mode: "interrupt")` when the worker is heading in the wrong direction, stuck, or needs an immediate pivot (stops the current turn cleanly once `session_id` is available and resumes with the new instruction, preserving its worktree).
+     - Use `open_monitor` when the user wants to inspect live streaming outputs, steer workers directly, or adjust harnesses/models/policy in the **Workers Monitor** side pane.
 3. **Verify & Advisor Consultation (`role: "advisor"`)**:
    - After execution completes, the **Orchestrator verifies directly** by inspecting `git diff` / modified files and running relevant tests or linters.
    - Invoke the **Advisor Model** (`role: "advisor"`, read-only review prompt instructing **not to modify any files**, `sandbox: "danger-full-access"` on Windows Codex CLI) according to `policy.advisorReviewMode`:

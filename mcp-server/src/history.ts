@@ -38,6 +38,9 @@ export interface JobSnapshot {
   final_output: string | null;
   error: string | null;
   events?: StreamEvent[];
+  pending_followups?: number;
+  steered_to_job_id?: string | null;
+  steered_from_job_id?: string | null;
 }
 
 export function truncateHistoryText(

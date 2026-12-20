@@ -133,6 +133,28 @@
                   </div>
                   <button type="button" id="jump-bottom-btn" class="jump-bottom" hidden>Jump to latest</button>
                 </div>
+
+                <div id="steer-bar" class="steer-bar" hidden>
+                  <div id="steer-links-row" class="steer-meta-row" hidden>
+                    <span id="steer-queued-pill" class="count-pill" hidden>0 queued</span>
+                    <button type="button" id="steer-from-btn" class="meta-chip action-chip mono" hidden></button>
+                    <button type="button" id="steer-to-btn" class="meta-chip action-chip mono" hidden></button>
+                    <span id="steer-feedback" class="steer-feedback" hidden></span>
+                  </div>
+                  <form id="steer-form" class="steer-form">
+                    <label for="steer-input" class="visually-hidden">Steer or follow up with worker</label>
+                    <input
+                      id="steer-input"
+                      name="steer-input"
+                      type="text"
+                      placeholder="Queue follow-up or steer this worker..."
+                      autocomplete="off"
+                      spellcheck="false"
+                    />
+                    <button type="submit" id="steer-followup-btn" class="primary-btn steer-btn">Queue Follow-up</button>
+                    <button type="button" id="steer-interrupt-btn" class="icon-btn steer-btn" hidden>Interrupt &amp; Steer</button>
+                  </form>
+                </div>
               </div>
             </section>
           </div>
