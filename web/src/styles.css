@@ -80,25 +80,17 @@
 }
 
 @layer reset {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
   html,
   body {
     margin: 0;
     padding: 0;
     block-size: 100%;
-  }
-
-  button,
-  input,
-  select,
-  textarea,
-  summary,
-  pre,
-  p,
-  h1,
-  h2,
-  ul,
-  fieldset {
-    box-sizing: border-box;
   }
 
   ul[role="list"] {
@@ -137,17 +129,18 @@
     display: flex;
     flex-direction: column;
     block-size: 100vh;
+    block-size: 100dvh;
     inline-size: 100%;
-    container-type: inline-size;
+    container: shell / inline-size;
   }
 
   .topbar {
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
+    align-items: safe center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 0 12px;
+    gap: 6px 10px;
+    padding: 6px 12px;
     min-block-size: 42px;
     background: var(--bg-secondary);
     border-block-end: 1px solid var(--border-secondary);
@@ -157,8 +150,9 @@
   .topbar-left,
   .topbar-right {
     display: flex;
-    align-items: center;
-    gap: 8px;
+    flex-wrap: wrap;
+    align-items: safe center;
+    gap: 6px 8px;
     min-inline-size: 0;
   }
 
@@ -172,9 +166,9 @@
 
   .main-tablist {
     display: inline-flex;
-    align-items: stretch;
+    align-items: center;
     gap: 4px;
-    margin-inline-start: 4px;
+    margin-inline-start: 2px;
   }
 
   .main-tab {
@@ -182,8 +176,9 @@
     border: 0;
     background: transparent;
     color: var(--text-secondary);
-    padding: 10px 8px;
-    min-block-size: 38px;
+    padding: 5px 8px;
+    min-block-size: 28px;
+    border-radius: var(--radius-sm);
     font-size: 12px;
     font-weight: 500;
     cursor: pointer;
@@ -192,17 +187,20 @@
 
   .main-tab:hover:not([aria-selected="true"]) {
     color: var(--text-primary);
+    background: var(--bg-tertiary);
   }
 
   .main-tab[aria-selected="true"] {
     color: var(--tone-info);
+    background: color-mix(in srgb, var(--tone-info) 12%, transparent);
   }
 
   .main-tab[aria-selected="true"]::after {
     content: "";
     position: absolute;
-    inset: auto 0 0;
+    inset: auto 6px 2px;
     border-block-end: 2px solid var(--tone-info);
+    border-radius: 1px;
   }
 
   .count-pill {
@@ -265,6 +263,9 @@
   .filter-group,
   .view-tabs {
     display: inline-flex;
+    flex-wrap: wrap;
+    flex-wrap: balance;
+    max-inline-size: 100%;
     background: var(--bg-tertiary);
     border-radius: var(--radius-sm);
     padding: 2px;
@@ -349,7 +350,7 @@
     min-block-size: 0;
   }
 
-  @container (min-width: 680px) {
+  @container shell (min-width: 680px) {
     .workspace {
       grid-template-columns: 284px minmax(0, 1fr);
       grid-template-rows: minmax(0, 1fr);
@@ -362,10 +363,12 @@
     background: var(--bg-secondary);
     border-block-end: 1px solid var(--border-secondary);
     min-block-size: 0;
-    max-block-size: 38vh;
+    min-inline-size: 0;
+    max-block-size: 36vh;
+    max-block-size: 36dvh;
   }
 
-  @container (min-width: 680px) {
+  @container shell (min-width: 680px) {
     .sidebar {
       border-block-end: 0;
       border-inline-end: 1px solid var(--border-secondary);
@@ -397,6 +400,8 @@
     padding: 6px;
     gap: 4px;
     overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
     flex: 1 1 auto;
     min-block-size: 0;
   }
@@ -406,6 +411,7 @@
     flex-direction: column;
     gap: 4px;
     inline-size: 100%;
+    min-inline-size: 0;
     text-align: start;
     padding: 8px 10px;
     border: 1px solid transparent;
@@ -428,12 +434,18 @@
     align-items: center;
     justify-content: space-between;
     gap: 6px;
+    min-inline-size: 0;
+  }
+
+  .job-card-top > .mono {
+    flex-shrink: 0;
   }
 
   .job-card-title-wrap {
     display: flex;
     align-items: center;
     gap: 6px;
+    flex: 1 1 auto;
     min-inline-size: 0;
   }
 
@@ -464,12 +476,18 @@
     align-items: center;
     justify-content: space-between;
     gap: 6px;
+    min-inline-size: 0;
     font-size: 11px;
     color: var(--text-secondary);
-    overflow: hidden;
+  }
+
+  .job-card-sub > .mono {
+    flex-shrink: 0;
   }
 
   .job-card-model {
+    flex: 1 1 auto;
+    min-inline-size: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -505,6 +523,16 @@
     padding: 10px 12px;
     border-block-end: 1px solid var(--border-secondary);
     flex-shrink: 0;
+    max-block-size: 46%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  @container shell (min-width: 680px) {
+    .detail-header {
+      max-block-size: none;
+      overflow-y: visible;
+    }
   }
 
   .detail-heading-row {
@@ -680,6 +708,8 @@
     flex: 1 1 auto;
     min-block-size: 0;
     overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
     padding: 10px 12px;
   }
 
@@ -687,6 +717,7 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+    padding-block-end: 42px;
   }
 
   .event-item {
@@ -812,6 +843,8 @@
     flex: 1 1 auto;
     min-block-size: 0;
     overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
     padding: 12px 14px 28px;
   }
 
@@ -819,8 +852,10 @@
     display: flex;
     flex-direction: column;
     gap: 14px;
+    inline-size: 100%;
     max-inline-size: 920px;
     margin-inline: auto;
+    min-inline-size: 0;
   }
 
   .settings-top-bar {
@@ -829,12 +864,19 @@
     align-items: flex-start;
     justify-content: space-between;
     gap: 10px;
+    min-inline-size: 0;
+  }
+
+  .settings-top-bar > div:first-child {
+    flex: 1 1 220px;
+    min-inline-size: 0;
   }
 
   .settings-actions {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
+    min-inline-size: 0;
   }
 
   .section-heading {
@@ -847,12 +889,21 @@
     margin: 3px 0 0;
     font-size: 11.5px;
     color: var(--text-secondary);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
   }
 
   .inline-code-btn {
+    display: inline-block;
+    max-inline-size: 100%;
+    text-align: start;
+    word-break: break-all;
+    overflow-wrap: anywhere;
     border: 0;
     background: var(--bg-secondary);
-    padding: 1px 6px;
+    padding: 2px 6px;
     border-radius: 4px;
     font-size: 11px;
     color: var(--text-primary);
@@ -892,6 +943,8 @@
     background: var(--bg-secondary);
     padding: 12px;
     margin: 0;
+    inline-size: 100%;
+    min-inline-size: 0;
   }
 
   .card-fieldset > legend {
@@ -903,8 +956,9 @@
 
   .grid-fields {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
     gap: 10px;
+    min-inline-size: 0;
   }
 
   .field {
@@ -918,6 +972,8 @@
     font-size: 11px;
     font-weight: 500;
     color: var(--text-secondary);
+    line-height: 1.35;
+    overflow-wrap: anywhere;
   }
 
   .field input[type="text"],
@@ -925,8 +981,9 @@
   .field select,
   .field textarea {
     inline-size: 100%;
+    min-inline-size: 0;
     padding: 5px 8px;
-    min-block-size: 28px;
+    min-block-size: 30px;
     border: 1px solid var(--border-primary);
     border-radius: var(--radius-sm);
     background: var(--bg-primary);
@@ -935,28 +992,37 @@
 
   .field textarea {
     resize: vertical;
-    min-block-size: 140px;
+    min-block-size: 96px;
     line-height: 1.45;
   }
 
   .field-checkbox {
     flex-direction: row;
-    align-items: center;
-    gap: 7px;
-    align-self: end;
+    align-items: flex-start;
+    gap: 8px;
+    align-self: center;
+    padding-block: 4px;
     min-block-size: 28px;
+  }
+
+  .field-checkbox input[type="checkbox"] {
+    flex-shrink: 0;
+    margin: 2px 0 0;
   }
 
   .field-checkbox > label {
     color: var(--text-primary);
     font-size: 12px;
+    line-height: 1.35;
     cursor: pointer;
+    overflow-wrap: anywhere;
   }
 
   .card-stack {
     display: flex;
     flex-direction: column;
     gap: 10px;
+    min-inline-size: 0;
   }
 
   .sub-card {
@@ -967,6 +1033,7 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+    min-inline-size: 0;
   }
 
   .sub-card-head {
@@ -975,22 +1042,37 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    min-inline-size: 0;
   }
 
   .sub-card-title {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 8px;
+    flex: 1 1 160px;
+    min-inline-size: 0;
     font-weight: 600;
     font-size: 12px;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+
+  .sub-card-title input[type="checkbox"] {
+    flex-shrink: 0;
+    margin: 2px 0 0;
+  }
+
+  .sub-card-title label {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+    cursor: pointer;
   }
 
   .probe-info {
     font-size: 11px;
     color: var(--text-secondary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    word-break: break-all;
+    overflow-wrap: anywhere;
   }
 
   .stack-footer {
@@ -1053,15 +1135,16 @@
   .discover-list {
     list-style: none;
     margin: 0;
-    padding: 0;
+    padding: 4px;
     max-block-size: 280px;
     overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
     display: flex;
     flex-direction: column;
     gap: 4px;
     border: 1px solid var(--border-secondary);
     border-radius: var(--radius-sm);
-    padding: 4px;
     background: var(--bg-secondary);
   }
 
@@ -1146,6 +1229,10 @@
     gap: 6px;
   }
 
+  .raw-json-body textarea {
+    min-block-size: 180px;
+  }
+
   .raw-json-body,
   .field-spaced {
     margin-block-start: 10px;
@@ -1177,6 +1264,10 @@
 }
 
 @layer utilities {
+  [hidden] {
+    display: none !important;
+  }
+
   .mono {
     font-family: var(--font-mono);
   }

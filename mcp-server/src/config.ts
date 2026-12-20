@@ -7,7 +7,7 @@ export const SUPPORTED_PROTOCOL_VERSIONS = [
 export const PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
 export const SERVER_INFO = {
   name: "harnesses-orchestrator",
-  version: "0.4.1",
+  version: "0.4.2",
 } as const;
 
 export const MONITOR_URI = "ui://harnesses-orchestrator/monitor.html";
