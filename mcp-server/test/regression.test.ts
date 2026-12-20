@@ -182,7 +182,7 @@ test("notifications/cancelled cancels an in-flight worker_exec job", async () =>
   const cli = path.join(dir, "fake-pi.mjs");
   fs.writeFileSync(cli, "setInterval(() => {}, 1000);\n", "utf8");
   const env = { ...process.env, PI_CLI_JS: cli };
-  const server = new OrchestratorServer({ env });
+  const server = new OrchestratorServer({ env, disableHistory: true });
   try {
     const requestPromise = server.handleMessage({
       jsonrpc: "2.0",
@@ -218,6 +218,7 @@ test("notifications/cancelled cancels an in-flight worker_exec job", async () =>
     assert.equal(result.isError, true);
     const job = [...server.manager.jobs.values()][0];
     assert.equal(job?.status, "cancelled");
+    assert.equal(job?.error, "Cancelled by host (request cancelled).");
   } finally {
     await server.shutdownAndWait(2500);
     fs.rmSync(dir, { recursive: true, force: true });
@@ -666,5 +667,249 @@ test("MCP protocol version negotiation returns latest supported for unknown vers
     }
   } finally {
     server.shutdown();
+  }
+});
+
+test("cancellation reasons distinguish user cancel and shutdown", async () => {
+  const manager = new JobManager({ env: {}, maxWorkers: 1 });
+  const server = new OrchestratorServer({
+    env: {},
+    manager,
+    disableHistory: true,
+  });
+  try {
+    const userJob = createRunningJob(manager, "pi");
+    const response = asSingle(
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: {
+          name: "app_cancel_job",
+          arguments: { job_id: userJob.job_id },
+        },
+      }),
+    );
+    const result = response.result as Record<string, any>;
+    assert.equal(result.structuredContent?.cancelled, true);
+    assert.equal(userJob.status, "cancelled");
+    assert.equal(userJob.error, "Cancelled by user.");
+    const userEvent = userJob.events.at(-1);
+    assert.equal(userEvent?.title, "Cancelled");
+    assert.equal(userEvent?.text, "Cancelled by user.");
+
+    const shutdownJob = createRunningJob(manager, "pi");
+    manager.shutdown();
+    assert.equal(shutdownJob.status, "cancelled");
+    assert.equal(
+      shutdownJob.error,
+      "Interrupted by server shutdown / reload.",
+    );
+    const shutdownEvent = shutdownJob.events.find(
+      (event) => event.title === "Shutdown",
+    );
+    assert.ok(shutdownEvent);
+    assert.equal(
+      shutdownEvent?.text,
+      "Interrupted by server shutdown / reload.",
+    );
+  } finally {
+    server.shutdown();
+  }
+});
+
+test("notifications/cancelled with timeout reason detaches worker_exec without killing worker", async () => {
+  const dir = tmpDir("harnesses-timeout-detach-");
+  const cli = path.join(dir, "slow-pi.mjs");
+  fs.writeFileSync(
+    cli,
+    `
+setTimeout(() => {
+  process.stdout.write(JSON.stringify({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: "finished after detach" }],
+      stopReason: "stop",
+    },
+  }) + "\\n");
+  process.exit(0);
+}, 700);
+`,
+    "utf8",
+  );
+  const env = { ...process.env, PI_CLI_JS: cli };
+  const server = new OrchestratorServer({ env, disableHistory: true });
+  try {
+    const requestPromise = server.handleMessage({
+      jsonrpc: "2.0",
+      id: 43,
+      method: "tools/call",
+      params: {
+        name: "worker_exec",
+        arguments: { prompt: "long task", model: "magpie/deepseek-flash" },
+      },
+    });
+    let targetJob: Job | undefined;
+    await waitFor(() => {
+      for (const candidate of server.manager.jobs.values()) {
+        if (candidate.child) {
+          targetJob = candidate;
+          return true;
+        }
+      }
+      return false;
+    });
+    assert.ok(targetJob);
+    const started = Date.now();
+    const cancelResponse = await server.handleMessage({
+      jsonrpc: "2.0",
+      method: "notifications/cancelled",
+      params: { requestId: 43, reason: "context deadline exceeded" },
+    });
+    assert.equal(cancelResponse, null);
+    const response = asSingle(
+      await Promise.race([
+        requestPromise,
+        delay(2000).then(() => {
+          throw new Error("worker_exec was not detached on timeout cancellation");
+        }),
+      ]),
+    );
+    assert.ok(Date.now() - started < 1500);
+    const result = response.result as Record<string, any>;
+    assert.equal(result.structuredContent?.status, "running");
+    assert.equal(result.structuredContent?.detached, true);
+    assert.equal(targetJob.status, "running");
+    assert.ok(
+      targetJob.events.some(
+        (event) =>
+          event.title === "Detached" &&
+          /continues running in background/.test(event.text),
+      ),
+    );
+    await waitFor(() => targetJob!.status === "done", 4000);
+    assert.equal(targetJob.final_output, "finished after detach");
+    assert.equal(targetJob.error, null);
+  } finally {
+    await server.shutdownAndWait(2500);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runner timeout completes cleanly when final message was already parsed", async () => {
+  const script = `
+process.stdout.write(JSON.stringify({
+  type: "message_end",
+  message: {
+    role: "assistant",
+    content: [{ type: "text", text: "finished before timeout" }],
+    stopReason: "stop",
+  },
+}) + "\\n");
+setInterval(() => {}, 1000);
+`;
+  const manager = new JobManager({ env: {}, maxWorkers: 1 });
+  const job = createRunningJob(manager, "pi");
+  const outcome = await runPreparedJob(
+    job,
+    { ...fakePrep(script, "pi"), timeoutSeconds: 1.5 },
+    {},
+  );
+  assert.equal(outcome.isError, false, outcome.error ?? "");
+  assert.equal(outcome.finalOutput, "finished before timeout");
+  assert.equal(outcome.error, null);
+  assert.ok(
+    job.events.some(
+      (event) =>
+        event.kind === "status" &&
+        event.title === "Completed at timeout check" &&
+        /finishing cleanly/.test(event.text),
+    ),
+  );
+  assert.ok(
+    !job.events.some(
+      (event) => event.kind === "error" && event.title === "Timeout",
+    ),
+  );
+});
+
+test("worker_resume async starts background job and completes via worker_wait", async () => {
+  const dir = tmpDir("harnesses-resume-async-");
+  const cli = path.join(dir, "fake-resume-pi.mjs");
+  fs.writeFileSync(
+    cli,
+    `
+setTimeout(() => {
+  process.stdout.write(JSON.stringify({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: "resumed async result" }],
+      stopReason: "stop",
+    },
+  }) + "\\n");
+  process.exit(0);
+}, 150);
+`,
+    "utf8",
+  );
+  const env = { ...process.env, PI_CLI_JS: cli };
+  const server = new OrchestratorServer({ env, disableHistory: true });
+  try {
+    const schema = getToolDefinition("worker_resume")?.inputSchema as Record<
+      string,
+      any
+    >;
+    assert.equal(schema.properties.async?.type, "boolean");
+    assert.equal(schema.properties.async?.default, false);
+
+    const started = Date.now();
+    const response = asSingle(
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 51,
+        method: "tools/call",
+        params: {
+          name: "worker_resume",
+          arguments: {
+            prompt: "follow up",
+            session_id: "sess-async-1",
+            model: "magpie/deepseek-flash",
+            async: true,
+          },
+        },
+      }),
+    );
+    assert.equal(response.error, undefined);
+    const result = response.result as Record<string, any>;
+    const jobId = result.structuredContent?.job_id as string;
+    assert.ok(jobId);
+    assert.equal(result.structuredContent?.job_id, jobId);
+    assert.deepEqual(result.structuredContent?.job_ids, [jobId]);
+    assert.ok(result.structuredContent?.job);
+    assert.ok(Date.now() - started < 2000);
+
+    const waitResponse = asSingle(
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 52,
+        method: "tools/call",
+        params: {
+          name: "worker_wait",
+          arguments: { job_ids: [jobId], timeout_seconds: 10 },
+        },
+      }),
+    );
+    const waitResult = waitResponse.result as Record<string, any>;
+    assert.notEqual(waitResult.isError, true);
+    const waited = waitResult.structuredContent?.jobs?.[0];
+    assert.equal(waited?.status, "done");
+    const job = server.manager.get(jobId);
+    assert.equal(job?.status, "done");
+    assert.equal(job?.final_output, "resumed async result");
+  } finally {
+    await server.shutdownAndWait(2500);
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

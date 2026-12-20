@@ -192,6 +192,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           description:
             "Execution timeout in seconds. Defaults to 600, or 3600 for persistent.",
         },
+        async: {
+          type: "boolean",
+          default: false,
+          description:
+            "When true, start the resumed session asynchronously in the background worker pool and return the job summary immediately (pair with worker_wait). Recommended for non-trivial follow-up work.",
+        },
       },
       required: ["prompt"],
     },

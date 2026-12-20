@@ -488,16 +488,20 @@ export class JobManager {
     return run;
   }
 
-  cancelJob(job: Job): { cancelled: boolean; status: JobStatus } {
+  cancelJob(
+    job: Job,
+    reason?: string,
+  ): { cancelled: boolean; status: JobStatus } {
     if (isTerminalStatus(job.status)) {
       return { cancelled: false, status: job.status };
     }
+    const normalizedReason = reason?.trim() || "Cancelled by user.";
     job.cancelled = true;
     job.abort();
     job.status = "cancelled";
     job.finished_at_ms = this.now();
-    job.error = job.error ?? "Cancelled by user.";
-    job.addEvent("status", "Cancelled", "Job cancelled by user.");
+    job.error = job.error ?? normalizedReason;
+    job.addEvent("status", "Cancelled", normalizedReason);
     const child = job.child;
     if (child) terminateChild(child);
     this.persistHistorySoon();
@@ -520,12 +524,15 @@ export class JobManager {
   }
 
   shutdown(): void {
+    const reason = "Interrupted by server shutdown / reload.";
     for (const job of this.jobs.values()) {
       if (isTerminalStatus(job.status)) continue;
       job.cancelled = true;
       job.abort();
       job.status = "cancelled";
       job.finished_at_ms = this.now();
+      job.error = job.error ?? reason;
+      job.addEvent("status", "Shutdown", reason);
       job.resolveDone();
       if (job.child) terminateChild(job.child);
     }

@@ -165,7 +165,8 @@ interface InflightRequest {
   controller: AbortController;
   jobs: Set<Job>;
   cancelled: boolean;
-  cancel: () => void;
+  detached: boolean;
+  cancel: (reason?: string) => void;
 }
 
 const WORKTREE_DIFF_LIMIT = 16 * 1024;
@@ -351,14 +352,34 @@ export class OrchestratorServer {
       controller,
       jobs,
       cancelled: false,
-      cancel: () => {
+      detached: false,
+      cancel: (reason?: string) => {
         if (entry.cancelled) return;
         entry.cancelled = true;
+        const normalizedReason =
+          typeof reason === "string" && reason.trim() ? reason.trim() : undefined;
+        const isTimeoutReason =
+          normalizedReason !== undefined &&
+          /timeout|deadline/i.test(normalizedReason);
+        if (isTimeoutReason) entry.detached = true;
         controller.abort();
         for (const job of [...jobs]) {
-          if (!isTerminalStatus(job.status)) {
-            this.manager.cancelJob(job);
+          if (isTerminalStatus(job.status)) continue;
+          if (job.child && job.child.exitCode === 0) continue;
+          if (isTimeoutReason) {
+            job.addEvent(
+              "status",
+              "Detached",
+              "Host call timed out; worker continues running in background.",
+            );
+            continue;
           }
+          this.manager.cancelJob(
+            job,
+            normalizedReason
+              ? `Cancelled by host: ${normalizedReason}`
+              : "Cancelled by host (request cancelled).",
+          );
         }
       },
     };
@@ -380,11 +401,13 @@ export class OrchestratorServer {
     ) {
       return;
     }
-    const requestId = (rawParams as Record<string, unknown>).requestId;
+    const raw = rawParams as Record<string, unknown>;
+    const requestId = raw.requestId;
     if (typeof requestId !== "string" && typeof requestId !== "number") return;
     const entry = this.inflight.get(this.requestKey(requestId));
     if (!entry) return;
-    entry.cancel();
+    const reason = typeof raw.reason === "string" ? raw.reason : undefined;
+    entry.cancel(reason);
   }
 
   shutdown(): void {
@@ -590,18 +613,41 @@ export class OrchestratorServer {
     });
   }
 
-  private async runJobSync(
-    args: Record<string, unknown>,
+  private async waitForSyncJob(
+    job: Job,
+    runPromise: Promise<void>,
     inflight?: InflightRequest,
-  ): Promise<ToolResult> {
-    const prep = prepareExec(args, this.env, this.configStore);
-    const job = this.createJobFromPrep(prep);
-    inflight?.jobs.add(job);
-    const runPromise = this.manager.startJob(job, prep);
-    await Promise.race([runPromise, job.done]);
+  ): Promise<void> {
+    const signal = inflight?.controller.signal;
+    if (!signal) {
+      await Promise.race([runPromise, job.done]);
+      return;
+    }
+    if (signal.aborted) return;
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<void>((resolve) => {
+      onAbort = () => resolve();
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      await Promise.race([runPromise, job.done, aborted]);
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  private formatSyncJobResult(job: Job): ToolResult {
     const detail = job.detail();
-    const text = formatJobBlock(job);
-    const result = textResult(text, {
+    if (!isTerminalStatus(job.status)) {
+      const text = `${formatJobBlock(job)}\nDetached from host wait; worker continues running in the background (job_id: ${job.job_id}).`;
+      return textResult(text, {
+        job: detail as unknown as Record<string, unknown>,
+        job_id: job.job_id,
+        status: job.status,
+        detached: true,
+      });
+    }
+    const result = textResult(formatJobBlock(job), {
       job: detail as unknown as Record<string, unknown>,
       job_id: job.job_id,
       status: job.status,
@@ -610,6 +656,18 @@ export class OrchestratorServer {
       result.isError = true;
     }
     return result;
+  }
+
+  private async runJobSync(
+    args: Record<string, unknown>,
+    inflight?: InflightRequest,
+  ): Promise<ToolResult> {
+    const prep = prepareExec(args, this.env, this.configStore);
+    const job = this.createJobFromPrep(prep);
+    inflight?.jobs.add(job);
+    const runPromise = this.manager.startJob(job, prep);
+    await this.waitForSyncJob(job, runPromise, inflight);
+    return this.formatSyncJobResult(job);
   }
 
   private startJobAsync(args: Record<string, unknown>): ToolResult {
@@ -628,7 +686,28 @@ export class OrchestratorServer {
     });
   }
 
-  private resumeJobSync(
+  private startResumeAsync(args: Record<string, unknown>): ToolResult {
+    const prep = prepareResume(
+      args,
+      this.env,
+      this.manager.sessions,
+      this.configStore,
+    );
+    const job = this.createJobFromPrep(prep);
+    const summary = job.summary();
+    const summaryRecord = summary as unknown as Record<string, unknown>;
+    void this.manager.startJob(job, prep).catch(() => {
+      // startJob already records errors on the job.
+    });
+    const text = `Started resumed job ${job.job_id} (${job.backend} · ${job.model}).\n${formatJsonText(summary)}`;
+    return textResult(text, {
+      job: summaryRecord,
+      job_id: job.job_id,
+      job_ids: [job.job_id],
+    });
+  }
+
+  private async resumeJobSync(
     args: Record<string, unknown>,
     inflight?: InflightRequest,
   ): Promise<ToolResult> {
@@ -641,18 +720,8 @@ export class OrchestratorServer {
     const job = this.createJobFromPrep(prep);
     inflight?.jobs.add(job);
     const runPromise = this.manager.startJob(job, prep);
-    return Promise.race([runPromise, job.done]).then(() => {
-      const detail = job.detail();
-      const result = textResult(formatJobBlock(job), {
-        job: detail as unknown as Record<string, unknown>,
-        job_id: job.job_id,
-        status: job.status,
-      });
-      if (job.status === "error" || job.status === "cancelled") {
-        result.isError = true;
-      }
-      return result;
-    });
+    await this.waitForSyncJob(job, runPromise, inflight);
+    return this.formatSyncJobResult(job);
   }
 
   private async waitForJobs(
@@ -1020,7 +1089,9 @@ export class OrchestratorServer {
         case "worker_wait":
           return await this.waitForJobs(args, inflight?.controller.signal);
         case "worker_resume":
-          return await this.resumeJobSync(args, inflight);
+          return args.async === true
+            ? this.startResumeAsync(args)
+            : await this.resumeJobSync(args, inflight);
         case "worker_list_harnesses":
           return this.workerListHarnesses();
         case "open_monitor":

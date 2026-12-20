@@ -193,7 +193,10 @@ test("resources/read falls back to scriptDir/../ui/monitor.html", async () => {
 });
 
 test("open_monitor works with {} and returns content + structuredContent.jobs", async () => {
-  const server = new OrchestratorServer({ env: { ...process.env } });
+  const server = new OrchestratorServer({
+    env: { ...process.env },
+    disableHistory: true,
+  });
   try {
     const response = await rpc(server, 1, "tools/call", {
       name: "open_monitor",

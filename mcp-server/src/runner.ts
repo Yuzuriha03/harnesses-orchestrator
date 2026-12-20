@@ -259,7 +259,7 @@ export function runPreparedJob(
       if (job.status === "cancelled" || job.cancelled) {
         finish({
           finalOutput: job.final_output,
-          error: "Cancelled by user.",
+          error: job.error ?? "Cancelled.",
           isError: true,
           exitCode: code,
         });
@@ -366,6 +366,49 @@ export function runPreparedJob(
     }
 
     timer = setTimeout(() => {
+      // Flush buffered output and check whether the worker already produced
+      // its final result before treating the timeout as a failure.
+      outReader?.flush();
+      errReader?.flush();
+      parser.finalize();
+      if (parser.usage) job.setUsage(parser.usage);
+
+      let fileMessage = "";
+      if (outFile && prep.backend === "codex") {
+        try {
+          fileMessage = fs.readFileSync(outFile, "utf8").trim();
+        } catch {
+          // Output file may not have been created yet.
+        }
+      }
+      const parserMessage = parser.finalMessage.trim();
+      const hasCodexFileMessage =
+        prep.backend === "codex" && fileMessage.length > 0;
+      const completedAtTimeoutCheck =
+        !parser.error &&
+        (parserMessage.length > 0 || hasCodexFileMessage);
+
+      if (completedAtTimeoutCheck) {
+        const finalOutput =
+          parserMessage || fileMessage || job.final_output || null;
+        if (job.status === "running") {
+          job.addEvent(
+            "status",
+            "Completed at timeout check",
+            "Worker already produced final output; finishing cleanly.",
+          );
+        }
+        const exitCode = child?.exitCode ?? 0;
+        if (child) terminateChild(child);
+        finish({
+          finalOutput,
+          error: null,
+          isError: false,
+          exitCode,
+        });
+        return;
+      }
+
       timedOut = true;
       if (job.status === "running") {
         job.addEvent(
