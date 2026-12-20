@@ -160,7 +160,6 @@ type MainTab = 'workers' | 'settings';
 
 const ACTIVE_POLL_MS = 850;
 const IDLE_POLL_MS = 3000;
-const HARNESS_TYPES: HarnessType[] = ['pi', 'codex', 'claude', 'gemini', 'opencode', 'dsh', 'custom'];
 
 const app = new App({ name: 'Workers Monitor', version: '0.7.0' }, {});
 
@@ -177,6 +176,7 @@ let autoFollow = true;
 let pollTimer: number | null = null;
 let pollingInFlight = false;
 let canSendChat = false;
+let contextDrawerOpen = false;
 
 const kindVisible = {
   thinking: true,
@@ -193,6 +193,8 @@ let discoveredHarnesses: HarnessDiscoverySummary[] = [];
 let discoverHarnessFilter = 'all';
 let discoverSearchQuery = '';
 const selectedDiscoveredKeys = new Set<string>();
+const openHarnessIds = new Set<string>();
+const openModelIds = new Set<string>();
 
 const el = {
   tabWorkers: document.getElementById('tab-workers') as HTMLButtonElement,
@@ -211,18 +213,19 @@ const el = {
   detailBody: document.getElementById('detail-body') as HTMLDivElement,
   detailStatusBadge: document.getElementById('detail-status-badge') as HTMLSpanElement,
   detailTitle: document.getElementById('detail-title') as HTMLHeadingElement,
-  detailElapsed: document.getElementById('detail-elapsed') as HTMLSpanElement,
-  detailBackend: document.getElementById('detail-backend') as HTMLSpanElement,
-  detailModel: document.getElementById('detail-model') as HTMLSpanElement,
-  detailEffort: document.getElementById('detail-effort') as HTMLSpanElement,
-  detailUsage: document.getElementById('detail-usage') as HTMLSpanElement,
+  detailMetaSummary: document.getElementById('detail-meta-summary') as HTMLSpanElement,
   detailIdle: document.getElementById('detail-idle') as HTMLSpanElement,
   detailFallback: document.getElementById('detail-fallback') as HTMLSpanElement,
+  contextToggleBtn: document.getElementById('context-toggle-btn') as HTMLButtonElement,
+  moreActionsMenu: document.getElementById('more-actions-menu') as HTMLDetailsElement,
+  togglePromptBtn: document.getElementById('toggle-prompt-btn') as HTMLButtonElement,
   copySessionBtn: document.getElementById('copy-session-btn') as HTMLButtonElement,
   copyOutputBtn: document.getElementById('copy-output-btn') as HTMLButtonElement,
   exportMdBtn: document.getElementById('export-md-btn') as HTMLButtonElement,
   sendChatBtn: document.getElementById('send-chat-btn') as HTMLButtonElement,
   cancelBtn: document.getElementById('cancel-btn') as HTMLButtonElement,
+  filtersMenu: document.getElementById('filters-menu') as HTMLDetailsElement,
+  filtersTrigger: document.getElementById('filters-trigger') as HTMLElement,
   worktreeBar: document.getElementById('worktree-bar') as HTMLDivElement,
   detailWorktree: document.getElementById('detail-worktree') as HTMLSpanElement,
   wtDiffBtn: document.getElementById('wt-diff-btn') as HTMLButtonElement,
@@ -231,6 +234,7 @@ const el = {
   contextFilesBar: document.getElementById('context-files-bar') as HTMLDivElement,
   wtDiffDetails: document.getElementById('wt-diff-details') as HTMLDetailsElement,
   wtDiffPre: document.getElementById('wt-diff-pre') as HTMLPreElement,
+  promptDetails: document.getElementById('prompt-details') as HTMLDetailsElement,
   detailPrompt: document.getElementById('detail-prompt') as HTMLPreElement,
   timelinePane: document.getElementById('timeline-pane') as HTMLDivElement,
   finalPane: document.getElementById('final-pane') as HTMLDivElement,
@@ -321,10 +325,6 @@ function formatTokens(usage?: JobUsage | null): string {
   const total = usage.total_tokens ?? ((usage.input_tokens ?? 0) + (usage.output_tokens ?? 0));
   if (!total) return '';
   const fmt = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
-  if (usage.input_tokens != null && usage.output_tokens != null) {
-    const r = usage.reasoning_tokens ? ` · ${fmt(usage.reasoning_tokens)}r` : '';
-    return `${fmt(usage.input_tokens)}↑ ${fmt(usage.output_tokens)}↓${r}`;
-  }
   return `${fmt(total)} tok`;
 }
 
@@ -343,14 +343,82 @@ function formatTime(tsMs: number): string {
 function backendLabel(backend: string): string {
   const map: Record<string, string> = {
     pi: 'Pi CLI',
-    codex: 'Codex CLI',
-    claude: 'Claude Code',
-    gemini: 'Gemini CLI',
+    codex: 'Codex',
+    claude: 'Claude',
+    gemini: 'Gemini',
     opencode: 'OpenCode',
-    dsh: 'DeepSeek Harness',
-    custom: 'Custom CLI',
+    dsh: 'DSH',
+    custom: 'Custom',
   };
   return map[backend] || backend;
+}
+
+function shortPath(raw: string): string {
+  const clean = raw.replace(/\\/g, '/').replace(/\/+$/, '');
+  const parts = clean.split('/').filter(Boolean);
+  if (parts.length <= 2) return clean;
+  return parts.slice(-2).join('/');
+}
+
+function oneLine(raw: string, maxLen = 78): string {
+  const collapsed = raw.replace(/\s+/g, ' ').trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  return `${collapsed.slice(0, maxLen - 1)}…`;
+}
+
+function summarizeToolCall(ev: StreamEvent): string {
+  const title = (ev.title || '').trim();
+  const toolName = title.replace(/^Tool call:\s*/i, '').trim().toLowerCase();
+  const text = (ev.text || '').trim();
+  if (text.startsWith('{')) {
+    try {
+      const obj = JSON.parse(text) as Record<string, unknown>;
+      const cmd = typeof obj.command === 'string' ? obj.command : typeof obj.cmd === 'string' ? obj.cmd : '';
+      if (cmd) return `Ran ${oneLine(cmd, 68)}`;
+      const filePath =
+        (typeof obj.path === 'string' && obj.path) ||
+        (typeof obj.file_path === 'string' && obj.file_path) ||
+        (typeof obj.filePath === 'string' && obj.filePath) ||
+        (typeof obj.Path === 'string' && obj.Path) ||
+        '';
+      if (filePath) {
+        if (/edit|write|patch|replace/i.test(toolName)) return `Edited ${shortPath(filePath)}`;
+        if (/read|view|open|cat/i.test(toolName)) return `Read ${shortPath(filePath)}`;
+        if (/list|ls|dir/i.test(toolName)) return `Listed ${shortPath(filePath)}`;
+        return `${title || 'Tool'} · ${shortPath(filePath)}`;
+      }
+      const pattern =
+        (typeof obj.pattern === 'string' && obj.pattern) ||
+        (typeof obj.query === 'string' && obj.query) ||
+        '';
+      if (pattern) return `Searched "${oneLine(pattern, 56)}"`;
+    } catch {
+      // fall through to plain text preview
+    }
+  }
+  const cleanTitle = title.replace(/^Tool call:\s*/i, '') || 'Tool call';
+  if (!text) return cleanTitle;
+  return `${cleanTitle} · ${oneLine(text, 62)}`;
+}
+
+function summarizeToolResult(ev: StreamEvent): { label: string; isError: boolean } {
+  const title = (ev.title || '').trim();
+  const isError = /^tool error/i.test(title) || /\berror\b/i.test(title);
+  const firstLine = (ev.text || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find(Boolean);
+  const base = title.replace(/^Tool result:\s*/i, '').trim() || 'Result';
+  if (isError) {
+    return {
+      label: firstLine ? `${title || 'Tool error'}: ${oneLine(firstLine, 64)}` : (title || 'Tool error'),
+      isError: true,
+    };
+  }
+  return {
+    label: firstLine ? `${base} · ${oneLine(firstLine, 64)}` : base,
+    isError: false,
+  };
 }
 
 function eventGroupForKind(kind: string): keyof typeof kindVisible | null {
@@ -364,6 +432,12 @@ function eventGroupForKind(kind: string): keyof typeof kindVisible | null {
 function isEventVisible(kind: string): boolean {
   const g = eventGroupForKind(kind);
   return g ? kindVisible[g] : true;
+}
+
+function updateFiltersBadge(): void {
+  const hiddenCount = Object.values(kindVisible).filter((v) => !v).length;
+  el.filtersTrigger.textContent = hiddenCount > 0 ? `Filters (${4 - hiddenCount}/4)` : 'Filters';
+  el.filtersTrigger.classList.toggle('has-active-filter', hiddenCount > 0);
 }
 
 function matchesFilter(job: JobSummary): boolean {
@@ -430,9 +504,11 @@ function switchTab(next: MainTab): void {
 
 function renderCounters(): void {
   const running = jobs.filter((j) => j.status === 'running' || j.status === 'queued').length;
+  const finished = jobs.length - running;
   el.runningCount.textContent = String(running);
   el.runningPill.hidden = running === 0;
   el.totalCount.textContent = String(jobs.length);
+  el.clearBtn.hidden = finished === 0;
 }
 
 function groupJobChains(visible: JobSummary[]): JobSummary[][] {
@@ -539,36 +615,34 @@ function buildJobCardButton(
 
   top.append(titleWrap, elapsed);
 
+  // Clean 2nd line: short model + at most one high-signal badge (AGY minimal style)
   const sub = document.createElement('div');
   sub.className = 'job-card-sub';
   const modelSpan = document.createElement('span');
   modelSpan.className = 'job-card-model';
-  const effortPart = job.reasoning_effort ? ` · ${job.reasoning_effort}` : '';
-  const histTag = job.from_history ? ' · saved' : '';
-  const queuedPart = (job.pending_followups ?? 0) > 0 ? ` · ${job.pending_followups} queued` : '';
-  const idlePart =
-    job.status === 'running' && (job.idle_seconds ?? 0) >= 60
-      ? ` · idle ${formatElapsed(job.idle_seconds ?? 0)}`
-      : '';
-  const fallbackPart = job.fallback_used ? ' · fallback' : '';
-  const chainPart =
-    options.chainCount && options.chainCount > 1 ? ` · ${options.chainCount} turns` : '';
-  modelSpan.textContent = `${backendLabel(job.backend)} · ${job.model}${effortPart}${queuedPart}${idlePart}${fallbackPart}${chainPart}${histTag}`;
+  modelSpan.textContent = job.model;
   sub.append(modelSpan);
 
-  const tokText = formatTokens(job.usage);
-  if (tokText) {
-    const tokSpan = document.createElement('span');
-    tokSpan.className = 'mono';
-    tokSpan.textContent = tokText;
-    sub.append(tokSpan);
+  let flagText = '';
+  let flagWarn = false;
+  if (job.status === 'running' && (job.idle_seconds ?? 0) >= 60) {
+    flagText = `idle ${formatElapsed(job.idle_seconds ?? 0)}`;
+    flagWarn = true;
+  } else if ((job.pending_followups ?? 0) > 0) {
+    flagText = `${job.pending_followups} queued`;
+  } else if (job.fallback_used) {
+    flagText = 'fallback';
+  } else if (options.chainCount && options.chainCount > 1) {
+    flagText = `${options.chainCount} turns`;
+  }
+  if (flagText) {
+    const flag = document.createElement('span');
+    flag.className = flagWarn ? 'job-card-flag warn mono' : 'job-card-flag';
+    flag.textContent = flagText;
+    sub.append(flag);
   }
 
-  const activity = document.createElement('div');
-  activity.className = 'job-card-activity';
-  activity.textContent = job.last_activity || job.prompt_preview || job.status;
-
-  btn.append(top, sub, activity);
+  btn.append(top, sub);
   return btn;
 }
 
@@ -610,15 +684,15 @@ function renderDetailHeader(job: JobDetail): void {
   el.detailStatusBadge.textContent = job.status;
   el.detailStatusBadge.dataset.status = job.status;
   el.detailTitle.textContent = job.label || job.job_id;
-  el.detailElapsed.textContent = formatElapsed(job.elapsed_seconds);
 
-  el.detailBackend.textContent = backendLabel(job.backend);
-  el.detailModel.textContent = job.model;
-  el.detailEffort.textContent = job.reasoning_effort || 'default';
-
-  const tokText = formatTokens(job.usage);
-  el.detailUsage.hidden = !tokText;
-  if (tokText) el.detailUsage.textContent = tokText;
+  const metaParts = [
+    backendLabel(job.backend),
+    job.model,
+    job.reasoning_effort || null,
+    formatElapsed(job.elapsed_seconds),
+    formatTokens(job.usage) || null,
+  ].filter(Boolean);
+  el.detailMetaSummary.textContent = metaParts.join(' · ');
 
   const isIdleWarning = job.status === 'running' && (job.idle_seconds ?? 0) >= 60;
   el.detailIdle.hidden = !isIdleWarning;
@@ -629,13 +703,13 @@ function renderDetailHeader(job: JobDetail): void {
   el.detailFallback.hidden = !job.fallback_used;
   if (job.fallback_used) {
     el.detailFallback.textContent = job.fallback_from
-      ? `fallback from ${job.fallback_from}`
+      ? `fallback ← ${job.fallback_from}`
       : 'fallback';
   }
 
   if (job.session_id) {
     el.copySessionBtn.hidden = false;
-    el.copySessionBtn.textContent = `session: ${job.session_id.slice(0, 8)}…`;
+    el.copySessionBtn.textContent = `Copy Session (${job.session_id.slice(0, 8)}…)`;
     el.copySessionBtn.dataset.sessionId = job.session_id;
   } else {
     el.copySessionBtn.hidden = true;
@@ -645,20 +719,23 @@ function renderDetailHeader(job: JobDetail): void {
 
   if (job.worktree) {
     el.worktreeBar.hidden = false;
-    el.detailWorktree.textContent = `worktree: ${job.worktree}`;
+    el.detailWorktree.textContent = `worktree · ${shortPath(job.worktree)}`;
+    el.detailWorktree.title = job.worktree;
   } else {
     el.worktreeBar.hidden = true;
     el.wtDiffDetails.hidden = true;
   }
 
   const ctxFiles = Array.isArray(job.context_files) ? job.context_files : [];
-  el.contextFilesBar.hidden = ctxFiles.length === 0;
+  el.contextToggleBtn.hidden = ctxFiles.length === 0;
+  if (ctxFiles.length > 0) {
+    el.contextToggleBtn.textContent = `${ctxFiles.length} context file${ctxFiles.length === 1 ? '' : 's'}`;
+  } else {
+    contextDrawerOpen = false;
+  }
+  el.contextFilesBar.hidden = !contextDrawerOpen || ctxFiles.length === 0;
   el.contextFilesBar.replaceChildren();
   if (ctxFiles.length > 0) {
-    const lbl = document.createElement('span');
-    lbl.className = 'muted';
-    lbl.textContent = `Context (${ctxFiles.length}):`;
-    el.contextFilesBar.append(lbl);
     for (const f of ctxFiles) {
       const chip = document.createElement('span');
       chip.className = 'meta-chip mono';
@@ -678,37 +755,145 @@ function renderDetailHeader(job: JobDetail): void {
   renderSteerBar(job);
 
   el.detailPrompt.textContent = job.prompt || job.prompt_preview || '(no prompt)';
+  el.togglePromptBtn.textContent = el.promptDetails.hidden ? 'Show Prompt' : 'Hide Prompt';
 
   const finalText = job.final_output || job.error || (isActive ? '(Worker still running...)' : '(No output)');
   el.finalOutput.textContent = finalText;
 }
 
-function buildEventElement(ev: StreamEvent): HTMLElement {
-  const card = document.createElement('article');
-  card.className = 'event-item';
-  card.dataset.kind = ev.kind;
-  card.dataset.seq = String(ev.seq);
-  card.hidden = !isEventVisible(ev.kind);
+function buildStepDetails(
+  kind: string,
+  label: string,
+  bodyText: string,
+  tsMs: number,
+  options: { isError?: boolean } = {},
+): HTMLElement {
+  const details = document.createElement('details');
+  details.className = 'step-row';
+  details.dataset.kind = kind;
+  if (options.isError) details.dataset.isError = 'true';
 
-  if (ev.kind === 'thinking') {
-    const details = document.createElement('details');
-    details.className = 'thinking-details';
-    const summary = document.createElement('summary');
-    const preview = ev.text.replace(/\s+/g, ' ').slice(0, 90);
-    summary.textContent = `Thinking (${formatTime(ev.ts_ms)}): ${preview}${ev.text.length > 90 ? '…' : ''}`;
+  const summary = document.createElement('summary');
+  summary.className = 'step-summary';
+
+  const chevron = document.createElement('span');
+  chevron.className = 'step-chevron';
+  chevron.setAttribute('aria-hidden', 'true');
+  chevron.textContent = '▸';
+
+  const dot = document.createElement('span');
+  dot.className = 'step-dot';
+  dot.setAttribute('aria-hidden', 'true');
+
+  const textSpan = document.createElement('span');
+  textSpan.className = 'step-label';
+  textSpan.textContent = label;
+
+  const ts = document.createElement('span');
+  ts.className = 'step-time mono';
+  ts.textContent = formatTime(tsMs);
+
+  summary.append(chevron, dot, textSpan, ts);
+  details.append(summary);
+
+  if (bodyText) {
+    const body = document.createElement('div');
+    body.className = 'step-body';
     const pre = document.createElement('pre');
     pre.className = 'event-pre';
-    pre.textContent = ev.text;
-    details.append(summary, pre);
-    card.append(details);
-    return card;
+    pre.textContent = bodyText;
+    body.append(pre);
+    details.append(body);
   }
 
+  return details;
+}
+
+function buildEventElement(ev: StreamEvent): HTMLElement {
+  const wrap = document.createElement('article');
+  wrap.className = 'event-item';
+  wrap.dataset.kind = ev.kind;
+  wrap.dataset.seq = String(ev.seq);
+  wrap.hidden = !isEventVisible(ev.kind);
+
+  // Quiet inline status caption (no box)
+  if (ev.kind === 'status') {
+    const line = document.createElement('div');
+    line.className = 'event-status-line';
+    const dot = document.createElement('span');
+    dot.className = 'step-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    const txt = document.createElement('span');
+    txt.className = 'event-status-text';
+    const caption = ev.text ? `${ev.title ? `${ev.title} · ` : ''}${oneLine(ev.text, 96)}` : (ev.title || 'Status');
+    txt.textContent = caption;
+    const ts = document.createElement('span');
+    ts.className = 'step-time mono';
+    ts.textContent = formatTime(ev.ts_ms);
+    line.append(dot, txt, ts);
+    wrap.append(line);
+    return wrap;
+  }
+
+  // Collapsed 1-line thinking row
+  if (ev.kind === 'thinking') {
+    const preview = oneLine(ev.text || '', 68);
+    const label = preview ? `Thought · ${preview}` : 'Thought';
+    wrap.append(buildStepDetails('thinking', label, ev.text || '', ev.ts_ms));
+    return wrap;
+  }
+
+  // Collapsed 1-line human-readable tool call
+  if (ev.kind === 'tool_call') {
+    const label = summarizeToolCall(ev);
+    wrap.append(buildStepDetails('tool_call', label, ev.text || '', ev.ts_ms));
+    return wrap;
+  }
+
+  // Collapsed 1-line tool result (errors highlighted)
+  if (ev.kind === 'tool_result') {
+    const { label, isError } = summarizeToolResult(ev);
+    wrap.append(buildStepDetails('tool_result', label, ev.text || '', ev.ts_ms, { isError }));
+    return wrap;
+  }
+
+  // Collapsed 1-line stderr warning
+  if (ev.kind === 'stderr') {
+    const label = `stderr · ${oneLine(ev.text || '', 68)}`;
+    wrap.append(buildStepDetails('stderr', label, ev.text || '', ev.ts_ms));
+    return wrap;
+  }
+
+  // Always-visible error callout
+  if (ev.kind === 'error') {
+    const card = document.createElement('div');
+    card.className = 'event-error-card';
+    const head = document.createElement('div');
+    head.className = 'event-error-head';
+    const title = document.createElement('span');
+    title.textContent = ev.title || 'Error';
+    const ts = document.createElement('span');
+    ts.className = 'mono';
+    ts.textContent = formatTime(ev.ts_ms);
+    head.append(title, ts);
+    card.append(head);
+    if (ev.text) {
+      const pre = document.createElement('pre');
+      pre.className = 'event-error-pre';
+      pre.textContent = ev.text;
+      card.append(pre);
+    }
+    wrap.append(card);
+    return wrap;
+  }
+
+  // Hero assistant message
+  const card = document.createElement('div');
+  card.className = 'event-message-card';
   const head = document.createElement('div');
-  head.className = 'event-head';
+  head.className = 'event-message-head';
   const title = document.createElement('span');
-  title.className = 'event-title';
-  title.textContent = ev.title || ev.kind;
+  title.textContent = ev.title || 'Assistant';
   const ts = document.createElement('span');
   ts.className = 'mono';
   ts.textContent = formatTime(ev.ts_ms);
@@ -716,25 +901,20 @@ function buildEventElement(ev: StreamEvent): HTMLElement {
   card.append(head);
 
   if (ev.text) {
-    if (ev.kind === 'message') {
-      const p = document.createElement('div');
-      p.className = 'event-message-text';
-      p.textContent = ev.text;
-      card.append(p);
-    } else {
-      const pre = document.createElement('pre');
-      pre.className = 'event-pre';
-      pre.textContent = ev.text;
-      card.append(pre);
-    }
+    const body = document.createElement('div');
+    body.className = 'event-message-text';
+    body.textContent = ev.text;
+    card.append(body);
   }
-  return card;
+  wrap.append(card);
+  return wrap;
 }
 
 function applyEventVisibility(): void {
   for (const node of el.eventStream.querySelectorAll<HTMLElement>('.event-item')) {
     node.hidden = !isEventVisible(node.dataset.kind || '');
   }
+  updateFiltersBadge();
 }
 
 function appendEvents(events: StreamEvent[]): void {
@@ -759,11 +939,16 @@ async function selectJob(jobId: string): Promise<void> {
     loadedEvents = [];
     nextSeq = 0;
     autoFollow = true;
+    contextDrawerOpen = false;
     el.eventStream.replaceChildren();
     el.jumpBottomBtn.hidden = true;
     el.wtDiffDetails.hidden = true;
+    el.promptDetails.hidden = true;
+    el.promptDetails.open = false;
     el.steerFeedback.hidden = true;
     el.steerFeedback.textContent = '';
+    el.moreActionsMenu.open = false;
+    el.filtersMenu.open = false;
     renderJobList();
   }
   await refreshSelectedJob();
@@ -834,7 +1019,7 @@ function scheduleNextPoll(): void {
   }, hasActive ? ACTIVE_POLL_MS : IDLE_POLL_MS);
 }
 
-/* ==================== Settings & Probes ==================== */
+/* ==================== Settings & Probes (AGY Compact Accordions) ==================== */
 
 function parseCsv(val: string): string[] {
   return val
@@ -856,7 +1041,7 @@ function renderProfileSelects(cfg: UserConfig): void {
     if (allowEmpty) {
       const noneOpt = document.createElement('option');
       noneOpt.value = '';
-      noneOpt.textContent = '(None — disabled)';
+      noneOpt.textContent = 'None (disabled)';
       select.append(noneOpt);
     }
     for (const m of cfg.models) {
@@ -878,66 +1063,83 @@ function renderHarnessesEditor(cfg: UserConfig): void {
   const entries = Object.values(cfg.harnesses);
 
   for (const h of entries) {
-    const card = document.createElement('div');
-    card.className = 'sub-card';
-    card.dataset.harnessId = h.id;
+    const row = document.createElement('details');
+    row.className = 'accordion-row';
+    row.dataset.harnessId = h.id;
+    row.open = openHarnessIds.has(h.id);
+    row.addEventListener('toggle', () => {
+      if (row.open) openHarnessIds.add(h.id);
+      else openHarnessIds.delete(h.id);
+    });
 
-    const head = document.createElement('div');
-    head.className = 'sub-card-head';
+    const summary = document.createElement('summary');
+    summary.className = 'accordion-summary';
 
-    const titleWrap = document.createElement('div');
-    titleWrap.className = 'sub-card-title';
+    const left = document.createElement('div');
+    left.className = 'accordion-left';
 
-    const enableId = `h-en-${h.id}`;
     const cb = document.createElement('input');
     cb.type = 'checkbox';
-    cb.id = enableId;
+    cb.className = 'toggle-switch';
     cb.checked = h.enabled;
+    cb.setAttribute('aria-label', `Enable ${h.displayName}`);
+    cb.addEventListener('click', (e) => {
+      e.stopPropagation();
+    });
+
+    const titleStack = document.createElement('div');
+    titleStack.className = 'accordion-title-stack';
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'accordion-title';
+    titleSpan.textContent = h.displayName;
+    const subSpan = document.createElement('span');
+    subSpan.className = 'accordion-sub mono';
+    subSpan.textContent = h.id === h.type ? h.id : `${h.id} · ${h.type}`;
+    titleStack.append(titleSpan, subSpan);
+    left.append(cb, titleStack);
+
+    const probe = probesById.get(h.id);
+    const badge = document.createElement('span');
+    badge.className = 'status-badge';
+    const syncBadge = () => {
+      if (probe) {
+        badge.dataset.status = probe.installed ? 'installed' : 'missing';
+        badge.textContent = probe.installed
+          ? (probe.version ? `OK · ${probe.version.slice(0, 18)}` : 'Installed')
+          : 'Not Found';
+      } else {
+        badge.dataset.status = h.enabled ? 'enabled' : '';
+        badge.textContent = h.enabled ? 'Enabled' : 'Disabled';
+      }
+    };
+    syncBadge();
+
     cb.addEventListener('change', () => {
       h.enabled = cb.checked;
+      syncBadge();
       syncRawJson();
     });
 
-    const lbl = document.createElement('label');
-    lbl.htmlFor = enableId;
-    lbl.textContent = `${h.displayName} (${h.id} · ${h.type})`;
+    const chevron = document.createElement('span');
+    chevron.className = 'accordion-chevron';
+    chevron.setAttribute('aria-hidden', 'true');
+    chevron.textContent = '▸';
 
-    titleWrap.append(cb, lbl);
+    const right = document.createElement('div');
+    right.className = 'accordion-right';
+    right.append(badge, chevron);
 
-    const probe = probesById.get(h.id);
-    const probeBadge = document.createElement('span');
-    probeBadge.className = 'status-badge';
-    if (probe) {
-      probeBadge.dataset.status = probe.installed ? 'installed' : 'missing';
-      probeBadge.textContent = probe.installed ? (probe.version ? `OK · ${probe.version.slice(0, 24)}` : 'Installed') : 'Not Found';
-    } else {
-      probeBadge.textContent = h.enabled ? 'Enabled' : 'Disabled';
-    }
+    summary.append(left, right);
+    row.append(summary);
 
-    const headRight = document.createElement('div');
-    headRight.className = 'detail-meta-row';
-    headRight.append(probeBadge);
-
-    if (h.type === 'custom') {
-      const delBtn = document.createElement('button');
-      delBtn.type = 'button';
-      delBtn.className = 'danger-btn';
-      delBtn.textContent = 'Remove';
-      delBtn.addEventListener('click', () => {
-        delete cfg.harnesses[h.id];
-        renderSettings(cfg);
-      });
-      headRight.append(delBtn);
-    }
-
-    head.append(titleWrap, headRight);
-    card.append(head);
+    const body = document.createElement('div');
+    body.className = 'accordion-body';
 
     if (probe?.resolvedPath || probe?.error) {
       const info = document.createElement('div');
       info.className = 'probe-info mono';
       info.textContent = probe.installed ? `Path: ${probe.resolvedPath}` : `Probe: ${probe.error || 'Binary not found'}`;
-      card.append(info);
+      body.append(info);
     }
 
     const grid = document.createElement('div');
@@ -971,10 +1173,10 @@ function renderHarnessesEditor(cfg: UserConfig): void {
     };
 
     grid.append(
-      makeTextField(`h-cmd-${h.id}`, 'Command / Executable Override', h.command || '', 'Auto-detect if blank', (v) => {
+      makeTextField(`h-cmd-${h.id}`, 'Command Override', h.command || '', 'Auto-detect if blank', (v) => {
         h.command = v.trim() || undefined;
       }),
-      makeTextField(`h-args-${h.id}`, 'Extra Args (space-separated)', (h.extraArgs || []).join(' '), '--flag value', (v) => {
+      makeTextField(`h-args-${h.id}`, 'Extra Args', (h.extraArgs || []).join(' '), '--flag value', (v) => {
         const parsed = parseArgsText(v);
         h.extraArgs = parsed.length ? parsed : undefined;
       }),
@@ -982,7 +1184,7 @@ function renderHarnessesEditor(cfg: UserConfig): void {
 
     if (h.type === 'custom') {
       grid.append(
-        makeTextField(`h-tpl-${h.id}`, 'Args Template (space-separated)', (h.argsTemplate || []).join(' '), '--model {{model}} {{prompt}}', (v) => {
+        makeTextField(`h-tpl-${h.id}`, 'Args Template', (h.argsTemplate || []).join(' '), '--model {{model}} {{prompt}}', (v) => {
           h.argsTemplate = parseArgsText(v);
         }),
         makeTextField(`h-rtpl-${h.id}`, 'Resume Args Template', (h.resumeArgsTemplate || []).join(' '), '--resume {{session_id}}', (v) => {
@@ -1013,8 +1215,26 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       grid.append(modeField);
     }
 
-    card.append(grid);
-    el.harnessesEditor.append(card);
+    body.append(grid);
+
+    if (h.type === 'custom') {
+      const foot = document.createElement('div');
+      foot.className = 'accordion-body-footer';
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'danger-btn';
+      delBtn.textContent = 'Remove Harness';
+      delBtn.addEventListener('click', () => {
+        openHarnessIds.delete(h.id);
+        delete cfg.harnesses[h.id];
+        renderSettings(cfg);
+      });
+      foot.append(delBtn);
+      body.append(foot);
+    }
+
+    row.append(body);
+    el.harnessesEditor.append(row);
   }
 }
 
@@ -1023,27 +1243,49 @@ function renderModelsEditor(cfg: UserConfig): void {
   const harnessIds = Object.keys(cfg.harnesses);
 
   cfg.models.forEach((m, idx) => {
-    const card = document.createElement('div');
-    card.className = 'sub-card';
-
-    const head = document.createElement('div');
-    head.className = 'sub-card-head';
-    const title = document.createElement('div');
-    title.className = 'sub-card-title';
-    title.textContent = `${m.label || m.id} (${m.id})`;
-
-    const delBtn = document.createElement('button');
-    delBtn.type = 'button';
-    delBtn.className = 'danger-btn';
-    delBtn.textContent = 'Delete';
-    delBtn.addEventListener('click', () => {
-      cfg.models.splice(idx, 1);
-      renderSettings(cfg);
-      if (!el.discoverPanel.hidden) renderDiscoverPanel();
+    const row = document.createElement('details');
+    row.className = 'accordion-row';
+    row.open = openModelIds.has(m.id);
+    row.addEventListener('toggle', () => {
+      if (row.open) openModelIds.add(m.id);
+      else openModelIds.delete(m.id);
     });
 
-    head.append(title, delBtn);
-    card.append(head);
+    const summary = document.createElement('summary');
+    summary.className = 'accordion-summary';
+
+    const left = document.createElement('div');
+    left.className = 'accordion-left';
+
+    const titleStack = document.createElement('div');
+    titleStack.className = 'accordion-title-stack';
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'accordion-title';
+    titleSpan.textContent = m.label || m.id;
+    const subSpan = document.createElement('span');
+    subSpan.className = 'accordion-sub mono';
+    subSpan.textContent = `${m.harness} · ${m.model}`;
+    titleStack.append(titleSpan, subSpan);
+    left.append(titleStack);
+
+    const roleBadge = document.createElement('span');
+    roleBadge.className = 'meta-chip';
+    roleBadge.textContent = (m.role as string) === 'review' ? 'advisor' : m.role;
+
+    const chevron = document.createElement('span');
+    chevron.className = 'accordion-chevron';
+    chevron.setAttribute('aria-hidden', 'true');
+    chevron.textContent = '▸';
+
+    const right = document.createElement('div');
+    right.className = 'accordion-right';
+    right.append(roleBadge, chevron);
+
+    summary.append(left, right);
+    row.append(summary);
+
+    const body = document.createElement('div');
+    body.className = 'accordion-body';
 
     const grid = document.createElement('div');
     grid.className = 'grid-fields';
@@ -1084,6 +1326,7 @@ function renderModelsEditor(cfg: UserConfig): void {
     hSel.value = m.harness;
     hSel.addEventListener('change', () => {
       m.harness = hSel.value;
+      subSpan.textContent = `${m.harness} · ${m.model}`;
       syncRawJson();
     });
     harnessField.append(hl, hSel);
@@ -1104,21 +1347,26 @@ function renderModelsEditor(cfg: UserConfig): void {
     rSel.value = (m.role as string) === 'review' ? 'advisor' : m.role;
     rSel.addEventListener('change', () => {
       m.role = rSel.value as ModelRole;
+      roleBadge.textContent = m.role;
       syncRawJson();
     });
     roleField.append(rl, rSel);
 
     grid.append(
       addInput('id', 'Profile ID', m.id, (v) => {
+        const prev = m.id;
         m.id = v.trim();
+        if (openModelIds.delete(prev) && m.id) openModelIds.add(m.id);
         renderProfileSelects(cfg);
       }),
       addInput('label', 'Display Label', m.label, (v) => {
         m.label = v;
+        titleSpan.textContent = m.label || m.id;
       }),
       harnessField,
       addInput('slug', 'CLI Model Slug', m.model, (v) => {
         m.model = v.trim();
+        subSpan.textContent = `${m.harness} · ${m.model}`;
       }),
       roleField,
       addInput('efforts', 'Supported Efforts (CSV)', (m.supportedEfforts || []).join(', '), (v) => {
@@ -1134,8 +1382,23 @@ function renderModelsEditor(cfg: UserConfig): void {
       }),
     );
 
-    card.append(grid);
-    el.modelsEditor.append(card);
+    const foot = document.createElement('div');
+    foot.className = 'accordion-body-footer';
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'danger-btn';
+    delBtn.textContent = 'Delete Profile';
+    delBtn.addEventListener('click', () => {
+      openModelIds.delete(m.id);
+      cfg.models.splice(idx, 1);
+      renderSettings(cfg);
+      if (!el.discoverPanel.hidden) renderDiscoverPanel();
+    });
+    foot.append(delBtn);
+
+    body.append(grid, foot);
+    row.append(body);
+    el.modelsEditor.append(row);
   });
 }
 
@@ -1242,10 +1505,9 @@ function renderDiscoverPanel(): void {
   el.discoverSummary.textContent = `Discovered ${discoveredModels.length} models`;
   el.discoverSub.textContent =
     withModels.length > 0
-      ? `Across ${withModels.length} CLI harness${withModels.length === 1 ? '' : 'es'} — check models to import`
+      ? `Across ${withModels.length} CLI harness${withModels.length === 1 ? '' : 'es'} — select models to import`
       : 'No local CLI model catalogs found';
 
-  // Render harness filter pills
   el.discoverHarnessFilters.replaceChildren();
   const makePill = (id: string, text: string) => {
     const b = document.createElement('button');
@@ -1415,8 +1677,8 @@ function importSelectedDiscoveredModels(): void {
     renderDiscoverPanel();
     const hint =
       disabledHarnesses.size > 0
-        ? ` Remember to enable ${[...disabledHarnesses].join(', ')} in CLI Harnesses and click Save Settings.`
-        : ' Click Save Settings to apply.';
+        ? ` Remember to enable ${[...disabledHarnesses].join(', ')} in CLI Harnesses and click Save.`
+        : ' Click Save to apply.';
     showBanner(`Imported ${imported} model profile${imported === 1 ? '' : 's'}.${hint}`, 'success');
   }
 }
@@ -1440,6 +1702,23 @@ async function saveConfig(cfg: UserConfig): Promise<void> {
 
 /* ==================== Event Wiring ==================== */
 
+// Light-dismiss dropdown menus on outside click or Escape
+document.addEventListener('click', (e) => {
+  const target = e.target as Node | null;
+  for (const menu of [el.moreActionsMenu, el.filtersMenu]) {
+    if (menu.open && target && !menu.contains(target)) {
+      menu.open = false;
+    }
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    el.moreActionsMenu.open = false;
+    el.filtersMenu.open = false;
+  }
+});
+
 el.tabWorkers.addEventListener('click', () => switchTab('workers'));
 el.tabSettings.addEventListener('click', () => switchTab('settings'));
 
@@ -1459,10 +1738,10 @@ el.jobSearch.addEventListener('input', () => {
   renderJobList();
 });
 
-for (const btn of document.querySelectorAll<HTMLButtonElement>('.filter-btn')) {
+for (const btn of document.querySelectorAll<HTMLButtonElement>('.sidebar .filter-btn')) {
   btn.addEventListener('click', () => {
     filterMode = (btn.dataset.filter as FilterMode) || 'all';
-    for (const s of document.querySelectorAll<HTMLButtonElement>('.filter-btn')) {
+    for (const s of document.querySelectorAll<HTMLButtonElement>('.sidebar .filter-btn')) {
       s.setAttribute('aria-pressed', String(s === btn));
     }
     renderJobList();
@@ -1490,6 +1769,19 @@ for (const btn of document.querySelectorAll<HTMLButtonElement>('.kind-chip')) {
     applyEventVisibility();
   });
 }
+
+el.togglePromptBtn.addEventListener('click', () => {
+  const show = el.promptDetails.hidden;
+  el.promptDetails.hidden = !show;
+  el.promptDetails.open = show;
+  el.togglePromptBtn.textContent = show ? 'Hide Prompt' : 'Show Prompt';
+  el.moreActionsMenu.open = false;
+});
+
+el.contextToggleBtn.addEventListener('click', () => {
+  contextDrawerOpen = !contextDrawerOpen;
+  el.contextFilesBar.hidden = !contextDrawerOpen;
+});
 
 el.timelinePane.addEventListener('scroll', () => {
   autoFollow = isNearBottom(el.timelinePane);
@@ -1533,6 +1825,7 @@ async function copyText(text: string, btn: HTMLButtonElement, label: string): Pr
 el.copySessionBtn.addEventListener('click', () => {
   const sid = el.copySessionBtn.dataset.sessionId;
   if (sid) void copyText(sid, el.copySessionBtn, 'Session ID');
+  el.moreActionsMenu.open = false;
 });
 
 el.copyOutputBtn.addEventListener('click', () => {
@@ -1559,10 +1852,12 @@ el.exportMdBtn.addEventListener('click', () => {
     selectedDetail.final_output || selectedDetail.error || '(none)',
   ].filter(Boolean);
   void copyText(lines.join('\n'), el.exportMdBtn, 'Markdown transcript');
+  el.moreActionsMenu.open = false;
 });
 
 el.sendChatBtn.addEventListener('click', async () => {
   if (!selectedDetail || !canSendChat) return;
+  el.moreActionsMenu.open = false;
   const summary = `Worker ${selectedDetail.label || selectedDetail.job_id} (${selectedDetail.model}, status=${selectedDetail.status}${selectedDetail.session_id ? `, session_id=${selectedDetail.session_id}` : ''}):\n\n${(selectedDetail.final_output || selectedDetail.error || '').slice(0, 3000)}`;
   try {
     await app.sendMessage({ role: 'user', content: [{ type: 'text', text: summary }] });
@@ -1632,7 +1927,7 @@ el.wtApplyBtn.addEventListener('click', async () => {
     announce(res.applied ? 'Worktree changes applied cleanly' : 'No worktree changes to apply');
     await refreshAll();
   } finally {
-    el.wtApplyBtn.textContent = 'Apply to Workspace';
+    el.wtApplyBtn.textContent = 'Apply';
     el.wtApplyBtn.disabled = Boolean(selectedDetail && (selectedDetail.status === 'running' || selectedDetail.status === 'queued'));
   }
 });
@@ -1670,18 +1965,18 @@ function renderSteerBar(job: JobDetail): void {
 
   el.steerQueuedPill.hidden = queued <= 0;
   if (queued > 0) {
-    el.steerQueuedPill.textContent = `${queued} follow-up${queued === 1 ? '' : 's'} queued`;
+    el.steerQueuedPill.textContent = `${queued} queued`;
   }
 
   el.steerFromBtn.hidden = !hasFrom;
   if (job.steered_from_job_id) {
-    el.steerFromBtn.textContent = `← From ${job.steered_from_job_id}`;
+    el.steerFromBtn.textContent = `← ${job.steered_from_job_id}`;
     el.steerFromBtn.dataset.targetJobId = job.steered_from_job_id;
   }
 
   el.steerToBtn.hidden = !hasTo;
   if (job.steered_to_job_id) {
-    el.steerToBtn.textContent = `Continued in ${job.steered_to_job_id} →`;
+    el.steerToBtn.textContent = `${job.steered_to_job_id} →`;
     el.steerToBtn.dataset.targetJobId = job.steered_to_job_id;
   }
 
@@ -1689,8 +1984,8 @@ function renderSteerBar(job: JobDetail): void {
   el.steerLinksRow.hidden = !hasMeta;
 
   if (isActive) {
-    el.steerInput.placeholder = 'Queue follow-up or interrupt & steer this worker...';
-    el.steerFollowupBtn.textContent = 'Queue Follow-up';
+    el.steerInput.placeholder = 'Queue follow-up or interrupt & steer...';
+    el.steerFollowupBtn.textContent = 'Queue';
     el.steerInterruptBtn.hidden = false;
     const waitingSession = job.status === 'running' && !job.session_id;
     el.steerInterruptBtn.disabled = waitingSession;
@@ -1698,8 +1993,8 @@ function renderSteerBar(job: JobDetail): void {
       ? 'Waiting for worker to emit session_id before interrupt-resume'
       : 'Stop current turn and immediately resume with this steering prompt';
   } else if (canResume) {
-    el.steerInput.placeholder = 'Send a follow-up prompt to resume this session...';
-    el.steerFollowupBtn.textContent = 'Resume Session';
+    el.steerInput.placeholder = 'Send a follow-up to resume this session...';
+    el.steerFollowupBtn.textContent = 'Resume';
     el.steerInterruptBtn.hidden = true;
   }
 }
@@ -1733,7 +2028,7 @@ async function submitSteer(mode: 'followup' | 'interrupt'): Promise<void> {
     el.steerInput.value = '';
     if (data.status === 'queued_followup') {
       await refreshAll();
-      showSteerFeedback(`Follow-up queued (#${data.queued_count ?? 1}). Will auto-resume when turn finishes.`, 'success');
+      showSteerFeedback(`Follow-up queued (#${data.queued_count ?? 1}).`, 'success');
     } else if (data.status === 'started' && data.job_id) {
       await refreshAll();
       await selectJob(data.job_id);
@@ -1748,6 +2043,15 @@ async function submitSteer(mode: 'followup' | 'interrupt'): Promise<void> {
     if (selectedDetail) renderSteerBar(selectedDetail);
   }
 }
+
+// IME-safe Enter handling for Chinese/Japanese/Korean input methods
+el.steerInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    if (e.isComposing || e.keyCode === 229) return;
+    el.steerForm.requestSubmit();
+  }
+});
 
 el.steerForm.addEventListener('submit', (e) => {
   e.preventDefault();
@@ -1816,6 +2120,8 @@ el.resetConfigBtn.addEventListener('click', async () => {
   if (res?.config) {
     currentConfig = structuredClone(res.config);
     currentConfigPath = res.config_path || currentConfigPath;
+    openHarnessIds.clear();
+    openModelIds.clear();
     renderSettings(currentConfig);
     showBanner('Reset to default harnesses and models.', 'success');
   }
@@ -1835,6 +2141,7 @@ el.addHarnessBtn.addEventListener('click', () => {
     promptMode: 'stdin',
     outputMode: 'text',
   };
+  openHarnessIds.add(id);
   renderSettings(currentConfig);
 });
 
@@ -1842,8 +2149,9 @@ el.addModelBtn.addEventListener('click', () => {
   if (!currentConfig) return;
   const firstHarness = Object.keys(currentConfig.harnesses)[0] || 'pi';
   const idx = currentConfig.models.length + 1;
+  const id = uniqueProfileId(currentConfig, `model-${idx}`);
   currentConfig.models.push({
-    id: `model-${idx}`,
+    id,
     label: `Custom Model ${idx}`,
     harness: firstHarness,
     model: 'model-slug',
@@ -1851,6 +2159,7 @@ el.addModelBtn.addEventListener('click', () => {
     supportedEfforts: ['low', 'medium', 'high'],
     defaultEffort: 'medium',
   });
+  openModelIds.add(id);
   renderSettings(currentConfig);
 });
 

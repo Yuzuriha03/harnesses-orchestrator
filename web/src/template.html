@@ -29,10 +29,10 @@
             <span id="running-count">0</span> running
           </span>
           <span id="total-pill" class="count-pill muted">
-            <span id="total-count">0</span> total
+            <span id="total-count">0</span>
           </span>
-          <button type="button" id="refresh-btn" class="icon-btn">Refresh</button>
-          <button type="button" id="clear-btn" class="icon-btn">Clear</button>
+          <button type="button" id="refresh-btn" class="ghost-btn" title="Refresh">Refresh</button>
+          <button type="button" id="clear-btn" class="ghost-btn" title="Clear finished jobs" hidden>Clear</button>
         </div>
       </header>
 
@@ -48,7 +48,7 @@
                     id="job-search"
                     name="job-search"
                     type="search"
-                    placeholder="Filter label, model, harness..."
+                    placeholder="Search workers..."
                     autocorrect="off"
                     autocapitalize="none"
                     spellcheck="false"
@@ -64,69 +64,85 @@
               <ul id="job-list" class="job-list" role="list"></ul>
               <div id="empty-list" class="empty-state" hidden>
                 <p class="empty-title">No worker sessions</p>
-                <p class="empty-hint">Configure harnesses in Settings or launch a task via the orchestrator to watch live output here.</p>
+                <p class="empty-hint">Launch a task via the orchestrator to watch live progress here.</p>
               </div>
             </aside>
 
             <section class="detail" aria-label="Selected worker details">
               <div id="detail-empty" class="empty-state detail-empty">
-                <p class="empty-title">Select a worker to inspect live output</p>
-                <p class="empty-hint">Real-time thinking, tool calls, token usage, worktree diffs, and final outputs appear here.</p>
+                <p class="empty-title">Select a worker</p>
+                <p class="empty-hint">Live activity, collapsed tool steps, worktree diffs, and final outputs appear here.</p>
               </div>
 
               <div id="detail-body" class="detail-body" hidden>
                 <div class="detail-header">
+                  <!-- Row 1: Title + Primary Actions + Overflow Menu -->
                   <div class="detail-heading-row">
                     <span id="detail-status-badge" class="status-badge">running</span>
                     <h2 id="detail-title" class="detail-title">Worker</h2>
-                    <span id="detail-elapsed" class="mono muted">0.0s</span>
+                    <div class="detail-head-actions">
+                      <button type="button" id="cancel-btn" class="danger-btn" hidden>Cancel</button>
+                      <button type="button" id="copy-output-btn" class="ghost-btn">Copy</button>
+                      <details id="more-actions-menu" class="menu-dropdown">
+                        <summary class="ghost-btn menu-trigger" aria-label="More worker actions" title="More actions">⋯</summary>
+                        <div class="menu-popover" role="menu">
+                          <button type="button" id="toggle-prompt-btn" class="menu-item" role="menuitem">Show Prompt</button>
+                          <button type="button" id="copy-session-btn" class="menu-item mono" role="menuitem" hidden>Copy Session ID</button>
+                          <button type="button" id="export-md-btn" class="menu-item" role="menuitem">Export Markdown</button>
+                          <button type="button" id="send-chat-btn" class="menu-item" role="menuitem" hidden>Send to Chat</button>
+                        </div>
+                      </details>
+                    </div>
                   </div>
 
-                  <div class="detail-meta-row">
-                    <span id="detail-backend" class="meta-chip">Pi CLI</span>
-                    <span id="detail-model" class="meta-chip mono">magpie/deepseek-flash</span>
-                    <span id="detail-effort" class="meta-chip mono">high</span>
-                    <span id="detail-usage" class="meta-chip mono" hidden>0 tok</span>
-                    <span id="detail-idle" class="meta-chip mono" hidden></span>
-                    <span id="detail-fallback" class="meta-chip mono" hidden></span>
-                    <button type="button" id="copy-session-btn" class="meta-chip action-chip mono" hidden>session</button>
-                    <button type="button" id="copy-output-btn" class="meta-chip action-chip">Copy Output</button>
-                    <button type="button" id="export-md-btn" class="meta-chip action-chip">Export MD</button>
-                    <button type="button" id="send-chat-btn" class="meta-chip action-chip" hidden>Send to Chat</button>
-                    <button type="button" id="cancel-btn" class="danger-btn" hidden>Cancel</button>
+                  <!-- Row 2: Compact Meta Summary + View Switch + Collapsible Filters -->
+                  <div class="detail-sub-row">
+                    <div class="detail-meta-inline">
+                      <span id="detail-meta-summary" class="meta-summary"></span>
+                      <span id="detail-idle" class="inline-alert warn mono" hidden></span>
+                      <span id="detail-fallback" class="inline-alert info mono" hidden></span>
+                      <button type="button" id="context-toggle-btn" class="meta-link" hidden></button>
+                    </div>
+
+                    <div class="detail-sub-controls">
+                      <div class="view-tabs" role="group" aria-label="Output view">
+                        <button type="button" class="view-btn" data-view="timeline" aria-pressed="true">Timeline</button>
+                        <button type="button" class="view-btn" data-view="final" aria-pressed="false">Output</button>
+                      </div>
+                      <details id="filters-menu" class="menu-dropdown">
+                        <summary id="filters-trigger" class="ghost-btn menu-trigger" title="Filter timeline events">Filters</summary>
+                        <div class="menu-popover filter-popover" role="group" aria-label="Event visibility">
+                          <button type="button" class="kind-chip" data-kind="thinking" aria-pressed="true">Thinking</button>
+                          <button type="button" class="kind-chip" data-kind="tools" aria-pressed="true">Tools</button>
+                          <button type="button" class="kind-chip" data-kind="message" aria-pressed="true">Messages</button>
+                          <button type="button" class="kind-chip" data-kind="error" aria-pressed="true">Errors</button>
+                        </div>
+                      </details>
+                    </div>
                   </div>
 
+                  <!-- Conditional Compact Worktree Strip (only shown when job has a worktree) -->
                   <div id="worktree-bar" class="worktree-bar" hidden>
-                    <span id="detail-worktree" class="meta-chip mono worktree-path"></span>
-                    <button type="button" id="wt-diff-btn" class="icon-btn">View Diff</button>
-                    <button type="button" id="wt-apply-btn" class="primary-btn steer-btn">Apply to Workspace</button>
-                    <button type="button" id="wt-remove-btn" class="danger-btn">Remove Worktree</button>
-                  </div>
-
-                  <div id="context-files-bar" class="detail-meta-row" hidden></div>
-
-                  <details id="wt-diff-details" class="prompt-details" hidden>
-                    <summary class="prompt-summary">Worktree Diff</summary>
-                    <pre id="wt-diff-pre" class="prompt-text"></pre>
-                  </details>
-
-                  <details id="prompt-details" class="prompt-details">
-                    <summary class="prompt-summary">Prompt</summary>
-                    <pre id="detail-prompt" class="prompt-text"></pre>
-                  </details>
-
-                  <div class="detail-toolbar">
-                    <div class="view-tabs" role="group" aria-label="Output view">
-                      <button type="button" class="view-btn" data-view="timeline" aria-pressed="true">Live Stream</button>
-                      <button type="button" class="view-btn" data-view="final" aria-pressed="false">Final Output</button>
-                    </div>
-                    <div id="kind-filters" class="kind-filters" role="group" aria-label="Event filters">
-                      <button type="button" class="kind-chip" data-kind="thinking" aria-pressed="true">Thinking</button>
-                      <button type="button" class="kind-chip" data-kind="tools" aria-pressed="true">Tools</button>
-                      <button type="button" class="kind-chip" data-kind="message" aria-pressed="true">Messages</button>
-                      <button type="button" class="kind-chip" data-kind="error" aria-pressed="true">Errors</button>
+                    <span id="detail-worktree" class="worktree-path mono"></span>
+                    <div class="worktree-actions">
+                      <button type="button" id="wt-diff-btn" class="ghost-btn">Diff</button>
+                      <button type="button" id="wt-apply-btn" class="primary-btn compact-btn">Apply</button>
+                      <button type="button" id="wt-remove-btn" class="danger-btn">Remove</button>
                     </div>
                   </div>
+
+                  <!-- On-Demand Collapsible Drawers (0px when closed) -->
+                  <div id="context-files-bar" class="drawer-strip" hidden></div>
+
+                  <details id="wt-diff-details" class="drawer-box" hidden>
+                    <summary class="drawer-summary">Worktree Diff</summary>
+                    <pre id="wt-diff-pre" class="drawer-pre"></pre>
+                  </details>
+
+                  <details id="prompt-details" class="drawer-box" hidden>
+                    <summary class="drawer-summary">Prompt</summary>
+                    <pre id="detail-prompt" class="drawer-pre"></pre>
+                  </details>
                 </div>
 
                 <div class="stream-wrap">
@@ -134,16 +150,18 @@
                     <div id="event-stream" class="event-stream"></div>
                   </div>
                   <div id="final-pane" class="stream-pane" hidden>
-                    <pre id="final-output" class="final-output"></pre>
+                    <div class="final-output-wrap">
+                      <pre id="final-output" class="final-output"></pre>
+                    </div>
                   </div>
-                  <button type="button" id="jump-bottom-btn" class="jump-bottom" hidden>Jump to latest</button>
+                  <button type="button" id="jump-bottom-btn" class="jump-bottom" hidden>↓ Latest</button>
                 </div>
 
                 <div id="steer-bar" class="steer-bar" hidden>
                   <div id="steer-links-row" class="steer-meta-row" hidden>
                     <span id="steer-queued-pill" class="count-pill" hidden>0 queued</span>
-                    <button type="button" id="steer-from-btn" class="meta-chip action-chip mono" hidden></button>
-                    <button type="button" id="steer-to-btn" class="meta-chip action-chip mono" hidden></button>
+                    <button type="button" id="steer-from-btn" class="meta-link mono" hidden></button>
+                    <button type="button" id="steer-to-btn" class="meta-link mono" hidden></button>
                     <span id="steer-feedback" class="steer-feedback" hidden></span>
                   </div>
                   <form id="steer-form" class="steer-form">
@@ -152,12 +170,12 @@
                       id="steer-input"
                       name="steer-input"
                       type="text"
-                      placeholder="Queue follow-up or steer this worker..."
+                      placeholder="Follow up or steer this worker..."
                       autocomplete="off"
                       spellcheck="false"
                     />
-                    <button type="submit" id="steer-followup-btn" class="primary-btn steer-btn">Queue Follow-up</button>
-                    <button type="button" id="steer-interrupt-btn" class="icon-btn steer-btn" hidden>Interrupt &amp; Steer</button>
+                    <button type="button" id="steer-interrupt-btn" class="ghost-btn steer-btn" hidden>Interrupt</button>
+                    <button type="submit" id="steer-followup-btn" class="primary-btn steer-btn">Queue</button>
                   </form>
                 </div>
               </div>
@@ -172,68 +190,29 @@
 
             <form id="settings-form" class="settings-form" aria-labelledby="settings-heading">
               <div class="settings-top-bar">
-                <div>
-                  <h2 id="settings-heading" class="section-heading">Harnesses & Models Configuration</h2>
-                  <p class="section-hint">
-                    Config file:
-                    <button type="button" id="copy-config-path-btn" class="inline-code-btn mono">loading...</button>
-                  </p>
+                <div class="settings-heading-group">
+                  <h2 id="settings-heading" class="section-heading">Settings</h2>
+                  <p class="section-subtitle">Choose default models, enable CLIs, and expand advanced options only when needed.</p>
                 </div>
                 <div class="settings-actions">
-                  <button type="button" id="probe-all-btn" class="icon-btn">Probe CLIs</button>
-                  <button type="button" id="discover-models-btn" class="icon-btn">Discover Models</button>
-                  <button type="button" id="reset-config-btn" class="icon-btn">Reset Defaults</button>
-                  <button type="submit" id="save-config-btn" class="primary-btn">Save Settings</button>
+                  <button type="button" id="probe-all-btn" class="ghost-btn">Probe CLIs</button>
+                  <button type="button" id="discover-models-btn" class="ghost-btn">Discover Models</button>
+                  <button type="submit" id="save-config-btn" class="primary-btn">Save</button>
                 </div>
               </div>
 
+              <!-- Essentials Card: only the 4 primary controls visible by default -->
               <fieldset class="card-fieldset">
-                <legend>Execution &amp; Advisor Models</legend>
+                <legend>Defaults</legend>
                 <div class="grid-fields">
                   <div class="field field-wide">
-                    <label for="cfg-default-exec">Execution Model (Default Worker)</label>
+                    <label for="cfg-default-exec">Execution Model</label>
                     <select id="cfg-default-exec" name="defaultExecutionProfile"></select>
                   </div>
                   <div class="field field-wide">
-                    <label for="cfg-default-advisor">Advisor Model (Review &amp; Consultation)</label>
+                    <label for="cfg-default-advisor">Advisor Model</label>
                     <select id="cfg-default-advisor" name="defaultAdvisorProfile"></select>
                   </div>
-                  <div class="field field-wide">
-                    <label for="cfg-fallback-exec">Execution Fallback Model (Optional)</label>
-                    <select id="cfg-fallback-exec" name="fallbackExecutionProfile"></select>
-                  </div>
-                  <div class="field field-wide">
-                    <label for="cfg-fallback-advisor">Advisor Fallback Model (Optional)</label>
-                    <select id="cfg-fallback-advisor" name="fallbackAdvisorProfile"></select>
-                  </div>
-                  <div class="field">
-                    <label for="cfg-max-workers">Max Parallel Workers (1–32)</label>
-                    <input id="cfg-max-workers" name="maxWorkers" type="number" min="1" max="32" required />
-                  </div>
-                  <div class="field">
-                    <label for="cfg-timeout">Default Timeout (sec)</label>
-                    <input id="cfg-timeout" name="defaultTimeoutSeconds" type="number" min="10" max="86400" required />
-                  </div>
-                  <div class="field">
-                    <label for="cfg-persistent-timeout">Persistent Timeout (sec)</label>
-                    <input id="cfg-persistent-timeout" name="persistentTimeoutSeconds" type="number" min="60" max="86400" required />
-                  </div>
-                  <div class="field">
-                    <label for="cfg-idle-timeout">Idle Watchdog (sec, 0 = off)</label>
-                    <input id="cfg-idle-timeout" name="defaultIdleTimeoutSeconds" type="number" min="0" max="86400" required />
-                  </div>
-                </div>
-                <div class="checkbox-grid field-spaced">
-                  <div class="field field-checkbox">
-                    <input id="cfg-persist-history" name="persistHistory" type="checkbox" />
-                    <label for="cfg-persist-history">Persist finished job history across restarts</label>
-                  </div>
-                </div>
-              </fieldset>
-
-              <fieldset class="card-fieldset">
-                <legend>Dispatch Policy (Orchestrator Rules)</legend>
-                <div class="grid-fields">
                   <div class="field field-wide">
                     <label for="pol-review-mode">Advisor Review Frequency</label>
                     <select id="pol-review-mode" name="advisorReviewMode">
@@ -242,76 +221,126 @@
                       <option value="off">Off (Explicit user request only)</option>
                     </select>
                   </div>
-                  <div class="field">
-                    <label for="pol-advisor-effort">Advisor Default Effort</label>
-                    <select id="pol-advisor-effort" name="advisorDefaultEffort">
-                      <option value="low">low</option>
-                      <option value="medium">medium</option>
-                      <option value="high">high</option>
-                      <option value="xhigh">xhigh</option>
-                    </select>
-                  </div>
-                  <div class="field">
-                    <label for="pol-advisor-max-effort">Advisor Max Proactive Effort</label>
-                    <select id="pol-advisor-max-effort" name="advisorMaxProactiveEffort">
-                      <option value="low">low</option>
-                      <option value="medium">medium</option>
-                      <option value="high">high</option>
-                      <option value="xhigh">xhigh</option>
-                      <option value="max">max</option>
-                      <option value="ultra">ultra</option>
-                    </select>
-                  </div>
                   <div class="field field-wide">
-                    <label for="pol-gated-efforts">User-Gated Efforts (CSV)</label>
-                    <input id="pol-gated-efforts" name="advisorUserGatedEfforts" type="text" placeholder="max, ultra, persistent" autocapitalize="none" spellcheck="false" />
-                  </div>
-                  <div class="field">
-                    <label for="pol-advisor-retries">Advisor Max Retries on Failure (0–3)</label>
-                    <input id="pol-advisor-retries" name="advisorMaxRetries" type="number" min="0" max="3" required />
+                    <label for="cfg-max-workers">Max Parallel Workers (1–32)</label>
+                    <input id="cfg-max-workers" name="maxWorkers" type="number" min="1" max="32" required />
                   </div>
                 </div>
-                <div class="checkbox-grid field-spaced">
-                  <div class="field field-checkbox">
-                    <input id="pol-parallel" name="enableParallel" type="checkbox" />
-                    <label for="pol-parallel">Enable parallel subtask fan-out</label>
+
+                <!-- Progressive Disclosure: Fallbacks & Timeouts -->
+                <details class="sub-disclosure">
+                  <summary class="sub-disclosure-summary">Fallbacks, Timeouts &amp; History</summary>
+                  <div class="sub-disclosure-body">
+                    <div class="grid-fields">
+                      <div class="field field-wide">
+                        <label for="cfg-fallback-exec">Execution Fallback Model</label>
+                        <select id="cfg-fallback-exec" name="fallbackExecutionProfile"></select>
+                      </div>
+                      <div class="field field-wide">
+                        <label for="cfg-fallback-advisor">Advisor Fallback Model</label>
+                        <select id="cfg-fallback-advisor" name="fallbackAdvisorProfile"></select>
+                      </div>
+                      <div class="field">
+                        <label for="cfg-timeout">Default Timeout (sec)</label>
+                        <input id="cfg-timeout" name="defaultTimeoutSeconds" type="number" min="10" max="86400" required />
+                      </div>
+                      <div class="field">
+                        <label for="cfg-persistent-timeout">Persistent Timeout (sec)</label>
+                        <input id="cfg-persistent-timeout" name="persistentTimeoutSeconds" type="number" min="60" max="86400" required />
+                      </div>
+                      <div class="field">
+                        <label for="cfg-idle-timeout">Idle Watchdog (sec, 0 = off)</label>
+                        <input id="cfg-idle-timeout" name="defaultIdleTimeoutSeconds" type="number" min="0" max="86400" required />
+                      </div>
+                    </div>
+                    <div class="checkbox-grid field-spaced">
+                      <div class="field field-checkbox">
+                        <input id="cfg-persist-history" name="persistHistory" type="checkbox" />
+                        <label for="cfg-persist-history">Persist finished job history across restarts</label>
+                      </div>
+                    </div>
                   </div>
-                  <div class="field field-checkbox">
-                    <input id="pol-skip-frontend" name="skipFrontend" type="checkbox" />
-                    <label for="pol-skip-frontend">Handle frontend / UI tasks locally in Orchestrator</label>
+                </details>
+
+                <!-- Progressive Disclosure: Dispatch Policy -->
+                <details class="sub-disclosure">
+                  <summary class="sub-disclosure-summary">Orchestrator Dispatch Policy</summary>
+                  <div class="sub-disclosure-body">
+                    <div class="grid-fields">
+                      <div class="field">
+                        <label for="pol-advisor-effort">Advisor Default Effort</label>
+                        <select id="pol-advisor-effort" name="advisorDefaultEffort">
+                          <option value="low">low</option>
+                          <option value="medium">medium</option>
+                          <option value="high">high</option>
+                          <option value="xhigh">xhigh</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <label for="pol-advisor-max-effort">Max Proactive Effort</label>
+                        <select id="pol-advisor-max-effort" name="advisorMaxProactiveEffort">
+                          <option value="low">low</option>
+                          <option value="medium">medium</option>
+                          <option value="high">high</option>
+                          <option value="xhigh">xhigh</option>
+                          <option value="max">max</option>
+                          <option value="ultra">ultra</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <label for="pol-advisor-retries">Advisor Retries (0–3)</label>
+                        <input id="pol-advisor-retries" name="advisorMaxRetries" type="number" min="0" max="3" required />
+                      </div>
+                      <div class="field">
+                        <label for="pol-gated-efforts">User-Gated Efforts (CSV)</label>
+                        <input id="pol-gated-efforts" name="advisorUserGatedEfforts" type="text" placeholder="max, ultra, persistent" autocapitalize="none" spellcheck="false" />
+                      </div>
+                    </div>
+                    <div class="checkbox-grid field-spaced">
+                      <div class="field field-checkbox">
+                        <input id="pol-parallel" name="enableParallel" type="checkbox" />
+                        <label for="pol-parallel">Enable parallel subtask fan-out</label>
+                      </div>
+                      <div class="field field-checkbox">
+                        <input id="pol-skip-frontend" name="skipFrontend" type="checkbox" />
+                        <label for="pol-skip-frontend">Handle frontend / UI tasks locally</label>
+                      </div>
+                      <div class="field field-checkbox">
+                        <input id="pol-skip-text" name="skipPureText" type="checkbox" />
+                        <label for="pol-skip-text">Handle pure text / docs locally</label>
+                      </div>
+                      <div class="field field-checkbox">
+                        <input id="pol-skip-trivial" name="skipTrivial" type="checkbox" />
+                        <label for="pol-skip-trivial">Handle trivial Q&amp;A / 1-line tweaks locally</label>
+                      </div>
+                    </div>
+                    <div class="field field-spaced">
+                      <label for="pol-custom-notes">Custom Dispatch Notes</label>
+                      <textarea id="pol-custom-notes" name="customNotes" rows="3" placeholder="e.g. Always consult Advisor for Rust unsafe/FFI or DB schema migrations."></textarea>
+                    </div>
                   </div>
-                  <div class="field field-checkbox">
-                    <input id="pol-skip-text" name="skipPureText" type="checkbox" />
-                    <label for="pol-skip-text">Handle pure text / docs / translations locally</label>
-                  </div>
-                  <div class="field field-checkbox">
-                    <input id="pol-skip-trivial" name="skipTrivial" type="checkbox" />
-                    <label for="pol-skip-trivial">Handle trivial Q&amp;A / 1-line tweaks locally</label>
-                  </div>
-                </div>
-                <div class="field field-spaced">
-                  <label for="pol-custom-notes">Custom Dispatch Notes (Optional instructions read by Orchestrator)</label>
-                  <textarea id="pol-custom-notes" name="customNotes" rows="3" placeholder="e.g. Always consult Advisor for Rust unsafe/FFI or DB schema migrations."></textarea>
-                </div>
+                </details>
               </fieldset>
 
+              <!-- Compact Accordion CLI Harnesses -->
               <fieldset class="card-fieldset">
                 <legend>CLI Harnesses</legend>
-                <div id="harnesses-editor" class="card-stack"></div>
+                <div id="harnesses-editor" class="accordion-stack"></div>
                 <div class="stack-footer">
-                  <button type="button" id="add-harness-btn" class="icon-btn">+ Add Custom Harness</button>
+                  <button type="button" id="add-harness-btn" class="ghost-btn">+ Add Custom Harness</button>
                 </div>
               </fieldset>
 
+              <!-- Compact Accordion Model Profiles -->
               <fieldset class="card-fieldset">
                 <legend>Model Profiles</legend>
                 <div id="discover-panel" class="discover-panel" hidden>
                   <div class="discover-head">
                     <div class="discover-title-wrap">
                       <strong id="discover-summary">Discovered Models</strong>
-                      <span id="discover-sub" class="muted">Select models to import into your profiles</span>
+                      <span id="discover-sub" class="muted">Select models to import</span>
                     </div>
-                    <button type="button" id="discover-close-btn" class="icon-btn">Close</button>
+                    <button type="button" id="discover-close-btn" class="ghost-btn">Close</button>
                   </div>
                   <div class="discover-toolbar">
                     <input
@@ -328,34 +357,42 @@
                   <div id="discover-empty" class="discover-empty" hidden>No matching models discovered.</div>
                   <div class="discover-footer">
                     <div class="discover-footer-left">
-                      <button type="button" id="discover-select-new-btn" class="icon-btn">Select Visible New</button>
-                      <button type="button" id="discover-clear-sel-btn" class="icon-btn">Clear Selection</button>
+                      <button type="button" id="discover-select-new-btn" class="ghost-btn">Select Visible New</button>
+                      <button type="button" id="discover-clear-sel-btn" class="ghost-btn">Clear Selection</button>
                     </div>
                     <button type="button" id="discover-import-btn" class="primary-btn" disabled>Import Selected (0)</button>
                   </div>
                 </div>
-                <div id="models-editor" class="card-stack"></div>
-                <div class="stack-footer stack-footer-gap">
-                  <button type="button" id="add-model-btn" class="icon-btn">+ Add Model Profile</button>
-                  <button type="button" id="discover-models-btn-inline" class="icon-btn">Discover from CLIs</button>
+                <div id="models-editor" class="accordion-stack"></div>
+                <div class="stack-footer">
+                  <button type="button" id="add-model-btn" class="ghost-btn">+ Add Model Profile</button>
+                  <button type="button" id="discover-models-btn-inline" class="ghost-btn">Discover from CLIs</button>
                 </div>
               </fieldset>
 
+              <!-- Advanced Footer: Config Path + Raw JSON + Reset -->
               <details class="card-fieldset raw-json-details">
-                <summary class="prompt-summary">Raw config.json Editor (Advanced)</summary>
-                <div class="field raw-json-body">
-                  <label for="raw-json-textarea">Edit raw JSON directly and click Apply JSON</label>
-                  <textarea
-                    id="raw-json-textarea"
-                    name="rawJson"
-                    rows="14"
-                    class="mono"
-                    autocorrect="off"
-                    autocapitalize="none"
-                    spellcheck="false"
-                  ></textarea>
-                  <div class="stack-footer">
-                    <button type="button" id="apply-raw-json-btn" class="icon-btn">Apply JSON & Save</button>
+                <summary class="sub-disclosure-summary">Advanced &amp; Raw config.json</summary>
+                <div class="raw-json-body">
+                  <p class="section-hint">
+                    Config file:
+                    <button type="button" id="copy-config-path-btn" class="inline-code-btn mono">loading...</button>
+                  </p>
+                  <div class="field field-spaced">
+                    <label for="raw-json-textarea">Edit raw JSON directly and click Apply JSON</label>
+                    <textarea
+                      id="raw-json-textarea"
+                      name="rawJson"
+                      rows="14"
+                      class="mono"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck="false"
+                    ></textarea>
+                  </div>
+                  <div class="stack-footer stack-footer-between">
+                    <button type="button" id="apply-raw-json-btn" class="ghost-btn">Apply JSON &amp; Save</button>
+                    <button type="button" id="reset-config-btn" class="danger-btn">Reset Defaults</button>
                   </div>
                 </div>
               </details>
