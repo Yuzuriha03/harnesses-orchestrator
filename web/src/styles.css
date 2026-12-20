@@ -436,6 +436,29 @@
     border-color: var(--border-primary);
   }
 
+  .job-chain {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 3px;
+    border-radius: var(--radius-md);
+    background: color-mix(in srgb, var(--bg-tertiary) 45%, transparent);
+    border: 1px solid var(--border-secondary);
+  }
+
+  .job-chain-children {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-inline-start: 12px;
+    padding-inline-start: 8px;
+    border-inline-start: 2px solid var(--border-primary);
+  }
+
+  .job-card-child {
+    padding: 6px 8px;
+  }
+
   .job-card-top {
     display: flex;
     align-items: center;

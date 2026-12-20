@@ -154,7 +154,7 @@ const ACTIVE_POLL_MS = 850;
 const IDLE_POLL_MS = 3000;
 const HARNESS_TYPES: HarnessType[] = ['pi', 'codex', 'claude', 'gemini', 'opencode', 'dsh', 'custom'];
 
-const app = new App({ name: 'Workers Monitor', version: '0.5.0' }, {});
+const app = new App({ name: 'Workers Monitor', version: '0.6.0' }, {});
 
 let activeTab: MainTab = 'workers';
 let jobs: JobSummary[] = [];
@@ -420,69 +420,165 @@ function renderCounters(): void {
   el.totalCount.textContent = String(jobs.length);
 }
 
+function groupJobChains(visible: JobSummary[]): JobSummary[][] {
+  if (visible.length <= 1) return visible.map((j) => [j]);
+  const byId = new Map(visible.map((j) => [j.job_id, j]));
+  const parent = new Map<string, string>();
+  const find = (id: string): string => {
+    let cur = id;
+    while (parent.get(cur) && parent.get(cur) !== cur) {
+      cur = parent.get(cur)!;
+    }
+    let walk = id;
+    while (parent.get(walk) && parent.get(walk) !== cur) {
+      const next = parent.get(walk)!;
+      parent.set(walk, cur);
+      walk = next;
+    }
+    return cur;
+  };
+  const union = (a: string, b: string): void => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent.set(rb, ra);
+  };
+
+  for (const job of visible) parent.set(job.job_id, job.job_id);
+
+  const firstBySession = new Map<string, string>();
+  for (const job of visible) {
+    if (job.steered_from_job_id && byId.has(job.steered_from_job_id)) {
+      union(job.job_id, job.steered_from_job_id);
+    }
+    if (job.steered_to_job_id && byId.has(job.steered_to_job_id)) {
+      union(job.job_id, job.steered_to_job_id);
+    }
+    if (job.session_id) {
+      const sKey = `${job.backend}\0${job.session_id}`;
+      const existing = firstBySession.get(sKey);
+      if (existing) union(job.job_id, existing);
+      else firstBySession.set(sKey, job.job_id);
+    }
+  }
+
+  const buckets = new Map<string, JobSummary[]>();
+  for (const job of visible) {
+    const root = find(job.job_id);
+    const list = buckets.get(root);
+    if (list) list.push(job);
+    else buckets.set(root, [job]);
+  }
+
+  const chains = [...buckets.values()].map((group) => {
+    group.sort((a, b) => {
+      if (a.steered_to_job_id === b.job_id || b.steered_from_job_id === a.job_id) return -1;
+      if (b.steered_to_job_id === a.job_id || a.steered_from_job_id === b.job_id) return 1;
+      return a.started_at_ms - b.started_at_ms;
+    });
+    return group;
+  });
+
+  chains.sort((a, b) => {
+    const maxA = Math.max(...a.map((j) => j.started_at_ms));
+    const maxB = Math.max(...b.map((j) => j.started_at_ms));
+    return maxB - maxA;
+  });
+
+  return chains;
+}
+
+function buildJobCardButton(
+  job: JobSummary,
+  options: { childTurn?: number; chainCount?: number } = {},
+): HTMLButtonElement {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = options.childTurn ? 'job-card job-card-child' : 'job-card';
+  if (job.job_id === selectedJobId) {
+    btn.setAttribute('aria-current', 'true');
+  }
+  btn.addEventListener('click', () => {
+    void selectJob(job.job_id);
+  });
+
+  const top = document.createElement('div');
+  top.className = 'job-card-top';
+
+  const titleWrap = document.createElement('div');
+  titleWrap.className = 'job-card-title-wrap';
+
+  const dot = document.createElement('span');
+  dot.className = 'status-dot';
+  dot.dataset.status = job.status;
+  dot.setAttribute('aria-hidden', 'true');
+
+  const title = document.createElement('span');
+  title.className = 'job-card-title';
+  const prefix = options.childTurn ? `↳ #${options.childTurn} ` : '';
+  title.textContent = `${prefix}${job.label || job.job_id}`;
+  titleWrap.append(dot, title);
+
+  const elapsed = document.createElement('span');
+  elapsed.className = 'mono muted';
+  elapsed.textContent = formatElapsed(job.elapsed_seconds);
+
+  top.append(titleWrap, elapsed);
+
+  const sub = document.createElement('div');
+  sub.className = 'job-card-sub';
+  const modelSpan = document.createElement('span');
+  modelSpan.className = 'job-card-model';
+  const effortPart = job.reasoning_effort ? ` · ${job.reasoning_effort}` : '';
+  const histTag = job.from_history ? ' · saved' : '';
+  const queuedPart = (job.pending_followups ?? 0) > 0 ? ` · ${job.pending_followups} queued` : '';
+  const chainPart =
+    options.chainCount && options.chainCount > 1 ? ` · ${options.chainCount} turns` : '';
+  modelSpan.textContent = `${backendLabel(job.backend)} · ${job.model}${effortPart}${queuedPart}${chainPart}${histTag}`;
+  sub.append(modelSpan);
+
+  const tokText = formatTokens(job.usage);
+  if (tokText) {
+    const tokSpan = document.createElement('span');
+    tokSpan.className = 'mono';
+    tokSpan.textContent = tokText;
+    sub.append(tokSpan);
+  }
+
+  const activity = document.createElement('div');
+  activity.className = 'job-card-activity';
+  activity.textContent = job.last_activity || job.prompt_preview || job.status;
+
+  btn.append(top, sub, activity);
+  return btn;
+}
+
 function renderJobList(): void {
   renderCounters();
   const visible = jobs.filter(matchesFilter);
   el.emptyList.hidden = visible.length > 0;
   el.jobList.replaceChildren();
 
-  for (const job of visible) {
+  const chains = groupJobChains(visible);
+  for (const chain of chains) {
     const li = document.createElement('li');
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'job-card';
-    if (job.job_id === selectedJobId) {
-      btn.setAttribute('aria-current', 'true');
-    }
-    btn.addEventListener('click', () => {
-      void selectJob(job.job_id);
-    });
-
-    const top = document.createElement('div');
-    top.className = 'job-card-top';
-
-    const titleWrap = document.createElement('div');
-    titleWrap.className = 'job-card-title-wrap';
-
-    const dot = document.createElement('span');
-    dot.className = 'status-dot';
-    dot.dataset.status = job.status;
-    dot.setAttribute('aria-hidden', 'true');
-
-    const title = document.createElement('span');
-    title.className = 'job-card-title';
-    title.textContent = job.label || job.job_id;
-    titleWrap.append(dot, title);
-
-    const elapsed = document.createElement('span');
-    elapsed.className = 'mono muted';
-    elapsed.textContent = formatElapsed(job.elapsed_seconds);
-
-    top.append(titleWrap, elapsed);
-
-    const sub = document.createElement('div');
-    sub.className = 'job-card-sub';
-    const modelSpan = document.createElement('span');
-    modelSpan.className = 'job-card-model';
-    const effortPart = job.reasoning_effort ? ` · ${job.reasoning_effort}` : '';
-    const histTag = job.from_history ? ' · saved' : '';
-    modelSpan.textContent = `${backendLabel(job.backend)} · ${job.model}${effortPart}${histTag}`;
-    sub.append(modelSpan);
-
-    const tokText = formatTokens(job.usage);
-    if (tokText) {
-      const tokSpan = document.createElement('span');
-      tokSpan.className = 'mono';
-      tokSpan.textContent = tokText;
-      sub.append(tokSpan);
+    if (chain.length === 1) {
+      li.append(buildJobCardButton(chain[0]));
+      el.jobList.append(li);
+      continue;
     }
 
-    const activity = document.createElement('div');
-    activity.className = 'job-card-activity';
-    activity.textContent = job.last_activity || job.prompt_preview || job.status;
+    li.className = 'job-chain';
+    li.append(buildJobCardButton(chain[0], { chainCount: chain.length }));
 
-    btn.append(top, sub, activity);
-    li.append(btn);
+    const childrenList = document.createElement('ul');
+    childrenList.className = 'job-chain-children';
+    childrenList.setAttribute('role', 'list');
+    for (let i = 1; i < chain.length; i += 1) {
+      const childLi = document.createElement('li');
+      childLi.append(buildJobCardButton(chain[i], { childTurn: i + 1 }));
+      childrenList.append(childLi);
+    }
+    li.append(childrenList);
     el.jobList.append(li);
   }
 }

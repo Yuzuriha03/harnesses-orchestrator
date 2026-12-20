@@ -112,12 +112,25 @@ function redactValue(value: unknown, secrets: readonly string[]): unknown {
   return value;
 }
 
+function orderSecrets(secrets: readonly string[]): string[] {
+  return [...new Set(secrets.filter((secret) => secret.length > 0))]
+    .sort((a, b) => b.length - a.length);
+}
+
+export function redactTextSecrets(
+  text: string,
+  secrets: readonly string[],
+): string {
+  const ordered = orderSecrets(secrets);
+  if (ordered.length === 0) return text;
+  return redactString(text, ordered);
+}
+
 export function redactSnapshotSecrets(
   snapshot: JobSnapshot,
   secrets: readonly string[],
 ): JobSnapshot {
-  const ordered = [...new Set(secrets.filter((secret) => secret.length > 0))]
-    .sort((a, b) => b.length - a.length);
+  const ordered = orderSecrets(secrets);
   if (ordered.length === 0) return snapshot;
   return redactValue(snapshot, ordered) as JobSnapshot;
 }

@@ -28,7 +28,7 @@
   - **Configurable Dispatch Policy**: Tune Advisor review frequency (`off` / `selective` / `always`), Advisor default & max proactive effort, user-gated efforts (`max`/`ultra`/`persistent`), max failure retries, parallel fan-out, local-only exceptions (`skipFrontend` / `skipPureText` / `skipTrivial`), and freeform `customNotes`—all editable in **Workers Monitor → Settings** or `config.json` with instant hot reload.
 - **Real-Time Side Pane — Workers Monitor (MCP App)**:
   - Watch up to **10+ concurrent workers** stream live inside Antigravity's side pane (`aux_pane`) or sidebar (`global`).
-  - Features search & status filters, event-kind toggles (`Thinking` / `Tools` / `Messages` / `Errors`), **mid-run Steer / Follow-up** (`Queue Follow-up` & `Interrupt & Steer`), **token usage telemetry** (`input` / `output` / `reasoning`), one-click **Copy Session ID / Output / Export Markdown**, **Send to Chat**, **Worktree Diff & Cleanup**, process-tree cancellation, and **persistent job history** across restarts.
+  - Features search & status filters, **grouped session/steer chains**, event-kind toggles (`Thinking` / `Tools` / `Messages` / `Errors`), **mid-run Steer / Follow-up** (`Queue Follow-up` & `Interrupt & Steer`), **token usage telemetry** (`input` / `output` / `reasoning`), one-click **Copy Session ID / Output / Export Markdown**, **Send to Chat**, **Worktree Diff & Cleanup**, process-tree cancellation, and **persistent job history** across restarts.
 - **Zero-Dependency Cross-Platform Runtime**: Written in strict TypeScript and bundled with `esbuild` into a single `server.mjs` using only Node.js built-ins—runs identically on Windows, macOS, and Linux.
 
 ---
@@ -39,8 +39,8 @@
 Antigravity Main Model (Orchestrator)
   │
   ├── Model-Visible MCP Tools (harnesses-orchestrator_workers)
-  │     ├── worker_start / worker_wait / worker_status  (Async semaphore-bounded parallel pool)
-  │     ├── worker_steer                                (Mid-run queued follow-up or interrupt & resume)
+  │     ├── worker_start / worker_wait / worker_status  (Async parallel pool, mode=all|any, tail_events)
+  │     ├── worker_steer / worker_cancel                (Mid-run followup/interrupt steering & pool cancellation)
   │     ├── worker_exec / worker_resume                 (Sync/async single-task & auto-routed session resume)
   │     ├── worker_list_harnesses                       (Live discovery of enabled harnesses & models)
   │     └── open_monitor                                (Opens Workers Monitor side pane)
@@ -102,11 +102,12 @@ After installation:
 | Tool | Purpose |
 | --- | --- |
 | `worker_start` | Launch an async background worker (supports `role: "execution" | "advisor"`, `harness`, `model`, `reasoning_effort`, `sandbox`, `worktree`) and return `job_id` immediately. |
-| `worker_wait` | Wait for one or more `job_ids` with configurable `timeout_seconds` and collect results. |
-| `worker_status` | Poll current status (`queued` / `running` / `done` / `error` / `cancelled`) and elapsed time. |
+| `worker_wait` | Wait for one or more `job_ids` with configurable `timeout_seconds` and `mode: "all" \| "any"` (collect all results or process each worker as soon as it finishes). |
+| `worker_status` | Poll current status (`queued` / `running` / `done` / `error` / `cancelled`), elapsed time, and optional `tail_events` (last N redacted events) to inspect live progress. |
 | `worker_exec` | Run a single fast task synchronously while still streaming live in Workers Monitor. |
 | `worker_resume` | Resume a prior session by `session_id` (supports `async: true` for long follow-ups; auto-routes back to the original harness & model). |
 | `worker_steer` | Steer an active, queued, or finished worker (`mode: "followup"` queues an automatic follow-up resume once the current turn finishes; `mode: "interrupt"` stops cleanly and immediately resumes the session while preserving its worktree). |
+| `worker_cancel` | Cancel one or more queued or running worker jobs (terminates process trees, clears queued follow-ups, and frees pool slots immediately). |
 | `worker_list_harnesses` | Inspect currently enabled harnesses, model profiles, `defaultExecutionProfile` / `defaultAdvisorProfile`, live `policy`, and concurrency limits (credentials/env strictly redacted). |
 | `open_monitor` | Open or focus the **Workers Monitor** MCP App side pane (`aux_pane` & `global`). |
 

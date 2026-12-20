@@ -154,6 +154,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           items: { type: "string" },
           description: "Optional list of job ids to inspect.",
         },
+        tail_events: {
+          type: "integer",
+          minimum: 0,
+          maximum: 50,
+          description:
+            "Optional number of recent timeline events (0-50) to include per job so the Orchestrator can inspect live progress (thinking, tool calls, tool results, errors) before deciding whether to steer or cancel.",
+        },
       },
     },
   },
@@ -174,8 +181,39 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           minimum: 1,
           description: "Maximum seconds to wait. Defaults to 600.",
         },
+        mode: {
+          type: "string",
+          enum: ["all", "any"],
+          default: "all",
+          description:
+            "'all' waits for every job_id to finish (default). 'any' returns as soon as any single specified job finishes so the Orchestrator can process completed results while slower jobs keep running.",
+        },
       },
       required: ["job_ids"],
+    },
+  },
+  {
+    name: "worker_cancel",
+    description:
+      "Cancel one or more queued or running worker jobs (terminating child process trees, clearing queued follow-ups, and releasing worker pool slots immediately).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Single job id to cancel (alternative to job_ids).",
+        },
+        job_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "One or more job ids to cancel.",
+        },
+        reason: {
+          type: "string",
+          description:
+            "Optional concise reason for cancellation (defaults to 'Cancelled by orchestrator.').",
+        },
+      },
     },
   },
   {

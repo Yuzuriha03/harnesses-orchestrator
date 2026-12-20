@@ -24,7 +24,11 @@ import {
 } from "./html.ts";
 import { errorMessage, formatJsonText } from "./util.ts";
 import { ConfigStore, collectHarnessEnvSecrets } from "./user-config.ts";
-import { HistoryStore, HISTORY_FILENAME } from "./history.ts";
+import {
+  HistoryStore,
+  HISTORY_FILENAME,
+  redactTextSecrets,
+} from "./history.ts";
 import { probeHarnesses } from "./probe.ts";
 import { discoverModels } from "./model-discovery.ts";
 import type {
@@ -106,14 +110,24 @@ function formatJobBlock(job: Job): string {
 }
 
 type WaitOutcome = "done" | "timeout" | "cancelled";
+type WaitMode = "all" | "any";
+
+function clipWithEllipsis(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, Math.max(0, maxChars - 1))}…`;
+}
 
 function waitForJobsDone(
   jobs: Job[],
   timeoutMs: number,
   signal?: AbortSignal,
+  mode: WaitMode = "all",
 ): Promise<WaitOutcome> {
   const active = jobs.filter((job) => !isTerminalStatus(job.status));
   if (active.length === 0) return Promise.resolve("done");
+  if (mode === "any" && jobs.some((job) => isTerminalStatus(job.status))) {
+    return Promise.resolve("done");
+  }
   if (signal?.aborted) return Promise.resolve("cancelled");
 
   return new Promise<WaitOutcome>((resolve) => {
@@ -133,6 +147,12 @@ function waitForJobsDone(
     };
 
     const checkDone = (): void => {
+      if (mode === "any") {
+        if (jobs.some((job) => isTerminalStatus(job.status))) {
+          finish("done");
+        }
+        return;
+      }
       if (jobs.every((job) => isTerminalStatus(job.status))) {
         finish("done");
       }
@@ -1019,6 +1039,7 @@ export class OrchestratorServer {
       typeof args.timeout_seconds === "number"
         ? args.timeout_seconds
         : 600;
+    const mode: WaitMode = args.mode === "any" ? "any" : "all";
 
     const found: Job[] = [];
     const blocks: string[] = [];
@@ -1035,13 +1056,27 @@ export class OrchestratorServer {
       found,
       timeoutSeconds * 1000,
       signal,
+      mode,
     );
     const timedOut = outcome === "timeout";
     const cancelled = outcome === "cancelled";
+    const completedIds = found
+      .filter((job) => isTerminalStatus(job.status))
+      .map((job) => job.job_id);
+    const activeIds = found
+      .filter((job) => !isTerminalStatus(job.status))
+      .map((job) => job.job_id);
 
     const summaries: JobSummary[] = [];
     for (const job of found) {
-      blocks.push(formatJobBlock(job));
+      if (mode === "any" && !timedOut && !cancelled && !isTerminalStatus(job.status)) {
+        const title = job.label ? `${job.label} (${job.job_id})` : job.job_id;
+        blocks.push(
+          `Job ${title} [${job.status}] is still active — ${job.last_activity}`,
+        );
+      } else {
+        blocks.push(formatJobBlock(job));
+      }
       summaries.push(job.summary());
     }
     if (timedOut) {
@@ -1061,6 +1096,9 @@ export class OrchestratorServer {
     const structured: Record<string, unknown> = {
       jobs: summaries as unknown as unknown[],
       timed_out: timedOut,
+      mode,
+      completed_ids: completedIds,
+      active_ids: activeIds,
     };
     if (cancelled) structured.cancelled = true;
     return textResult(blocks.join("\n\n"), structured);
@@ -1070,19 +1108,57 @@ export class OrchestratorServer {
     const ids = Array.isArray(args.job_ids)
       ? (args.job_ids as string[])
       : null;
+    const rawTail =
+      typeof args.tail_events === "number" && Number.isInteger(args.tail_events)
+        ? args.tail_events
+        : 0;
+    const tailEvents = rawTail > 0 ? Math.min(50, Math.max(1, rawTail)) : 0;
+    const secrets =
+      tailEvents > 0 ? collectHarnessEnvSecrets(this.currentConfig()) : [];
+    const withRecentEvents = (
+      job: Job,
+      summary: JobSummary,
+    ): JobSummary | (JobSummary & { recent_events: unknown[] }) => {
+      if (tailEvents <= 0) return summary;
+      const redactedSummary: Record<string, unknown> = { ...summary };
+      for (const [key, value] of Object.entries(redactedSummary)) {
+        if (typeof value === "string") {
+          redactedSummary[key] = redactTextSecrets(value, secrets);
+        }
+      }
+      const recent = job.events.slice(-tailEvents).map((event) => ({
+        seq: event.seq,
+        ts_ms: event.ts_ms,
+        kind: event.kind,
+        title: redactTextSecrets(event.title, secrets),
+        text: clipWithEllipsis(
+          redactTextSecrets(event.text ?? "", secrets),
+          400,
+        ),
+      }));
+      return {
+        ...(redactedSummary as unknown as JobSummary),
+        recent_events: recent,
+      };
+    };
 
     if (!ids) {
-      const jobs = this.manager.listSummaries();
+      const summaries = this.manager.listSummaries();
+      const jobs = summaries.map((summary) => {
+        const job = this.manager.get(summary.job_id);
+        return job ? withRecentEvents(job, summary) : summary;
+      });
       return textResult(formatJsonText(jobs), {
         jobs: jobs as unknown as unknown[],
       });
     }
 
-    const jobs: JobSummary[] = [];
+    const jobs: Array<JobSummary | (JobSummary & { recent_events: unknown[] })> =
+      [];
     const missing: string[] = [];
     for (const id of ids) {
       const job = this.manager.get(id);
-      if (job) jobs.push(job.summary());
+      if (job) jobs.push(withRecentEvents(job, job.summary()));
       else missing.push(id);
     }
     const structured: Record<string, unknown> = {
@@ -1094,6 +1170,69 @@ export class OrchestratorServer {
         ? `${formatJsonText(jobs)}\nMissing job ids: ${missing.join(", ")}`
         : formatJsonText(jobs);
     return textResult(text, structured);
+  }
+
+  private cancelJobs(args: Record<string, unknown>): ToolResult {
+    const rawIds: string[] = [];
+    if (typeof args.job_id === "string") rawIds.push(args.job_id);
+    if (Array.isArray(args.job_ids)) {
+      for (const entry of args.job_ids) {
+        if (typeof entry === "string") rawIds.push(entry);
+      }
+    }
+    const jobIds: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawIds) {
+      const id = raw.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      jobIds.push(id);
+    }
+    if (jobIds.length === 0) {
+      return errorResult("Provide 'job_id' or a non-empty 'job_ids' array.");
+    }
+
+    const rawReason =
+      typeof args.reason === "string" ? args.reason.trim() : "";
+    const reason = rawReason
+      ? rawReason.slice(0, 200)
+      : "Cancelled by orchestrator.";
+
+    const results: Array<{
+      job_id: string;
+      cancelled: boolean;
+      status: string;
+    }> = [];
+    const missing: string[] = [];
+    const lines: string[] = [];
+    for (const id of jobIds) {
+      const job = this.manager.get(id);
+      if (!job) {
+        missing.push(id);
+        continue;
+      }
+      const outcome = this.manager.cancelJob(job, reason);
+      results.push({
+        job_id: id,
+        cancelled: outcome.cancelled,
+        status: outcome.status,
+      });
+      lines.push(
+        outcome.cancelled
+          ? `Cancelled job ${id}.`
+          : `Job ${id} is already ${outcome.status}.`,
+      );
+    }
+    if (missing.length > 0) {
+      lines.push(`Missing job ids: ${missing.join(", ")}`);
+    }
+    const cancelledCount = results.filter((entry) => entry.cancelled).length;
+    const structured: Record<string, unknown> = {
+      results,
+      cancelled_count: cancelledCount,
+    };
+    if (missing.length > 0) structured.missing = missing;
+    return textResult(lines.join("\n"), structured);
   }
 
   private appGetJob(args: Record<string, unknown>): ToolResult {
@@ -1384,6 +1523,8 @@ export class OrchestratorServer {
           return this.jobStatus(args);
         case "worker_wait":
           return await this.waitForJobs(args, inflight?.controller.signal);
+        case "worker_cancel":
+          return this.cancelJobs(args);
         case "worker_resume":
           return args.async === true
             ? this.startResumeAsync(args)

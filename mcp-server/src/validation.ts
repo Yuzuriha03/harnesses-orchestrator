@@ -85,7 +85,10 @@ export function validateToolArguments(
       }
       if (prop.items?.type === "string") {
         for (const item of value) {
-          if (typeof item !== "string" || !item.trim()) {
+          if (
+            typeof item !== "string" ||
+            (!item.trim() && name !== "worker_cancel")
+          ) {
             throw new Error(`'${key}' must be an array of non-empty strings.`);
           }
         }
