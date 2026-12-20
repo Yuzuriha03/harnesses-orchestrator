@@ -399,8 +399,13 @@
 
   @container shell (min-width: 680px) {
     .workspace {
-      grid-template-columns: 252px minmax(0, 1fr);
+      grid-template-columns: minmax(0, 1fr) 264px;
       grid-template-rows: minmax(0, 1fr);
+    }
+
+    .detail {
+      grid-column: 1;
+      grid-row: 1;
     }
   }
 
@@ -417,8 +422,10 @@
 
   @container shell (min-width: 680px) {
     .sidebar {
+      grid-column: 2;
+      grid-row: 1;
       border-block-end: 0;
-      border-inline-end: 1px solid var(--hairline);
+      border-inline-start: 1px solid var(--hairline);
       max-block-size: none;
     }
   }
