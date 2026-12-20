@@ -50,7 +50,6 @@ const statusIconEl = document.getElementById('status-icon') as HTMLSpanElement;
 const titleEl = document.getElementById('card-title') as HTMLSpanElement;
 const modelEl = document.getElementById('card-model') as HTMLSpanElement;
 const subEl = document.getElementById('card-sub') as HTMLDivElement;
-const stopBtn = document.getElementById('stop-btn') as HTMLButtonElement;
 const drawerEl = document.getElementById('inline-drawer') as HTMLDivElement;
 const drawerMetaEl = document.getElementById('drawer-meta') as HTMLSpanElement;
 const drawerCloseBtn = document.getElementById('drawer-close-btn') as HTMLButtonElement;
@@ -458,7 +457,6 @@ function renderCard(): void {
   modelEl.textContent = modelText;
   modelEl.hidden = !modelText;
 
-  stopBtn.hidden = !running || !currentJobId;
   latestLivePhrase = computeLatestActivity();
   updateSubtitleOnly();
 
@@ -591,18 +589,6 @@ cardEl.addEventListener('keydown', (e) => {
     e.preventDefault();
     void openInMonitorOrExpand();
   }
-});
-
-stopBtn.addEventListener('click', (e) => {
-  e.stopPropagation();
-  if (!currentJobId) return;
-  stopBtn.disabled = true;
-  void app
-    .callServerTool({ name: 'app_cancel_job', arguments: { job_id: currentJobId } })
-    .then(() => pollJobOnce())
-    .finally(() => {
-      stopBtn.disabled = false;
-    });
 });
 
 drawerCloseBtn.addEventListener('click', () => {

@@ -111,11 +111,6 @@ body {
   outline-offset: 1px;
 }
 
-.worker-card[data-running="true"]:hover .card-model,
-.worker-card[data-running="true"]:focus-within .card-model {
-  opacity: 0;
-}
-
 .worker-card[data-status="error"] {
   border-color: color-mix(in srgb, var(--tone-danger) 38%, transparent);
   background: color-mix(in srgb, var(--tone-danger) 8%, var(--card-bg));
@@ -205,45 +200,6 @@ body {
 
 .worker-card[data-status="error"] .card-sub {
   color: var(--tone-danger);
-}
-
-.stop-btn {
-  position: absolute;
-  inset-block-start: 50%;
-  inset-inline-end: 8px;
-  transform: translateY(-50%);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  inline-size: 26px;
-  block-size: 26px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--text-secondary);
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity 140ms ease, background-color 140ms ease, color 140ms ease;
-}
-
-.stop-btn[hidden] {
-  display: none;
-}
-
-.worker-card:hover .stop-btn,
-.worker-card:focus-within .stop-btn,
-.stop-btn:focus-visible {
-  opacity: 1;
-}
-
-.stop-btn:hover {
-  background: color-mix(in srgb, var(--tone-danger) 16%, transparent);
-  color: var(--tone-danger);
-}
-
-.stop-btn:disabled {
-  opacity: 0.35;
-  cursor: default;
 }
 
 /* Inline fallback drawer (only shown when host cannot open aux pane) */
