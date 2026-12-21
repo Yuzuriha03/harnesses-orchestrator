@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { SERVER_INFO } from "../config.ts";
 import type { HarnessConfig } from "../user-config.ts";
 import type { SandboxMode, StreamSink, TokenUsage } from "../types.ts";
 import { contentToText, extractErrorDetail, formatToolArgs } from "../util.ts";
@@ -467,7 +468,7 @@ export class AcpSessionDriver {
         protocolVersion: 1,
         clientInfo: {
           name: "harnesses-orchestrator",
-          version: "0.8.0",
+          version: SERVER_INFO.version,
         },
         clientCapabilities: {},
       },

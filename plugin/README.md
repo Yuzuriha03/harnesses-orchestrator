@@ -4,17 +4,17 @@ Orchestrate external coding CLIs in parallel from Antigravity with a real-time *
 
 ## Features
 
-- **3-Tier Progressive CLI Compatibility**
-  - **13 Native CLI Drivers**: Pi CLI, OpenAI Codex CLI, Claude Code, DeepSeek Harness (`dsh`), Gemini CLI, OpenCode, GitHub Copilot CLI, Cursor CLI, Qwen Code, Kimi CLI, Factory Droid, Amp CLI, and Goose CLI.
-  - **Universal ACP Protocol (`type: "acp"`)**: Connect any Agent Client Protocol coding agent over JSON-RPC stdio with sandbox-enforced permissions and session resume.
+- **3-Tier Progressive CLI Compatibility (Native Bidirectional First, Automatic One-Shot Fallback)**
+  - **13 Native CLI Drivers with Primary Bidirectional Sessions**: Pi CLI (`--mode rpc`), OpenAI Codex CLI (`app-server --listen stdio://`), Claude Code / Qwen Code / Amp CLI (bidirectional `stream-json`), Factory Droid (`stream-jsonrpc`), and DeepSeek Harness (`dsh`), Gemini CLI, OpenCode, GitHub Copilot CLI, Cursor CLI, Kimi CLI, and Goose CLI (persistent multi-turn `acp`) — backed by a warm `LiveSessionPool` for zero-cold-start multi-turn `ResumeTask` / rework and automatic pre-turn fallback to each CLI's legacy one-shot driver.
+  - **Universal ACP Protocol (`type: "acp"`)**: Connect any Agent Client Protocol coding agent over persistent JSON-RPC stdio with sandbox-enforced permissions and `session/load` resume.
   - **Custom CLI Templates (`type: "custom"`)**: Plug in any other CLI (with built-in presets for Aider, Continue CLI, Kiro CLI, and Mistral Vibe) via shell-free `argsTemplate` execution (`shell: false`).
-- **Execution & Advisor Role Split**
-  - Route coding, debugging, refactoring, tests, and parallel fan-out to your configured **Execution** model (`role: "execution"`, defaults to `sandbox: "workspace-write"`).
+- **Execution & Advisor Role Split + Configurable Delegation Modes**
+  - Route coding, debugging, refactoring, tests, and parallel fan-out to your configured **Execution** model (`role: "execution"`, defaults to `sandbox: "workspace-write"`), with configurable **Delegation mode** (`on-demand` / `prefer-workers` / `strict-workers`) and warm-session `ResumeTask` rework loops.
   - Escalate high-risk diffs, architecture questions, or second-opinion audits to an independent **Advisor** model (`role: "advisor"`, defaults to `sandbox: "read-only"`), with configurable review frequency (`off` / `selective` / `always`), proactive effort caps, and user-gated efforts.
-- **Live Workers Monitor, Usage Analytics & Settings (MCP App)**
-  - Stream multiple concurrent workers grouped by main conversation, inspect active `sandbox` badges and AGY-style tool/terminal steps, send mid-run **Follow-up** or **Interrupt & Steer** instructions, and review or conflict-check isolated Git `worktree` changes.
+- **Live Workers Monitor, Editable Steer Queue, Usage Analytics & Settings (MCP App)**
+  - Stream multiple concurrent workers grouped by main conversation, inspect active `sandbox` and protocol transport badges, send live mid-turn **Steer (`Steer live`)**, **Warm Interrupt & Steer**, or manage the **Editable Follow-up Queue** (inline edit, reorder up/down, remove, clear), and review or conflict-check isolated Git `worktree` changes.
   - Track external CLI token consumption, cache hit rates, TTFT, active generation TPS, and per-conversation breakdowns in the **Usage** tab.
-  - Configure harnesses, models, default sandbox, and dispatch policies in **Settings** (automatic probing is limited to enabled CLIs; full multi-CLI probing and local model discovery run only on explicit user action).
+  - Configure harnesses (including per-harness `auto` / `bidirectional` / `oneshot` transport), models, default sandbox, and dispatch policies in **Settings** (automatic probing is limited to enabled CLIs; full multi-CLI probing and local model discovery run only on explicit user action).
 
 ## Prerequisites
 
@@ -34,9 +34,9 @@ Orchestrate external coding CLIs in parallel from Antigravity with a real-time *
 | Tool | Purpose |
 | --- | --- |
 | `StartTask` | Launch an async background worker (`role`, `harness`, `model`, `reasoning_effort`, `sandbox`, `worktree`, `context_files`). |
-| `WaitTasks` | Wait for one or more workers (`mode: "all" \| "any"`) with live progress notifications. |
-| `CheckTasks` | Inspect worker status, elapsed time, sandbox mode, and recent redacted events (`tail_events`). |
-| `SteerTask` | Queue a follow-up (`followup`) or interrupt and redirect (`interrupt`) an active worker session. |
+| `WaitTasks` | Wait for one or more workers (`mode: "all" \| "any"`) with live progress notifications and zero-poll background `wait.mjs` wakeup support. |
+| `CheckTasks` | Inspect worker status, elapsed time, sandbox & transport mode, queued follow-ups, and recent redacted events (`tail_events`). |
+| `SteerTask` | Inject live mid-turn steering (`steer`), queue after the turn (`followup`), warm-interrupt and redirect (`interrupt`), or edit/reorder/remove/clear queued follow-ups (`edit_followup`, `remove_followup`, `replace_queue`, `clear_queue`). |
 | `CancelTask` | Stop queued or running workers and release pool slots immediately. |
 | `RunTask` / `ResumeTask` | Run a single fast task synchronously or resume an existing worker session by `session_id`. |
 | `ListHarnesses` | Inspect enabled harnesses, model profiles, default sandbox, and live dispatch policy. |

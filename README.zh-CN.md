@@ -5,7 +5,7 @@
 <h1 align="center">Harnesses Orchestrator</h1>
 
 <p align="center">
-  <strong>跨平台 Antigravity 插件与 MCP App：自由接入并并发编排各类编程 CLI（Pi、Codex、DeepSeek Harness、Claude Code、Gemini CLI、OpenCode 及自定义 CLI），内置实时流式 Workers Monitor 与可视化配置面板。</strong>
+  <strong>跨平台 Antigravity 插件与 MCP App：基于原生双向常驻会话并发编排 13 款主流编程 CLI、ACP 代理与自定义模板，内置实时 Workers Monitor、可视化插话队列、Usage 统计与策略配置面板。</strong>
 </p>
 
 <p align="center">
@@ -40,24 +40,25 @@
 Antigravity 主模型（Orchestrator）
   │
   ├── 模型可见 MCP 工具（harnesses-orchestrator_run）
-  │     ├── StartTask / WaitTasks / CheckTasks          （信号量并发任务池，支持 mode=all|any、tail_events 与实时进度通知）
-  │     ├── SteerTask / CancelTask                      （运行中排队续接 / 打断纠偏与主模型主动取消）
-  │     ├── RunTask / ResumeTask                        （单任务同步/异步执行与按 session_id 自动路由续接）
-  │     ├── ListHarnesses                               （动态查询已启用 Harness 与模型清单）
+  │     ├── StartTask / WaitTasks / CheckTasks          （信号量并发任务池，支持 mode=all|any、零轮询 wait.mjs 与 tail_events）
+  │     ├── SteerTask / CancelTask                      （轮中实时插话、热中止纠偏、可视化队列编辑与任务取消）
+  │     ├── RunTask / ResumeTask                        （单任务同步/异步执行与 LiveSessionPool 热会话零冷启动续接）
+  │     ├── ListHarnesses                               （动态查询已启用 Harness、模型清单与实时调度策略）
   │     └── OpenMonitor                                 （打开 Workers Monitor 侧栏面板）
   │
-  ├── 三层 Harness 驱动层（原生 → ACP 协议 → 自定义模板，严格 LF 分帧流式解析）
-  │     ├── Tier 1 · 原生驱动 (13)  Pi、Codex、DSH、Claude、Gemini、OpenCode、Copilot、Cursor、Qwen、Kimi、Droid、Amp、Goose
-  │     ├── Tier 2 · ACP 通用协议   JSON-RPC stdio 标准接入（沙箱权限裁决、session/load 续接）
+  ├── 三层 Harness 驱动层（原生双向常驻 + LiveSessionPool → 握手失败自动回退单轮）
+  │     ├── Tier 1 · 原生驱动 (13)  Pi (rpc)、Codex (app-server)、Claude/Qwen/Amp (stream-json)、Droid (jsonrpc)、Gemini/OpenCode/DSH/Copilot/Cursor/Kimi/Goose (acp)
+  │     ├── Tier 2 · ACP 通用协议   常驻多轮 JSON-RPC stdio 接入（沙箱逐工具权限裁决、session/load 续接）
   │     └── Tier 3 · 自定义模板     argsTemplate + stdin/arg + jsonl/text（自动纯文本降级与一键预设）
   │
   ├── 持久化数据目录（${PLUGIN_DATA} 或 ~/.gemini/harnesses-orchestrator/）
-  │     ├── config.json   （热重载的 Harness 与模型配置，0600 私有权限）
-  │     └── history.json  （自动脱敏、多实例合并的近期完成任务记录，0600 私有权限）
+  │     ├── config.json   （热重载的 Harness、传输协议、模型与策略配置，0600 私有权限）
+  │     ├── history.json  （自动脱敏、多实例合并的近期完成任务记录，0600 私有权限）
+  │     └── live/         （基于 fs.watch 的零轮询完成信号目录，供 wait.mjs 毫秒级唤醒）
   │
-  └── MCP App 前端（ui://harnesses-orchestrator/monitor.html）
+  └── MCP App 前端（ui://harnesses-orchestrator/monitor.html & worker-card.html）
         └── 单文件自包含 HTML（内联 @modelcontextprotocol/ext-apps SDK）
-            ├── Workers 标签页  （app_list_jobs / app_get_job / app_cancel_job / app_clear_finished / app_worktree_action）
+            ├── Workers 标签页  （app_list_jobs / app_get_job / app_steer_job / app_cancel_job / app_clear_finished / app_worktree_action）
             ├── Usage 标签页    （app_usage_analytics）
             └── Settings 标签页 （app_get_config / app_save_config / app_reset_config / app_probe_harnesses / app_discover_models）
 ```
@@ -132,7 +133,7 @@ npm run setup
 | `app_save_config` | 校验、原子写入并热重载 `config.json`（即时调整信号量 `maxWorkers`）。 |
 | `app_reset_config` | 一键恢复内置默认配置。 |
 | `app_probe_harnesses` | 跨平台探测所有配置 Harness 的安装状态、路径与版本。 |
-| `app_discover_models` | 自动扫描本机各 CLI 配置与模型目录（`pi`、`codex`、`dsh`、`claude`、`gemini`、`opencode`），提取非敏感模型元数据与支持的思考深度供 Settings 勾选导入。 |
+| `app_discover_models` | 自动扫描已启用原生 CLI 的本机配置与模型目录，提取非敏感模型元数据与支持的思考深度供 Settings 勾选导入。 |
 | `app_worktree_action` | 安全查看隔离临时 worktree（`harnesses-worktrees/`）的 `git status`/`git diff`、预检无冲突后一键合入主工作区（`apply`）或一键移除。 |
 | `app_usage_analytics` | 聚合统计外部 CLI 的 Token 用量、缓存命中率、TTFT、活跃生成 TPS 以及按模型/主对话维度的明细，驱动 Usage 标签页。 |
 
@@ -214,16 +215,19 @@ npm run validate:plugin
 
 ```text
 harnesses-orchestrator/
-├── plugin/                  # Antigravity 插件清单、MCP 配置、AGENTS.md 规则与 SVG Logo
+├── plugin/                  # 自包含 Antigravity 插件目录（plugin.json、mcp_config.json、AGENTS.md、bin/、ui/、assets/）
 ├── mcp-server/              # 跨平台 TypeScript MCP 服务端（零运行时依赖）及 node:test 测试套件
-│   ├── src/backends/        # 驱动：pi、codex、dsh、claude、gemini、opencode、custom
-│   ├── src/user-config.ts   # 持久化热重载配置存储与严格校验
+│   ├── src/bidirectional/   # 原生双向常驻驱动（pi-rpc、codex-app-server、stream-json、droid-jsonrpc、acp-persistent）与 LiveSessionPool
+│   ├── src/backends/        # 13 款原生 CLI、ACP 与自定义模板的单轮回退驱动与流式解析器
+│   ├── src/user-config.ts   # 持久化热重载配置存储、delegationMode 与调度策略校验
 │   ├── src/probe.ts         # 跨平台 CLI 安装状态与版本探测器
 │   ├── src/model-discovery.ts # 零密钥的各 CLI 模型与思考深度自动发现引擎
 │   ├── src/history.ts       # 自动脱敏、多实例安全合并的任务历史存储
-│   └── src/usage.ts         # 跨 Harness 统一的 Token 用量解析器
-├── web/                     # Workers Monitor 与 Settings MCP App 前端（@modelcontextprotocol/ext-apps + esbuild）
-├── scripts/                 # 跨平台插件一键安装脚本
+│   ├── src/usage-analytics.ts # 单任务与多维度 TTFT、活跃生成 TPS、缓存命中率与 Token 统计引擎
+│   └── src/wait.ts          # 基于 fs.watch 的零轮询后台等待脚本（plugin/bin/wait.mjs）
+├── web/                     # Workers Monitor、行内 Worker 卡片、Usage 与 Settings MCP App 前端（@modelcontextprotocol/ext-apps + esbuild）
+├── scripts/                 # 跨平台插件安装脚本与 Marketplace .zip 打包脚本
+├── CHANGELOG.md             # 版本发布记录
 ├── README.md                # 英文文档
 ├── README.zh-CN.md          # 简体中文文档
 └── LICENSE                  # MIT 开源协议

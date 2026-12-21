@@ -1,9 +1,9 @@
 {
   "name": "harnesses-orchestrator",
-  "version": "0.8.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Cross-platform Antigravity plugin & MCP App orchestrating configurable CLI coding harnesses (Pi, Codex, DeepSeek Harness, Claude Code, Gemini CLI, OpenCode, ACP, or custom CLIs) with live Workers Monitor, Usage analytics, and Settings panes.",
+  "description": "Cross-platform Antigravity plugin & MCP App orchestrating 13 native coding CLIs, ACP agents, and custom templates over persistent bidirectional sessions with live Workers Monitor, editable Steer queue, Usage analytics, and Settings panes.",
   "engines": {
     "node": ">=20"
   },

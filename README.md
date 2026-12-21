@@ -5,7 +5,7 @@
 <h1 align="center">Harnesses Orchestrator</h1>
 
 <p align="center">
-  <strong>Cross-platform Antigravity Plugin & MCP App for orchestrating any CLI coding harness (Pi, Codex, DeepSeek Harness, Claude Code, Gemini CLI, OpenCode, or custom CLIs) with a live Workers Monitor & Settings side pane.</strong>
+  <strong>Cross-platform Antigravity Plugin & MCP App for orchestrating 13 native coding CLIs, ACP agents, and custom CLI templates over persistent bidirectional sessions with a live Workers Monitor, Usage Analytics, and Settings side pane.</strong>
 </p>
 
 <p align="center">
@@ -40,24 +40,25 @@
 Antigravity Main Model (Orchestrator)
   │
   ├── Model-Visible MCP Tools (harnesses-orchestrator_run)
-  │     ├── StartTask / WaitTasks / CheckTasks          (Async parallel pool, mode=all|any, tail_events, live progress)
-  │     ├── SteerTask / CancelTask                      (Mid-run followup/interrupt steering & pool cancellation)
-  │     ├── RunTask / ResumeTask                        (Sync/async single-task & auto-routed session resume)
-  │     ├── ListHarnesses                               (Live discovery of enabled harnesses & models)
+  │     ├── StartTask / WaitTasks / CheckTasks          (Async parallel pool, mode=all|any, zero-poll wait.mjs, tail_events)
+  │     ├── SteerTask / CancelTask                      (Live mid-turn steer, warm interrupt, editable queue & cancellation)
+  │     ├── RunTask / ResumeTask                        (Sync/async single-task & warm LiveSessionPool session resume)
+  │     ├── ListHarnesses                               (Live discovery of enabled harnesses, models & dispatch policy)
   │     └── OpenMonitor                                 (Opens Workers Monitor side pane)
   │
-  ├── 3-Tier Harness Backends (Native → ACP → Custom, LF-framed streaming)
-  │     ├── Tier 1 · Native (13)  Pi, Codex, DSH, Claude, Gemini, OpenCode, Copilot, Cursor, Qwen, Kimi, Droid, Amp, Goose
-  │     ├── Tier 2 · ACP          Universal JSON-RPC stdio adapter (permission-gated by sandbox, session/load resume)
+  ├── 3-Tier Harness Drivers (Primary Bidirectional + LiveSessionPool → Automatic One-Shot Fallback)
+  │     ├── Tier 1 · Native (13)  Pi (rpc), Codex (app-server), Claude/Qwen/Amp (stream-json), Droid (jsonrpc), Gemini/OpenCode/DSH/Copilot/Cursor/Kimi/Goose (acp)
+  │     ├── Tier 2 · ACP          Persistent multi-turn JSON-RPC stdio adapter (sandbox permissions, session/load resume)
   │     └── Tier 3 · Custom       argsTemplate + stdin/arg + jsonl/text (with automatic plain-text fallback & presets)
   │
   ├── Persistent Data Directory (${PLUGIN_DATA} or ~/.gemini/harnesses-orchestrator/)
-  │     ├── config.json   (Hot-reloaded harness & model configuration, 0600 permissions)
-  │     └── history.json  (Bounded & secret-redacted finished job history, 0600 permissions)
+  │     ├── config.json   (Hot-reloaded harness, transport, model & policy configuration, 0600 permissions)
+  │     ├── history.json  (Bounded & secret-redacted finished job history, 0600 permissions)
+  │     └── live/         (Event-driven fs.watch completion signals for zero-poll wait.mjs wakeup)
   │
-  └── MCP App UI (ui://harnesses-orchestrator/monitor.html)
+  └── MCP App UI (ui://harnesses-orchestrator/monitor.html & worker-card.html)
         └── Single-file HTML (@modelcontextprotocol/ext-apps)
-            ├── Workers Tab  (app_list_jobs / app_get_job / app_cancel_job / app_clear_finished / app_worktree_action)
+            ├── Workers Tab  (app_list_jobs / app_get_job / app_steer_job / app_cancel_job / app_clear_finished / app_worktree_action)
             ├── Usage Tab    (app_usage_analytics)
             └── Settings Tab (app_get_config / app_save_config / app_reset_config / app_probe_harnesses / app_discover_models)
 ```
@@ -132,7 +133,7 @@ After installation:
 | `app_save_config` | Validate, atomically write, and hot-reload `config.json` (updates semaphore `maxWorkers` live). |
 | `app_reset_config` | Reset `config.json` back to built-in defaults. |
 | `app_probe_harnesses` | Cross-platform probe of configured CLI executables and versions. |
-| `app_discover_models` | Automatically scan local CLI configs/catalogs (`pi`, `codex`, `dsh`, `claude`, `gemini`, `opencode`) for non-secret model metadata & reasoning efforts for selective import in Settings. |
+| `app_discover_models` | Automatically scan local CLI configs/catalogs across enabled native harnesses for non-secret model metadata & reasoning efforts for selective import in Settings. |
 | `app_worktree_action` | Safely view `git status`/`git diff`, conflict-check & apply changes cleanly back to the main workspace (`apply`), or remove a tracked detached temp worktree (`harnesses-worktrees/`). |
 | `app_usage_analytics` | Aggregate external CLI token usage, cache hit rate, TTFT, active generation TPS, and per-model / per-conversation breakdowns for the Usage tab. |
 
@@ -214,16 +215,19 @@ npm run validate:plugin
 
 ```text
 harnesses-orchestrator/
-├── plugin/                  # Antigravity plugin manifest, MCP config, AGENTS.md rules, SVG logo
+├── plugin/                  # Self-contained Antigravity plugin (plugin.json, mcp_config.json, AGENTS.md, bin/, ui/, assets/)
 ├── mcp-server/              # Cross-platform TypeScript MCP server (zero runtime deps) + node:test suite
-│   ├── src/backends/        # Drivers: pi, codex, dsh, claude, gemini, opencode, custom
-│   ├── src/user-config.ts   # Persistent hot-reloaded config store & schema validation
+│   ├── src/bidirectional/   # Primary bidirectional drivers (pi-rpc, codex-app-server, stream-json, droid-jsonrpc, acp-persistent) + LiveSessionPool
+│   ├── src/backends/        # One-shot fallback drivers & stream parsers across all 13 native CLIs, ACP, and custom templates
+│   ├── src/user-config.ts   # Persistent hot-reloaded config store, delegationMode & dispatch policy validation
 │   ├── src/probe.ts         # Cross-platform CLI health & version prober
 │   ├── src/model-discovery.ts # Secret-free automatic CLI model & effort discovery
 │   ├── src/history.ts       # Secret-redacted, multi-instance-safe job history store
-│   └── src/usage.ts         # Unified token usage extractor across harnesses
-├── web/                     # Workers Monitor & Settings MCP App UI (@modelcontextprotocol/ext-apps + esbuild)
-├── scripts/                 # Cross-platform plugin installer
+│   ├── src/usage-analytics.ts # Per-job & aggregated TTFT, active generation TPS, cache-hit, and token analytics
+│   └── src/wait.ts          # Zero-poll fs.watch background completion waiter CLI (plugin/bin/wait.mjs)
+├── web/                     # Workers Monitor, Inline Worker Card, Usage & Settings MCP App UI (@modelcontextprotocol/ext-apps + esbuild)
+├── scripts/                 # Cross-platform plugin installer & Marketplace .zip packager
+├── CHANGELOG.md             # Release history
 ├── README.md                # English documentation
 ├── README.zh-CN.md          # Simplified Chinese documentation
 └── LICENSE                  # MIT License

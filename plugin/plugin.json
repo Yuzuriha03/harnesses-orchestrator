@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "harnesses-orchestrator",
   "displayName": "Harnesses Orchestrator",
-  "version": "0.8.0",
+  "version": "1.0.0",
   "description": "Orchestrate 13 native coding CLIs, ACP agents, and custom templates in parallel with live Workers Monitor, Usage analytics, and Settings panes.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

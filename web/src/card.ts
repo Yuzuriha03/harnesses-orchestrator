@@ -66,7 +66,7 @@ const PASSTHROUGH_SCHEMA = {
   safeParseAsync: async (data: unknown) => ({ success: true as const, data }),
 } as never;
 
-const app = new App({ name: 'Worker Card', version: '0.8.0' }, {}, { autoResize: true });
+const app = new App({ name: 'Worker Card', version: '1.0.0' }, {}, { autoResize: true });
 
 const cardRoot = document.getElementById('card-root') as HTMLDivElement;
 const cardEl = document.getElementById('worker-card') as HTMLDivElement;

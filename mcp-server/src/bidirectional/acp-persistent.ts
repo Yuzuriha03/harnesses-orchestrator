@@ -1,3 +1,4 @@
+import { SERVER_INFO } from "../config.ts";
 import type { PreparedRun, SandboxMode, TokenUsage } from "../types.ts";
 import type { BidirectionalJobTarget } from "./contracts.ts";
 import { chooseAcpPermissionOption } from "../backends/acp.ts";
@@ -635,7 +636,7 @@ export class AcpPersistentSession implements LiveBidirectionalSession {
       },
       clientInfo: {
         name: "harnesses-orchestrator",
-        version: "0.9.0",
+        version: SERVER_INFO.version,
       },
     });
     const initRec = isPlainObject(initResult) ? initResult : {};

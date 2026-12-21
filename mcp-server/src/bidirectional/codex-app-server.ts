@@ -1,3 +1,4 @@
+import { SERVER_INFO } from "../config.ts";
 import type { PreparedRun, SandboxMode, TokenUsage } from "../types.ts";
 import type { BidirectionalJobTarget } from "./contracts.ts";
 import {
@@ -1075,7 +1076,7 @@ export class CodexAppServerSession implements LiveBidirectionalSession {
       clientInfo: {
         name: "harnesses-orchestrator",
         title: "Harnesses Orchestrator",
-        version: "0.9.0",
+        version: SERVER_INFO.version,
       },
       capabilities: {
         experimentalApi: true,

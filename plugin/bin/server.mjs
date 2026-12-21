@@ -17,7 +17,7 @@ var SUPPORTED_PROTOCOL_VERSIONS = [
 var PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
 var SERVER_INFO = {
   name: "harnesses-orchestrator",
-  version: "0.8.0"
+  version: "1.0.0"
 };
 var MONITOR_URI = "ui://harnesses-orchestrator/monitor.html";
 var MONITOR_MIME = "text/html;profile=mcp-app";
@@ -7398,7 +7398,7 @@ var AcpSessionDriver = class {
         protocolVersion: 1,
         clientInfo: {
           name: "harnesses-orchestrator",
-          version: "0.8.0"
+          version: SERVER_INFO.version
         },
         clientCapabilities: {}
       }
@@ -10511,7 +10511,7 @@ var CodexAppServerSession = class {
       clientInfo: {
         name: "harnesses-orchestrator",
         title: "Harnesses Orchestrator",
-        version: "0.9.0"
+        version: SERVER_INFO.version
       },
       capabilities: {
         experimentalApi: true,
@@ -12541,7 +12541,7 @@ var AcpPersistentSession = class {
       },
       clientInfo: {
         name: "harnesses-orchestrator",
-        version: "0.9.0"
+        version: SERVER_INFO.version
       }
     });
     const initRec = isPlainObject2(initResult) ? initResult : {};
