@@ -2735,6 +2735,17 @@ function findClaudeCommand(env = process.env, source) {
     "Claude"
   ).command;
 }
+var CLAUDE_FULL_ACCESS_DISABLED_ERROR = `Claude full-access mode (--dangerously-skip-permissions) is disabled by default. Enable "Allow full-access mode" under Settings -> CLI Harnesses -> Claude Code only if Claude Code's Auto Mode or Bash permission checks block headless execution.`;
+function resolveClaudeSandbox(sandbox, allowFullAccess) {
+  if (sandbox === "read-only") return "read-only";
+  if (sandbox === "danger-full-access") {
+    if (!allowFullAccess) {
+      throw new Error(CLAUDE_FULL_ACCESS_DISABLED_ERROR);
+    }
+    return "danger-full-access";
+  }
+  return allowFullAccess ? "danger-full-access" : "workspace-write";
+}
 function buildClaudeArgs(options) {
   const args = [
     "-p",
@@ -2751,6 +2762,8 @@ function buildClaudeArgs(options) {
     args.push("--permission-mode", "plan");
   } else if (options.sandbox === "danger-full-access") {
     args.push("--dangerously-skip-permissions");
+  } else if (options.sandbox === "workspace-write") {
+    args.push("--permission-mode", "acceptEdits");
   }
   if (options.resume) {
     if (options.sessionId) {
@@ -2774,6 +2787,7 @@ var ClaudeStreamParser = class {
   seenAssistant = /* @__PURE__ */ new Set();
   toolNames = /* @__PURE__ */ new Map();
   lastEmittedMessage = "";
+  permissionHintEmitted = false;
   constructor(sink) {
     this.sink = sink;
   }
@@ -2928,6 +2942,9 @@ var ClaudeStreamParser = class {
       `${isError ? "Tool error" : "Tool result"}: ${name}`,
       text
     );
+    if (isError) {
+      this.maybeEmitPermissionHint(text);
+    }
     this.sink.updateActivity(
       isError ? `Tool failed: ${name}` : `Tool finished: ${name}`
     );
@@ -2969,12 +2986,26 @@ var ClaudeStreamParser = class {
     this.usage = mergeUsage(this.usage, normalized);
     if (this.usage) this.sink.setUsage?.(this.usage);
   }
+  maybeEmitPermissionHint(text) {
+    if (this.permissionHintEmitted) return;
+    if (/auto mode is unavailable|safety check does not run for this session|permission(?:\s+mode)?\s+(?:denied|blocked|required)|requested permissions?.*haven't granted|was not run.*permission/i.test(
+      text
+    )) {
+      this.permissionHintEmitted = true;
+      this.sink.addEvent(
+        "status",
+        "Claude permission tip",
+        'Claude Code blocked a tool call in headless mode. If you trust this workspace and want Claude to run Bash/tools automatically, enable "Allow full-access mode (--dangerously-skip-permissions)" under Settings -> CLI Harnesses -> Claude Code.'
+      );
+    }
+  }
   setError(detail) {
     const normalized = detail.trim();
     if (!normalized) return;
     if (normalized === this.error) return;
     this.error = normalized;
     this.sink.addEvent("error", "Claude error", normalized);
+    this.maybeEmitPermissionHint(normalized);
     this.sink.updateActivity(`Error: ${normalized}`);
   }
   fingerprint(message, parts) {
@@ -8886,6 +8917,9 @@ function cloneHarness(harness) {
   if (harness.inheritDesktopProviders !== void 0) {
     copy.inheritDesktopProviders = harness.inheritDesktopProviders;
   }
+  if (harness.allowFullAccess !== void 0) {
+    copy.allowFullAccess = harness.allowFullAccess;
+  }
   return copy;
 }
 function cloneModel(model) {
@@ -9179,7 +9213,8 @@ function validateHarnessConfig(raw, key, pathLabel) {
       "outputMode",
       "userAdded",
       "inheritLocalCredentials",
-      "inheritDesktopProviders"
+      "inheritDesktopProviders",
+      "allowFullAccess"
     ],
     pathLabel
   );
@@ -9276,6 +9311,15 @@ function validateHarnessConfig(raw, key, pathLabel) {
       );
     }
     harness.inheritDesktopProviders = record.inheritDesktopProviders;
+  }
+  if (record.allowFullAccess !== void 0) {
+    if (typeof record.allowFullAccess !== "boolean") {
+      schemaError(
+        `${pathLabel}.allowFullAccess`,
+        "expected a boolean."
+      );
+    }
+    harness.allowFullAccess = record.allowFullAccess;
   }
   return harness;
 }
@@ -11967,14 +12011,21 @@ ${rawPrompt}` : rawPrompt;
       });
     }
     case "claude": {
+      const claudeSandbox = resolveClaudeSandbox(
+        sandbox,
+        harness.allowFullAccess === true
+      );
       const claudeCommand = findClaudeCommand(env, harness);
       const claudeArgs = buildClaudeArgs({
         model,
         effort,
-        sandbox,
+        sandbox: claudeSandbox,
         extraArgs
       });
-      return makePreparedRun(base, () => [...claudeCommand, ...claudeArgs]);
+      return makePreparedRun(
+        { ...base, sandbox: claudeSandbox },
+        () => [...claudeCommand, ...claudeArgs]
+      );
     }
     case "gemini": {
       assertGeminiSandbox(sandbox);
@@ -12274,16 +12325,23 @@ function prepareResume(args, env = process.env, sessions, configInput) {
       });
     }
     case "claude": {
+      const claudeSandbox = resolveClaudeSandbox(
+        sandbox,
+        harness.allowFullAccess === true
+      );
       const claudeCommand = findClaudeCommand(env, harness);
       const claudeArgs = buildClaudeArgs({
         model,
         effort,
-        sandbox,
+        sandbox: claudeSandbox,
         resume: true,
         sessionId,
         extraArgs
       });
-      return makePreparedRun(base, () => [...claudeCommand, ...claudeArgs]);
+      return makePreparedRun(
+        { ...base, sandbox: claudeSandbox },
+        () => [...claudeCommand, ...claudeArgs]
+      );
     }
     case "gemini": {
       assertGeminiSandbox(sandbox);

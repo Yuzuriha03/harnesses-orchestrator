@@ -10,6 +10,7 @@ When the user asks to delegate work to external coding CLIs, run parallel worker
    - Use **`sandbox: "read-only"`** for read-only analysis, audits, and Advisor reviews (`role: "advisor"` defaults to `"read-only"`).
    - Use **`sandbox: "workspace-write"`** (the default for `role: "execution"`) for implementation, refactoring, and test tasks.
    - Only pass **`sandbox: "danger-full-access"`** when the user explicitly requests it or when invoking a user-configured CLI harness that requires full access in headless mode and the user has approved its use.
+   - **Claude Code opt-in full-access**: Claude Code uses `--permission-mode acceptEdits` for `workspace-write` by default, and full-access (`--dangerously-skip-permissions`) is disabled by default behind a dedicated toggle under **Settings → CLI Harnesses → Claude Code**. If a Claude execution worker hits `"Auto mode is unavailable"` or headless Bash permission denials, do not blindly retry — inform the user and suggest enabling **Allow full-access mode** on Claude Code in Settings if they trust the workspace.
 
 3. **Execution & Parallel Delegation (`role: "execution"`)**:
    - Frame clear goals, file scope, constraints, and acceptance criteria; pass `workdir`, a concise 2–4 word `agent_name`, and `context_files` when relevant.

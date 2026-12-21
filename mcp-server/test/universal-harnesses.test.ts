@@ -702,6 +702,22 @@ test("Claude, Gemini, and OpenCode argument builders handle sandboxes, resume, a
   assert.deepEqual(
     buildClaudeArgs({
       model: "sonnet",
+      sandbox: "workspace-write",
+    }),
+    [
+      "-p",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--model",
+      "sonnet",
+      "--permission-mode",
+      "acceptEdits",
+    ],
+  );
+  assert.deepEqual(
+    buildClaudeArgs({
+      model: "sonnet",
       sandbox: "danger-full-access",
       resume: true,
       sessionId: "claude-sess",
@@ -940,6 +956,75 @@ test("prepareExec/prepareResume wire universal harnesses with shell-free argv an
     assert.ok(claudeCmd.includes("--claude-extra"));
     assert.equal(claudePrep.backend, "claude");
     assert.equal(claudePrep.model, "sonnet");
+
+    const claudeWriteDefault = prepareExec(
+      {
+        prompt: "hello claude write",
+        harness: "claude",
+        model: "claude-sonnet",
+        sandbox: "workspace-write",
+      },
+      {},
+      config,
+    );
+    const claudeWriteCmd = claudeWriteDefault.createCommand(null);
+    assert.equal(claudeWriteDefault.sandbox, "workspace-write");
+    assert.ok(claudeWriteCmd.includes("--permission-mode"));
+    assert.ok(claudeWriteCmd.includes("acceptEdits"));
+    assert.equal(claudeWriteCmd.includes("--dangerously-skip-permissions"), false);
+
+    // Full-access on Claude is disabled by default unless explicitly opted in.
+    assert.throws(
+      () =>
+        prepareExec(
+          {
+            prompt: "hello claude",
+            harness: "claude",
+            model: "claude-sonnet",
+            sandbox: "danger-full-access",
+          },
+          {},
+          config,
+        ),
+      /Allow full-access mode/,
+    );
+
+    config.harnesses.claude.allowFullAccess = true;
+    const claudeReadOnlyStillPlan = prepareExec(
+      {
+        prompt: "audit claude",
+        harness: "claude",
+        model: "claude-sonnet",
+        sandbox: "read-only",
+      },
+      {},
+      config,
+    );
+    assert.equal(claudeReadOnlyStillPlan.sandbox, "read-only");
+    assert.ok(claudeReadOnlyStillPlan.createCommand(null).includes("plan"));
+    assert.equal(
+      claudeReadOnlyStillPlan
+        .createCommand(null)
+        .includes("--dangerously-skip-permissions"),
+      false,
+    );
+
+    const claudeWritePromoted = prepareExec(
+      {
+        prompt: "hello claude promoted",
+        harness: "claude",
+        model: "claude-sonnet",
+        sandbox: "workspace-write",
+      },
+      {},
+      config,
+    );
+    assert.equal(claudeWritePromoted.sandbox, "danger-full-access");
+    assert.ok(
+      claudeWritePromoted
+        .createCommand(null)
+        .includes("--dangerously-skip-permissions"),
+    );
 
     const claudeDangerPrep = prepareExec(
       {

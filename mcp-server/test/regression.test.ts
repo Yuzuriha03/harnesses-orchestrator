@@ -10,7 +10,7 @@ import { JobManager } from "../src/jobs.ts";
 import { runPreparedJob } from "../src/runner.ts";
 import { spawnProcess, terminateChild, resolveWindowsShim } from "../src/process-utils.ts";
 import { buildPiArgs } from "../src/backends/pi.ts";
-import { buildClaudeArgs } from "../src/backends/claude.ts";
+import { buildClaudeArgs, ClaudeStreamParser } from "../src/backends/claude.ts";
 import { prepareExec, prepareResume } from "../src/exec.ts";
 import { SessionStore } from "../src/sessions.ts";
 import { defaultUserConfig } from "../src/user-config.ts";
@@ -1065,6 +1065,7 @@ test("Claude --resume omits --effort to avoid per-turn-control corruption and Se
   const config = defaultUserConfig();
   config.harnesses.claude.enabled = true;
   config.harnesses.claude.command = process.execPath;
+  config.harnesses.claude.allowFullAccess = true;
   config.models.push({
     id: "claude-opus",
     label: "Claude · Opus",
@@ -1092,4 +1093,27 @@ test("Claude --resume omits --effort to avoid per-turn-control corruption and Se
   assert.equal(prep.reasoning_effort, "high");
   const cmd = prep.createCommand(null);
   assert.ok(!cmd.includes("--effort"), "prepared Claude resume command must omit --effort");
+});
+
+test("ClaudeStreamParser emits one permission tip when Auto mode blocks Bash", () => {
+  const events: Array<{ kind: string; title: string; text: string }> = [];
+  const parser = new ClaudeStreamParser({
+    addEvent: (kind, title, text) => events.push({ kind, title, text }),
+    updateActivity: () => {},
+    setSessionId: () => {},
+  });
+  const blockText =
+    "Auto mode is unavailable: its safety check does not run for this session, so Bash was not run.";
+  parser.feedEvent({
+    type: "user",
+    message: {
+      content: [
+        { type: "tool_result", tool_use_id: "t1", name: "Bash", is_error: true, content: blockText },
+        { type: "tool_result", tool_use_id: "t2", name: "Bash", is_error: true, content: blockText },
+      ],
+    },
+  });
+  const tips = events.filter((e) => e.title === "Claude permission tip");
+  assert.equal(tips.length, 1);
+  assert.match(tips[0].text, /Allow full-access mode/);
 });

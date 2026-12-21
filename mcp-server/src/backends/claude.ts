@@ -1,4 +1,4 @@
-import type { StreamSink, TokenUsage } from "../types.ts";
+import type { SandboxMode, StreamSink, TokenUsage } from "../types.ts";
 import type { HarnessConfig } from "../user-config.ts";
 import { contentToText, extractErrorDetail, formatToolArgs } from "../util.ts";
 import { mergeUsage, normalizeUsage } from "../usage.ts";
@@ -21,6 +21,25 @@ export function findClaudeCommand(
     env,
     "Claude",
   ).command;
+}
+
+export const CLAUDE_FULL_ACCESS_DISABLED_ERROR =
+  'Claude full-access mode (--dangerously-skip-permissions) is disabled by default. Enable "Allow full-access mode" under Settings -> CLI Harnesses -> Claude Code only if Claude Code\'s Auto Mode or Bash permission checks block headless execution.';
+
+export function resolveClaudeSandbox(
+  sandbox: SandboxMode,
+  allowFullAccess: boolean,
+): SandboxMode {
+  if (sandbox === "read-only") return "read-only";
+  if (sandbox === "danger-full-access") {
+    if (!allowFullAccess) {
+      throw new Error(CLAUDE_FULL_ACCESS_DISABLED_ERROR);
+    }
+    return "danger-full-access";
+  }
+  // workspace-write: stay on acceptEdits by default; upgrade to full-access
+  // only when the user explicitly enabled Claude's opt-in full-access switch.
+  return allowFullAccess ? "danger-full-access" : "workspace-write";
 }
 
 export interface ClaudeArgsOptions {
@@ -51,6 +70,8 @@ export function buildClaudeArgs(options: ClaudeArgsOptions): string[] {
     args.push("--permission-mode", "plan");
   } else if (options.sandbox === "danger-full-access") {
     args.push("--dangerously-skip-permissions");
+  } else if (options.sandbox === "workspace-write") {
+    args.push("--permission-mode", "acceptEdits");
   }
   if (options.resume) {
     if (options.sessionId) {
@@ -88,6 +109,7 @@ export class ClaudeStreamParser {
   private readonly seenAssistant = new Set<string>();
   private readonly toolNames = new Map<string, string>();
   private lastEmittedMessage = "";
+  private permissionHintEmitted = false;
 
   constructor(sink: StreamSink) {
     this.sink = sink;
@@ -284,6 +306,9 @@ export class ClaudeStreamParser {
       `${isError ? "Tool error" : "Tool result"}: ${name}`,
       text,
     );
+    if (isError) {
+      this.maybeEmitPermissionHint(text);
+    }
     this.sink.updateActivity(
       isError ? `Tool failed: ${name}` : `Tool finished: ${name}`,
     );
@@ -337,12 +362,29 @@ export class ClaudeStreamParser {
     if (this.usage) this.sink.setUsage?.(this.usage);
   }
 
+  private maybeEmitPermissionHint(text: string): void {
+    if (this.permissionHintEmitted) return;
+    if (
+      /auto mode is unavailable|safety check does not run for this session|permission(?:\s+mode)?\s+(?:denied|blocked|required)|requested permissions?.*haven't granted|was not run.*permission/i.test(
+        text,
+      )
+    ) {
+      this.permissionHintEmitted = true;
+      this.sink.addEvent(
+        "status",
+        "Claude permission tip",
+        'Claude Code blocked a tool call in headless mode. If you trust this workspace and want Claude to run Bash/tools automatically, enable "Allow full-access mode (--dangerously-skip-permissions)" under Settings -> CLI Harnesses -> Claude Code.',
+      );
+    }
+  }
+
   private setError(detail: string): void {
     const normalized = detail.trim();
     if (!normalized) return;
     if (normalized === this.error) return;
     this.error = normalized;
     this.sink.addEvent("error", "Claude error", normalized);
+    this.maybeEmitPermissionHint(normalized);
     this.sink.updateActivity(`Error: ${normalized}`);
   }
 

@@ -75,6 +75,7 @@ export interface HarnessConfig {
   userAdded?: boolean;
   inheritLocalCredentials?: boolean;
   inheritDesktopProviders?: boolean;
+  allowFullAccess?: boolean;
 }
 
 export interface ModelProfile {
@@ -377,6 +378,9 @@ function cloneHarness(harness: HarnessConfig): HarnessConfig {
   }
   if (harness.inheritDesktopProviders !== undefined) {
     copy.inheritDesktopProviders = harness.inheritDesktopProviders;
+  }
+  if (harness.allowFullAccess !== undefined) {
+    copy.allowFullAccess = harness.allowFullAccess;
   }
   return copy;
 }
@@ -739,6 +743,7 @@ function validateHarnessConfig(
       "userAdded",
       "inheritLocalCredentials",
       "inheritDesktopProviders",
+      "allowFullAccess",
     ],
     pathLabel,
   );
@@ -839,6 +844,15 @@ function validateHarnessConfig(
       );
     }
     harness.inheritDesktopProviders = record.inheritDesktopProviders;
+  }
+  if (record.allowFullAccess !== undefined) {
+    if (typeof record.allowFullAccess !== "boolean") {
+      schemaError(
+        `${pathLabel}.allowFullAccess`,
+        "expected a boolean.",
+      );
+    }
+    harness.allowFullAccess = record.allowFullAccess;
   }
 
   return harness;

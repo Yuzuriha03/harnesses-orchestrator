@@ -26,7 +26,11 @@ import {
   buildCodexResumeArgs,
   findCodexCommand,
 } from "./backends/codex.ts";
-import { findClaudeCommand, buildClaudeArgs } from "./backends/claude.ts";
+import {
+  findClaudeCommand,
+  buildClaudeArgs,
+  resolveClaudeSandbox,
+} from "./backends/claude.ts";
 import {
   assertGeminiSandbox,
   findGeminiCommand,
@@ -828,14 +832,21 @@ export function prepareExec(
       });
     }
     case "claude": {
+      const claudeSandbox = resolveClaudeSandbox(
+        sandbox,
+        harness.allowFullAccess === true,
+      );
       const claudeCommand = findClaudeCommand(env, harness);
       const claudeArgs = buildClaudeArgs({
         model,
         effort,
-        sandbox,
+        sandbox: claudeSandbox,
         extraArgs,
       });
-      return makePreparedRun(base, () => [...claudeCommand, ...claudeArgs]);
+      return makePreparedRun(
+        { ...base, sandbox: claudeSandbox },
+        () => [...claudeCommand, ...claudeArgs],
+      );
     }
     case "gemini": {
       assertGeminiSandbox(sandbox);
@@ -1159,16 +1170,23 @@ export function prepareResume(
       });
     }
     case "claude": {
+      const claudeSandbox = resolveClaudeSandbox(
+        sandbox,
+        harness.allowFullAccess === true,
+      );
       const claudeCommand = findClaudeCommand(env, harness);
       const claudeArgs = buildClaudeArgs({
         model,
         effort,
-        sandbox,
+        sandbox: claudeSandbox,
         resume: true,
         sessionId,
         extraArgs,
       });
-      return makePreparedRun(base, () => [...claudeCommand, ...claudeArgs]);
+      return makePreparedRun(
+        { ...base, sandbox: claudeSandbox },
+        () => [...claudeCommand, ...claudeArgs],
+      );
     }
     case "gemini": {
       assertGeminiSandbox(sandbox);
