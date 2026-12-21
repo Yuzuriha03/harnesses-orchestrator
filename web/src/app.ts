@@ -83,6 +83,18 @@ interface JobSummary {
   ttft_ms?: number | null;
   output_tps?: number | null;
   cache_hit_pct?: number | null;
+  transport?: string | null;
+  live_steerable?: boolean;
+  steered_live_count?: number;
+}
+
+interface QueuedFollowupView {
+  followup_id: string;
+  index: number;
+  prompt: string;
+  reasoning_effort?: string | null;
+  label?: string | null;
+  requested_at_ms: number;
 }
 
 interface JobDetail extends JobSummary {
@@ -90,6 +102,7 @@ interface JobDetail extends JobSummary {
   final_output?: string | null;
   error?: string | null;
   context_files?: string[];
+  queued_followups?: QueuedFollowupView[];
 }
 
 interface StreamEvent {
@@ -116,6 +129,7 @@ interface HarnessConfig {
   inheritLocalCredentials?: boolean;
   inheritDesktopProviders?: boolean;
   allowFullAccess?: boolean;
+  transport?: 'auto' | 'bidirectional' | 'oneshot';
 }
 
 interface ModelProfile {
@@ -337,6 +351,12 @@ const collapsibleState = new Map<string, boolean>();
 const openSteps = new Set<string>();
 const renderedStepKeys = new Set<string>();
 let liveScroll = { key: '', pinned: true, top: 0 };
+let queuePanelCollapsed = false;
+let editingFollowupId: string | null = null;
+let editingFollowupDraft = '';
+let lastQueueRenderKey = '';
+let queueMutationInFlight = false;
+let lastSteerCompositionEndAt: number | null = null;
 
 const el = {
   tabWorkers: document.getElementById('tab-workers') as HTMLButtonElement,
@@ -416,14 +436,17 @@ const el = {
   jumpBottomBtn: document.getElementById('jump-bottom-btn') as HTMLButtonElement,
   steerBar: document.getElementById('steer-bar') as HTMLDivElement,
   steerLinksRow: document.getElementById('steer-links-row') as HTMLDivElement,
-  steerQueuedPill: document.getElementById('steer-queued-pill') as HTMLSpanElement,
+  steerQueuedPill: document.getElementById('steer-queued-pill') as HTMLButtonElement,
   steerClearQueueBtn: document.getElementById('steer-clear-queue-btn') as HTMLButtonElement,
   steerFromBtn: document.getElementById('steer-from-btn') as HTMLButtonElement,
   steerToBtn: document.getElementById('steer-to-btn') as HTMLButtonElement,
   steerFeedback: document.getElementById('steer-feedback') as HTMLSpanElement,
+  steerQueuePanel: document.getElementById('steer-queue-panel') as HTMLDivElement,
+  steerQueueList: document.getElementById('steer-queue-list') as HTMLOListElement,
   steerForm: document.getElementById('steer-form') as HTMLFormElement,
   steerInput: document.getElementById('steer-input') as HTMLInputElement,
   composerModelPill: document.getElementById('composer-model-pill') as HTMLSpanElement,
+  steerLiveBtn: document.getElementById('steer-live-btn') as HTMLButtonElement,
   steerFollowupBtn: document.getElementById('steer-followup-btn') as HTMLButtonElement,
   steerInterruptBtn: document.getElementById('steer-interrupt-btn') as HTMLButtonElement,
   composerStopBtn: document.getElementById('composer-stop-btn') as HTMLButtonElement,
@@ -3202,10 +3225,12 @@ function renderDetailChrome(job: JobDetail): void {
     el.promptBubbleFoot.hidden = ctxFiles.length === 0;
   }
 
-  // Composer footer model indicator
+  // Composer footer model & transport indicator
+  const transportTag = formatTransportBadge(job.transport);
   const modelPillParts = [
     `${backendLabel(job.backend)} · ${job.model}`,
     job.reasoning_effort || null,
+    transportTag,
   ].filter(Boolean);
   el.composerModelPill.textContent = modelPillParts.join(' · ');
 
@@ -3243,11 +3268,17 @@ async function selectJob(jobId: string): Promise<void> {
     el.wtDiffBtn.disabled = true;
     el.wtApplyBtn.disabled = true;
     el.wtRemoveBtn.disabled = true;
+    el.steerLiveBtn.disabled = true;
     el.steerFollowupBtn.disabled = true;
     el.steerInterruptBtn.disabled = true;
     el.steerClearQueueBtn.disabled = true;
     el.steerFeedback.hidden = true;
     el.steerFeedback.textContent = '';
+    editingFollowupId = null;
+    editingFollowupDraft = '';
+    lastQueueRenderKey = '';
+    el.steerQueuePanel.hidden = true;
+    el.steerQueueList.replaceChildren();
     el.moreActionsMenu.open = false;
     renderJobList();
   }
@@ -3941,6 +3972,35 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       }),
     );
 
+    if (h.type !== 'custom' && h.type !== 'acp') {
+      const transportField = document.createElement('div');
+      transportField.className = 'field field-wide';
+      const tl = document.createElement('label');
+      tl.htmlFor = `h-transport-${h.id}`;
+      tl.textContent = 'Protocol transport';
+      const tSel = document.createElement('select');
+      tSel.id = `h-transport-${h.id}`;
+      const transportOptions: Array<{ value: 'auto' | 'bidirectional' | 'oneshot'; label: string }> = [
+        { value: 'auto', label: 'Auto (Native bidirectional + one-shot fallback)' },
+        { value: 'bidirectional', label: 'Native bidirectional only' },
+        { value: 'oneshot', label: 'One-shot CLI only' },
+      ];
+      for (const opt of transportOptions) {
+        const o = document.createElement('option');
+        o.value = opt.value;
+        o.textContent = opt.label;
+        tSel.append(o);
+      }
+      tSel.value = h.transport || 'auto';
+      tSel.addEventListener('change', () => {
+        const val = tSel.value as 'auto' | 'bidirectional' | 'oneshot';
+        h.transport = val === 'auto' ? undefined : val;
+        syncRawJson();
+      });
+      transportField.append(tl, tSel);
+      grid.append(transportField);
+    }
+
     if (h.type === 'custom') {
       grid.append(
         makeTextField(`h-tpl-${h.id}`, 'Args template', (h.argsTemplate || []).join(' '), '--model {{model}} {{prompt}}', (v) => {
@@ -4103,6 +4163,7 @@ function renderHarnessesEditor(cfg: UserConfig): void {
           h.extraArgs = undefined;
           h.env = undefined;
           h.allowFullAccess = undefined;
+          h.transport = undefined;
           // Revert models that were flagged userAdded when this built-in CLI
           // was added via "+ Add", so they no longer count as manual entries.
           for (const m of cfg.models) {
@@ -5451,6 +5512,27 @@ el.wtRemoveBtn.addEventListener('click', async (e) => {
   }
 });
 
+function formatTransportBadge(transport?: string | null): string | null {
+  switch (transport) {
+    case 'pi-rpc':
+      return 'RPC';
+    case 'codex-app-server':
+      return 'App-Server';
+    case 'claude-stream-json':
+    case 'qwen-stream-json':
+    case 'amp-stream-json':
+      return 'Stream-JSON';
+    case 'acp':
+      return 'ACP';
+    case 'droid-jsonrpc':
+      return 'JSON-RPC';
+    case 'one-shot':
+      return 'One-Shot';
+    default:
+      return null;
+  }
+}
+
 function showSteerFeedback(msg: string, tone: 'info' | 'success' | 'error' = 'info'): void {
   el.steerFeedback.textContent = msg;
   el.steerFeedback.dataset.tone = tone;
@@ -5459,10 +5541,333 @@ function showSteerFeedback(msg: string, tone: 'info' | 'success' | 'error' = 'in
   announce(msg);
 }
 
+async function mutateQueueItem(
+  targetJobId: string,
+  args: Record<string, unknown>,
+  successMsg: string,
+  focusFollowupIdAfter?: string | null,
+): Promise<boolean> {
+  if (queueMutationInFlight) return false;
+  queueMutationInFlight = true;
+  try {
+    const raw = await app.callServerTool({
+      name: 'app_steer_job',
+      arguments: {
+        job_id: targetJobId,
+        ...args,
+      },
+    });
+    if (selectedJobId !== targetJobId) return false;
+    if (raw?.isError) {
+      const errBlock = raw.content?.find((b) => b.type === 'text');
+      const msg = errBlock && 'text' in errBlock ? String(errBlock.text) : 'Queue update failed.';
+      showSteerFeedback(msg, 'error');
+      return false;
+    }
+    lastQueueRenderKey = '';
+    showSteerFeedback(successMsg, 'success');
+    await refreshAll();
+    if (focusFollowupIdAfter && selectedJobId === targetJobId) {
+      requestAnimationFrame(() => {
+        const editBtn = el.steerQueueList.querySelector<HTMLButtonElement>(
+          `button[data-edit-followup-id="${CSS.escape(focusFollowupIdAfter)}"]`,
+        );
+        editBtn?.focus();
+      });
+    }
+    return true;
+  } catch (err) {
+    if (selectedJobId === targetJobId) {
+      showSteerFeedback(err instanceof Error ? err.message : 'Queue update failed.', 'error');
+    }
+    return false;
+  } finally {
+    queueMutationInFlight = false;
+  }
+}
+
+function renderSteerQueue(job: JobDetail): void {
+  const items = Array.isArray(job.queued_followups) ? job.queued_followups : [];
+  if (items.length === 0) {
+    editingFollowupId = null;
+    editingFollowupDraft = '';
+    lastQueueRenderKey = '';
+    el.steerQueuePanel.hidden = true;
+    el.steerQueueList.replaceChildren();
+    return;
+  }
+
+  if (editingFollowupId && !items.some((item) => item.followup_id === editingFollowupId)) {
+    editingFollowupId = null;
+    editingFollowupDraft = '';
+  }
+
+  el.steerQueuePanel.hidden = queuePanelCollapsed;
+  el.steerQueuedPill.setAttribute('aria-expanded', String(!queuePanelCollapsed));
+
+  // Preserve active inline input focus across background polling ticks unless the queue structure changed.
+  const queueSig = `${job.job_id}|${queuePanelCollapsed}|${editingFollowupId ?? ''}|${items
+    .map((it) => `${it.followup_id}:${it.index}:${it.prompt}:${it.reasoning_effort ?? ''}:${it.label ?? ''}`)
+    .join('||')}`;
+  if (queueSig === lastQueueRenderKey) return;
+  const activeEditRow =
+    editingFollowupId && el.steerQueueList.contains(document.activeElement)
+      ? el.steerQueueList.querySelector<HTMLLIElement>(
+          `li[data-followup-row="${CSS.escape(editingFollowupId)}"]`,
+        )
+      : null;
+  lastQueueRenderKey = queueSig;
+
+  if (!activeEditRow) {
+    el.steerQueueList.replaceChildren();
+  }
+  const nextRows: HTMLLIElement[] = [];
+  items.forEach((item, idx) => {
+    const posLabel = `#${idx + 1}`;
+    const isEditing = editingFollowupId === item.followup_id;
+    if (isEditing && activeEditRow) {
+      const badge = activeEditRow.querySelector<HTMLElement>('.steer-queue-index');
+      if (badge) badge.textContent = posLabel;
+      nextRows.push(activeEditRow);
+      return;
+    }
+
+    const li = document.createElement('li');
+    li.className = 'steer-queue-item';
+    li.dataset.followupRow = item.followup_id;
+
+    if (isEditing) {
+      const form = document.createElement('form');
+      form.className = 'steer-queue-edit-form';
+      const idxBadge = document.createElement('span');
+      idxBadge.className = 'steer-queue-index mono';
+      idxBadge.textContent = posLabel;
+
+      const inputId = `queue-edit-${item.followup_id}`;
+      const lbl = document.createElement('label');
+      lbl.className = 'visually-hidden';
+      lbl.htmlFor = inputId;
+      lbl.textContent = `Edit queued follow-up ${posLabel}`;
+
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.id = inputId;
+      inp.className = 'steer-queue-edit-input';
+      inp.value = editingFollowupDraft || item.prompt;
+      inp.autocomplete = 'off';
+      inp.spellcheck = false;
+
+      let editCompEndAt: number | null = null;
+      inp.addEventListener('compositionend', (ev) => {
+        editCompEndAt = ev.timeStamp;
+      });
+      inp.addEventListener('input', () => {
+        editingFollowupDraft = inp.value;
+      });
+      inp.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          const fid = item.followup_id;
+          editingFollowupId = null;
+          editingFollowupDraft = '';
+          lastQueueRenderKey = '';
+          renderSteerQueue(job);
+          requestAnimationFrame(() => {
+            el.steerQueueList
+              .querySelector<HTMLButtonElement>(`button[data-edit-followup-id="${CSS.escape(fid)}"]`)
+              ?.focus();
+          });
+          return;
+        }
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          if (
+            ev.isComposing ||
+            ev.keyCode === 229 ||
+            (editCompEndAt !== null && Math.abs(ev.timeStamp - editCompEndAt) < 50)
+          ) {
+            return;
+          }
+          form.requestSubmit();
+        }
+      });
+
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'submit';
+      saveBtn.className = 'queue-action-btn';
+      saveBtn.textContent = 'Save';
+      saveBtn.setAttribute('aria-label', `Save queued follow-up ${posLabel}`);
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'queue-action-btn';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.setAttribute('aria-label', `Cancel editing queued follow-up ${posLabel}`);
+      cancelBtn.addEventListener('click', () => {
+        const fid = item.followup_id;
+        editingFollowupId = null;
+        editingFollowupDraft = '';
+        lastQueueRenderKey = '';
+        renderSteerQueue(job);
+        requestAnimationFrame(() => {
+          el.steerQueueList
+            .querySelector<HTMLButtonElement>(`button[data-edit-followup-id="${CSS.escape(fid)}"]`)
+            ?.focus();
+        });
+      });
+
+      form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const nextPrompt = inp.value.trim();
+        if (!nextPrompt) {
+          showSteerFeedback('Queued follow-up prompt cannot be empty.', 'error');
+          inp.focus();
+          return;
+        }
+        const fid = item.followup_id;
+        saveBtn.disabled = true;
+        cancelBtn.disabled = true;
+        const ok = await mutateQueueItem(
+          job.job_id,
+          { mode: 'edit_followup', followup_id: fid, prompt: nextPrompt },
+          `Updated queued follow-up ${posLabel}.`,
+          fid,
+        );
+        if (ok) {
+          editingFollowupId = null;
+          editingFollowupDraft = '';
+          lastQueueRenderKey = '';
+          if (selectedDetail && selectedDetail.job_id === job.job_id) {
+            renderSteerQueue(selectedDetail);
+          }
+        } else {
+          saveBtn.disabled = false;
+          cancelBtn.disabled = false;
+          inp.focus();
+        }
+      });
+
+      form.append(idxBadge, lbl, inp, saveBtn, cancelBtn);
+      li.append(form);
+      nextRows.push(li);
+      requestAnimationFrame(() => {
+        inp.focus();
+        inp.setSelectionRange(inp.value.length, inp.value.length);
+      });
+      return;
+    }
+
+    const main = document.createElement('div');
+    main.className = 'steer-queue-item-main';
+    const idxBadge = document.createElement('span');
+    idxBadge.className = 'steer-queue-index mono';
+    idxBadge.textContent = posLabel;
+
+    const promptSpan = document.createElement('span');
+    promptSpan.className = 'steer-queue-prompt';
+    promptSpan.textContent = item.prompt;
+    promptSpan.title = item.prompt;
+    main.append(idxBadge, promptSpan);
+
+    if (item.reasoning_effort) {
+      const effSpan = document.createElement('span');
+      effSpan.className = 'steer-queue-meta mono';
+      effSpan.textContent = item.reasoning_effort;
+      main.append(effSpan);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'steer-queue-actions';
+
+    if (items.length > 1) {
+      const upBtn = document.createElement('button');
+      upBtn.type = 'button';
+      upBtn.className = 'queue-action-btn';
+      upBtn.textContent = '↑';
+      upBtn.disabled = idx === 0;
+      upBtn.setAttribute('aria-label', `Move queued follow-up ${posLabel} earlier`);
+      upBtn.title = 'Move up';
+      upBtn.addEventListener('click', () => {
+        void mutateQueueItem(
+          job.job_id,
+          { mode: 'edit_followup', followup_id: item.followup_id, new_index: idx - 1 },
+          `Moved follow-up to #${idx}.`,
+        );
+      });
+
+      const downBtn = document.createElement('button');
+      downBtn.type = 'button';
+      downBtn.className = 'queue-action-btn';
+      downBtn.textContent = '↓';
+      downBtn.disabled = idx === items.length - 1;
+      downBtn.setAttribute('aria-label', `Move queued follow-up ${posLabel} later`);
+      downBtn.title = 'Move down';
+      downBtn.addEventListener('click', () => {
+        void mutateQueueItem(
+          job.job_id,
+          { mode: 'edit_followup', followup_id: item.followup_id, new_index: idx + 1 },
+          `Moved follow-up to #${idx + 2}.`,
+        );
+      });
+      actions.append(upBtn, downBtn);
+    }
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'queue-action-btn';
+    editBtn.dataset.editFollowupId = item.followup_id;
+    editBtn.textContent = 'Edit';
+    editBtn.setAttribute('aria-label', `Edit queued follow-up ${posLabel}`);
+    editBtn.addEventListener('click', () => {
+      editingFollowupId = item.followup_id;
+      editingFollowupDraft = item.prompt;
+      lastQueueRenderKey = '';
+      renderSteerQueue(job);
+    });
+
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.className = 'queue-action-btn queue-action-danger';
+    removeBtn.textContent = '×';
+    removeBtn.setAttribute('aria-label', `Remove queued follow-up ${posLabel}`);
+    removeBtn.title = 'Remove from queue';
+    removeBtn.addEventListener('click', () => {
+      void mutateQueueItem(
+        job.job_id,
+        { mode: 'remove_followup', followup_id: item.followup_id },
+        `Removed queued follow-up ${posLabel}.`,
+      );
+    });
+
+    actions.append(editBtn, removeBtn);
+    li.append(main, actions);
+    nextRows.push(li);
+  });
+
+  if (!activeEditRow) {
+    el.steerQueueList.append(...nextRows);
+  } else {
+    for (const child of [...el.steerQueueList.children]) {
+      if (child !== activeEditRow) child.remove();
+    }
+    const editPos = nextRows.indexOf(activeEditRow);
+    for (let i = 0; i < nextRows.length; i += 1) {
+      const row = nextRows[i];
+      if (!row || row === activeEditRow) continue;
+      if (editPos >= 0 && i < editPos) {
+        el.steerQueueList.insertBefore(row, activeEditRow);
+      } else {
+        el.steerQueueList.append(row);
+      }
+    }
+  }
+}
+
 function renderSteerBar(job: JobDetail): void {
   const isActive = job.status === 'running' || job.status === 'queued';
   const canResume = Boolean(job.session_id);
-  const queued = job.pending_followups ?? 0;
+  const queuedItems = Array.isArray(job.queued_followups) ? job.queued_followups : [];
+  const queued = Math.max(job.pending_followups ?? 0, queuedItems.length);
   const hasFrom = Boolean(job.steered_from_job_id);
   const hasTo = Boolean(job.steered_to_job_id);
   const showComposer = isActive || canResume;
@@ -5472,8 +5877,10 @@ function renderSteerBar(job: JobDetail): void {
   el.steerQueuedPill.hidden = queued <= 0;
   el.steerClearQueueBtn.hidden = queued <= 0;
   if (queued > 0) {
-    el.steerQueuedPill.textContent = `${queued} queued`;
+    const arrow = queuePanelCollapsed ? '▸' : '▾';
+    el.steerQueuedPill.textContent = `${queued} queued ${arrow}`;
   }
+  renderSteerQueue(job);
 
   el.steerFromBtn.hidden = !hasFrom;
   if (job.steered_from_job_id) {
@@ -5492,12 +5899,21 @@ function renderSteerBar(job: JobDetail): void {
 
   if (isActive) {
     const hasDraft = el.steerInput.value.trim().length > 0;
-    el.steerInput.placeholder = 'Queue follow-up or interrupt…';
-    el.steerFollowupBtn.title = 'Queue follow-up';
+    const isLiveSteerable = job.status === 'running' && job.live_steerable === true;
+    el.steerInput.placeholder = isLiveSteerable
+      ? 'Queue follow-up, steer live, or interrupt…'
+      : 'Queue follow-up or interrupt…';
+    el.steerFollowupBtn.title = 'Queue follow-up (runs after current turn)';
     el.steerFollowupBtn.setAttribute('aria-label', 'Queue follow-up');
     el.composerStopBtn.hidden = hasDraft;
     el.composerStopBtn.disabled = false;
     el.steerFollowupBtn.hidden = !hasDraft;
+    el.steerLiveBtn.hidden = !hasDraft;
+    el.steerLiveBtn.disabled = false;
+    el.steerLiveBtn.textContent = isLiveSteerable ? 'Steer live' : 'Queue next';
+    el.steerLiveBtn.title = isLiveSteerable
+      ? 'Inject instruction live at the next tool boundary without stopping this turn'
+      : 'Insert instruction at the front of the follow-up queue';
     el.steerInterruptBtn.hidden = !hasDraft;
     // Keep topbar clean when composer stop square is already visible
     el.cancelBtn.hidden = true;
@@ -5512,9 +5928,16 @@ function renderSteerBar(job: JobDetail): void {
     el.steerFollowupBtn.setAttribute('aria-label', 'Send follow-up');
     el.composerStopBtn.hidden = true;
     el.steerFollowupBtn.hidden = false;
+    el.steerLiveBtn.hidden = true;
     el.steerInterruptBtn.hidden = true;
   }
 }
+
+el.steerQueuedPill.addEventListener('click', () => {
+  queuePanelCollapsed = !queuePanelCollapsed;
+  lastQueueRenderKey = '';
+  if (selectedDetail) renderSteerBar(selectedDetail);
+});
 
 el.steerClearQueueBtn.addEventListener('click', async () => {
   const targetJobId = selectedJobId;
@@ -5553,7 +5976,7 @@ el.steerClearQueueBtn.addEventListener('click', async () => {
   }
 });
 
-async function submitSteer(mode: 'followup' | 'interrupt'): Promise<void> {
+async function submitSteer(mode: 'followup' | 'steer' | 'interrupt'): Promise<void> {
   if (!selectedJobId || !selectedDetail || selectedDetail.job_id !== selectedJobId) return;
   const targetJobId = selectedJobId;
   const prompt = el.steerInput.value.trim();
@@ -5563,6 +5986,7 @@ async function submitSteer(mode: 'followup' | 'interrupt'): Promise<void> {
     return;
   }
   el.steerFollowupBtn.disabled = true;
+  el.steerLiveBtn.disabled = true;
   el.steerInterruptBtn.disabled = true;
   try {
     const raw = await app.callServerTool({
@@ -5582,7 +6006,21 @@ async function submitSteer(mode: 'followup' | 'interrupt'): Promise<void> {
     }
     const data = (raw?.structuredContent as { status?: string; job_id?: string; queued_count?: number } | undefined) ?? {};
     el.steerInput.value = '';
-    if (data.status === 'queued_followup') {
+    if (data.status === 'steered_live') {
+      await refreshAll();
+      if (selectedJobId === targetJobId) {
+        showSteerFeedback('Injected live into active turn.', 'success');
+      }
+    } else if (data.status === 'queued_front') {
+      queuePanelCollapsed = false;
+      lastQueueRenderKey = '';
+      await refreshAll();
+      if (selectedJobId === targetJobId) {
+        showSteerFeedback('Queued next (#1).', 'success');
+      }
+    } else if (data.status === 'queued_followup') {
+      queuePanelCollapsed = false;
+      lastQueueRenderKey = '';
       await refreshAll();
       if (selectedJobId === targetJobId) {
         showSteerFeedback(`Queued (#${data.queued_count ?? 1}).`, 'success');
@@ -5602,11 +6040,16 @@ async function submitSteer(mode: 'followup' | 'interrupt'): Promise<void> {
     }
   } finally {
     el.steerFollowupBtn.disabled = false;
+    el.steerLiveBtn.disabled = false;
     if (selectedDetail && selectedDetail.job_id === selectedJobId) {
       renderSteerBar(selectedDetail);
     }
   }
 }
+
+el.steerInput.addEventListener('compositionend', (e) => {
+  lastSteerCompositionEndAt = e.timeStamp;
+});
 
 el.steerInput.addEventListener('input', () => {
   if (selectedDetail) renderSteerBar(selectedDetail);
@@ -5615,7 +6058,13 @@ el.steerInput.addEventListener('input', () => {
 el.steerInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') {
     e.preventDefault();
-    if (e.isComposing || e.keyCode === 229) return;
+    if (
+      e.isComposing ||
+      e.keyCode === 229 ||
+      (lastSteerCompositionEndAt !== null && Math.abs(e.timeStamp - lastSteerCompositionEndAt) < 50)
+    ) {
+      return;
+    }
     el.steerForm.requestSubmit();
   }
 });
@@ -5623,6 +6072,10 @@ el.steerInput.addEventListener('keydown', (e) => {
 el.steerForm.addEventListener('submit', (e) => {
   e.preventDefault();
   void submitSteer('followup');
+});
+
+el.steerLiveBtn.addEventListener('click', () => {
+  void submitSteer('steer');
 });
 
 el.steerInterruptBtn.addEventListener('click', () => {

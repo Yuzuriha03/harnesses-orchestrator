@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type {
+  BidirectionalSpec,
   OutputMode,
   PreparedRun,
   PromptMode,
@@ -30,6 +31,7 @@ import {
   findClaudeCommand,
   buildClaudeArgs,
   resolveClaudeSandbox,
+  CLAUDE_READ_ONLY_ALLOWED_TOOLS,
 } from "./backends/claude.ts";
 import {
   assertGeminiSandbox,
@@ -82,6 +84,10 @@ import {
 } from "./backends/custom.ts";
 import { createTempWorktree } from "./worktree.ts";
 import type { SessionStore } from "./sessions.ts";
+import {
+  probeBidirectionalCapability,
+  type DetectedBidirectionalCapability,
+} from "./bidirectional/index.ts";
 import {
   ConfigStore,
   defaultUserConfig,
@@ -671,6 +677,326 @@ function mergeResolvedEnv(
   return { ...(resolvedEnv ?? {}), ...(harnessEnv ?? {}) };
 }
 
+const AMP_BIDIRECTIONAL_MODES = new Set([
+  "smart",
+  "rush",
+  "deep",
+  "free",
+  "large",
+]);
+
+function filterPiRpcExtraArgs(extraArgs?: string[]): string[] {
+  if (!extraArgs?.length) return [];
+  const filtered: string[] = [];
+  for (let i = 0; i < extraArgs.length; i += 1) {
+    const arg = extraArgs[i]!;
+    if (arg === "--print" || arg === "-p") continue;
+    if (arg === "--mode") {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--mode=")) continue;
+    filtered.push(arg);
+  }
+  return filtered;
+}
+
+function filterClaudeStreamExtraArgs(extraArgs?: string[]): string[] {
+  if (!extraArgs?.length) return [];
+  const filtered: string[] = [];
+  for (let i = 0; i < extraArgs.length; i += 1) {
+    const arg = extraArgs[i]!;
+    if (arg === "--input-format" || arg === "--output-format") {
+      i += 1;
+      continue;
+    }
+    if (
+      arg.startsWith("--input-format=") ||
+      arg.startsWith("--output-format=")
+    ) {
+      continue;
+    }
+    filtered.push(arg);
+  }
+  return filtered;
+}
+
+function resolveCommandResolvedPath(
+  command: readonly string[],
+): string | undefined {
+  const first = command[0];
+  if (!first) return undefined;
+  if (command.length > 1) {
+    const base = path.basename(first).toLowerCase();
+    if (
+      base === "node" ||
+      base === "node.exe" ||
+      path.resolve(first) === path.resolve(process.execPath)
+    ) {
+      return command[1];
+    }
+  }
+  return first;
+}
+
+function probeHarnessCapability(params: {
+  harness: HarnessConfig;
+  command: readonly string[];
+  sandbox: SandboxMode;
+  env: NodeJS.ProcessEnv;
+}): DetectedBidirectionalCapability | null {
+  const { harness, command, sandbox, env } = params;
+  let capability: DetectedBidirectionalCapability | null = null;
+  try {
+    capability = probeBidirectionalCapability({
+      backend: harness.type,
+      command,
+      resolvedPath: resolveCommandResolvedPath(command),
+      sandbox,
+      env,
+      transportPreference: harness.transport,
+    });
+  } catch {
+    capability = null;
+  }
+  if (harness.transport === "oneshot") return null;
+  return capability;
+}
+
+function allowOneShotFallbackFor(harness: HarnessConfig): boolean {
+  return harness.type !== "acp" && harness.transport !== "bidirectional";
+}
+
+function createAcpBidirectionalSpec(params: {
+  harness: HarnessConfig;
+  command: string[];
+  capability: DetectedBidirectionalCapability;
+  extraArgs?: string[];
+  validateOneShotFallback?: () => void;
+}): BidirectionalSpec {
+  const { harness, command, capability, extraArgs, validateOneShotFallback } =
+    params;
+  return {
+    protocol: "acp",
+    createCommand: () => [
+      ...command,
+      ...(capability.modeArgs ?? []),
+      ...(extraArgs ?? []),
+    ],
+    resolvedPath: resolveCommandResolvedPath(command),
+    allowOneShotFallback: allowOneShotFallbackFor(harness),
+    ...(validateOneShotFallback ? { validateOneShotFallback } : {}),
+  };
+}
+
+function createClaudeBidirectionalSpec(params: {
+  command: string[];
+  capability: DetectedBidirectionalCapability;
+  model: string;
+  effort: string | null;
+  sandbox: SandboxMode;
+  resume: boolean;
+  sessionId: string | null;
+  extraArgs?: string[];
+  allowOneShotFallback: boolean;
+}): BidirectionalSpec {
+  const {
+    command,
+    capability,
+    model,
+    effort,
+    sandbox,
+    resume,
+    sessionId,
+    extraArgs,
+    allowOneShotFallback,
+  } = params;
+  return {
+    protocol: "claude-stream-json",
+    createCommand: () => {
+      const args = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+      ...(model && model.toLowerCase() !== "default" ? ["--model", model] : []),
+      ];
+      if (capability.features?.claudeReplayUserMessages) {
+        args.push("--replay-user-messages");
+      }
+      if (effort && !resume) {
+        args.push("--effort", effort);
+      }
+      if (sandbox === "read-only") {
+        args.push(
+          "--permission-mode",
+          "plan",
+          "--allowedTools",
+          CLAUDE_READ_ONLY_ALLOWED_TOOLS.join(","),
+        );
+      } else if (sandbox === "danger-full-access") {
+        args.push("--dangerously-skip-permissions");
+      } else if (sandbox === "workspace-write") {
+        args.push("--permission-mode", "acceptEdits");
+      }
+      if (sandbox !== "danger-full-access") {
+        if (capability.features?.claudePermissionPromptTool) {
+          args.push("--permission-prompt-tool", "stdio");
+        } else if (capability.features?.claudePermissionPromptsHost) {
+          args.push("--permission-prompts", "host");
+        }
+      }
+      if (resume) {
+        if (sessionId) {
+          args.push("--resume", sessionId);
+        } else {
+          args.push("--continue");
+        }
+      }
+      args.push(...filterClaudeStreamExtraArgs(extraArgs));
+      return [...command, ...args];
+    },
+    resolvedPath: resolveCommandResolvedPath(command),
+    allowOneShotFallback,
+  };
+}
+
+function createQwenBidirectionalSpec(params: {
+  command: string[];
+  capability: DetectedBidirectionalCapability;
+  model: string;
+  sandbox: SandboxMode;
+  resume: boolean;
+  sessionId: string | null;
+  extraArgs?: string[];
+  allowOneShotFallback: boolean;
+}): BidirectionalSpec {
+  const {
+    command,
+    capability,
+    model,
+    sandbox,
+    resume,
+    sessionId,
+    extraArgs,
+    allowOneShotFallback,
+  } = params;
+  return {
+    protocol: "qwen-stream-json",
+    createCommand: () => [
+      ...command,
+      "-p",
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--include-partial-messages",
+      ...(model && model.toLowerCase() !== "default" ? ["-m", model] : []),
+      ...(sandbox === "read-only"
+        ? ["--approval-mode", "plan"]
+        : sandbox === "workspace-write"
+          ? ["--approval-mode", "auto-edit"]
+          : sandbox === "danger-full-access"
+            ? ["--yolo"]
+            : []),
+      ...(resume ? ["--resume", sessionId || "latest"] : []),
+      ...(extraArgs ?? []),
+    ],
+    resolvedPath: resolveCommandResolvedPath(command),
+    allowOneShotFallback,
+  };
+}
+
+function createAmpBidirectionalSpec(params: {
+  command: string[];
+  capability: DetectedBidirectionalCapability;
+  model: string;
+  sandbox: SandboxMode;
+  resume: boolean;
+  sessionId: string | null;
+  extraArgs?: string[];
+  allowOneShotFallback: boolean;
+}): BidirectionalSpec {
+  const {
+    command,
+    capability: _capability,
+    model,
+    sandbox,
+    resume,
+    sessionId,
+    extraArgs,
+    allowOneShotFallback,
+  } = params;
+  return {
+    protocol: "amp-stream-json",
+    createCommand: () => [
+      ...command,
+      ...(resume
+        ? [
+            "threads",
+            "continue",
+            ...(sessionId ? [sessionId] : []),
+          ]
+        : []),
+      "--execute",
+      "--stream-json",
+      "--stream-json-input",
+      ...(model && AMP_BIDIRECTIONAL_MODES.has(model.toLowerCase())
+        ? ["--mode", model.toLowerCase()]
+        : []),
+      ...(sandbox === "danger-full-access"
+        ? ["--dangerously-allow-all"]
+        : []),
+      ...(extraArgs ?? []),
+    ],
+    resolvedPath: resolveCommandResolvedPath(command),
+    allowOneShotFallback,
+  };
+}
+
+function createDroidBidirectionalSpec(params: {
+  command: string[];
+  capability: DetectedBidirectionalCapability;
+  model: string;
+  effort: string | null;
+  sandbox: SandboxMode;
+  extraArgs?: string[];
+  allowOneShotFallback: boolean;
+}): BidirectionalSpec {
+  const {
+    command,
+    capability: _capability,
+    model,
+    effort,
+    sandbox,
+    extraArgs,
+    allowOneShotFallback,
+  } = params;
+  return {
+    protocol: "droid-jsonrpc",
+    createCommand: () => [
+      ...command,
+      "exec",
+      "--input-format",
+      "stream-jsonrpc",
+      "--output-format",
+      "stream-jsonrpc",
+      ...(model && model.toLowerCase() !== "default" ? ["-m", model] : []),
+      ...(effort ? ["--reasoning-effort", effort] : []),
+      ...(sandbox === "workspace-write"
+        ? ["--auto", "medium"]
+        : sandbox === "danger-full-access"
+          ? ["--auto", "high"]
+          : []),
+      ...(extraArgs ?? []),
+    ],
+    resolvedPath: resolveCommandResolvedPath(command),
+    allowOneShotFallback,
+  };
+}
+
 export function prepareExec(
   args: Record<string, unknown>,
   env: NodeJS.ProcessEnv = process.env,
@@ -841,11 +1167,60 @@ export function prepareExec(
         sandbox,
         extraArgs,
       });
-      return makePreparedRun(base, () => [...piCommand, ...piArgs]);
+      const piCap = probeHarnessCapability({
+        harness,
+        command: piCommand,
+        sandbox,
+        env: resolveEnv,
+      });
+      const bidirectional: BidirectionalSpec | null =
+        piCap?.protocol === "pi-rpc"
+          ? {
+              protocol: "pi-rpc",
+              createCommand: () => [
+                ...piCommand,
+                "--mode",
+                "rpc",
+                ...(model && model.toLowerCase() !== "default"
+                  ? ["--model", model]
+                  : []),
+                ...(effort ? ["--thinking", effort] : []),
+                ...(sandbox === "read-only"
+                  ? ["--tools", "read,grep,find,ls"]
+                  : []),
+                ...filterPiRpcExtraArgs(extraArgs),
+              ],
+              resolvedPath: resolveCommandResolvedPath(piCommand),
+              allowOneShotFallback: allowOneShotFallbackFor(harness),
+            }
+          : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...piCommand,
+        ...piArgs,
+      ]);
     }
     case "codex": {
       const codexCommand = findCodexCommand(resolveEnv, harness.command);
-      return makePreparedRun(base, (self, outFile) => {
+      const codexCap = probeHarnessCapability({
+        harness,
+        command: codexCommand,
+        sandbox,
+        env: resolveEnv,
+      });
+      const bidirectional: BidirectionalSpec | null =
+        codexCap?.protocol === "codex-app-server"
+          ? {
+              protocol: "codex-app-server",
+              createCommand: () => [
+                ...codexCommand,
+                ...(codexCap.modeArgs ?? []),
+                ...(extraArgs ?? []),
+              ],
+              resolvedPath: resolveCommandResolvedPath(codexCommand),
+              allowOneShotFallback: allowOneShotFallbackFor(harness),
+            }
+          : null;
+      return makePreparedRun({ ...base, bidirectional }, (self, outFile) => {
         if (!outFile) {
           throw new Error("Codex execution requires a temporary output file.");
         }
@@ -877,42 +1252,138 @@ export function prepareExec(
         sandbox: claudeSandbox,
         extraArgs,
       });
+      const claudeCap = probeHarnessCapability({
+        harness,
+        command: claudeCommand,
+        sandbox,
+        env: resolveEnv,
+      });
+      const bidirectional: BidirectionalSpec | null =
+        claudeCap?.protocol === "claude-stream-json"
+          ? createClaudeBidirectionalSpec({
+              command: claudeCommand,
+              capability: claudeCap,
+              model,
+              effort,
+              sandbox: claudeSandbox,
+              resume: false,
+              sessionId: null,
+              extraArgs,
+              allowOneShotFallback: allowOneShotFallbackFor(harness),
+            })
+          : null;
       return makePreparedRun(
-        { ...base, sandbox: claudeSandbox },
+        { ...base, sandbox: claudeSandbox, bidirectional },
         () => [...claudeCommand, ...claudeArgs],
       );
     }
     case "gemini": {
-      assertGeminiSandbox(sandbox);
       const geminiCommand = findGeminiCommand(resolveEnv, harness);
-      const geminiArgs = buildGeminiArgs({
-        model,
-        effort,
+      const geminiCap = probeHarnessCapability({
+        harness,
+        command: geminiCommand,
         sandbox,
-        extraArgs,
-        prompt: promptMode === "arg" ? prompt : undefined,
+        env: resolveEnv,
       });
-      return makePreparedRun(base, () => [...geminiCommand, ...geminiArgs]);
+      const geminiAcp = geminiCap?.protocol === "acp";
+      let geminiOneShotArgs: string[] | null = null;
+      if (!geminiAcp) {
+        assertGeminiSandbox(sandbox);
+        geminiOneShotArgs = buildGeminiArgs({
+          model,
+          effort,
+          sandbox,
+          extraArgs,
+          prompt: promptMode === "arg" ? prompt : undefined,
+        });
+      }
+      const bidirectional: BidirectionalSpec | null =
+        geminiAcp && geminiCap
+          ? createAcpBidirectionalSpec({
+              harness,
+              command: geminiCommand,
+              capability: geminiCap,
+              extraArgs,
+              validateOneShotFallback: () => assertGeminiSandbox(sandbox),
+            })
+          : null;
+      return makePreparedRun({ ...base, bidirectional }, () => {
+        assertGeminiSandbox(sandbox);
+        const args =
+          geminiOneShotArgs ??
+          buildGeminiArgs({
+            model,
+            effort,
+            sandbox,
+            extraArgs,
+            prompt: promptMode === "arg" ? prompt : undefined,
+          });
+        return [...geminiCommand, ...args];
+      });
     }
     case "opencode": {
-      assertOpencodeSandbox(sandbox);
       const opencodeCommand = findOpencodeCommand(resolveEnv, harness);
-      const opencodeArgs = buildOpencodeArgs({
-        model,
-        effort,
+      const opencodeCap = probeHarnessCapability({
+        harness,
+        command: opencodeCommand,
         sandbox,
-        extraArgs,
+        env: resolveEnv,
       });
-      return makePreparedRun(base, () => [
-        ...opencodeCommand,
-        ...opencodeArgs,
-      ]);
+      const opencodeAcp = opencodeCap?.protocol === "acp";
+      let opencodeOneShotArgs: string[] | null = null;
+      if (!opencodeAcp) {
+        assertOpencodeSandbox(sandbox);
+        opencodeOneShotArgs = buildOpencodeArgs({
+          model,
+          effort,
+          sandbox,
+          extraArgs,
+        });
+      }
+      const bidirectional: BidirectionalSpec | null =
+        opencodeAcp && opencodeCap
+          ? createAcpBidirectionalSpec({
+              harness,
+              command: opencodeCommand,
+              capability: opencodeCap,
+              extraArgs,
+              validateOneShotFallback: () => assertOpencodeSandbox(sandbox),
+            })
+          : null;
+      return makePreparedRun({ ...base, bidirectional }, () => {
+        assertOpencodeSandbox(sandbox);
+        const args =
+          opencodeOneShotArgs ??
+          buildOpencodeArgs({
+            model,
+            effort,
+            sandbox,
+            extraArgs,
+          });
+        return [...opencodeCommand, ...args];
+      });
     }
     case "dsh": {
       const resolved = findDshCommand(resolveEnv, harness.command);
+      const dshCap = probeHarnessCapability({
+        harness,
+        command: resolved.command,
+        sandbox,
+        env: resolveEnv,
+      });
+      const bidirectional: BidirectionalSpec | null =
+        dshCap?.protocol === "acp"
+          ? createAcpBidirectionalSpec({
+              harness,
+              command: resolved.command,
+              capability: dshCap,
+              extraArgs,
+            })
+          : null;
       const dshBase = {
         ...base,
         envOverrides: mergeResolvedEnv(resolved.env, harness.env),
+        bidirectional,
       };
       return makePreparedRun(dshBase, (self, patchFile) => {
         if (!patchFile) {
@@ -937,32 +1408,88 @@ export function prepareExec(
       });
     }
     case "copilot": {
-      assertCopilotSandbox(sandbox);
       const copilotCommand = findCopilotCommand(resolveEnv, harness.command);
-      const copilotArgs = buildCopilotArgs({
-        model,
-        effort,
+      const copilotCap = probeHarnessCapability({
+        harness,
+        command: copilotCommand,
         sandbox,
-        prompt,
-        extraArgs,
+        env: resolveEnv,
       });
+      const copilotAcp = copilotCap?.protocol === "acp";
+      let copilotOneShotArgs: string[] | null = null;
+      if (!copilotAcp) {
+        assertCopilotSandbox(sandbox);
+        copilotOneShotArgs = buildCopilotArgs({
+          model,
+          effort,
+          sandbox,
+          prompt,
+          extraArgs,
+        });
+      }
+      const bidirectional: BidirectionalSpec | null =
+        copilotAcp && copilotCap
+          ? createAcpBidirectionalSpec({
+              harness,
+              command: copilotCommand,
+              capability: copilotCap,
+              extraArgs,
+              validateOneShotFallback: () => assertCopilotSandbox(sandbox),
+            })
+          : null;
       return makePreparedRun(
-        { ...base, promptMode: "arg" },
-        () => [...copilotCommand, ...copilotArgs],
+        { ...base, promptMode: "arg", bidirectional },
+        () => {
+          assertCopilotSandbox(sandbox);
+          const args =
+            copilotOneShotArgs ??
+            buildCopilotArgs({
+              model,
+              effort,
+              sandbox,
+              prompt,
+              extraArgs,
+            });
+          return [...copilotCommand, ...args];
+        },
       );
     }
     case "cursor": {
       const cursorCommand = findCursorCommand(resolveEnv, harness.command);
+      const cursorCap = probeHarnessCapability({
+        harness,
+        command: cursorCommand,
+        sandbox,
+        env: resolveEnv,
+      });
       const cursorArgs = buildCursorArgs({
         model,
         effort,
         sandbox,
         extraArgs,
       });
-      return makePreparedRun(base, () => [...cursorCommand, ...cursorArgs]);
+      const bidirectional: BidirectionalSpec | null =
+        cursorCap?.protocol === "acp"
+          ? createAcpBidirectionalSpec({
+              harness,
+              command: cursorCommand,
+              capability: cursorCap,
+              extraArgs,
+            })
+          : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...cursorCommand,
+        ...cursorArgs,
+      ]);
     }
     case "qwen": {
       const qwenCommand = findQwenCommand(resolveEnv, harness.command);
+      const qwenCap = probeHarnessCapability({
+        harness,
+        command: qwenCommand,
+        sandbox,
+        env: resolveEnv,
+      });
       const qwenArgs = buildQwenArgs({
         model,
         effort,
@@ -970,32 +1497,101 @@ export function prepareExec(
         extraArgs,
         prompt: promptMode === "arg" ? prompt : undefined,
       });
-      return makePreparedRun(base, () => [...qwenCommand, ...qwenArgs]);
+      const bidirectional: BidirectionalSpec | null =
+        qwenCap?.protocol === "qwen-stream-json"
+          ? createQwenBidirectionalSpec({
+              command: qwenCommand,
+              capability: qwenCap,
+              model,
+              sandbox,
+              resume: false,
+              sessionId: null,
+              extraArgs,
+              allowOneShotFallback: allowOneShotFallbackFor(harness),
+            })
+          : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...qwenCommand,
+        ...qwenArgs,
+      ]);
     }
     case "kimi": {
-      assertKimiSandbox(sandbox);
       const kimiCommand = findKimiCommand(resolveEnv, harness.command);
-      const kimiArgs = buildKimiArgs({
-        model,
-        effort,
+      const kimiCap = probeHarnessCapability({
+        harness,
+        command: kimiCommand,
         sandbox,
-        prompt,
-        extraArgs,
+        env: resolveEnv,
       });
+      const kimiAcp = kimiCap?.protocol === "acp";
+      let kimiOneShotArgs: string[] | null = null;
+      if (!kimiAcp) {
+        assertKimiSandbox(sandbox);
+        kimiOneShotArgs = buildKimiArgs({
+          model,
+          effort,
+          sandbox,
+          prompt,
+          extraArgs,
+        });
+      }
+      const bidirectional: BidirectionalSpec | null =
+        kimiAcp && kimiCap
+          ? createAcpBidirectionalSpec({
+              harness,
+              command: kimiCommand,
+              capability: kimiCap,
+              extraArgs,
+              validateOneShotFallback: () => assertKimiSandbox(sandbox),
+            })
+          : null;
       return makePreparedRun(
-        { ...base, promptMode: "arg" },
-        () => [...kimiCommand, ...kimiArgs],
+        { ...base, promptMode: "arg", bidirectional },
+        () => {
+          assertKimiSandbox(sandbox);
+          const args =
+            kimiOneShotArgs ??
+            buildKimiArgs({
+              model,
+              effort,
+              sandbox,
+              prompt,
+              extraArgs,
+            });
+          return [...kimiCommand, ...args];
+        },
       );
     }
     case "droid": {
       const droidCommand = findDroidCommand(resolveEnv, harness.command);
+      const droidCap = probeHarnessCapability({
+        harness,
+        command: droidCommand,
+        sandbox,
+        env: resolveEnv,
+      });
       const droidArgs = buildDroidArgs({
         model,
         effort,
         sandbox,
         extraArgs,
       });
-      return makePreparedRun(base, () => [...droidCommand, ...droidArgs]);
+      const bidirectional: BidirectionalSpec | null =
+        droidCap?.protocol === "droid-jsonrpc"
+          ? createDroidBidirectionalSpec({
+              command: droidCommand,
+              capability: droidCap,
+              model,
+              effort,
+              sandbox,
+              extraArgs,
+              allowOneShotFallback: allowOneShotFallbackFor(harness),
+            })
+          : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...droidCommand,
+        ...droidArgs,
+      ]);
     }
     case "amp": {
       assertAmpSandbox(sandbox);
@@ -1006,29 +1602,95 @@ export function prepareExec(
         sandbox,
         extraArgs,
       });
-      return makePreparedRun(base, () => [...ampCommand, ...ampArgs]);
+      const ampCap = probeHarnessCapability({
+        harness,
+        command: ampCommand,
+        sandbox,
+        env: resolveEnv,
+      });
+      const bidirectional: BidirectionalSpec | null =
+        ampCap?.protocol === "amp-stream-json"
+          ? createAmpBidirectionalSpec({
+              command: ampCommand,
+              capability: ampCap,
+              model,
+              sandbox,
+              resume: false,
+              sessionId: null,
+              extraArgs,
+              allowOneShotFallback: allowOneShotFallbackFor(harness),
+            })
+          : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...ampCommand,
+        ...ampArgs,
+      ]);
     }
     case "goose": {
-      assertGooseSandbox(sandbox);
       const gooseCommand = findGooseCommand(resolveEnv, harness.command);
-      const gooseArgs = buildGooseArgs({
-        model,
-        effort,
+      const gooseCap = probeHarnessCapability({
+        harness,
+        command: gooseCommand,
         sandbox,
-        extraArgs,
+        env: resolveEnv,
       });
+      const gooseAcp = gooseCap?.protocol === "acp";
+      let gooseOneShotArgs: string[] | null = null;
+      if (!gooseAcp) {
+        assertGooseSandbox(sandbox);
+        gooseOneShotArgs = buildGooseArgs({
+          model,
+          effort,
+          sandbox,
+          extraArgs,
+        });
+      }
+      const bidirectional: BidirectionalSpec | null =
+        gooseAcp && gooseCap
+          ? createAcpBidirectionalSpec({
+              harness,
+              command: gooseCommand,
+              capability: gooseCap,
+              extraArgs,
+              validateOneShotFallback: () => assertGooseSandbox(sandbox),
+            })
+          : null;
       const gooseBase = {
         ...base,
         envOverrides: mergeResolvedEnv({ GOOSE_MODE: "auto" }, harness.env),
+        bidirectional,
       };
-      return makePreparedRun(gooseBase, () => [
-        ...gooseCommand,
-        ...gooseArgs,
-      ]);
+      return makePreparedRun(gooseBase, () => {
+        assertGooseSandbox(sandbox);
+        const args =
+          gooseOneShotArgs ??
+          buildGooseArgs({
+            model,
+            effort,
+            sandbox,
+            extraArgs,
+          });
+        return [...gooseCommand, ...args];
+      });
     }
     case "acp": {
       const acpCommand = findAcpCommand(harness, resolveEnv);
-      return makePreparedRun(base, () => [
+      const acpCap = probeHarnessCapability({
+        harness,
+        command: acpCommand,
+        sandbox,
+        env: resolveEnv,
+      });
+      const bidirectional: BidirectionalSpec | null =
+        acpCap?.protocol === "acp"
+          ? createAcpBidirectionalSpec({
+              harness,
+              command: acpCommand,
+              capability: acpCap,
+              extraArgs,
+            })
+          : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
         ...acpCommand,
         ...(extraArgs ?? []),
       ]);
@@ -1187,7 +1849,7 @@ export function prepareResume(
     agent_name: resolveRequestedAgentName(args) ?? recorded?.agent_name ?? null,
     workdir,
     worktree,
-    cwd: workdir,
+    cwd: worktree ?? workdir,
     sandbox,
     resumeSessionId: sessionId,
     promptMode,
@@ -1211,11 +1873,61 @@ export function prepareResume(
         sessionId,
         extraArgs,
       });
-      return makePreparedRun(base, () => [...piCommand, ...piArgs]);
+      const piCap = probeHarnessCapability({
+        harness,
+        command: piCommand,
+        sandbox,
+        env: resolveEnv,
+      });
+      const bidirectional: BidirectionalSpec | null =
+        piCap?.protocol === "pi-rpc"
+          ? {
+              protocol: "pi-rpc",
+              createCommand: () => [
+                ...piCommand,
+                "--mode",
+                "rpc",
+                ...(model && model.toLowerCase() !== "default"
+                  ? ["--model", model]
+                  : []),
+                ...(effort ? ["--thinking", effort] : []),
+                ...(sandbox === "read-only"
+                  ? ["--tools", "read,grep,find,ls"]
+                  : []),
+                ...(sessionId ? ["--session", sessionId] : ["--continue"]),
+                ...filterPiRpcExtraArgs(extraArgs),
+              ],
+              resolvedPath: resolveCommandResolvedPath(piCommand),
+              allowOneShotFallback: allowOneShotFallbackFor(harness),
+            }
+          : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...piCommand,
+        ...piArgs,
+      ]);
     }
     case "codex": {
       const codexCommand = findCodexCommand(resolveEnv, harness.command);
-      return makePreparedRun(base, (_self, outFile) => {
+      const codexCap = probeHarnessCapability({
+        harness,
+        command: codexCommand,
+        sandbox,
+        env: resolveEnv,
+      });
+      const bidirectional: BidirectionalSpec | null =
+        codexCap?.protocol === "codex-app-server"
+          ? {
+              protocol: "codex-app-server",
+              createCommand: () => [
+                ...codexCommand,
+                ...(codexCap.modeArgs ?? []),
+                ...(extraArgs ?? []),
+              ],
+              resolvedPath: resolveCommandResolvedPath(codexCommand),
+              allowOneShotFallback: allowOneShotFallbackFor(harness),
+            }
+          : null;
+      return makePreparedRun({ ...base, bidirectional }, (_self, outFile) => {
         if (!outFile) {
           throw new Error("Codex resume requires a temporary output file.");
         }
@@ -1247,49 +1959,149 @@ export function prepareResume(
         sessionId,
         extraArgs,
       });
+      const claudeCap = probeHarnessCapability({
+        harness,
+        command: claudeCommand,
+        sandbox,
+        env: resolveEnv,
+      });
+      const bidirectional: BidirectionalSpec | null =
+        claudeCap?.protocol === "claude-stream-json"
+          ? createClaudeBidirectionalSpec({
+              command: claudeCommand,
+              capability: claudeCap,
+              model,
+              effort,
+              sandbox: claudeSandbox,
+              resume: true,
+              sessionId,
+              extraArgs,
+              allowOneShotFallback: allowOneShotFallbackFor(harness),
+            })
+          : null;
       return makePreparedRun(
-        { ...base, sandbox: claudeSandbox },
+        { ...base, sandbox: claudeSandbox, bidirectional },
         () => [...claudeCommand, ...claudeArgs],
       );
     }
     case "gemini": {
-      assertGeminiSandbox(sandbox);
       const geminiCommand = findGeminiCommand(resolveEnv, harness);
-      const geminiArgs = buildGeminiArgs({
-        model,
-        effort,
+      const geminiCap = probeHarnessCapability({
+        harness,
+        command: geminiCommand,
         sandbox,
-        resume: true,
-        sessionId,
-        extraArgs,
-        prompt: promptMode === "arg" ? prompt : undefined,
+        env: resolveEnv,
       });
-      return makePreparedRun(base, () => [...geminiCommand, ...geminiArgs]);
+      const geminiAcp = geminiCap?.protocol === "acp";
+      let geminiOneShotArgs: string[] | null = null;
+      if (!geminiAcp) {
+        assertGeminiSandbox(sandbox);
+        geminiOneShotArgs = buildGeminiArgs({
+          model,
+          effort,
+          sandbox,
+          resume: true,
+          sessionId,
+          extraArgs,
+          prompt: promptMode === "arg" ? prompt : undefined,
+        });
+      }
+      const bidirectional: BidirectionalSpec | null =
+        geminiAcp && geminiCap
+          ? createAcpBidirectionalSpec({
+              harness,
+              command: geminiCommand,
+              capability: geminiCap,
+              extraArgs,
+              validateOneShotFallback: () => assertGeminiSandbox(sandbox),
+            })
+          : null;
+      return makePreparedRun({ ...base, bidirectional }, () => {
+        assertGeminiSandbox(sandbox);
+        const args =
+          geminiOneShotArgs ??
+          buildGeminiArgs({
+            model,
+            effort,
+            sandbox,
+            resume: true,
+            sessionId,
+            extraArgs,
+            prompt: promptMode === "arg" ? prompt : undefined,
+          });
+        return [...geminiCommand, ...args];
+      });
     }
     case "opencode": {
-      assertOpencodeSandbox(sandbox);
       const opencodeCommand = findOpencodeCommand(resolveEnv, harness);
-      const opencodeArgs = buildOpencodeArgs({
-        model,
-        effort,
+      const opencodeCap = probeHarnessCapability({
+        harness,
+        command: opencodeCommand,
         sandbox,
-        resume: true,
-        sessionId,
-        extraArgs,
+        env: resolveEnv,
       });
-      return makePreparedRun(base, () => [
-        ...opencodeCommand,
-        ...opencodeArgs,
-      ]);
+      const opencodeAcp = opencodeCap?.protocol === "acp";
+      let opencodeOneShotArgs: string[] | null = null;
+      if (!opencodeAcp) {
+        assertOpencodeSandbox(sandbox);
+        opencodeOneShotArgs = buildOpencodeArgs({
+          model,
+          effort,
+          sandbox,
+          resume: true,
+          sessionId,
+          extraArgs,
+        });
+      }
+      const bidirectional: BidirectionalSpec | null =
+        opencodeAcp && opencodeCap
+          ? createAcpBidirectionalSpec({
+              harness,
+              command: opencodeCommand,
+              capability: opencodeCap,
+              extraArgs,
+              validateOneShotFallback: () => assertOpencodeSandbox(sandbox),
+            })
+          : null;
+      return makePreparedRun({ ...base, bidirectional }, () => {
+        assertOpencodeSandbox(sandbox);
+        const args =
+          opencodeOneShotArgs ??
+          buildOpencodeArgs({
+            model,
+            effort,
+            sandbox,
+            resume: true,
+            sessionId,
+            extraArgs,
+          });
+        return [...opencodeCommand, ...args];
+      });
     }
     case "dsh": {
       if (!sessionId) {
         throw new Error(DSH_RESUME_SESSION_REQUIRED_ERROR);
       }
       const resolved = findDshCommand(resolveEnv, harness.command);
+      const dshCap = probeHarnessCapability({
+        harness,
+        command: resolved.command,
+        sandbox,
+        env: resolveEnv,
+      });
+      const bidirectional: BidirectionalSpec | null =
+        dshCap?.protocol === "acp"
+          ? createAcpBidirectionalSpec({
+              harness,
+              command: resolved.command,
+              capability: dshCap,
+              extraArgs,
+            })
+          : null;
       const dshBase = {
         ...base,
         envOverrides: mergeResolvedEnv(resolved.env, harness.env),
+        bidirectional,
       };
       return makePreparedRun(dshBase, (self, patchFile) => {
         if (!patchFile) {
@@ -1316,24 +2128,64 @@ export function prepareResume(
       });
     }
     case "copilot": {
-      assertCopilotSandbox(sandbox);
       const copilotCommand = findCopilotCommand(resolveEnv, harness.command);
-      const copilotArgs = buildCopilotArgs({
-        model,
-        effort,
+      const copilotCap = probeHarnessCapability({
+        harness,
+        command: copilotCommand,
         sandbox,
-        resume: true,
-        sessionId,
-        prompt,
-        extraArgs,
+        env: resolveEnv,
       });
+      const copilotAcp = copilotCap?.protocol === "acp";
+      let copilotOneShotArgs: string[] | null = null;
+      if (!copilotAcp) {
+        assertCopilotSandbox(sandbox);
+        copilotOneShotArgs = buildCopilotArgs({
+          model,
+          effort,
+          sandbox,
+          resume: true,
+          sessionId,
+          prompt,
+          extraArgs,
+        });
+      }
+      const bidirectional: BidirectionalSpec | null =
+        copilotAcp && copilotCap
+          ? createAcpBidirectionalSpec({
+              harness,
+              command: copilotCommand,
+              capability: copilotCap,
+              extraArgs,
+              validateOneShotFallback: () => assertCopilotSandbox(sandbox),
+            })
+          : null;
       return makePreparedRun(
-        { ...base, promptMode: "arg" },
-        () => [...copilotCommand, ...copilotArgs],
+        { ...base, promptMode: "arg", bidirectional },
+        () => {
+          assertCopilotSandbox(sandbox);
+          const args =
+            copilotOneShotArgs ??
+            buildCopilotArgs({
+              model,
+              effort,
+              sandbox,
+              resume: true,
+              sessionId,
+              prompt,
+              extraArgs,
+            });
+          return [...copilotCommand, ...args];
+        },
       );
     }
     case "cursor": {
       const cursorCommand = findCursorCommand(resolveEnv, harness.command);
+      const cursorCap = probeHarnessCapability({
+        harness,
+        command: cursorCommand,
+        sandbox,
+        env: resolveEnv,
+      });
       const cursorArgs = buildCursorArgs({
         model,
         effort,
@@ -1342,10 +2194,28 @@ export function prepareResume(
         sessionId,
         extraArgs,
       });
-      return makePreparedRun(base, () => [...cursorCommand, ...cursorArgs]);
+      const bidirectional: BidirectionalSpec | null =
+        cursorCap?.protocol === "acp"
+          ? createAcpBidirectionalSpec({
+              harness,
+              command: cursorCommand,
+              capability: cursorCap,
+              extraArgs,
+            })
+          : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...cursorCommand,
+        ...cursorArgs,
+      ]);
     }
     case "qwen": {
       const qwenCommand = findQwenCommand(resolveEnv, harness.command);
+      const qwenCap = probeHarnessCapability({
+        harness,
+        command: qwenCommand,
+        sandbox,
+        env: resolveEnv,
+      });
       const qwenArgs = buildQwenArgs({
         model,
         effort,
@@ -1355,23 +2225,73 @@ export function prepareResume(
         extraArgs,
         prompt: promptMode === "arg" ? prompt : undefined,
       });
-      return makePreparedRun(base, () => [...qwenCommand, ...qwenArgs]);
+      const bidirectional: BidirectionalSpec | null =
+        qwenCap?.protocol === "qwen-stream-json"
+          ? createQwenBidirectionalSpec({
+              command: qwenCommand,
+              capability: qwenCap,
+              model,
+              sandbox,
+              resume: true,
+              sessionId,
+              extraArgs,
+              allowOneShotFallback: allowOneShotFallbackFor(harness),
+            })
+          : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...qwenCommand,
+        ...qwenArgs,
+      ]);
     }
     case "kimi": {
-      assertKimiSandbox(sandbox);
       const kimiCommand = findKimiCommand(resolveEnv, harness.command);
-      const kimiArgs = buildKimiArgs({
-        model,
-        effort,
+      const kimiCap = probeHarnessCapability({
+        harness,
+        command: kimiCommand,
         sandbox,
-        resume: true,
-        sessionId,
-        prompt,
-        extraArgs,
+        env: resolveEnv,
       });
+      const kimiAcp = kimiCap?.protocol === "acp";
+      let kimiOneShotArgs: string[] | null = null;
+      if (!kimiAcp) {
+        assertKimiSandbox(sandbox);
+        kimiOneShotArgs = buildKimiArgs({
+          model,
+          effort,
+          sandbox,
+          resume: true,
+          sessionId,
+          prompt,
+          extraArgs,
+        });
+      }
+      const bidirectional: BidirectionalSpec | null =
+        kimiAcp && kimiCap
+          ? createAcpBidirectionalSpec({
+              harness,
+              command: kimiCommand,
+              capability: kimiCap,
+              extraArgs,
+              validateOneShotFallback: () => assertKimiSandbox(sandbox),
+            })
+          : null;
       return makePreparedRun(
-        { ...base, promptMode: "arg" },
-        () => [...kimiCommand, ...kimiArgs],
+        { ...base, promptMode: "arg", bidirectional },
+        () => {
+          assertKimiSandbox(sandbox);
+          const args =
+            kimiOneShotArgs ??
+            buildKimiArgs({
+              model,
+              effort,
+              sandbox,
+              resume: true,
+              sessionId,
+              prompt,
+              extraArgs,
+            });
+          return [...kimiCommand, ...args];
+        },
       );
     }
     case "droid": {
@@ -1379,6 +2299,12 @@ export function prepareResume(
         throw new Error(DROID_RESUME_SESSION_REQUIRED_ERROR);
       }
       const droidCommand = findDroidCommand(resolveEnv, harness.command);
+      const droidCap = probeHarnessCapability({
+        harness,
+        command: droidCommand,
+        sandbox,
+        env: resolveEnv,
+      });
       const droidArgs = buildDroidArgs({
         model,
         effort,
@@ -1387,7 +2313,22 @@ export function prepareResume(
         sessionId,
         extraArgs,
       });
-      return makePreparedRun(base, () => [...droidCommand, ...droidArgs]);
+      const bidirectional: BidirectionalSpec | null =
+        droidCap?.protocol === "droid-jsonrpc"
+          ? createDroidBidirectionalSpec({
+              command: droidCommand,
+              capability: droidCap,
+              model,
+              effort,
+              sandbox,
+              extraArgs,
+              allowOneShotFallback: allowOneShotFallbackFor(harness),
+            })
+          : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...droidCommand,
+        ...droidArgs,
+      ]);
     }
     case "amp": {
       assertAmpSandbox(sandbox);
@@ -1400,27 +2341,80 @@ export function prepareResume(
         sessionId,
         extraArgs,
       });
-      return makePreparedRun(base, () => [...ampCommand, ...ampArgs]);
+      const ampCap = probeHarnessCapability({
+        harness,
+        command: ampCommand,
+        sandbox,
+        env: resolveEnv,
+      });
+      const bidirectional: BidirectionalSpec | null =
+        ampCap?.protocol === "amp-stream-json"
+          ? createAmpBidirectionalSpec({
+              command: ampCommand,
+              capability: ampCap,
+              model,
+              sandbox,
+              resume: true,
+              sessionId,
+              extraArgs,
+              allowOneShotFallback: allowOneShotFallbackFor(harness),
+            })
+          : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...ampCommand,
+        ...ampArgs,
+      ]);
     }
     case "goose": {
-      assertGooseSandbox(sandbox);
       const gooseCommand = findGooseCommand(resolveEnv, harness.command);
-      const gooseArgs = buildGooseArgs({
-        model,
-        effort,
+      const gooseCap = probeHarnessCapability({
+        harness,
+        command: gooseCommand,
         sandbox,
-        resume: true,
-        sessionId,
-        extraArgs,
+        env: resolveEnv,
       });
+      const gooseAcp = gooseCap?.protocol === "acp";
+      let gooseOneShotArgs: string[] | null = null;
+      if (!gooseAcp) {
+        assertGooseSandbox(sandbox);
+        gooseOneShotArgs = buildGooseArgs({
+          model,
+          effort,
+          sandbox,
+          resume: true,
+          sessionId,
+          extraArgs,
+        });
+      }
+      const bidirectional: BidirectionalSpec | null =
+        gooseAcp && gooseCap
+          ? createAcpBidirectionalSpec({
+              harness,
+              command: gooseCommand,
+              capability: gooseCap,
+              extraArgs,
+              validateOneShotFallback: () => assertGooseSandbox(sandbox),
+            })
+          : null;
       const gooseBase = {
         ...base,
         envOverrides: mergeResolvedEnv({ GOOSE_MODE: "auto" }, harness.env),
+        bidirectional,
       };
-      return makePreparedRun(gooseBase, () => [
-        ...gooseCommand,
-        ...gooseArgs,
-      ]);
+      return makePreparedRun(gooseBase, () => {
+        assertGooseSandbox(sandbox);
+        const args =
+          gooseOneShotArgs ??
+          buildGooseArgs({
+            model,
+            effort,
+            sandbox,
+            resume: true,
+            sessionId,
+            extraArgs,
+          });
+        return [...gooseCommand, ...args];
+      });
     }
     case "acp": {
       if (!sessionId) {
@@ -1429,7 +2423,22 @@ export function prepareResume(
         );
       }
       const acpCommand = findAcpCommand(harness, resolveEnv);
-      return makePreparedRun(base, () => [
+      const acpCap = probeHarnessCapability({
+        harness,
+        command: acpCommand,
+        sandbox,
+        env: resolveEnv,
+      });
+      const bidirectional: BidirectionalSpec | null =
+        acpCap?.protocol === "acp"
+          ? createAcpBidirectionalSpec({
+              harness,
+              command: acpCommand,
+              capability: acpCap,
+              extraArgs,
+            })
+          : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
         ...acpCommand,
         ...(extraArgs ?? []),
       ]);

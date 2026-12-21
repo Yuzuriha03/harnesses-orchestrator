@@ -18,9 +18,9 @@
 
 **Harnesses Orchestrator** 将 Antigravity 主模型升级为工程 **Orchestrator（总控调度器）**，让你可以按需把编码、排错、重构、代码审查和深度调研委派给任意已接入的外部 CLI Harness，并全程实时掌控运行状态：
 
-- **三层渐进式 Harness 兼容架构（能原生则原生，否则逐步回退）**：
-  - **Tier 1 · 13 个原生 CLI 驱动**：**Pi CLI**、**OpenAI Codex CLI**、**DeepSeek Harness (`dsh`)**、**Claude Code**、**Gemini CLI**、**OpenCode**、**GitHub Copilot CLI**、**Cursor CLI**、**Qwen Code**、**Kimi CLI**、**Factory Droid**、**Amp CLI**、**Goose CLI**；
-  - **Tier 2 · 通用 ACP 协议后端（`type: "acp"`）**：通过标准 JSON-RPC stdio 接入任意 **Agent Client Protocol** 代理（`initialize` → `session/new` / `session/load` → `session/set_model` → `session/prompt`），内置按沙箱策略强制裁决的 `session/request_permission` 与 `session/cancel` 优雅退出；
+- **三层渐进式 Harness 兼容架构（原生双向优先，握手失败自动回退单轮）**：
+  - **Tier 1 · 13 个原生 CLI 驱动（主路径原生双向驻留会话）**：**Pi CLI**（`--mode rpc`）、**OpenAI Codex CLI**（`app-server --listen stdio://`）、**Claude Code** / **Qwen Code** / **Amp CLI**（双向 `stream-json` + stdio 沙箱权限控制）、**Factory Droid**（`stream-jsonrpc`），以及 **Gemini CLI**、**OpenCode**、**DeepSeek Harness (`dsh`)**、**GitHub Copilot CLI**、**Cursor CLI**、**Kimi CLI**、**Goose CLI**（多轮常驻 `acp`），由 `LiveSessionPool` 热复用会话进程，并在首轮握手不可用时自动无缝回退到单轮驱动；
+  - **Tier 2 · 通用 ACP 协议后端（`type: "acp"`）**：通过常驻 JSON-RPC stdio 接入任意 **Agent Client Protocol** 代理（`initialize` → `session/new` / `session/load` → `session/set_model` → 多轮 `session/prompt`），内置按沙箱策略强制裁决的 `session/request_permission` 与 `session/cancel` 优雅退出；
   - **Tier 3 · 增强版自定义模板（`type: "custom"`）**：Settings 内置 **Aider**、**Continue CLI**、**Kiro CLI**、**Mistral Vibe** 等一键预设；通过 `command` + `argsTemplate` 占位符、`stdin`/`arg` 传参、`jsonl`/`text` 输出模式接入任意工具（全程 `shell: false` 防注入），且支持 JSONL 到纯文本的自动降级。
 - **执行模型 / 顾问模型分工 + 可定制调度策略**：
   - **Orchestrator（编排总控）** = Antigravity 主代理（始终负责拆解边界、验收 diff 与测试，并按实时策略调度）。
@@ -29,7 +29,7 @@
   - **可视化调度策略（Dispatch Policy）**：在 **Workers Monitor → Settings** 或 `config.json` 中随时调整顾问审查频率（`off` / `selective` / `always`）、顾问默认/主动最高思考深度、仅限用户指令档位（`max`/`ultra`/`persistent`）、失败最大重试次数、并发开关、本地直出例外（前端 / 纯文字 / 琐碎改动）以及自定义调度备注，保存即热生效，且支持一键 **Probe CLIs** 探测本机各 CLI 安装与版本状态。
 - **实时流式侧栏 — Workers Monitor（MCP App）**：
   - 在 Antigravity 右侧辅助栏（`aux_pane`）或左侧栏（`global`）实时监控最多 **10+ 路并发 Worker**；
-  - 支持关键词搜索、状态筛选、**同会话/插话链路聚合分组**、事件类型开关（`Thinking` / `Tools` / `Messages` / `Errors`）、**运行中插话（Queue Follow-up / Interrupt & Steer）**、**静默卡死与自动降级标记**、**Token 用量统计**（输入 / 输出 / 思考 token）、一键**复制 Session ID / 复制输出 / 导出 Markdown**、**发送到对话（Send to Chat）**、**Worktree Diff、预检防冲突一键合入与清理**、终止进程树，以及跨重启的**历史任务持久化**。
+  - 支持关键词搜索、状态筛选、**同会话/插话链路聚合分组**、事件类型开关（`Thinking` / `Tools` / `Messages` / `Errors`）、**运行中实时插话（Steer live）与可视化排队管理（行内编辑、上下调序、单条删除、清空队列与热驻留打断纠偏）**、**协议传输标记**、**静默卡死与自动降级标记**、**Token 用量统计**（输入 / 输出 / 思考 token）、一键**复制 Session ID / 复制输出 / 导出 Markdown**、**发送到对话（Send to Chat）**、**Worktree Diff、预检防冲突一键合入与清理**、终止进程树，以及跨重启的**历史任务持久化**。
 - **跨平台零运行时依赖**：采用严格 TypeScript 编写，`esbuild` 打包为单个 `server.mjs`（仅使用 Node.js 内置模块），Windows / macOS / Linux 一致运行。
 
 ---
@@ -114,7 +114,7 @@ npm run setup
 | `CheckTasks` | 查询任务实时状态、耗时及可选 `tail_events`（最近 N 条已脱敏过程事件，便于编排模型决策插话或取消）。 |
 | `RunTask` | 同步执行单个快速任务，同时在 Workers Monitor 与主对话进度条实时流式展示。 |
 | `ResumeTask` | 按 `session_id` 自动路由回原 Harness 与模型续接会话（支持 `async: true` 异步后台续跑）。 |
-| `SteerTask` | 对运行中、排队中或已结束的任务插话（`mode: "followup"` 排队等本轮结束自动续接；`mode: "interrupt"` 立即优雅中止当前轮次并沿原 `session_id` 与 worktree 纠偏续跑），由编排模型自主决策模式。 |
+| `SteerTask` | 对运行中、排队中或已结束的任务插话与队列编辑（`followup` 排队等本轮结束自动续接；`steer` 在支持实时注入的双向协议下直接轮中插话，否则自动插入队首；`interrupt` 通过原生协议热中止本轮并复用驻留进程立即纠偏；`clear_queue` / `edit_followup` / `remove_followup` / `replace_queue` 清空、编辑、重排或移除排队项）。 |
 | `CancelTask` | 由主模型主动取消一个或多个排队/运行中的子任务，终止进程树、清空排队续接并立即释放并发槽位。 |
 | `ListHarnesses` | 列出当前已启用的 Harness、模型 Profile、`defaultExecutionProfile` / `defaultAdvisorProfile`、实时调度 `policy` 与并发上限（严格过滤环境变量与敏感参数）。 |
 | `OpenMonitor` | 打开或聚焦 **Workers Monitor** 侧栏面板（`aux_pane` 与 `global` 入口）。 |
@@ -126,7 +126,7 @@ npm run setup
 | `app_list_jobs` | 拉取所有任务摘要（含 Token 用量与持久化历史记录）。 |
 | `app_get_job` | 基于 `since_seq` 增量拉取指定任务的实时流式事件与完整详情。 |
 | `app_cancel_job` | 终止运行中的 Worker 进程树并标记为 `cancelled`。 |
-| `app_steer_job` | 驱动 Workers Monitor 底部插话栏（排队续接、打断纠偏或续跑已完成会话）。 |
+| `app_steer_job` | 驱动 Workers Monitor 底部实时插话与排队管理器（`followup`、`steer`、`interrupt`、`clear_queue`、`edit_followup`、`remove_followup`、`replace_queue`）。 |
 | `app_clear_finished` | 清理已完成 / 失败 / 已取消的任务卡片及历史记录。 |
 | `app_get_config` | 读取当前 `UserConfig` 与配置文件路径供 Settings 面板渲染。 |
 | `app_save_config` | 校验、原子写入并热重载 `config.json`（即时调整信号量 `maxWorkers`）。 |

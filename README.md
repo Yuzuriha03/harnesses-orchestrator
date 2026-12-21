@@ -18,9 +18,9 @@
 
 **Harnesses Orchestrator** turns the Antigravity main model into an engineering **Orchestrator** that delegates coding, debugging, refactoring, review, and investigation tasks across **user-configurable CLI harnesses** with real-time visibility:
 
-- **3-Tier Progressive Harness Compatibility** (native first, graceful fallback):
-  - **Tier 1 · 13 Native CLI Backends**: **Pi CLI**, **OpenAI Codex CLI**, **DeepSeek Harness (`dsh`)**, **Claude Code**, **Gemini CLI**, **OpenCode**, **GitHub Copilot CLI**, **Cursor CLI**, **Qwen Code**, **Kimi CLI**, **Factory Droid**, **Amp CLI**, and **Goose CLI**.
-  - **Tier 2 · Universal ACP Protocol** (`type: "acp"`): connects to any **Agent Client Protocol** agent over JSON-RPC stdio (`initialize` → `session/new` / `session/load` → `session/set_model` → `session/prompt`), with sandbox-enforced `session/request_permission` handling and automatic `session/cancel` teardown.
+- **3-Tier Progressive Harness Compatibility** (native bidirectional first, automatic one-shot fallback):
+  - **Tier 1 · 13 Native CLI Backends with Primary Bidirectional Sessions**: **Pi CLI** (`--mode rpc`), **OpenAI Codex CLI** (`app-server --listen stdio://`), **Claude Code** / **Qwen Code** / **Amp CLI** (bidirectional `stream-json` + stdio permission control), **Factory Droid** (`stream-jsonrpc`), and **Gemini CLI**, **OpenCode**, **DeepSeek Harness (`dsh`)**, **GitHub Copilot CLI**, **Cursor CLI**, **Kimi CLI**, and **Goose CLI** (persistent multi-turn `acp`), backed by a warm `LiveSessionPool` and automatic pre-turn fallback to each CLI's legacy one-shot driver.
+  - **Tier 2 · Universal ACP Protocol** (`type: "acp"`): connects to any **Agent Client Protocol** agent over persistent JSON-RPC stdio (`initialize` → `session/new` / `session/load` → `session/set_model` → multi-turn `session/prompt`), with sandbox-enforced `session/request_permission` handling and automatic `session/cancel` teardown.
   - **Tier 3 · Enhanced Custom Templates** (`type: "custom"`): plug in any other coding CLI (with built-in Settings presets for **Aider**, **Continue CLI**, **Kiro CLI**, **Mistral Vibe**, or blank) via `command` + `argsTemplate` (`{{prompt}}`, `{{model}}`, `{{effort}}`, `{{workdir}}`, `{{session_id}}`, `{{sandbox}}`), `stdin`/`arg` prompt delivery, `jsonl`/`text` output mode, shell-free execution (`shell: false`), and automatic JSONL → plain-text degradation.
 - **Execution / Advisor Role Split & Customizable Dispatch Policy**:
   - **Orchestrator** = Antigravity Main Agent (always frames goals, verifies diffs/tests, and routes dynamically).
@@ -29,7 +29,7 @@
   - **Configurable Dispatch Policy**: Tune Advisor review frequency (`off` / `selective` / `always`), Advisor default & max proactive effort, user-gated efforts (`max`/`ultra`/`persistent`), max failure retries, parallel fan-out, local-only exceptions (`skipFrontend` / `skipPureText` / `skipTrivial`), and freeform `customNotes`—all editable in **Workers Monitor → Settings** or `config.json` with instant hot reload.
 - **Real-Time Side Pane — Workers Monitor (MCP App)**:
   - Watch up to **10+ concurrent workers** stream live inside Antigravity's side pane (`aux_pane`) or sidebar (`global`).
-  - Features search & status filters, **grouped session/steer chains**, event-kind toggles (`Thinking` / `Tools` / `Messages` / `Errors`), **mid-run Steer / Follow-up** (`Queue Follow-up` & `Interrupt & Steer`), **idle stall & fallback badges**, **token usage telemetry** (`input` / `output` / `reasoning`), one-click **Copy Session ID / Output / Export Markdown**, **Send to Chat**, **Worktree Diff, Conflict-Checked Apply & Cleanup**, process-tree cancellation, and **persistent job history** across restarts.
+  - Features search & status filters, **grouped session/steer chains**, event-kind toggles (`Thinking` / `Tools` / `Messages` / `Errors`), **live mid-turn Steer (`Steer live`) + editable Follow-up Queue** (inline edit, reorder up/down, delete, clear queue, & warm `Interrupt & Steer`), **protocol transport badges**, **idle stall & fallback badges**, **token usage telemetry** (`input` / `output` / `reasoning`), one-click **Copy Session ID / Output / Export Markdown**, **Send to Chat**, **Worktree Diff, Conflict-Checked Apply & Cleanup**, process-tree cancellation, and **persistent job history** across restarts.
 - **Zero-Dependency Cross-Platform Runtime**: Written in strict TypeScript and bundled with `esbuild` into a single `server.mjs` using only Node.js built-ins—runs identically on Windows, macOS, and Linux.
 
 ---
@@ -114,7 +114,7 @@ After installation:
 | `CheckTasks` | Poll current status (`queued` / `running` / `done` / `error` / `cancelled`), elapsed time, and optional `tail_events` (last N redacted events) to inspect live progress. |
 | `RunTask` | Run a single fast task synchronously while streaming live in Workers Monitor and via MCP progress notifications. |
 | `ResumeTask` | Resume a prior session by `session_id` (supports `async: true` for long follow-ups; auto-routes back to the original harness & model). |
-| `SteerTask` | Steer an active, queued, or finished worker (`mode: "followup"` queues an automatic follow-up resume once the current turn finishes; `mode: "interrupt"` stops cleanly and immediately resumes the session while preserving its worktree). |
+| `SteerTask` | Steer an active, queued, or finished worker: `followup` queues after the current turn; `steer` injects live mid-turn steering when supported (falling back to front-of-queue); `interrupt` aborts the active turn over the native protocol while keeping the warm session alive and resumes immediately; `clear_queue`, `edit_followup`, `remove_followup`, and `replace_queue` manage the waiting follow-up queue. |
 | `CancelTask` | Cancel one or more queued or running worker jobs (terminates process trees, clears queued follow-ups, and frees pool slots immediately). |
 | `ListHarnesses` | Inspect currently enabled harnesses, model profiles, `defaultExecutionProfile` / `defaultAdvisorProfile`, live `policy`, and concurrency limits (credentials/env strictly redacted). |
 | `OpenMonitor` | Open or focus the **Workers Monitor** MCP App side pane (`aux_pane` & `global`). |
@@ -126,7 +126,7 @@ After installation:
 | `app_list_jobs` | Fetch structured summaries (including token usage & history) for the monitor sidebar. |
 | `app_get_job` | Incrementally fetch streamed events (`since_seq`) and full detail for a selected job. |
 | `app_cancel_job` | Terminate a running worker's process tree and mark it `cancelled`. |
-| `app_steer_job` | Power the Workers Monitor bottom Steer / Follow-up bar (`Queue Follow-up`, `Interrupt & Steer`, or `Resume Session`). |
+| `app_steer_job` | Power the Workers Monitor live Steer composer & editable Follow-up Queue (`followup`, `steer`, `interrupt`, `clear_queue`, `edit_followup`, `remove_followup`, `replace_queue`). |
 | `app_clear_finished` | Remove finished (`done` / `error` / `cancelled`) jobs from the monitor and history. |
 | `app_get_config` | Load current `UserConfig` and config file path for the Settings tab. |
 | `app_save_config` | Validate, atomically write, and hot-reload `config.json` (updates semaphore `maxWorkers` live). |

@@ -16,6 +16,7 @@ import { TOOL_DEFINITIONS, getToolDefinition } from "./tool-definitions.ts";
 import { validateToolArguments } from "./validation.ts";
 import {
   JobManager,
+  MAX_PENDING_FOLLOWUPS,
   isTerminalStatus,
   type Job,
   type PendingFollowup,
@@ -29,7 +30,7 @@ import {
   resolveWorkerCardHtml,
   workerCardResourceDescriptor,
 } from "./html.ts";
-import { errorMessage, formatJsonText } from "./util.ts";
+import { errorMessage, formatJsonText, clipText } from "./util.ts";
 import {
   ConfigStore,
   MASKED_ENV_VALUE,
@@ -54,8 +55,10 @@ import type {
   JsonRpcResponse,
   PreparedRun,
   SandboxMode,
+  SteerMode,
   ToolResult,
 } from "./types.ts";
+import { compareEffort, VALID_REASONING_EFFORTS } from "./effort.ts";
 import type { ToolDefinition } from "./tool-definitions.ts";
 
 export { MASKED_ENV_VALUE };
@@ -1434,6 +1437,35 @@ export class OrchestratorServer {
     }
   }
 
+  private validateAdvisorSteerEffort(
+    job: Job,
+    effort: string | null | undefined,
+    allowUserGatedEffort: boolean,
+  ): void {
+    const trimmed = typeof effort === "string" ? effort.trim() : "";
+    if (!trimmed || job.role !== "advisor" || allowUserGatedEffort) return;
+    const config = this.currentConfig();
+    const policy = config.policy;
+    const gatedSet = new Set<string>(policy?.advisorUserGatedEfforts ?? []);
+    const profile = config.models.find(
+      (candidate) =>
+        candidate.harness === job.harness_id &&
+        (candidate.id === job.model || candidate.model === job.model),
+    );
+    for (const entry of profile?.userGatedEfforts ?? []) gatedSet.add(entry);
+    if (gatedSet.has(trimmed)) {
+      throw new Error(
+        `Advisor reasoning_effort '${trimmed}' is user-gated by policy (advisorUserGatedEfforts). Only use it when explicitly requested by the user with allow_user_gated_effort: true.`,
+      );
+    }
+    const maxProactive = policy?.advisorMaxProactiveEffort?.trim();
+    if (maxProactive && compareEffort(trimmed, maxProactive) > 0) {
+      throw new Error(
+        `Advisor reasoning_effort '${trimmed}' exceeds policy.advisorMaxProactiveEffort ('${maxProactive}'). Lower reasoning_effort or set allow_user_gated_effort: true only when explicitly requested by the user.`,
+      );
+    }
+  }
+
   private async steerJob(args: Record<string, unknown>): Promise<ToolResult> {
     const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
     if (!jobId) return errorResult("'job_id' is required.");
@@ -1442,14 +1474,25 @@ export class OrchestratorServer {
     }
     const job = this.manager.get(jobId);
     if (!job) return errorResult(`Job not found: ${jobId}`);
-    const mode =
-      args.mode === "clear_queue"
-        ? "clear_queue"
-        : args.mode === "interrupt"
-          ? "interrupt"
-          : "followup";
+    const validModes: readonly SteerMode[] = [
+      "followup",
+      "steer",
+      "interrupt",
+      "clear_queue",
+      "edit_followup",
+      "remove_followup",
+      "replace_queue",
+    ];
+    const mode: SteerMode =
+      typeof args.mode === "string" &&
+      (validModes as readonly string[]).includes(args.mode)
+        ? (args.mode as SteerMode)
+        : "followup";
     const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
-    if (mode !== "clear_queue" && !prompt) {
+    if (
+      (mode === "followup" || mode === "steer" || mode === "interrupt") &&
+      !prompt
+    ) {
       return errorResult("'prompt' is required.");
     }
     const reasoningEffort =
@@ -1470,12 +1513,235 @@ export class OrchestratorServer {
         mode: "clear_queue",
         job_id: job.job_id,
         cleared_count: clearedCount,
-        queued_count: 0,
+        queued_count: job.pendingFollowups.length,
+        queued_followups: job.queuedFollowupViews() as unknown as unknown[],
         agent_names: [displayJobTitle(job)],
         target_jobs: [summarizeTargetJob(job)],
         job: job.summary() as unknown as Record<string, unknown>,
       };
       return textResult(formatJsonText(structured), structured);
+    }
+
+    const selector = {
+      followup_id:
+        typeof args.followup_id === "string" ? args.followup_id : null,
+      index:
+        typeof args.followup_index === "number" &&
+        Number.isInteger(args.followup_index)
+          ? args.followup_index
+          : null,
+    };
+
+    if (mode === "edit_followup") {
+      const patch: {
+        prompt?: string;
+        reasoning_effort?: string | null;
+        has_reasoning_effort?: boolean;
+        label?: string | null;
+        has_label?: boolean;
+        allow_user_gated_effort?: boolean;
+        new_index?: number | null;
+      } = {};
+      if (args.prompt !== undefined) {
+        if (typeof args.prompt !== "string" || !args.prompt.trim()) {
+          return errorResult(
+            "'prompt' must be a non-empty string when provided for edit_followup.",
+          );
+        }
+        patch.prompt = args.prompt.trim();
+      }
+      if (args.reasoning_effort !== undefined) {
+        if (
+          typeof args.reasoning_effort !== "string" ||
+          !args.reasoning_effort.trim()
+        ) {
+          return errorResult(
+            "'reasoning_effort' must be a non-empty string when provided.",
+          );
+        }
+        const effort = args.reasoning_effort.trim();
+        if (!VALID_REASONING_EFFORTS.includes(effort as never)) {
+          return errorResult(
+            `Invalid reasoning_effort '${effort}'. Expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`,
+          );
+        }
+        try {
+          this.validateAdvisorSteerEffort(
+            job,
+            effort,
+            allowUserGatedEffort || args.allow_user_gated_effort === true,
+          );
+        } catch (error) {
+          return errorResult(errorMessage(error));
+        }
+        patch.reasoning_effort = effort;
+        patch.has_reasoning_effort = true;
+      }
+      if (args.label !== undefined) {
+        if (typeof args.label !== "string") {
+          return errorResult("'label' must be a string.");
+        }
+        patch.label = args.label.trim() || null;
+        patch.has_label = true;
+      }
+      if (typeof args.allow_user_gated_effort === "boolean") {
+        patch.allow_user_gated_effort = args.allow_user_gated_effort;
+      }
+      if (typeof args.new_index === "number") {
+        patch.new_index = args.new_index;
+      }
+      try {
+        const followup = this.manager.editPendingFollowup(
+          job,
+          selector,
+          patch,
+        );
+        const structured: Record<string, unknown> = {
+          action: "steer",
+          status: "queue_updated",
+          mode: "edit_followup",
+          job_id: job.job_id,
+          followup: followup as unknown as Record<string, unknown>,
+          queued_count: job.pendingFollowups.length,
+          queued_followups: job.queuedFollowupViews() as unknown as unknown[],
+          agent_names: [displayJobTitle(job)],
+          target_jobs: [summarizeTargetJob(job)],
+          job: job.summary() as unknown as Record<string, unknown>,
+        };
+        return textResult(formatJsonText(structured), structured);
+      } catch (error) {
+        return errorResult(errorMessage(error));
+      }
+    }
+
+    if (mode === "remove_followup") {
+      try {
+        const removed = this.manager.removePendingFollowup(job, selector);
+        const structured: Record<string, unknown> = {
+          action: "steer",
+          status: "queue_updated",
+          mode: "remove_followup",
+          job_id: job.job_id,
+          removed_followup: removed as unknown as Record<string, unknown>,
+          queued_count: job.pendingFollowups.length,
+          queued_followups: job.queuedFollowupViews() as unknown as unknown[],
+          agent_names: [displayJobTitle(job)],
+          target_jobs: [summarizeTargetJob(job)],
+          job: job.summary() as unknown as Record<string, unknown>,
+        };
+        return textResult(formatJsonText(structured), structured);
+      } catch (error) {
+        return errorResult(errorMessage(error));
+      }
+    }
+
+    if (mode === "replace_queue") {
+      if (!Array.isArray(args.queue)) {
+        return errorResult(
+          "'queue' is required for mode='replace_queue' and must be an array.",
+        );
+      }
+      if (args.queue.length > MAX_PENDING_FOLLOWUPS) {
+        return errorResult(
+          `Job ${job.job_id} cannot have more than ${MAX_PENDING_FOLLOWUPS} queued follow-ups.`,
+        );
+      }
+      const items: PendingFollowup[] = [];
+      const requestedAt = Date.now();
+      for (let i = 0; i < args.queue.length; i += 1) {
+        const raw = args.queue[i];
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          return errorResult(`queue[${i}] must be an object.`);
+        }
+        const record = raw as Record<string, unknown>;
+        const itemPrompt =
+          typeof record.prompt === "string" ? record.prompt.trim() : "";
+        if (!itemPrompt) {
+          return errorResult(
+            `queue[${i}].prompt must be a non-empty string.`,
+          );
+        }
+        let itemEffort: string | null = null;
+        if (
+          record.reasoning_effort !== undefined &&
+          record.reasoning_effort !== null
+        ) {
+          if (
+            typeof record.reasoning_effort !== "string" ||
+            !record.reasoning_effort.trim()
+          ) {
+            return errorResult(
+              `queue[${i}].reasoning_effort must be a non-empty string when provided.`,
+            );
+          }
+          itemEffort = record.reasoning_effort.trim();
+          if (!VALID_REASONING_EFFORTS.includes(itemEffort as never)) {
+            return errorResult(
+              `queue[${i}].reasoning_effort '${itemEffort}' is invalid. Expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`,
+            );
+          }
+        }
+        let itemLabel: string | null = null;
+        if (record.label !== undefined && record.label !== null) {
+          if (typeof record.label !== "string") {
+            return errorResult(`queue[${i}].label must be a string.`);
+          }
+          itemLabel = record.label.trim() || null;
+        }
+        if (
+          record.allow_user_gated_effort !== undefined &&
+          typeof record.allow_user_gated_effort !== "boolean"
+        ) {
+          return errorResult(
+            `queue[${i}].allow_user_gated_effort must be a boolean.`,
+          );
+        }
+        const itemAllow = record.allow_user_gated_effort === true;
+        if (itemEffort) {
+          try {
+            this.validateAdvisorSteerEffort(
+              job,
+              itemEffort,
+              itemAllow || allowUserGatedEffort,
+            );
+          } catch (error) {
+            return errorResult(errorMessage(error));
+          }
+        }
+        let followupId: string | undefined;
+        if (record.followup_id !== undefined) {
+          if (typeof record.followup_id !== "string") {
+            return errorResult(`queue[${i}].followup_id must be a string.`);
+          }
+          const trimmedId = record.followup_id.trim();
+          if (trimmedId) followupId = trimmedId;
+        }
+        items.push({
+          ...(followupId ? { followup_id: followupId } : {}),
+          prompt: itemPrompt,
+          reasoning_effort: itemEffort,
+          label: itemLabel,
+          allow_user_gated_effort: itemAllow,
+          requested_at_ms: requestedAt,
+        });
+      }
+      try {
+        this.manager.replacePendingFollowups(job, items);
+        const structured: Record<string, unknown> = {
+          action: "steer",
+          status: "queue_updated",
+          mode: "replace_queue",
+          job_id: job.job_id,
+          queued_count: job.pendingFollowups.length,
+          queued_followups: job.queuedFollowupViews() as unknown as unknown[],
+          agent_names: [displayJobTitle(job)],
+          target_jobs: [summarizeTargetJob(job)],
+          job: job.summary() as unknown as Record<string, unknown>,
+        };
+        return textResult(formatJsonText(structured), structured);
+      } catch (error) {
+        return errorResult(errorMessage(error));
+      }
     }
 
     if (this.steeringJobs.has(jobId)) {
@@ -1493,9 +1759,19 @@ export class OrchestratorServer {
     if (sessionLockKey) this.steeringSessions.add(sessionLockKey);
     try {
       if (mode === "followup") {
+        try {
+          this.validateAdvisorSteerEffort(
+            job,
+            reasoningEffort,
+            allowUserGatedEffort,
+          );
+        } catch (error) {
+          return errorResult(errorMessage(error));
+        }
         if (job.status === "queued" || job.status === "running") {
+          let followup;
           try {
-            this.manager.queueFollowup(job, {
+            followup = this.manager.queueFollowup(job, {
               prompt,
               reasoning_effort: reasoningEffort,
               label,
@@ -1505,15 +1781,16 @@ export class OrchestratorServer {
           } catch (error) {
             return errorResult(errorMessage(error));
           }
-          this.manager.persistHistorySoon();
           const structured: Record<string, unknown> = {
             action: "steer",
             status: "queued_followup",
             mode: "followup",
             job_id: job.job_id,
+            followup: followup as unknown as Record<string, unknown>,
             agent_names: [displayJobTitle(job)],
             target_jobs: [summarizeTargetJob(job)],
             queued_count: job.pendingFollowups.length,
+            queued_followups: job.queuedFollowupViews() as unknown as unknown[],
             job: job.summary() as unknown as Record<string, unknown>,
           };
           return textResult(formatJsonText(structured), structured);
@@ -1524,6 +1801,89 @@ export class OrchestratorServer {
         return this.startSteeredResume(job, {
           status: "started",
           mode: "followup",
+          parent_job_id: job.job_id,
+          prompt,
+          reasoning_effort: reasoningEffort,
+          label,
+          allow_user_gated_effort: allowUserGatedEffort,
+        });
+      }
+
+      if (mode === "steer") {
+        try {
+          this.validateAdvisorSteerEffort(
+            job,
+            reasoningEffort,
+            allowUserGatedEffort,
+          );
+        } catch (error) {
+          return errorResult(errorMessage(error));
+        }
+        if (job.status === "running" && job.liveTurnHandle?.supportsLiveSteer) {
+          let accepted = false;
+          try {
+            accepted = await job.liveTurnHandle.steerLive(prompt);
+          } catch {
+            accepted = false;
+          }
+          if (accepted) {
+            job.steered_live_count += 1;
+            job.addEvent("status", "Live steer injected", clipText(prompt, 240));
+            this.manager.persistHistorySoon();
+            const structured: Record<string, unknown> = {
+              action: "steer",
+              status: "steered_live",
+              mode: "steer",
+              delivery: "live",
+              job_id: job.job_id,
+              steered_live_count: job.steered_live_count,
+              queued_count: job.pendingFollowups.length,
+              queued_followups: job.queuedFollowupViews() as unknown as unknown[],
+              agent_names: [displayJobTitle(job)],
+              target_jobs: [summarizeTargetJob(job)],
+              job: job.summary() as unknown as Record<string, unknown>,
+            };
+            return textResult(formatJsonText(structured), structured);
+          }
+        }
+        if (job.status === "running" || job.status === "queued") {
+          let followup;
+          try {
+            followup = this.manager.queueFollowup(
+              job,
+              {
+                prompt,
+                reasoning_effort: reasoningEffort,
+                label,
+                allow_user_gated_effort: allowUserGatedEffort,
+                requested_at_ms: Date.now(),
+              },
+              { position: "front" },
+            );
+          } catch (error) {
+            return errorResult(errorMessage(error));
+          }
+          const structured: Record<string, unknown> = {
+            action: "steer",
+            status: "queued_front",
+            mode: "steer",
+            delivery: "queued_front",
+            job_id: job.job_id,
+            followup: followup as unknown as Record<string, unknown>,
+            queued_count: job.pendingFollowups.length,
+            queued_followups: job.queuedFollowupViews() as unknown as unknown[],
+            agent_names: [displayJobTitle(job)],
+            target_jobs: [summarizeTargetJob(job)],
+            job: job.summary() as unknown as Record<string, unknown>,
+          };
+          return textResult(formatJsonText(structured), structured);
+        }
+        if (!job.session_id) {
+          return errorResult(`Job ${job.job_id} has no session_id to resume.`);
+        }
+        return this.startSteeredResume(job, {
+          status: "started",
+          mode: "steer",
           parent_job_id: job.job_id,
           prompt,
           reasoning_effort: reasoningEffort,
@@ -1625,9 +1985,13 @@ export class OrchestratorServer {
           );
         }
         const preserveQueue = args.preserve_queue === true;
-        const existing = preserveQueue ? [...job.pendingFollowups] : [];
-        this.manager.cancelJob(job, "Interrupted for steering.");
-        const settled = await this.manager.awaitJobSettled(job.job_id);
+        const settled = await this.manager.interruptJobForSteer(
+          job,
+          "Interrupted for steering.",
+          { preserveQueue },
+        );
+        const existing = preserveQueue ? job.pendingFollowups.splice(0) : [];
+        job.pendingFollowups = [];
         if (this.manager.isShuttingDown()) {
           return errorResult("Server is shutting down.");
         }
@@ -1671,7 +2035,7 @@ export class OrchestratorServer {
     parent: Job,
     options: {
       status: "started";
-      mode: "followup" | "interrupt";
+      mode: "followup" | "steer" | "interrupt";
       parent_job_id: string;
       interrupted_job_id?: string;
       prompt: string;
@@ -2223,9 +2587,26 @@ export class OrchestratorServer {
     const withRecentEvents = (
       job: Job,
       summary: JobSummary,
-    ): JobSummary | (JobSummary & { recent_events: unknown[] }) => {
-      if (tailEvents <= 0) return summary;
-      const redactedSummary: Record<string, unknown> = { ...summary };
+    ): Record<string, unknown> => {
+      const queuedViews = job.queuedFollowupViews();
+      const redactedQueued =
+        secrets.length > 0
+          ? queuedViews.map((item) => ({
+              ...item,
+              prompt: redactTextSecrets(item.prompt, secrets),
+              ...(item.label
+                ? { label: redactTextSecrets(item.label, secrets) }
+                : {}),
+            }))
+          : queuedViews;
+      const baseSummary: Record<string, unknown> = {
+        ...(summary as unknown as Record<string, unknown>),
+        ...(redactedQueued.length > 0
+          ? { queued_followups: redactedQueued }
+          : {}),
+      };
+      if (tailEvents <= 0) return baseSummary;
+      const redactedSummary: Record<string, unknown> = { ...baseSummary };
       for (const [key, value] of Object.entries(redactedSummary)) {
         if (typeof value === "string") {
           redactedSummary[key] = redactTextSecrets(value, secrets);
@@ -2242,7 +2623,7 @@ export class OrchestratorServer {
         ),
       }));
       return {
-        ...(redactedSummary as unknown as JobSummary),
+        ...redactedSummary,
         recent_events: recent,
       };
     };
@@ -2263,8 +2644,7 @@ export class OrchestratorServer {
       });
     }
 
-    const jobs: Array<JobSummary | (JobSummary & { recent_events: unknown[] })> =
-      [];
+    const jobs: Array<Record<string, unknown>> = [];
     const matchedJobs: Job[] = [];
     const missing: string[] = [];
     for (const id of ids) {
@@ -3362,12 +3742,14 @@ export class OrchestratorServer {
     ) {
       const rawArgsRecord = rawArgs as Record<string, unknown>;
       const rawMode =
-        rawArgsRecord.mode === "clear_queue"
-          ? "clear_queue"
-          : rawArgsRecord.mode === "interrupt"
-            ? "interrupt"
-            : "followup";
-      if (rawMode !== "clear_queue") {
+        typeof rawArgsRecord.mode === "string"
+          ? rawArgsRecord.mode
+          : "followup";
+      if (
+        rawMode === "followup" ||
+        rawMode === "steer" ||
+        rawMode === "interrupt"
+      ) {
         const rawPrompt = rawArgsRecord.prompt;
         if (typeof rawPrompt !== "string" || !rawPrompt.trim()) {
           return this.redactToolResult(errorResult("'prompt' is required."));

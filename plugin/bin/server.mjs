@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 
 // mcp-server/src/server.ts
-import fs15 from "node:fs";
-import os7 from "node:os";
-import path16 from "node:path";
+import fs17 from "node:fs";
+import os8 from "node:os";
+import path19 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
-import { spawnSync as spawnSync4 } from "node:child_process";
+import { spawnSync as spawnSync5 } from "node:child_process";
 
 // mcp-server/src/config.ts
 var SUPPORTED_PROTOCOL_VERSIONS = [
@@ -445,13 +445,50 @@ var WORKER_STEER_SCHEMA = {
     },
     prompt: {
       type: "string",
-      description: "Steering instruction to deliver to the worker session."
+      description: "Steering instruction to deliver to the worker session. Required for mode='followup', 'steer', and 'interrupt'; optional for mode='edit_followup' when updating a queued item."
     },
     mode: {
       type: "string",
-      enum: ["followup", "interrupt", "clear_queue"],
+      enum: [
+        "followup",
+        "steer",
+        "interrupt",
+        "clear_queue",
+        "edit_followup",
+        "remove_followup",
+        "replace_queue"
+      ],
       default: "followup",
-      description: "'followup' (default) queues the instruction until the current turn finishes; 'interrupt' stops the current turn and resumes immediately with the new instruction; 'clear_queue' clears any queued pending follow-ups without interrupting the current turn."
+      description: "'followup' (default) queues the instruction until the current turn finishes; 'steer' injects live mid-turn steering when the backend supports it and otherwise queues at the front; 'interrupt' stops the current turn and resumes immediately with the new instruction; 'clear_queue' clears all pending follow-ups; 'edit_followup' edits and/or reorders one queued follow-up by followup_id or followup_index; 'remove_followup' removes one queued follow-up; 'replace_queue' replaces the entire queued follow-up list."
+    },
+    followup_id: {
+      type: "string",
+      description: "Target queued follow-up ID for mode='edit_followup' or 'remove_followup' (from JobDetail.queued_followups or CheckTasks)."
+    },
+    followup_index: {
+      type: "integer",
+      minimum: 0,
+      description: "0-based queue index for mode='edit_followup' or 'remove_followup' when followup_id is omitted."
+    },
+    new_index: {
+      type: "integer",
+      minimum: 0,
+      description: "Optional new 0-based queue position when reordering an item with mode='edit_followup'."
+    },
+    queue: {
+      type: "array",
+      description: "Replacement list of queued follow-ups for mode='replace_queue' (0 to 10 items).",
+      items: {
+        type: "object",
+        properties: {
+          prompt: { type: "string" },
+          reasoning_effort: { type: "string", enum: EFFORT_ENUM },
+          label: { type: "string" },
+          allow_user_gated_effort: { type: "boolean" },
+          followup_id: { type: "string" }
+        },
+        required: ["prompt"]
+      }
     },
     preserve_queue: {
       type: "boolean",
@@ -685,7 +722,7 @@ var TOOL_DEFINITIONS = [
       idempotentHint: false,
       openWorldHint: true
     },
-    description: "Steer a running, queued, or finished worker session. Use mode='followup' (default) to queue a follow-up instruction that automatically resumes the same session once the current turn finishes without interrupting active edits, or mode='interrupt' to immediately stop the current turn and resume the session with the new instruction (requires an already-emitted session_id for running jobs). The Orchestrator decides which mode fits best.",
+    description: "Steer a running, queued, or finished worker session. Modes: 'followup' (default) queues an instruction that auto-resumes the same session after the current turn; 'steer' injects live mid-turn steering when the backend supports it and automatically falls back to front-of-queue delivery otherwise; 'interrupt' stops the current turn and resumes immediately with the new instruction (requires an already-emitted session_id for running jobs); 'clear_queue' clears pending follow-ups; 'edit_followup' edits and/or reorders a queued follow-up; 'remove_followup' removes one queued follow-up; 'replace_queue' replaces the entire queued follow-up list. The Orchestrator decides which mode fits best.",
     inputSchema: WORKER_STEER_SCHEMA,
     _meta: WORKER_CARD_META
   },
@@ -792,7 +829,7 @@ var TOOL_DEFINITIONS = [
       idempotentHint: false,
       openWorldHint: true
     },
-    description: "App-only tool: steer a running, queued, or finished worker job with followup or interrupt mode.",
+    description: "App-only tool: steer a running, queued, or finished worker job with modes followup, steer, interrupt, clear_queue, edit_followup, remove_followup, or replace_queue.",
     inputSchema: WORKER_STEER_SCHEMA,
     _meta: APP_ONLY_META
   },
@@ -1573,10 +1610,10 @@ function waitForChildExit(child, timeoutMs) {
 }
 
 // mcp-server/src/runner.ts
-import fs7 from "node:fs";
-import os4 from "node:os";
-import path8 from "node:path";
-import { StringDecoder } from "node:string_decoder";
+import fs9 from "node:fs";
+import os5 from "node:os";
+import path11 from "node:path";
+import { StringDecoder as StringDecoder2 } from "node:string_decoder";
 
 // mcp-server/src/backends/pi.ts
 import path3 from "node:path";
@@ -8225,10 +8262,4848 @@ function resolveCustomTemplateValues(options) {
   };
 }
 
+// mcp-server/src/bidirectional/capabilities.ts
+import fs7 from "node:fs";
+import path8 from "node:path";
+import { spawnSync as spawnSync3 } from "node:child_process";
+var JS_FILE_RE = /\.(?:js|mjs|cjs)$/i;
+var WRAPPER_RE = /\.(?:cmd|bat|sh)$/i;
+var MAX_JS_BYTES = 512 * 1024;
+var MAX_WRAPPER_BYTES = 16 * 1024;
+var HELP_TIMEOUT_MS = 2500;
+var capabilityCache = /* @__PURE__ */ new Map();
+var unsupportedSet = /* @__PURE__ */ new Set();
+function isFileSafe(filePath) {
+  try {
+    return fs7.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+function unsupportedKey(backend, target) {
+  return `${backend}::${target}`;
+}
+function isMarkedUnsupported(backend, candidates) {
+  if (unsupportedSet.has(unsupportedKey(backend, "*"))) return true;
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    if (unsupportedSet.has(unsupportedKey(backend, candidate))) return true;
+    const resolved = path8.resolve(candidate);
+    if (unsupportedSet.has(unsupportedKey(backend, resolved))) return true;
+  }
+  return false;
+}
+function markBidirectionalUnsupported(backend, resolvedPath) {
+  const target = resolvedPath && resolvedPath.trim() ? resolvedPath : "*";
+  unsupportedSet.add(unsupportedKey(backend, target));
+  if (target !== "*") {
+    try {
+      unsupportedSet.add(unsupportedKey(backend, path8.resolve(target)));
+    } catch {
+    }
+  }
+}
+function readPrefixBytes(filePath, maxBytes) {
+  let fd = null;
+  try {
+    fd = fs7.openSync(filePath, "r");
+    const buffer = Buffer.alloc(maxBytes);
+    const bytesRead = fs7.readSync(fd, buffer, 0, maxBytes, 0);
+    return buffer.subarray(0, bytesRead);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs7.closeSync(fd);
+      } catch {
+      }
+    }
+  }
+}
+function findCommandJsTarget(command, resolvedPath) {
+  for (let index = command.length - 1; index >= 0; index -= 1) {
+    const entry = command[index];
+    if (!entry || !JS_FILE_RE.test(entry)) continue;
+    if (isFileSafe(entry)) return entry;
+  }
+  if (resolvedPath && JS_FILE_RE.test(resolvedPath) && isFileSafe(resolvedPath)) {
+    return resolvedPath;
+  }
+  return null;
+}
+function resolveWrapperJsTarget(wrapperPath) {
+  if (!isFileSafe(wrapperPath)) return null;
+  const prefix = readPrefixBytes(wrapperPath, MAX_WRAPPER_BYTES);
+  if (!prefix) return null;
+  const text = prefix.toString("utf8");
+  const dir = path8.dirname(wrapperPath);
+  const candidates = [];
+  const pushCandidate = (raw) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    let expanded = trimmed.replace(/^%dp0%[\\/]?/i, "").replace(/^%~dp0[\\/]?/i, "");
+    expanded = expanded.replace(/^["']|["']$/g, "");
+    if (!expanded || expanded.includes("%")) return;
+    expanded = expanded.replace(/[\\/]/g, path8.sep);
+    if (path8.isAbsolute(expanded)) {
+      candidates.push(expanded);
+    } else {
+      candidates.push(path8.resolve(dir, expanded));
+    }
+  };
+  const patterns = [
+    { regex: /%dp0%[\\/]([^"\r\n]+?\.(?:c|m)?js)\b/gi, group: 1 },
+    { regex: /%~dp0[\\/]?([^"\r\n]+?\.(?:c|m)?js)\b/gi, group: 1 },
+    { regex: /"([^"\r\n]+?\.(?:c|m)?js)"/gi, group: 1 },
+    { regex: /'([^'\r\n]+?\.(?:c|m)?js)'/gi, group: 1 },
+    { regex: /(?:^|[\s=])([^\s"'`]+?\.(?:c|m)?js)\b/gim, group: 1 }
+  ];
+  for (const { regex, group } of patterns) {
+    for (const match of text.matchAll(regex)) {
+      const raw = match[group];
+      if (raw) pushCandidate(raw);
+    }
+  }
+  for (const candidate of candidates) {
+    if (isFileSafe(candidate)) return candidate;
+  }
+  return null;
+}
+function detectFromText(backend, text, filePath) {
+  const siblingRpcEntry = isFileSafe(
+    path8.join(path8.dirname(filePath), "rpc-entry.js")
+  );
+  switch (backend) {
+    case "pi": {
+      const hasRpcLiteral = text.includes('"rpc"') || text.includes("'rpc'") || text.includes("`rpc`");
+      const hasRpcTarget = text.includes("get_state") || text.includes("--mode");
+      if (siblingRpcEntry || text.includes("runRpcMode") || hasRpcLiteral && hasRpcTarget) {
+        return { protocol: "pi-rpc", modeArgs: ["--mode", "rpc"] };
+      }
+      return null;
+    }
+    case "codex": {
+      if (text.includes("app-server") || text.includes("thread/start")) {
+        return {
+          protocol: "codex-app-server",
+          modeArgs: ["app-server", "--listen", "stdio://"]
+        };
+      }
+      return null;
+    }
+    case "claude": {
+      if (/input-format/.test(text) || text.includes("control_request")) {
+        return {
+          protocol: "claude-stream-json",
+          modeArgs: [
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose"
+          ],
+          features: {
+            claudeReplayUserMessages: /replay-user-messages/.test(text),
+            claudePermissionPromptsHost: /permission-prompts\b/.test(text),
+            claudePermissionPromptTool: /permission-prompt-tool\b/.test(text)
+          }
+        };
+      }
+      return null;
+    }
+    case "qwen": {
+      if (/input-format/.test(text)) {
+        return {
+          protocol: "qwen-stream-json",
+          modeArgs: [
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--include-partial-messages"
+          ]
+        };
+      }
+      if (/--acp\b/.test(text) || text.includes("session/prompt")) {
+        return { protocol: "acp", modeArgs: ["--acp"] };
+      }
+      return null;
+    }
+    case "amp": {
+      if (text.includes("stream-json-input")) {
+        return {
+          protocol: "amp-stream-json",
+          modeArgs: ["--execute", "--stream-json", "--stream-json-input"]
+        };
+      }
+      return null;
+    }
+    case "droid": {
+      if (text.includes("stream-jsonrpc") || text.includes("factoryApiVersion")) {
+        return {
+          protocol: "droid-jsonrpc",
+          modeArgs: [
+            "exec",
+            "--input-format",
+            "stream-jsonrpc",
+            "--output-format",
+            "stream-jsonrpc"
+          ]
+        };
+      }
+      if (text.includes("session/prompt") || /--acp\b/.test(text)) {
+        return {
+          protocol: "acp",
+          modeArgs: ["exec", "--output-format", "acp"]
+        };
+      }
+      return null;
+    }
+    case "gemini": {
+      if (/--acp\b/.test(text) || text.includes("session/prompt")) {
+        return { protocol: "acp", modeArgs: ["--acp"] };
+      }
+      if (/--experimental-acp\b/.test(text)) {
+        return { protocol: "acp", modeArgs: ["--experimental-acp"] };
+      }
+      return null;
+    }
+    case "copilot": {
+      if (/--acp\b/.test(text) || text.includes("session/prompt")) {
+        return { protocol: "acp", modeArgs: ["--acp", "--stdio"] };
+      }
+      return null;
+    }
+    case "opencode":
+    case "cursor":
+    case "kimi":
+    case "goose": {
+      if (/\bacp\b/.test(text) || text.includes("session/prompt")) {
+        return { protocol: "acp", modeArgs: ["acp"] };
+      }
+      return null;
+    }
+    case "dsh": {
+      if (text.includes("dsh-acp") || text.includes("session/prompt")) {
+        return { protocol: "acp", modeArgs: ["acp"] };
+      }
+      return null;
+    }
+    default:
+      return null;
+  }
+}
+function inspectJsFile(backend, filePath) {
+  let stat;
+  try {
+    stat = fs7.statSync(filePath);
+  } catch {
+    return { handled: false, capability: null };
+  }
+  const cacheKey = `${backend}::js::${filePath}::${stat.mtimeMs}::${stat.size}`;
+  if (capabilityCache.has(cacheKey)) {
+    return { handled: true, capability: capabilityCache.get(cacheKey) ?? null };
+  }
+  const prefix = readPrefixBytes(filePath, Math.min(4096, Math.max(1, stat.size)));
+  if (!prefix) {
+    return { handled: false, capability: null };
+  }
+  for (let i = 0; i < Math.min(prefix.length, 4096); i += 1) {
+    if (prefix[i] === 0) {
+      return { handled: false, capability: null };
+    }
+  }
+  const contentBytes = readPrefixBytes(
+    filePath,
+    Math.min(MAX_JS_BYTES, Math.max(1, stat.size))
+  );
+  const text = contentBytes ? contentBytes.toString("utf8") : "";
+  const capability = detectFromText(backend, text, filePath);
+  capabilityCache.set(cacheKey, capability);
+  return { handled: true, capability };
+}
+function matchHelpOutput(backend, output) {
+  switch (backend) {
+    case "pi": {
+      if (/--mode\b/.test(output) && /\brpc\b/.test(output)) {
+        return { protocol: "pi-rpc", modeArgs: ["--mode", "rpc"] };
+      }
+      return null;
+    }
+    case "codex": {
+      if (/\bapp-server\b/.test(output)) {
+        return {
+          protocol: "codex-app-server",
+          modeArgs: ["app-server", "--listen", "stdio://"]
+        };
+      }
+      return null;
+    }
+    case "claude": {
+      if (/--input-format\b/.test(output) && /stream-json/.test(output)) {
+        return {
+          protocol: "claude-stream-json",
+          modeArgs: [
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose"
+          ],
+          features: {
+            claudeReplayUserMessages: /--replay-user-messages\b/.test(output),
+            claudePermissionPromptsHost: /--permission-prompts\b/.test(output),
+            claudePermissionPromptTool: /--permission-prompt-tool\b/.test(output)
+          }
+        };
+      }
+      return null;
+    }
+    case "qwen": {
+      if (/--input-format\b/.test(output) && /stream-json/.test(output)) {
+        return {
+          protocol: "qwen-stream-json",
+          modeArgs: [
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--include-partial-messages"
+          ]
+        };
+      }
+      if (/--acp\b/.test(output)) {
+        return { protocol: "acp", modeArgs: ["--acp"] };
+      }
+      return null;
+    }
+    case "amp": {
+      if (/--stream-json-input\b/.test(output)) {
+        return {
+          protocol: "amp-stream-json",
+          modeArgs: ["--execute", "--stream-json", "--stream-json-input"]
+        };
+      }
+      return null;
+    }
+    case "gemini": {
+      if (/--acp\b/.test(output)) {
+        return { protocol: "acp", modeArgs: ["--acp"] };
+      }
+      if (/--experimental-acp\b/.test(output)) {
+        return { protocol: "acp", modeArgs: ["--experimental-acp"] };
+      }
+      return null;
+    }
+    case "copilot": {
+      if (/--acp\b/.test(output)) {
+        return { protocol: "acp", modeArgs: ["--acp", "--stdio"] };
+      }
+      return null;
+    }
+    case "opencode":
+    case "cursor":
+    case "kimi":
+    case "goose": {
+      if (/\bacp\b/.test(output)) {
+        return { protocol: "acp", modeArgs: ["acp"] };
+      }
+      return null;
+    }
+    case "dsh": {
+      if (/\bdsh-acp\b/.test(output)) {
+        return { protocol: "acp", modeArgs: ["acp"] };
+      }
+      return null;
+    }
+    case "droid": {
+      if (/stream-jsonrpc/.test(output)) {
+        return {
+          protocol: "droid-jsonrpc",
+          modeArgs: [
+            "exec",
+            "--input-format",
+            "stream-jsonrpc",
+            "--output-format",
+            "stream-jsonrpc"
+          ]
+        };
+      }
+      if (/\bacp\b/.test(output)) {
+        return {
+          protocol: "acp",
+          modeArgs: ["exec", "--output-format", "acp"]
+        };
+      }
+      return null;
+    }
+    default:
+      return null;
+  }
+}
+function probeCompiledBinary(options, targetPath) {
+  const command = options.command;
+  if (!command || command.length === 0 || !command[0]) return null;
+  let stat = null;
+  try {
+    stat = fs7.statSync(targetPath);
+  } catch {
+    stat = null;
+  }
+  const statKey = stat ? `${stat.mtimeMs}::${stat.size}` : "missing";
+  const cacheKey = `${options.backend}::${targetPath}::${statKey}`;
+  if (capabilityCache.has(cacheKey)) {
+    return capabilityCache.get(cacheKey) ?? null;
+  }
+  const env = options.env ?? process.env;
+  const runHelp = (args) => {
+    try {
+      const result = spawnSync3(command[0], args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        encoding: "utf8",
+        timeout: HELP_TIMEOUT_MS,
+        windowsHide: true,
+        env
+      });
+      const stdout = typeof result.stdout === "string" ? result.stdout : "";
+      const stderr = typeof result.stderr === "string" ? result.stderr : "";
+      return `${stdout}
+${stderr}`;
+    } catch {
+      return "";
+    }
+  };
+  let output = runHelp([...command.slice(1), "--help"]);
+  if (options.backend === "droid" && /(?:^|\W)exec(?:\W|$)/.test(output) && !output.includes("stream-jsonrpc")) {
+    const second = runHelp([...command.slice(1), "exec", "--help"]);
+    output = `${output}
+${second}`;
+  }
+  const capability = matchHelpOutput(options.backend, output);
+  capabilityCache.set(cacheKey, capability);
+  return capability;
+}
+function probeBidirectionalCapability(options) {
+  if (options.transportPreference === "oneshot") return null;
+  if (options.backend === "acp") {
+    return { protocol: "acp", modeArgs: [] };
+  }
+  if (options.backend === "custom") return null;
+  const command = options.command ?? [];
+  const resolvedPath = options.resolvedPath;
+  if (isMarkedUnsupported(options.backend, [
+    resolvedPath,
+    command[0]
+  ])) {
+    return null;
+  }
+  const directJs = findCommandJsTarget(command, resolvedPath);
+  if (directJs) {
+    if (isMarkedUnsupported(options.backend, [directJs, resolvedPath])) {
+      return null;
+    }
+    const inspected = inspectJsFile(options.backend, directJs);
+    if (inspected.handled) {
+      return inspected.capability;
+    }
+  }
+  const first = command[0];
+  if (first && WRAPPER_RE.test(first) && isFileSafe(first)) {
+    const wrapperJs = resolveWrapperJsTarget(first);
+    if (wrapperJs) {
+      if (isMarkedUnsupported(options.backend, [wrapperJs, resolvedPath])) {
+        return null;
+      }
+      const inspected = inspectJsFile(options.backend, wrapperJs);
+      if (inspected.handled) {
+        return inspected.capability;
+      }
+    }
+  }
+  if (first) {
+    const base = path8.basename(first).replace(/\.exe$/i, "").toLowerCase();
+    if (base === "node") {
+      const hasExistingJs = command.slice(1).some((entry) => JS_FILE_RE.test(entry) && isFileSafe(entry));
+      if (!hasExistingJs) return null;
+    }
+  }
+  const targetPath = resolvedPath || first || "";
+  if (!targetPath) return null;
+  if (isMarkedUnsupported(options.backend, [targetPath, first, resolvedPath])) {
+    return null;
+  }
+  return probeCompiledBinary(options, targetPath);
+}
+
+// mcp-server/src/bidirectional/line-channel.ts
+import fs8 from "node:fs";
+import path9 from "node:path";
+import { StringDecoder } from "node:string_decoder";
+var MAX_LINE_BYTES = 4 * 1024 * 1024;
+function isPlainObject2(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function asRecord8(value) {
+  return isPlainObject2(value) ? value : {};
+}
+function firstString8(...values) {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+function safeJsonStringify(value) {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+function realpathOrResolve2(target) {
+  const resolved = path9.resolve(target);
+  try {
+    return fs8.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+function resolveRealTarget2(candidate, cwd) {
+  const absolute = path9.resolve(cwd, candidate);
+  const suffix = [];
+  let current = absolute;
+  for (; ; ) {
+    try {
+      const real = fs8.realpathSync(current);
+      return suffix.length > 0 ? path9.join(real, ...suffix.reverse()) : real;
+    } catch {
+      const parent = path9.dirname(current);
+      if (parent === current) return null;
+      suffix.push(path9.basename(current));
+      current = parent;
+    }
+  }
+}
+function isPathInsideRealCwd2(realCwd, resolvedTarget) {
+  const from = process.platform === "win32" ? realCwd.toLowerCase() : realCwd;
+  const to = process.platform === "win32" ? resolvedTarget.toLowerCase() : resolvedTarget;
+  const relative = path9.relative(from, to);
+  if (!relative) return true;
+  if (path9.isAbsolute(relative)) return false;
+  if (relative === "..") return false;
+  if (relative.startsWith(`..${path9.sep}`)) return false;
+  if (relative.startsWith("../") || relative.startsWith("..\\")) {
+    return false;
+  }
+  return true;
+}
+function isPathInsideCwd(cwd, candidate) {
+  if (!candidate) return false;
+  const realCwd = realpathOrResolve2(cwd);
+  const resolved = resolveRealTarget2(candidate, cwd);
+  if (!resolved) return false;
+  return isPathInsideRealCwd2(realCwd, resolved);
+}
+var LfLineReader = class {
+  stream;
+  onLine;
+  maxLineBytes;
+  decoder = new StringDecoder("utf8");
+  buffer = "";
+  overflowing = false;
+  disposed = false;
+  constructor(stream, onLine, options) {
+    this.stream = stream;
+    this.onLine = onLine;
+    this.maxLineBytes = Math.max(1024, options?.maxLineBytes ?? MAX_LINE_BYTES);
+    this.stream.on("data", this.handleData);
+    this.stream.on("end", this.handleEnd);
+    this.stream.on("close", this.handleEnd);
+    this.stream.on("error", this.handleError);
+  }
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.stream.off("data", this.handleData);
+    this.stream.off("end", this.handleEnd);
+    this.stream.off("close", this.handleEnd);
+    this.stream.off("error", this.handleError);
+  }
+  handleData = (chunk) => {
+    if (this.disposed) return;
+    let text;
+    if (typeof chunk === "string") {
+      text = chunk;
+    } else {
+      text = this.decoder.write(chunk);
+    }
+    this.ingest(text);
+  };
+  handleEnd = () => {
+    if (this.disposed) return;
+    const tail = this.decoder.end();
+    if (tail) this.ingest(tail);
+    if (this.buffer.length > 0 && !this.overflowing) {
+      const line = this.buffer;
+      this.buffer = "";
+      this.emitLine(line);
+    }
+    this.buffer = "";
+    this.overflowing = false;
+  };
+  handleError = () => {
+  };
+  ingest(text) {
+    if (!text) return;
+    let start = 0;
+    for (; ; ) {
+      const nl = text.indexOf("\n", start);
+      if (nl === -1) {
+        this.appendRemainder(text.slice(start));
+        return;
+      }
+      const part = text.slice(start, nl);
+      if (this.overflowing) {
+        this.overflowing = false;
+        this.buffer = "";
+        start = nl + 1;
+        continue;
+      }
+      const joined = this.buffer + part;
+      this.buffer = "";
+      if (this.byteLength(joined) > this.maxLineBytes) {
+        start = nl + 1;
+        continue;
+      }
+      this.emitLine(joined);
+      start = nl + 1;
+    }
+  }
+  appendRemainder(text) {
+    if (!text) return;
+    if (this.overflowing) return;
+    if (this.byteLength(this.buffer) + this.byteLength(text) > this.maxLineBytes) {
+      this.buffer = "";
+      this.overflowing = true;
+      return;
+    }
+    this.buffer += text;
+  }
+  byteLength(text) {
+    if (text.length <= this.maxLineBytes) {
+      if (text.length < 1024) return text.length;
+      return Buffer.byteLength(text, "utf8");
+    }
+    return Buffer.byteLength(text, "utf8");
+  }
+  emitLine(raw) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    if (!line.trim()) return;
+    try {
+      this.onLine(line);
+    } catch {
+    }
+  }
+  end() {
+    this.handleEnd();
+    this.dispose();
+  }
+};
+var StdioChild = class {
+  child;
+  protocol;
+  stderrText = "";
+  spawnError = null;
+  exited = false;
+  processExited = false;
+  exitCode = null;
+  exitSignal = null;
+  onLine = null;
+  onExit = null;
+  reader;
+  exitWaiters = /* @__PURE__ */ new Set();
+  closePromise = null;
+  constructor(command, options) {
+    if (!command || command.length === 0 || !command[0]) {
+      throw new Error("Cannot spawn a bidirectional session with an empty command.");
+    }
+    this.protocol = options.protocol;
+    this.child = spawnProcess(command, {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true
+    });
+    this.child.stdin?.on("error", () => {
+    });
+    this.child.stdout?.on("error", () => {
+    });
+    this.child.stderr?.on("error", () => {
+    });
+    const stdout = this.child.stdout;
+    if (stdout) {
+      this.reader = new LfLineReader(stdout, (line) => {
+        this.onLine?.(line);
+      });
+    } else {
+      this.reader = new LfLineReader(
+        // eslint-disable-next-line @typescript-eslint/no-empty-function
+        { on() {
+        }, off() {
+        } },
+        () => {
+        }
+      );
+    }
+    this.child.stderr?.on("data", (chunk) => {
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      this.stderrText = (this.stderrText + text).slice(-65536);
+    });
+    this.child.on("error", (error) => {
+      this.spawnError = error instanceof Error ? error : new Error(String(error));
+      if (!this.child.pid) this.finalize();
+    });
+    this.child.on("exit", (code, signal) => {
+      this.processExited = true;
+      this.exitCode = code ?? null;
+      this.exitSignal = signal ?? null;
+      this.notifyExitWaiters();
+    });
+    this.child.on("close", (code, signal) => {
+      this.processExited = true;
+      if (this.exitCode === null && code !== null && code !== void 0) {
+        this.exitCode = code;
+      }
+      if (this.exitSignal === null && signal) {
+        this.exitSignal = signal;
+      }
+      this.finalize();
+    });
+  }
+  notifyExitWaiters() {
+    for (const waiter of [...this.exitWaiters]) {
+      this.exitWaiters.delete(waiter);
+      try {
+        waiter();
+      } catch {
+      }
+    }
+  }
+  finalize() {
+    if (this.exited) return;
+    this.exited = true;
+    if (this.exitCode === null && typeof this.child.exitCode === "number") {
+      this.exitCode = this.child.exitCode;
+    }
+    if (this.exitSignal === null && this.child.signalCode) {
+      this.exitSignal = this.child.signalCode;
+    }
+    try {
+      this.reader.end();
+    } catch {
+    }
+    try {
+      this.child.stdin?.destroy();
+      this.child.stdout?.destroy();
+      this.child.stderr?.destroy();
+    } catch {
+    }
+    this.notifyExitWaiters();
+    try {
+      this.onExit?.(this.exitCode, this.exitSignal);
+    } catch {
+    }
+  }
+  isAlive() {
+    return !this.exited && !this.spawnError && this.child.exitCode === null && this.child.signalCode === null;
+  }
+  writeLine(text) {
+    const stdin = this.child.stdin;
+    if (!stdin || stdin.destroyed || stdin.writableEnded) return false;
+    try {
+      stdin.write(text.endsWith("\n") ? text : `${text}
+`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  writeJson(value) {
+    return this.writeLine(JSON.stringify(value));
+  }
+  endStdin() {
+    try {
+      if (this.child.stdin && !this.child.stdin.destroyed) {
+        this.child.stdin.end();
+      }
+    } catch {
+    }
+  }
+  waitForExit(timeoutMs) {
+    if (this.exited || this.processExited || this.child.exitCode !== null || this.child.signalCode !== null) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== void 0) clearTimeout(timer);
+        this.exitWaiters.delete(onExit);
+        this.child.off("exit", onExit);
+        this.child.off("close", onExit);
+        this.child.off("error", onExit);
+        resolve(value);
+      };
+      const onExit = () => finish(true);
+      timer = setTimeout(() => finish(false), Math.max(0, timeoutMs));
+      timer.unref?.();
+      this.exitWaiters.add(onExit);
+      this.child.once("exit", onExit);
+      this.child.once("close", onExit);
+      this.child.once("error", onExit);
+    });
+  }
+  async close(timeoutMs = 2500) {
+    if (this.closePromise) return this.closePromise;
+    this.closePromise = (async () => {
+      this.endStdin();
+      let terminatedDirect = false;
+      if (!this.exited && this.child.exitCode === null && this.child.signalCode === null) {
+        terminatedDirect = true;
+        terminateChild(this.child);
+        await waitForChildExit(this.child, timeoutMs);
+      }
+      if (!terminatedDirect || process.platform !== "win32" || this.child.exitCode === null && this.child.signalCode === null) {
+        try {
+          terminateProcessGroup(this.child.pid);
+        } catch {
+        }
+      }
+      this.finalize();
+    })();
+    return this.closePromise;
+  }
+};
+function trackTurnActivity(job) {
+  let activity = false;
+  const sink = {
+    get job_id() {
+      return job.job_id;
+    },
+    get status() {
+      return job.status;
+    },
+    set status(value) {
+      job.status = value;
+    },
+    get cancelled() {
+      return job.cancelled;
+    },
+    get cancelSignal() {
+      return job.cancelSignal;
+    },
+    get session_id() {
+      return job.session_id;
+    },
+    set session_id(value) {
+      job.session_id = value;
+    },
+    get final_output() {
+      return job.final_output;
+    },
+    set final_output(value) {
+      job.final_output = value;
+    },
+    get error() {
+      return job.error;
+    },
+    set error(value) {
+      job.error = value;
+    },
+    addEvent(kind, title, text) {
+      if (kind === "tool_call" || kind === "tool_result" || kind === "thinking" || kind === "message") {
+        activity = true;
+      }
+      job.addEvent(kind, title, text);
+    },
+    updateActivity(text) {
+      job.updateActivity(text);
+    },
+    setSessionId(sessionId) {
+      job.setSessionId(sessionId);
+    },
+    setUsage(usage) {
+      job.setUsage?.(usage);
+    },
+    markFirstToken() {
+      job.markFirstToken?.();
+    },
+    markGenerationStart() {
+      job.markGenerationStart?.();
+    },
+    markGenerationEnd() {
+      job.markGenerationEnd?.();
+    },
+    setChild(child) {
+      job.setChild(child);
+    },
+    setLiveTurnHandle(handle) {
+      job.setLiveTurnHandle?.(handle);
+    }
+  };
+  return {
+    sink,
+    activityEmitted: () => activity,
+    reset: () => {
+      activity = false;
+    }
+  };
+}
+function makeErrorTurnResult(message, options) {
+  const error = message.trim() || "Bidirectional turn failed.";
+  return {
+    finalOutput: null,
+    error,
+    isError: true,
+    exitCode: options?.exitCode ?? 1,
+    preTurnFailure: options?.preTurnFailure === true,
+    handshakeFailed: options?.handshakeFailed === true,
+    turnAccepted: options?.turnAccepted === true
+  };
+}
+
+// mcp-server/src/bidirectional/pi-rpc.ts
+var HANDSHAKE_TIMEOUT_MS = 1e4;
+var INTERRUPT_WAIT_MS = 1500;
+var DIALOG_METHODS = /* @__PURE__ */ new Set(["select", "confirm", "input", "editor"]);
+var PiRpcSession = class {
+  protocol = "pi-rpc";
+  supportsLiveSteer = true;
+  stdio;
+  cwd;
+  sandbox = null;
+  model = "";
+  effort = null;
+  sessionIdValue = null;
+  initialized = false;
+  handshakeDone = false;
+  closed = false;
+  nextReq = 1;
+  pending = /* @__PURE__ */ new Map();
+  activeTurn = null;
+  constructor(options) {
+    this.cwd = options.cwd;
+    this.stdio = new StdioChild(options.command, {
+      cwd: options.cwd,
+      env: options.env,
+      protocol: "pi-rpc"
+    });
+    this.stdio.onLine = (line) => this.handleLine(line);
+    this.stdio.onExit = (code, signal) => this.handleExit(code, signal);
+  }
+  get child() {
+    return this.stdio.child;
+  }
+  get sessionId() {
+    return this.sessionIdValue;
+  }
+  isAlive() {
+    return !this.closed && this.stdio.isAlive();
+  }
+  canReuseFor(prep) {
+    if (!this.isAlive()) return false;
+    if (prep.cwd !== this.cwd) return false;
+    if (prep.sandbox !== this.sandbox) return false;
+    if (prep.resumeSessionId && this.sessionIdValue && prep.resumeSessionId !== this.sessionIdValue) {
+      return false;
+    }
+    return true;
+  }
+  deadMessage() {
+    if (this.stdio.spawnError) return this.stdio.spawnError.message;
+    const stderr = this.stdio.stderrText.trim();
+    if (stderr) return stderr.slice(-2e3);
+    const code = this.stdio.exitCode;
+    const signal = this.stdio.exitSignal;
+    if (this.stdio.exited) {
+      return `Pi RPC process exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
+    }
+    return "Pi RPC process is not available.";
+  }
+  allocateId() {
+    return `req_${this.nextReq++}`;
+  }
+  sendRaw(command) {
+    const id = this.allocateId();
+    return this.stdio.writeJson({ id, ...command });
+  }
+  sendRequest(type, payload, timeoutMs) {
+    const id = this.allocateId();
+    return new Promise((resolve, reject) => {
+      if (!this.isAlive()) {
+        reject(new Error(this.deadMessage()));
+        return;
+      }
+      const entry = { resolve, reject };
+      if (timeoutMs !== void 0 && timeoutMs > 0) {
+        entry.timer = setTimeout(() => {
+          if (this.pending.delete(id)) {
+            reject(new Error(`Pi RPC '${type}' request timed out.`));
+          }
+        }, timeoutMs);
+        entry.timer.unref?.();
+      }
+      this.pending.set(id, entry);
+      const ok = this.stdio.writeJson({ id, type, ...payload ?? {} });
+      if (!ok) {
+        this.clearPending(id);
+        reject(new Error(`Failed to write Pi RPC '${type}' request.`));
+      }
+    });
+  }
+  clearPending(id) {
+    const entry = this.pending.get(id);
+    if (!entry) return;
+    if (entry.timer !== void 0) clearTimeout(entry.timer);
+    this.pending.delete(id);
+  }
+  handleResponse(msg) {
+    const rawId = msg.id;
+    if (rawId === void 0 || rawId === null) return;
+    const id = String(rawId);
+    const entry = this.pending.get(id);
+    if (!entry) return;
+    if (entry.timer !== void 0) clearTimeout(entry.timer);
+    this.pending.delete(id);
+    entry.resolve(msg);
+  }
+  handleLine(line) {
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!isPlainObject2(parsed)) return;
+    const msg = parsed;
+    if (msg.type === "response") {
+      this.handleResponse(msg);
+      return;
+    }
+    if (msg.type === "extension_ui_request") {
+      const method = typeof msg.method === "string" ? msg.method : "";
+      if (DIALOG_METHODS.has(method)) {
+        this.stdio.writeJson({
+          type: "extension_ui_response",
+          id: msg.id,
+          cancelled: true
+        });
+      }
+    }
+    const turn = this.activeTurn;
+    if (!turn || turn.settled) return;
+    try {
+      turn.parser.feedLine(line);
+    } catch {
+    }
+    if (msg.type === "agent_settled") {
+      this.finishFromSettled(turn);
+    }
+  }
+  finishFromSettled(turn) {
+    if (turn.settled) return;
+    try {
+      turn.parser.finalize();
+    } catch {
+    }
+    const text = turn.parser.finalMessage.trim();
+    const error = turn.parser.error.trim();
+    this.finishTurn(turn, {
+      finalOutput: text || null,
+      error: error || null,
+      isError: Boolean(error),
+      exitCode: error ? 1 : 0,
+      turnAccepted: turn.accepted,
+      usage: turn.parser.usage
+    });
+  }
+  finishTurn(turn, result) {
+    if (turn.settled) return;
+    turn.settled = true;
+    if (this.activeTurn === turn) this.activeTurn = null;
+    turn.resolve(result);
+    for (const waiter of [...turn.settleWaiters]) {
+      try {
+        waiter();
+      } catch {
+      }
+    }
+    turn.settleWaiters.clear();
+  }
+  handleExit(code, signal) {
+    const detail = this.stdio.spawnError?.message || this.stdio.stderrText.trim().slice(-2e3) || `Pi RPC process exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
+    for (const [id, entry] of [...this.pending.entries()]) {
+      this.pending.delete(id);
+      if (entry.timer !== void 0) clearTimeout(entry.timer);
+      entry.reject(new Error(detail));
+    }
+    const turn = this.activeTurn;
+    if (turn && !turn.settled) {
+      const hadActivity = turn.tracker.activityEmitted();
+      const preTurnFailure = !turn.accepted && !hadActivity;
+      this.finishTurn(
+        turn,
+        makeErrorTurnResult(detail, {
+          preTurnFailure,
+          turnAccepted: turn.accepted,
+          exitCode: code ?? 1
+        })
+      );
+    }
+  }
+  async ensureHandshake(job) {
+    if (this.handshakeDone) {
+      if (this.sessionIdValue) job.setSessionId(this.sessionIdValue);
+      return;
+    }
+    if (!this.isAlive()) throw new Error(this.deadMessage());
+    let response;
+    try {
+      response = await this.sendRequest(
+        "get_state",
+        void 0,
+        HANDSHAKE_TIMEOUT_MS
+      );
+    } catch (error) {
+      throw error instanceof Error ? error : new Error(String(error));
+    }
+    if (response.success !== true) {
+      const detail = typeof response.error === "string" && response.error.trim() ? response.error.trim() : "Pi RPC get_state failed.";
+      throw new Error(detail);
+    }
+    const data = asRecord8(response.data);
+    const sessionId = firstString8(
+      data.sessionId,
+      data.session_id,
+      data.id
+    );
+    if (sessionId) {
+      this.sessionIdValue = sessionId;
+      job.setSessionId(sessionId);
+    }
+    this.handshakeDone = true;
+  }
+  splitModel(model) {
+    const slash = model.indexOf("/");
+    if (slash > 0 && slash < model.length - 1) {
+      return {
+        provider: model.slice(0, slash),
+        modelId: model.slice(slash + 1)
+      };
+    }
+    return { provider: "", modelId: model };
+  }
+  async syncWarmTurnSettings(prep) {
+    if (prep.model && prep.model.toLowerCase() !== "default" && prep.model !== this.model) {
+      const { provider, modelId } = this.splitModel(prep.model);
+      const response = await this.sendRequest("set_model", {
+        provider,
+        modelId
+      });
+      if (response.success !== true) {
+        return typeof response.error === "string" && response.error.trim() || `Pi RPC set_model failed for '${prep.model}'.`;
+      }
+      this.model = prep.model;
+    }
+    const nextEffort = prep.reasoning_effort ?? null;
+    if (nextEffort !== this.effort) {
+      const response = await this.sendRequest("set_thinking_level", {
+        level: nextEffort
+      });
+      if (response.success !== true) {
+        return typeof response.error === "string" && response.error.trim() || `Pi RPC set_thinking_level failed for '${nextEffort ?? "null"}'.`;
+      }
+      this.effort = nextEffort;
+    }
+    return null;
+  }
+  async runTurn(job, prep) {
+    if (this.closed || !this.stdio.isAlive()) {
+      return makeErrorTurnResult(this.deadMessage(), {
+        preTurnFailure: true,
+        handshakeFailed: !this.handshakeDone
+      });
+    }
+    if (job.cancelled || job.cancelSignal?.aborted) {
+      return {
+        finalOutput: null,
+        error: "Cancelled.",
+        isError: true,
+        exitCode: 1,
+        preTurnFailure: false,
+        turnAccepted: false
+      };
+    }
+    if (!this.initialized) {
+      this.initialized = true;
+      this.cwd = prep.cwd;
+      this.sandbox = prep.sandbox;
+      this.model = prep.model;
+      this.effort = prep.reasoning_effort ?? null;
+    }
+    try {
+      await this.ensureHandshake(job);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      if (job.cancelled || job.cancelSignal?.aborted) {
+        return {
+          finalOutput: null,
+          error: "Cancelled.",
+          isError: true,
+          exitCode: 1,
+          preTurnFailure: false,
+          turnAccepted: false
+        };
+      }
+      return makeErrorTurnResult(detail, {
+        preTurnFailure: true,
+        handshakeFailed: true
+      });
+    }
+    if (job.cancelled || job.cancelSignal?.aborted) {
+      return {
+        finalOutput: null,
+        error: "Cancelled.",
+        isError: true,
+        exitCode: 1,
+        preTurnFailure: false,
+        turnAccepted: false
+      };
+    }
+    try {
+      const syncError = await this.syncWarmTurnSettings(prep);
+      if (syncError) {
+        return makeErrorTurnResult(syncError);
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return makeErrorTurnResult(detail);
+    }
+    if (this.closed || !this.stdio.isAlive()) {
+      return makeErrorTurnResult(this.deadMessage(), {
+        preTurnFailure: true
+      });
+    }
+    const tracker = trackTurnActivity(job);
+    const parser = new PiStreamParser(tracker.sink);
+    let resolveTurn;
+    const promise = new Promise((resolve) => {
+      resolveTurn = resolve;
+    });
+    const turn = {
+      parser,
+      tracker,
+      job,
+      prep,
+      accepted: false,
+      handled: false,
+      settled: false,
+      resolve: resolveTurn,
+      settleWaiters: /* @__PURE__ */ new Set()
+    };
+    this.activeTurn = turn;
+    void this.sendRequest("prompt", { message: prep.prompt }).then(async (promptResponse) => {
+      if (turn.settled) return;
+      if (promptResponse.success !== true) {
+        const detail = typeof promptResponse.error === "string" && promptResponse.error.trim() ? promptResponse.error.trim() : "Pi RPC prompt failed.";
+        this.finishTurn(
+          turn,
+          makeErrorTurnResult(detail, { turnAccepted: false })
+        );
+        return;
+      }
+      const data = asRecord8(promptResponse.data);
+      if (data.disposition === "handled") {
+        turn.accepted = true;
+        turn.handled = true;
+        try {
+          const last = await this.sendRequest("get_last_assistant_text");
+          if (turn.settled) return;
+          if (last.success === true) {
+            const lastData = asRecord8(last.data);
+            const text = firstString8(
+              lastData.text,
+              lastData.message,
+              lastData.content
+            );
+            this.finishTurn(turn, {
+              finalOutput: text || null,
+              error: null,
+              isError: false,
+              exitCode: 0,
+              turnAccepted: true
+            });
+          } else {
+            const detail = typeof last.error === "string" && last.error.trim() || "Pi RPC get_last_assistant_text failed.";
+            this.finishTurn(
+              turn,
+              makeErrorTurnResult(detail, { turnAccepted: true })
+            );
+          }
+        } catch (error) {
+          if (turn.settled) return;
+          const detail = error instanceof Error ? error.message : String(error);
+          this.finishTurn(
+            turn,
+            makeErrorTurnResult(detail, { turnAccepted: true })
+          );
+        }
+        return;
+      }
+      turn.accepted = true;
+    }).catch((error) => {
+      if (turn.settled) return;
+      const detail = error instanceof Error ? error.message : String(error);
+      const preTurnFailure = !turn.accepted && !turn.tracker.activityEmitted();
+      this.finishTurn(
+        turn,
+        makeErrorTurnResult(detail, {
+          preTurnFailure,
+          turnAccepted: turn.accepted,
+          exitCode: 1
+        })
+      );
+    });
+    return promise;
+  }
+  async steerLive(prompt) {
+    const turn = this.activeTurn;
+    if (!this.isAlive() || !turn || turn.settled || !turn.accepted) {
+      return false;
+    }
+    try {
+      const response = await this.sendRequest("steer", { message: prompt });
+      return response.success === true;
+    } catch {
+      return false;
+    }
+  }
+  async interruptTurn(options) {
+    if (this.closed) return false;
+    const turn = this.activeTurn;
+    if (!turn || turn.settled) return true;
+    this.sendRaw({ type: "abort_bash" });
+    this.sendRaw({ type: "abort" });
+    const waitMs = options?.preserveSession === false ? 40 : INTERRUPT_WAIT_MS;
+    return await new Promise((resolve) => {
+      if (turn.settled) {
+        resolve(true);
+        return;
+      }
+      let settled = false;
+      let timer;
+      const done = (value) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== void 0) clearTimeout(timer);
+        turn.settleWaiters.delete(onSettled);
+        resolve(value);
+      };
+      const onSettled = () => done(true);
+      turn.settleWaiters.add(onSettled);
+      timer = setTimeout(() => done(turn.settled), waitMs);
+      timer.unref?.();
+    });
+  }
+  async close(timeoutMs = 2500) {
+    if (this.closed) {
+      await this.stdio.close(timeoutMs);
+      return;
+    }
+    this.closed = true;
+    const detail = "Pi RPC session closed.";
+    for (const [id, entry] of [...this.pending.entries()]) {
+      this.pending.delete(id);
+      if (entry.timer !== void 0) clearTimeout(entry.timer);
+      entry.reject(new Error(detail));
+    }
+    const turn = this.activeTurn;
+    if (turn && !turn.settled) {
+      const preTurnFailure = !turn.accepted && !turn.tracker.activityEmitted();
+      this.finishTurn(
+        turn,
+        makeErrorTurnResult(detail, {
+          preTurnFailure,
+          turnAccepted: turn.accepted
+        })
+      );
+    }
+    await this.stdio.close(timeoutMs);
+  }
+};
+
+// mcp-server/src/bidirectional/codex-app-server.ts
+var INTERRUPT_WAIT_MS2 = 1500;
+function readFiniteNumber(record, keys) {
+  for (const key of keys) {
+    if (record[key] === void 0) continue;
+    const value = record[key];
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+    if (typeof value === "string" && value.trim()) {
+      const parsed = Number(value);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return void 0;
+}
+function parseTokenSnapshot(raw) {
+  if (!isPlainObject2(raw)) return null;
+  const totalTokens = readFiniteNumber(raw, [
+    "totalTokens",
+    "total_tokens",
+    "total"
+  ]);
+  const inputTokens = readFiniteNumber(raw, ["inputTokens", "input_tokens"]);
+  const cachedInputTokens = readFiniteNumber(raw, [
+    "cachedInputTokens",
+    "cached_input_tokens",
+    "cacheReadInputTokens"
+  ]);
+  const cacheWriteInputTokens = readFiniteNumber(raw, [
+    "cacheWriteInputTokens",
+    "cache_write_input_tokens",
+    "cacheCreationInputTokens"
+  ]);
+  const outputTokens = readFiniteNumber(raw, ["outputTokens", "output_tokens"]);
+  const reasoningOutputTokens = readFiniteNumber(raw, [
+    "reasoningOutputTokens",
+    "reasoning_output_tokens",
+    "reasoningTokens"
+  ]);
+  if (totalTokens === void 0 && inputTokens === void 0 && cachedInputTokens === void 0 && cacheWriteInputTokens === void 0 && outputTokens === void 0 && reasoningOutputTokens === void 0) {
+    return null;
+  }
+  return {
+    totalTokens: totalTokens ?? 0,
+    inputTokens: inputTokens ?? 0,
+    cachedInputTokens: cachedInputTokens ?? 0,
+    cacheWriteInputTokens: cacheWriteInputTokens ?? 0,
+    outputTokens: outputTokens ?? 0,
+    reasoningOutputTokens: reasoningOutputTokens ?? 0
+  };
+}
+function subtractSnapshots(current, baseline) {
+  const base = baseline ?? {
+    totalTokens: 0,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    cacheWriteInputTokens: 0,
+    outputTokens: 0,
+    reasoningOutputTokens: 0
+  };
+  return {
+    totalTokens: Math.max(0, current.totalTokens - base.totalTokens),
+    inputTokens: Math.max(0, current.inputTokens - base.inputTokens),
+    cachedInputTokens: Math.max(
+      0,
+      current.cachedInputTokens - base.cachedInputTokens
+    ),
+    cacheWriteInputTokens: Math.max(
+      0,
+      current.cacheWriteInputTokens - base.cacheWriteInputTokens
+    ),
+    outputTokens: Math.max(0, current.outputTokens - base.outputTokens),
+    reasoningOutputTokens: Math.max(
+      0,
+      current.reasoningOutputTokens - base.reasoningOutputTokens
+    )
+  };
+}
+function addSnapshots(a, b) {
+  return {
+    totalTokens: a.totalTokens + b.totalTokens,
+    inputTokens: a.inputTokens + b.inputTokens,
+    cachedInputTokens: a.cachedInputTokens + b.cachedInputTokens,
+    cacheWriteInputTokens: a.cacheWriteInputTokens + b.cacheWriteInputTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+    reasoningOutputTokens: a.reasoningOutputTokens + b.reasoningOutputTokens
+  };
+}
+function snapshotToUsage(delta) {
+  const nonCachedInput = Math.max(
+    0,
+    delta.inputTokens - delta.cachedInputTokens
+  );
+  return {
+    input_tokens: nonCachedInput,
+    cache_read_tokens: delta.cachedInputTokens,
+    cache_creation_tokens: delta.cacheWriteInputTokens,
+    output_tokens: delta.outputTokens,
+    reasoning_tokens: delta.reasoningOutputTokens,
+    total_tokens: delta.totalTokens
+  };
+}
+function sandboxPolicyFor(sandbox, cwd) {
+  if (sandbox === "danger-full-access") {
+    return { type: "dangerFullAccess" };
+  }
+  if (sandbox === "read-only") {
+    return { type: "readOnly", networkAccess: false };
+  }
+  return {
+    type: "workspaceWrite",
+    writableRoots: [cwd],
+    networkAccess: true,
+    excludeTmpdirEnvVar: false,
+    excludeSlashTmp: false
+  };
+}
+function candidatePathsFromParams(params) {
+  const paths = [];
+  const seen = /* @__PURE__ */ new Set();
+  const pathKeys = /* @__PURE__ */ new Set([
+    "path",
+    "file_path",
+    "filepath",
+    "file",
+    "files",
+    "paths",
+    "target_path",
+    "targetpath",
+    "new_path",
+    "newpath",
+    "old_path",
+    "oldpath",
+    "changes"
+  ]);
+  const collect = (value, keyHint, depth) => {
+    if (depth > 8 || value === null || value === void 0) return;
+    if (typeof value === "string") {
+      if (pathKeys.has(keyHint) && value.trim()) paths.push(value.trim());
+      return;
+    }
+    if (typeof value !== "object") return;
+    if (seen.has(value)) return;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      for (const entry of value) {
+        if (typeof entry === "string") {
+          if (pathKeys.has(keyHint) && entry.trim()) paths.push(entry.trim());
+        } else if (isPlainObject2(entry)) {
+          const path20 = firstString8(
+            entry.path,
+            entry.file_path,
+            entry.filePath,
+            entry.file,
+            entry.target_path
+          );
+          if (path20) paths.push(path20);
+          else collect(entry, keyHint, depth + 1);
+        }
+      }
+      return;
+    }
+    if (!isPlainObject2(value)) return;
+    const isPathMap = keyHint === "changes" || keyHint === "files" || keyHint === "paths";
+    for (const [key, entry] of Object.entries(value)) {
+      const lower = key.toLowerCase();
+      if (isPathMap && (key.includes("/") || key.includes("\\") || key.includes("."))) {
+        paths.push(key);
+      }
+      if (typeof entry === "string" && pathKeys.has(lower)) {
+        if (entry.trim()) paths.push(entry.trim());
+        continue;
+      }
+      if (pathKeys.has(lower) || isPlainObject2(entry) || Array.isArray(entry)) {
+        collect(entry, lower, depth + 1);
+      }
+    }
+  };
+  collect(params, "params", 0);
+  for (const key of ["patch", "input", "diff"]) {
+    const raw = params[key];
+    if (typeof raw !== "string") continue;
+    const headerRegex = /^\*\*\* (?:(?:Add|Update|Delete) File|(?:Move|Rename|Copy) to): (.+)$/gm;
+    for (const match of raw.matchAll(headerRegex)) {
+      const value = match[1]?.trim();
+      if (value) paths.push(value);
+    }
+    const unknownStarHeaderRegex = /^\*\*\* (?!Begin Patch\b|End Patch\b|End of File\b)[^:\r\n]+: (.+)$/gm;
+    for (const match of raw.matchAll(unknownStarHeaderRegex)) {
+      const value = match[1]?.trim();
+      if (value) paths.push(value);
+    }
+    const unifiedRegex = /^(?:\+\+\+|---) (?:[ab]\/)?([^\t\r\n]+)$/gm;
+    for (const match of raw.matchAll(unifiedRegex)) {
+      const value = match[1]?.trim();
+      if (value && value !== "/dev/null" && value !== "dev/null") {
+        paths.push(value);
+      }
+    }
+  }
+  return [...new Set(paths)];
+}
+var CodexAppServerSession = class {
+  protocol = "codex-app-server";
+  supportsLiveSteer = true;
+  stdio;
+  cwd;
+  model = "";
+  sandbox = null;
+  handshakeDone = false;
+  closed = false;
+  nextId = 1;
+  threadIdValue = null;
+  lastTotalUsage = null;
+  usageMode = null;
+  resumedWithoutBaseline = false;
+  pending = /* @__PURE__ */ new Map();
+  activeTurn = null;
+  constructor(options) {
+    this.cwd = options.cwd;
+    this.stdio = new StdioChild(options.command, {
+      cwd: options.cwd,
+      env: options.env,
+      protocol: "codex-app-server"
+    });
+    this.stdio.onLine = (line) => this.handleLine(line);
+    this.stdio.onExit = (code, signal) => this.handleExit(code, signal);
+  }
+  get child() {
+    return this.stdio.child;
+  }
+  get sessionId() {
+    return this.threadIdValue;
+  }
+  isAlive() {
+    return !this.closed && this.stdio.isAlive();
+  }
+  canReuseFor(prep) {
+    if (!this.isAlive()) return false;
+    if (prep.cwd !== this.cwd) return false;
+    if (!this.threadIdValue) return false;
+    if (prep.resumeSessionId && prep.resumeSessionId !== this.threadIdValue) {
+      return false;
+    }
+    return true;
+  }
+  deadMessage() {
+    if (this.stdio.spawnError) return this.stdio.spawnError.message;
+    const stderr = this.stdio.stderrText.trim();
+    if (stderr) return stderr.slice(-2e3);
+    if (this.stdio.exited) {
+      const code = this.stdio.exitCode;
+      const signal = this.stdio.exitSignal;
+      return `Codex app-server exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
+    }
+    return "Codex app-server is not available.";
+  }
+  request(method, params) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      if (!this.isAlive()) {
+        reject(new Error(this.deadMessage()));
+        return;
+      }
+      const entry = { resolve, reject };
+      this.pending.set(String(id), entry);
+      const ok = this.stdio.writeJson({
+        jsonrpc: "2.0",
+        id,
+        method,
+        params
+      });
+      if (!ok) {
+        this.clearPending(String(id));
+        reject(new Error(`Failed to write Codex RPC '${method}' request.`));
+      }
+    });
+  }
+  notify(method, params) {
+    return this.stdio.writeJson({
+      jsonrpc: "2.0",
+      method,
+      ...params ? { params } : {}
+    });
+  }
+  clearPending(id) {
+    const entry = this.pending.get(id);
+    if (!entry) return;
+    if (entry.timer !== void 0) clearTimeout(entry.timer);
+    this.pending.delete(id);
+  }
+  handleResponse(msg) {
+    const rawId = msg.id;
+    if (rawId === void 0 || rawId === null) return;
+    const id = String(rawId);
+    const entry = this.pending.get(id);
+    if (!entry) return;
+    this.clearPending(id);
+    if (msg.error !== void 0 && msg.error !== null) {
+      const errorRecord = asRecord8(msg.error);
+      const detail = extractErrorDetail(msg.error) || "Codex RPC error.";
+      const error = new Error(detail);
+      if (errorRecord.code !== void 0) error.code = errorRecord.code;
+      entry.reject(error);
+      return;
+    }
+    entry.resolve(msg.result !== void 0 ? msg.result : msg);
+  }
+  handleLine(line) {
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!isPlainObject2(parsed)) return;
+    const msg = parsed;
+    const method = typeof msg.method === "string" ? msg.method : "";
+    if (method) {
+      if (msg.id !== void 0 && msg.id !== null) {
+        this.handleReverseRequest(msg, method);
+      } else {
+        this.handleNotification(method, asRecord8(msg.params));
+      }
+      return;
+    }
+    if (msg.id !== void 0 && msg.id !== null) {
+      this.handleResponse(msg);
+    }
+  }
+  handleReverseRequest(msg, method) {
+    const id = msg.id;
+    const params = asRecord8(msg.params);
+    const turn = this.activeTurn;
+    const turnActive = Boolean(turn && !turn.settled);
+    const prep = turnActive ? turn?.prep : void 0;
+    const sandbox = prep?.sandbox ?? this.sandbox ?? "read-only";
+    const cwd = prep?.cwd ?? this.cwd;
+    const respondResult = (result) => {
+      this.stdio.writeJson({ jsonrpc: "2.0", id, result });
+    };
+    const respondError = (code, message) => {
+      this.stdio.writeJson({ jsonrpc: "2.0", id, error: { code, message } });
+    };
+    if (!turnActive) {
+      if (method === "item/commandExecution/requestApproval" || method === "execCommandApproval" || method === "item/fileChange/requestApproval" || method === "applyPatchApproval" || method === "item/permissions/requestApproval") {
+        respondResult({ decision: "decline" });
+        return;
+      }
+      if (method === "item/tool/requestUserInput") {
+        respondResult({ answers: {} });
+        return;
+      }
+      if (method === "mcpServer/elicitation/request") {
+        respondResult({ action: "decline" });
+        return;
+      }
+      respondError(-32601, "Method not supported by client");
+      return;
+    }
+    if (method === "item/commandExecution/requestApproval" || method === "execCommandApproval") {
+      respondResult({
+        decision: sandbox === "danger-full-access" ? "accept" : "decline"
+      });
+      return;
+    }
+    if (method === "item/fileChange/requestApproval" || method === "applyPatchApproval") {
+      if (sandbox === "danger-full-access") {
+        respondResult({ decision: "accept" });
+        return;
+      }
+      if (sandbox === "read-only") {
+        respondResult({ decision: "decline" });
+        return;
+      }
+      const candidates = candidatePathsFromParams(params);
+      if (candidates.length === 0) {
+        respondResult({ decision: "decline" });
+        return;
+      }
+      const allInside = candidates.every(
+        (candidate) => isPathInsideCwd(cwd, candidate)
+      );
+      respondResult({ decision: allInside ? "accept" : "decline" });
+      return;
+    }
+    if (method === "item/permissions/requestApproval") {
+      respondResult({
+        decision: sandbox === "danger-full-access" ? "accept" : "decline"
+      });
+      return;
+    }
+    if (method === "item/tool/requestUserInput") {
+      respondResult({ answers: {} });
+      return;
+    }
+    if (method === "mcpServer/elicitation/request") {
+      respondResult({ action: "decline" });
+      return;
+    }
+    respondError(-32601, "Method not supported by client");
+  }
+  handleNotification(method, params) {
+    if (method === "thread/tokenUsage/updated") {
+      this.handleTokenUsage(params);
+      return;
+    }
+    const turn = this.activeTurn;
+    if (!turn || turn.settled) return;
+    switch (method) {
+      case "turn/started": {
+        const turnRec = asRecord8(params.turn);
+        const id = firstString8(turnRec.id, params.turnId);
+        if (id) turn.activeTurnId = id;
+        turn.accepted = true;
+        turn.job.markGenerationStart?.();
+        break;
+      }
+      case "item/agentMessage/delta": {
+        const itemId = firstString8(
+          params.itemId,
+          params.item_id,
+          asRecord8(params.item).id,
+          "agent"
+        );
+        const delta = typeof params.delta === "string" ? params.delta : "";
+        if (!delta) break;
+        turn.job.markFirstToken?.();
+        const next = `${turn.itemText.get(itemId) ?? ""}${delta}`;
+        turn.itemText.set(itemId, next);
+        turn.job.updateActivity(
+          `Writing: ${next.replace(/\s+/g, " ").trim().slice(0, 120)}`
+        );
+        break;
+      }
+      case "item/reasoning/summaryTextDelta":
+      case "item/reasoning/textDelta": {
+        const itemId = firstString8(
+          params.itemId,
+          params.item_id,
+          asRecord8(params.item).id,
+          "reasoning"
+        );
+        const delta = typeof params.delta === "string" ? params.delta : typeof params.text === "string" ? params.text : "";
+        if (!delta) break;
+        turn.job.markFirstToken?.();
+        const next = `${turn.reasoningBuffers.get(itemId) ?? ""}${delta}`;
+        turn.reasoningBuffers.set(itemId, next);
+        turn.job.updateActivity(
+          `Thinking: ${next.replace(/\s+/g, " ").trim().slice(0, 120)}`
+        );
+        break;
+      }
+      case "item/started": {
+        const item = asRecord8(params.item ?? params);
+        this.handleItemStarted(turn, item);
+        break;
+      }
+      case "item/completed": {
+        const item = asRecord8(params.item ?? params);
+        this.handleItemCompleted(turn, item);
+        break;
+      }
+      case "error": {
+        const detail = extractErrorDetail(params.error ?? params.message ?? params) || "Codex error.";
+        turn.lastError = detail;
+        if (!turn.emittedErrors.has(detail)) {
+          turn.emittedErrors.add(detail);
+          turn.job.addEvent("error", "Codex error", detail);
+        }
+        turn.job.updateActivity(`Error: ${detail}`);
+        break;
+      }
+      case "turn/completed": {
+        this.handleTurnCompleted(turn, params);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  handleTokenUsage(params) {
+    const tokenUsage = isPlainObject2(params.tokenUsage) ? params.tokenUsage : params;
+    const totalRaw = tokenUsage.total;
+    const lastRaw = tokenUsage.last;
+    const current = parseTokenSnapshot(totalRaw);
+    const last = parseTokenSnapshot(lastRaw);
+    const turn = this.activeTurn;
+    if (current && this.usageMode !== "last") {
+      this.usageMode = "total";
+      if (!turn || turn.settled) {
+        this.lastTotalUsage = current;
+        this.resumedWithoutBaseline = false;
+        return;
+      }
+      if (this.resumedWithoutBaseline && turn.baselineUsage === null) {
+        turn.baselineUsage = last ? subtractSnapshots(current, last) : current;
+        this.resumedWithoutBaseline = false;
+      }
+      const delta = subtractSnapshots(current, turn.baselineUsage);
+      this.lastTotalUsage = current;
+      const usage = snapshotToUsage(delta);
+      turn.turnUsage = usage;
+      turn.job.setUsage?.(usage);
+      return;
+    }
+    if (last && this.usageMode !== "total") {
+      this.usageMode = "last";
+      if (!turn || turn.settled) {
+        this.lastTotalUsage = addSnapshots(
+          this.lastTotalUsage ?? {
+            totalTokens: 0,
+            inputTokens: 0,
+            cachedInputTokens: 0,
+            cacheWriteInputTokens: 0,
+            outputTokens: 0,
+            reasoningOutputTokens: 0
+          },
+          last
+        );
+        return;
+      }
+      this.lastTotalUsage = addSnapshots(
+        this.lastTotalUsage ?? {
+          totalTokens: 0,
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          cacheWriteInputTokens: 0,
+          outputTokens: 0,
+          reasoningOutputTokens: 0
+        },
+        last
+      );
+      const usage = snapshotToUsage(last);
+      turn.turnUsage = usage;
+      turn.job.setUsage?.(usage);
+    }
+  }
+  flushReasoning(turn, onlyId) {
+    const ids = onlyId ? [onlyId] : [...turn.reasoningBuffers.keys()];
+    for (const id of ids) {
+      const text = (turn.reasoningBuffers.get(id) ?? "").trim();
+      turn.reasoningBuffers.delete(id);
+      if (!text) continue;
+      if (turn.reasoningEmitted.has(id)) continue;
+      turn.reasoningEmitted.add(id);
+      turn.job.addEvent("thinking", "Thinking", text);
+    }
+  }
+  handleItemStarted(turn, item) {
+    const type = firstString8(item.type);
+    const itemId = firstString8(item.id, "item");
+    if (type === "reasoning") {
+      turn.job.updateActivity("Reasoning...");
+      return;
+    }
+    if (type === "agentMessage") {
+      turn.job.markFirstToken?.();
+      const existing = turn.itemText.get(itemId);
+      if (existing) {
+        turn.job.updateActivity(
+          `Writing: ${existing.replace(/\s+/g, " ").trim().slice(0, 120)}`
+        );
+      }
+      return;
+    }
+    if (type === "commandExecution") {
+      this.flushReasoning(turn);
+      turn.job.markGenerationEnd?.();
+      const command = typeof item.command === "string" ? item.command : Array.isArray(item.command) ? item.command.join(" ") : formatJsonText(item.command ?? "");
+      turn.job.addEvent("tool_call", "Tool call: bash", command);
+      turn.job.updateActivity(`Running: ${command.slice(0, 120)}`);
+      return;
+    }
+    if (type === "mcpToolCall" || type === "dynamicToolCall") {
+      this.flushReasoning(turn);
+      turn.job.markGenerationEnd?.();
+      const name = firstString8(
+        item.tool,
+        item.name,
+        item.server,
+        type === "mcpToolCall" ? "mcp_tool" : "tool"
+      );
+      const args = item.arguments ?? item.args ?? item.input ?? {};
+      turn.job.addEvent(
+        "tool_call",
+        `Tool call: ${name}`,
+        typeof args === "string" ? args : formatToolArgs(args)
+      );
+      turn.job.updateActivity(`Calling tool: ${name}`);
+      return;
+    }
+    if (type === "webSearch") {
+      this.flushReasoning(turn);
+      turn.job.markGenerationEnd?.();
+      const payload = item.query ?? item.arguments ?? item;
+      turn.job.addEvent(
+        "tool_call",
+        "Tool call: web_search",
+        typeof payload === "string" ? payload : safeJsonStringify(payload)
+      );
+      turn.job.updateActivity("Searching the web");
+      return;
+    }
+    if (type === "fileChange") {
+      this.flushReasoning(turn);
+      turn.job.markGenerationEnd?.();
+      turn.job.updateActivity("Applying file changes...");
+    }
+  }
+  handleItemCompleted(turn, item) {
+    const type = firstString8(item.type);
+    const itemId = firstString8(item.id, "");
+    if (type === "agentMessage") {
+      this.flushReasoning(turn);
+      turn.job.markGenerationEnd?.();
+      const deltaText = itemId ? turn.itemText.get(itemId) ?? "" : "";
+      if (itemId) turn.itemText.delete(itemId);
+      let text = "";
+      if (typeof item.text === "string" && item.text.trim()) {
+        text = item.text.trim();
+      } else if (deltaText.trim()) {
+        text = deltaText.trim();
+      } else {
+        text = contentToText(item.content ?? item.message ?? "").trim();
+      }
+      if (!text && turn.itemText.size > 0) {
+        const leftover = [...turn.itemText.values()].join("").trim();
+        turn.itemText.clear();
+        text = leftover;
+      }
+      if (text) {
+        const key = itemId || `text:${text}`;
+        if (!turn.emittedMessages.has(key)) {
+          turn.emittedMessages.add(key);
+          turn.finalMessage = text;
+          turn.job.addEvent("message", "Assistant message", text);
+          turn.job.updateActivity(`Message: ${text.slice(0, 120)}`);
+        }
+      }
+      return;
+    }
+    if (type === "reasoning") {
+      turn.job.markGenerationEnd?.();
+      const key = itemId || "reasoning";
+      const buffered = turn.reasoningBuffers.get(key) ?? "";
+      turn.reasoningBuffers.delete(key);
+      let text = "";
+      if (typeof item.text === "string" && item.text.trim()) {
+        text = item.text.trim();
+      } else if (item.summary !== void 0) {
+        text = contentToText(item.summary).trim();
+      } else if (typeof item.content === "string") {
+        text = item.content.trim();
+      } else {
+        text = buffered.trim();
+      }
+      if (text && !turn.reasoningEmitted.has(key)) {
+        turn.reasoningEmitted.add(key);
+        turn.job.addEvent("thinking", "Thinking", text);
+        turn.job.updateActivity(`Thinking: ${text.slice(0, 120)}`);
+      }
+      return;
+    }
+    if (type === "commandExecution") {
+      const exitCode = typeof item.exitCode === "number" ? item.exitCode : typeof item.exit_code === "number" ? item.exit_code : 0;
+      const title = `${exitCode !== 0 ? "Tool error" : "Tool result"}: bash (exit ${exitCode})`;
+      const output = firstString8(
+        item.aggregatedOutput,
+        item.aggregated_output,
+        item.output,
+        typeof item.content === "string" ? item.content : ""
+      ) || "(no output)";
+      turn.job.addEvent("tool_result", title, output);
+      turn.job.updateActivity(
+        exitCode !== 0 ? "Tool failed: bash" : "Tool finished: bash"
+      );
+      turn.job.markGenerationStart?.();
+      return;
+    }
+    if (type === "fileChange") {
+      this.flushReasoning(turn);
+      const changes = Array.isArray(item.changes) ? item.changes : Array.isArray(item.files) ? item.files : [];
+      const displayLines = [];
+      for (const change of changes) {
+        const rec = asRecord8(change);
+        const changePath = firstString8(
+          rec.path,
+          rec.file_path,
+          rec.filePath,
+          rec.file,
+          typeof change === "string" ? change : ""
+        );
+        const kind = firstString8(rec.kind, rec.type);
+        const payload = { path: changePath };
+        if (rec.kind !== void 0) payload.kind = rec.kind;
+        else if (kind) payload.kind = kind;
+        turn.job.addEvent(
+          "tool_call",
+          "Tool call: apply_patch",
+          JSON.stringify(payload)
+        );
+        displayLines.push(kind ? `${kind}: ${changePath}` : changePath);
+      }
+      const failed = firstString8(item.status).toLowerCase() === "failed" || item.isError === true;
+      const resultText = displayLines.filter(Boolean).join("\n") || formatJsonText(item.changes ?? item.files ?? []);
+      turn.job.addEvent(
+        "tool_result",
+        failed ? "Tool error: apply_patch" : "File changes",
+        resultText
+      );
+      turn.job.updateActivity(
+        failed ? "File change failed" : "File changes applied"
+      );
+      turn.job.markGenerationStart?.();
+      return;
+    }
+    if (type === "mcpToolCall" || type === "dynamicToolCall" || type === "webSearch") {
+      this.flushReasoning(turn);
+      const name = type === "webSearch" ? "web_search" : firstString8(item.tool, item.name, item.server, "tool");
+      const status = firstString8(item.status).toLowerCase();
+      const isError = status === "failed" || status === "error" || item.isError === true || Boolean(item.error);
+      const rawResult = type === "webSearch" ? item.results ?? item.result ?? item.output ?? item : item.result ?? item.output ?? item.error ?? "";
+      const text = contentToText(rawResult).trim() || (isError ? "Tool returned an error." : "Tool completed.");
+      turn.job.addEvent(
+        "tool_result",
+        `${isError ? "Tool error" : "Tool result"}: ${name}`,
+        text
+      );
+      turn.job.updateActivity(
+        isError ? `Tool failed: ${name}` : `Tool finished: ${name}`
+      );
+      turn.job.markGenerationStart?.();
+      return;
+    }
+    if (type === "error") {
+      const detail = contentToText(item.text ?? item.message ?? item) || "Codex item error.";
+      turn.lastError = detail;
+      if (!turn.emittedErrors.has(detail)) {
+        turn.emittedErrors.add(detail);
+        turn.job.addEvent("error", "Codex error", detail);
+      }
+    }
+  }
+  flushRemainingAgentText(turn) {
+    if (turn.finalMessage) return;
+    const chunks = [];
+    for (const [id, text] of [...turn.itemText.entries()]) {
+      turn.itemText.delete(id);
+      if (text.trim()) {
+        const key = id || `text:${text}`;
+        if (!turn.emittedMessages.has(key)) {
+          turn.emittedMessages.add(key);
+          chunks.push(text.trim());
+        }
+      }
+    }
+    if (chunks.length === 0) return;
+    const combined = chunks.join("\n");
+    turn.finalMessage = combined;
+    turn.job.addEvent("message", "Assistant message", combined);
+    turn.job.updateActivity(`Message: ${combined.slice(0, 120)}`);
+  }
+  handleTurnCompleted(turn, params) {
+    turn.job.markGenerationEnd?.();
+    const turnRec = isPlainObject2(params.turn) ? params.turn : params;
+    const status = firstString8(turnRec.status, params.status).toLowerCase();
+    if (status === "completed" || !status) {
+      if (!status && turnRec.error) {
+        const detail = extractErrorDetail(turnRec.error) || turn.lastError || "Codex turn failed.";
+        this.finishTurn(
+          turn,
+          makeErrorTurnResult(detail, {
+            turnAccepted: turn.accepted,
+            exitCode: 1
+          })
+        );
+        return;
+      }
+      this.flushReasoning(turn);
+      this.flushRemainingAgentText(turn);
+      this.finishTurn(turn, {
+        finalOutput: turn.finalMessage || null,
+        error: null,
+        isError: false,
+        exitCode: 0,
+        turnAccepted: turn.accepted,
+        usage: turn.turnUsage
+      });
+      return;
+    }
+    if (status === "interrupted") {
+      const detail = "Codex turn interrupted.";
+      turn.job.markGenerationEnd?.();
+      this.finishTurn(
+        turn,
+        makeErrorTurnResult(detail, {
+          turnAccepted: turn.accepted,
+          exitCode: 1
+        })
+      );
+      return;
+    }
+    if (status === "failed") {
+      const errorRecord = asRecord8(turnRec.error);
+      const detail = firstString8(errorRecord.message, turnRec.error, turn.lastError) || "Codex turn failed.";
+      this.finishTurn(
+        turn,
+        makeErrorTurnResult(detail, {
+          turnAccepted: turn.accepted,
+          exitCode: 1
+        })
+      );
+      return;
+    }
+    this.finishTurn(
+      turn,
+      makeErrorTurnResult(`Codex turn ended with status '${status}'.`, {
+        turnAccepted: turn.accepted,
+        exitCode: 1
+      })
+    );
+  }
+  finishTurn(turn, result) {
+    if (turn.settled) return;
+    turn.settled = true;
+    if (this.activeTurn === turn) this.activeTurn = null;
+    turn.resolve(result);
+    for (const waiter of [...turn.settleWaiters]) {
+      try {
+        waiter();
+      } catch {
+      }
+    }
+    turn.settleWaiters.clear();
+  }
+  handleExit(code, signal) {
+    const detail = this.stdio.spawnError?.message || this.stdio.stderrText.trim().slice(-2e3) || `Codex app-server exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
+    for (const [id, entry] of [...this.pending.entries()]) {
+      this.pending.delete(id);
+      if (entry.timer !== void 0) clearTimeout(entry.timer);
+      entry.reject(new Error(detail));
+    }
+    const turn = this.activeTurn;
+    if (turn && !turn.settled) {
+      const hadActivity = turn.tracker.activityEmitted();
+      const preTurnFailure = !turn.accepted && !hadActivity;
+      this.finishTurn(
+        turn,
+        makeErrorTurnResult(detail, {
+          preTurnFailure,
+          turnAccepted: turn.accepted,
+          exitCode: code ?? 1
+        })
+      );
+    }
+  }
+  async ensureHandshake() {
+    if (this.handshakeDone) return;
+    if (!this.isAlive()) throw new Error(this.deadMessage());
+    await this.request("initialize", {
+      clientInfo: {
+        name: "harnesses-orchestrator",
+        title: "Harnesses Orchestrator",
+        version: "0.9.0"
+      },
+      capabilities: {
+        experimentalApi: true,
+        requestAttestation: false
+      }
+    });
+    this.notify("initialized");
+    this.handshakeDone = true;
+  }
+  async ensureThread(job, prep) {
+    if (this.threadIdValue && prep.resumeSessionId && this.threadIdValue === prep.resumeSessionId) {
+      job.setSessionId(this.threadIdValue);
+      return this.threadIdValue;
+    }
+    let result;
+    if (prep.resumeSessionId) {
+      result = await this.request("thread/resume", {
+        threadId: prep.resumeSessionId,
+        model: prep.model && prep.model.toLowerCase() !== "default" ? prep.model : null,
+        cwd: prep.cwd,
+        approvalPolicy: "never",
+        sandbox: prep.sandbox,
+        excludeTurns: true
+      });
+      const threadRec2 = asRecord8(result.thread);
+      const threadId2 = firstString8(threadRec2.id, result.threadId) || prep.resumeSessionId;
+      this.threadIdValue = threadId2;
+      this.resumedWithoutBaseline = this.lastTotalUsage === null;
+      job.setSessionId(threadId2);
+      return threadId2;
+    }
+    result = await this.request("thread/start", {
+      model: prep.model && prep.model.toLowerCase() !== "default" ? prep.model : null,
+      cwd: prep.cwd,
+      approvalPolicy: "never",
+      sandbox: prep.sandbox,
+      ephemeral: false
+    });
+    const threadRec = asRecord8(result.thread);
+    const threadId = firstString8(threadRec.id, result.threadId);
+    if (!threadId) {
+      throw new Error("Codex thread/start did not return a thread id.");
+    }
+    this.threadIdValue = threadId;
+    job.setSessionId(threadId);
+    return threadId;
+  }
+  async runTurn(job, prep) {
+    if (this.closed || !this.stdio.isAlive()) {
+      return makeErrorTurnResult(this.deadMessage(), {
+        preTurnFailure: true,
+        handshakeFailed: !this.handshakeDone
+      });
+    }
+    if (job.cancelled || job.cancelSignal?.aborted) {
+      return {
+        finalOutput: null,
+        error: "Cancelled.",
+        isError: true,
+        exitCode: 1,
+        preTurnFailure: false,
+        turnAccepted: false
+      };
+    }
+    if (this.model === "") this.model = prep.model;
+    this.sandbox = prep.sandbox;
+    this.cwd = prep.cwd;
+    let threadId;
+    try {
+      await this.ensureHandshake();
+      threadId = await this.ensureThread(job, prep);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      if (job.cancelled || job.cancelSignal?.aborted) {
+        return {
+          finalOutput: null,
+          error: "Cancelled.",
+          isError: true,
+          exitCode: 1,
+          preTurnFailure: false,
+          turnAccepted: false
+        };
+      }
+      return makeErrorTurnResult(detail, {
+        preTurnFailure: true,
+        handshakeFailed: true
+      });
+    }
+    if (this.closed || !this.stdio.isAlive()) {
+      return makeErrorTurnResult(this.deadMessage(), { preTurnFailure: true });
+    }
+    if (job.cancelled || job.cancelSignal?.aborted) {
+      return {
+        finalOutput: null,
+        error: "Cancelled.",
+        isError: true,
+        exitCode: 1,
+        preTurnFailure: false,
+        turnAccepted: false
+      };
+    }
+    const tracker = trackTurnActivity(job);
+    let resolveTurn;
+    const promise = new Promise((resolve) => {
+      resolveTurn = resolve;
+    });
+    const turn = {
+      job,
+      prep,
+      tracker,
+      resolve: resolveTurn,
+      settleWaiters: /* @__PURE__ */ new Set(),
+      settled: false,
+      accepted: false,
+      activeTurnId: null,
+      finalMessage: "",
+      itemText: /* @__PURE__ */ new Map(),
+      reasoningBuffers: /* @__PURE__ */ new Map(),
+      reasoningEmitted: /* @__PURE__ */ new Set(),
+      emittedMessages: /* @__PURE__ */ new Set(),
+      lastError: "",
+      emittedErrors: /* @__PURE__ */ new Set(),
+      baselineUsage: this.lastTotalUsage ? { ...this.lastTotalUsage } : null,
+      turnUsage: null
+    };
+    this.activeTurn = turn;
+    const sandboxPolicy = sandboxPolicyFor(prep.sandbox, prep.cwd);
+    void this.request("turn/start", {
+      threadId,
+      input: [
+        {
+          type: "text",
+          text: prep.prompt,
+          text_elements: []
+        }
+      ],
+      cwd: prep.cwd,
+      approvalPolicy: "never",
+      sandboxPolicy,
+      model: prep.model && prep.model.toLowerCase() !== "default" ? prep.model : null,
+      effort: prep.reasoning_effort || null
+    }).then((startResponse) => {
+      if (turn.settled) return;
+      turn.accepted = true;
+      const startRec = asRecord8(startResponse);
+      const turnRec = asRecord8(startRec.turn);
+      const startedId = firstString8(turnRec.id, startRec.turnId);
+      if (startedId && !turn.activeTurnId) turn.activeTurnId = startedId;
+    }).catch((error) => {
+      if (turn.settled) return;
+      const detail = error instanceof Error ? error.message : String(error);
+      const hasRpcCode = typeof error === "object" && error !== null && typeof error.code === "number";
+      const preTurnFailure = !hasRpcCode && !turn.accepted && !turn.tracker.activityEmitted();
+      this.finishTurn(
+        turn,
+        makeErrorTurnResult(detail, {
+          preTurnFailure,
+          turnAccepted: turn.accepted,
+          exitCode: 1
+        })
+      );
+    });
+    return promise;
+  }
+  async steerLive(prompt) {
+    const turn = this.activeTurn;
+    if (!this.isAlive() || !turn || turn.settled || !this.threadIdValue || !turn.activeTurnId) {
+      return false;
+    }
+    try {
+      await this.request("turn/steer", {
+        threadId: this.threadIdValue,
+        expectedTurnId: turn.activeTurnId,
+        input: [
+          {
+            type: "text",
+            text: prompt,
+            text_elements: []
+          }
+        ]
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  async interruptTurn(options) {
+    if (this.closed) return false;
+    const turn = this.activeTurn;
+    if (!turn || turn.settled) return true;
+    if (!this.threadIdValue || !turn.activeTurnId) return false;
+    void this.request("turn/interrupt", {
+      threadId: this.threadIdValue,
+      turnId: turn.activeTurnId
+    }).catch(() => {
+    });
+    const waitMs = options?.preserveSession === false ? 40 : INTERRUPT_WAIT_MS2;
+    return await new Promise((resolve) => {
+      if (turn.settled) {
+        resolve(true);
+        return;
+      }
+      let settled = false;
+      let timer;
+      const done = (value) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== void 0) clearTimeout(timer);
+        turn.settleWaiters.delete(onSettled);
+        resolve(value);
+      };
+      const onSettled = () => done(true);
+      turn.settleWaiters.add(onSettled);
+      timer = setTimeout(() => done(turn.settled), waitMs);
+      timer.unref?.();
+    });
+  }
+  async close(timeoutMs = 2500) {
+    if (!this.closed) {
+      this.closed = true;
+      const detail = "Codex app-server session closed.";
+      for (const [id, entry] of [...this.pending.entries()]) {
+        this.pending.delete(id);
+        if (entry.timer !== void 0) clearTimeout(entry.timer);
+        entry.reject(new Error(detail));
+      }
+      const turn = this.activeTurn;
+      if (turn && !turn.settled) {
+        const preTurnFailure = !turn.accepted && !turn.tracker.activityEmitted();
+        this.finishTurn(
+          turn,
+          makeErrorTurnResult(detail, {
+            preTurnFailure,
+            turnAccepted: turn.accepted
+          })
+        );
+      }
+    }
+    await this.stdio.close(timeoutMs);
+  }
+};
+
+// mcp-server/src/bidirectional/stream-json.ts
+import os4 from "node:os";
+import path10 from "node:path";
+var INTERRUPT_WAIT_MS3 = 1200;
+var READ_TOOL_NAMES = /* @__PURE__ */ new Set([
+  "read",
+  "readfile",
+  "readmanyfiles",
+  "grep",
+  "grepsearch",
+  "glob",
+  "globsearch",
+  "ls",
+  "list",
+  "listdirectory",
+  "find",
+  "notebookread",
+  "todoread",
+  "view",
+  "getfile"
+]);
+function normalizeToolName(name) {
+  return name.trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+function isReadTool(name) {
+  const normalized = normalizeToolName(name);
+  return READ_TOOL_NAMES.has(normalized);
+}
+function isFileWriteTool(name) {
+  const normalized = normalizeToolName(name);
+  if (!normalized) return false;
+  return normalized === "write" || normalized === "edit" || normalized === "multiedit" || normalized === "notebookedit" || normalized === "applypatch" || normalized === "strreplace" || normalized === "str_replace" || /(?:edit|write|patch|create|delete|remove|rename|move|replace|insert)$/.test(
+    normalized
+  ) || normalized.includes("edit") || normalized.includes("write") || normalized.includes("patch");
+}
+function isShellTool(name) {
+  const normalized = normalizeToolName(name);
+  if (!normalized) return false;
+  return normalized === "bash" || normalized === "shell" || normalized === "sh" || normalized === "terminal" || normalized === "command" || normalized === "runcommand" || normalized === "execute" || normalized === "exec" || normalized === "bashcommand" || normalized.includes("shell") || normalized.includes("terminal") || normalized.includes("runcommand");
+}
+function extractInputPaths(input) {
+  const paths = [];
+  const directKeys = [
+    "file_path",
+    "filePath",
+    "path",
+    "notebook_path",
+    "notebookPath",
+    "target_file",
+    "targetPath",
+    "new_path",
+    "old_path"
+  ];
+  for (const key of directKeys) {
+    const value = input[key];
+    if (typeof value === "string" && value.trim()) paths.push(value.trim());
+  }
+  for (const key of ["files", "paths"]) {
+    const value = input[key];
+    if (!Array.isArray(value)) continue;
+    for (const entry of value) {
+      if (typeof entry === "string" && entry.trim()) {
+        paths.push(entry.trim());
+      } else if (isPlainObject2(entry)) {
+        const nested = firstString8(
+          entry.file_path,
+          entry.filePath,
+          entry.path,
+          entry.file
+        );
+        if (nested) paths.push(nested);
+      }
+    }
+  }
+  return [...new Set(paths)];
+}
+var DISALLOWED_GIT_READONLY_FLAGS = /^(?:-c|--config-env(?:=|$)|-O|--open-files-in-pager(?:=|$)|--output(?:=|$)|--ext-diff|--textconv|--exec(?:=|$)|--upload-pack(?:=|$)|--receive-pack(?:=|$)|--git-dir(?:=|$)|--work-tree(?:=|$))/i;
+var DISALLOWED_RG_READONLY_FLAGS = /^(?:--pre(?:=|$)|--pre-glob(?:=|$)|--hostname-bin(?:=|$)|-z|--search-zip|--dfa-size-limit(?:=|$)|--regex-size-limit(?:=|$))/i;
+function hasDisallowedReadOnlyShellSyntax(command) {
+  if (/[&|;><`$\r\n%]/.test(command)) return true;
+  if (command.includes("$(")) return true;
+  if (/[()]/.test(command)) return true;
+  return false;
+}
+function hasShellEnvVarExpansion(text) {
+  if (/%[^%\s]+%/.test(text)) return true;
+  if (/\$env:/i.test(text)) return true;
+  if (/\$\{/.test(text)) return true;
+  if (/\$[A-Za-z_][A-Za-z0-9_]*[\\/]/.test(text)) return true;
+  return false;
+}
+function isSafeReadOnlyShellCommand(command, cwd) {
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  if (hasDisallowedReadOnlyShellSyntax(trimmed)) return false;
+  if (!shellCommandWithinWorkspace(trimmed, cwd)) return false;
+  const tokens = trimmed.split(/\s+/);
+  const executable = tokens[0]?.toLowerCase() ?? "";
+  if (executable === "git") {
+    const sub = tokens[1]?.toLowerCase() ?? "";
+    const rest = tokens.slice(2);
+    if (rest.some((arg) => DISALLOWED_GIT_READONLY_FLAGS.test(arg))) {
+      return false;
+    }
+    if ((/* @__PURE__ */ new Set([
+      "status",
+      "diff",
+      "log",
+      "show",
+      "rev-parse",
+      "ls-files",
+      "grep",
+      "blame",
+      "describe",
+      "merge-base"
+    ])).has(sub)) {
+      return true;
+    }
+    if (sub === "branch") {
+      return rest.every(
+        (arg) => arg === "--show-current" || arg === "--list" || arg === "-a" || arg === "--all" || arg === "-r" || arg === "-v" || arg === "-vv"
+      ) && rest.length > 0;
+    }
+    return false;
+  }
+  if (executable === "rg") {
+    const rest = tokens.slice(1);
+    if (rest.some((arg) => DISALLOWED_RG_READONLY_FLAGS.test(arg))) {
+      return false;
+    }
+    return true;
+  }
+  if (executable === "ls" || executable === "pwd" || executable === "head" || executable === "tail" || executable === "wc") {
+    return true;
+  }
+  return false;
+}
+function candidatePathFromToken(token) {
+  let candidate = token;
+  while (/^[<>]+/.test(candidate)) candidate = candidate.replace(/^[<>]+/, "");
+  candidate = candidate.replace(/,$/, "");
+  if (!candidate) return null;
+  const eq = candidate.indexOf("=");
+  if (candidate.startsWith("-") && eq !== -1) {
+    candidate = candidate.slice(eq + 1);
+  }
+  if (!candidate) return null;
+  if (hasShellEnvVarExpansion(candidate)) return candidate;
+  if (candidate.includes("$") || candidate.includes("%")) {
+    if (candidate.startsWith("$") || candidate.includes("/") || candidate.includes("\\")) {
+      return candidate;
+    }
+  }
+  if (candidate.startsWith("~")) return candidate;
+  if (path10.isAbsolute(candidate) || candidate === ".." || candidate.startsWith("../") || candidate.startsWith("..\\") || candidate.includes("/../") || candidate.includes("\\..\\") || candidate.includes("/") || candidate.includes("\\")) {
+    return candidate;
+  }
+  return null;
+}
+function isPathLikeEscape(candidate, cwd) {
+  if (hasShellEnvVarExpansion(candidate) || candidate.startsWith("$") || (candidate.includes("$") || candidate.includes("%")) && (candidate.includes("/") || candidate.includes("\\"))) {
+    return true;
+  }
+  if (candidate.startsWith("~")) {
+    if (candidate.length > 1 && candidate[1] !== "/" && candidate[1] !== "\\") {
+      return true;
+    }
+    const home = process.env.HOME || process.env.USERPROFILE || os4.homedir();
+    const expanded = candidate.replace(/^~/, home);
+    return !isPathInsideCwd(cwd, expanded);
+  }
+  return !isPathInsideCwd(cwd, candidate);
+}
+function shellCommandWithinWorkspace(command, cwd) {
+  if (!command.trim()) return true;
+  if (hasShellEnvVarExpansion(command)) return false;
+  if (/(?:^|[\s"'=:;,|&(])(?:\.\.(?:[\\/]|$))/.test(command)) return false;
+  if (/[\\/]\.\.(?:[\\/]|$)/.test(command)) return false;
+  const tokens = [];
+  const wordRegex = /"[^"]*"|'[^']*'|[^\s;|&<>()]+/g;
+  for (const match of command.matchAll(wordRegex)) {
+    let token = match[0];
+    if (token.startsWith('"') && token.endsWith('"') || token.startsWith("'") && token.endsWith("'")) {
+      token = token.slice(1, -1);
+    }
+    if (token) tokens.push(token);
+  }
+  for (const token of tokens) {
+    const candidate = candidatePathFromToken(token);
+    if (candidate && isPathLikeEscape(candidate, cwd)) return false;
+  }
+  const absRegex = /(?:^|[\s"'=:;,|&(<])((?:\/(?!\/)[^\s"'`;|&<>()]*)|(?:[A-Za-z]:[\\/][^\s"'`;|&<>()]*))/g;
+  for (const match of command.matchAll(absRegex)) {
+    const candidate = match[1];
+    if (!candidate) continue;
+    if (!isPathInsideCwd(cwd, candidate)) return false;
+  }
+  return true;
+}
+function evaluateCanUseToolDecision(sandbox, cwd, toolName, rawInput) {
+  const input = isPlainObject2(rawInput) ? rawInput : {};
+  if (sandbox === "danger-full-access") {
+    return { behavior: "allow", updatedInput: rawInput ?? {} };
+  }
+  if (isReadTool(toolName)) {
+    const readTargets = extractInputPaths(input);
+    for (const target of readTargets) {
+      if (!isPathInsideCwd(cwd, target)) {
+        return {
+          behavior: "deny",
+          message: "Tool blocked: read path escapes the workspace sandbox."
+        };
+      }
+    }
+    return { behavior: "allow", updatedInput: rawInput ?? {} };
+  }
+  if (sandbox === "read-only") {
+    if (isShellTool(toolName)) {
+      const command = typeof input.command === "string" ? input.command : typeof input.cmd === "string" ? input.cmd : typeof input.script === "string" ? input.script : "";
+      if (isSafeReadOnlyShellCommand(command, cwd)) {
+        return { behavior: "allow", updatedInput: rawInput ?? {} };
+      }
+    }
+    return {
+      behavior: "deny",
+      message: "Tool blocked by read-only sandbox policy."
+    };
+  }
+  if (isShellTool(toolName)) {
+    const command = typeof input.command === "string" ? input.command : typeof input.cmd === "string" ? input.cmd : typeof input.script === "string" ? input.script : "";
+    if (shellCommandWithinWorkspace(command, cwd)) {
+      return { behavior: "allow", updatedInput: rawInput ?? {} };
+    }
+    return {
+      behavior: "deny",
+      message: "Tool blocked: shell command escapes the workspace sandbox."
+    };
+  }
+  if (isFileWriteTool(toolName)) {
+    const targets = extractInputPaths(input);
+    if (targets.length === 0) {
+      return {
+        behavior: "deny",
+        message: "Tool blocked: file target path is missing or invalid."
+      };
+    }
+    for (const target of targets) {
+      if (!isPathInsideCwd(cwd, target)) {
+        return {
+          behavior: "deny",
+          message: "Tool blocked: path escapes the workspace sandbox."
+        };
+      }
+    }
+    return { behavior: "allow", updatedInput: rawInput ?? {} };
+  }
+  return {
+    behavior: "deny",
+    message: "Tool blocked by workspace-write sandbox policy."
+  };
+}
+function userEventHasToolResult(event) {
+  const message = asRecord8(event.message);
+  const content = message.content ?? event.content;
+  if (!Array.isArray(content)) return false;
+  for (const part of content) {
+    if (isPlainObject2(part) && part.type === "tool_result") return true;
+  }
+  return false;
+}
+var StreamJsonSession = class {
+  protocol;
+  supportsLiveSteer = true;
+  stdio;
+  protocolKind;
+  cwd;
+  model = "";
+  sandbox = null;
+  effort = null;
+  sessionIdValue = null;
+  initialized = false;
+  closed = false;
+  controlReqSeq = 0;
+  activeTurn = null;
+  constructor(options) {
+    this.protocolKind = options.protocol;
+    this.protocol = options.protocol;
+    this.cwd = options.cwd;
+    this.stdio = new StdioChild(options.command, {
+      cwd: options.cwd,
+      env: options.env,
+      protocol: options.protocol
+    });
+    this.stdio.onLine = (line) => this.handleLine(line);
+    this.stdio.onExit = (code, signal) => this.handleExit(code, signal);
+  }
+  get child() {
+    return this.stdio.child;
+  }
+  get sessionId() {
+    return this.sessionIdValue;
+  }
+  isAlive() {
+    return !this.closed && this.stdio.isAlive();
+  }
+  canReuseFor(prep) {
+    if (!this.isAlive()) return false;
+    if (prep.cwd !== this.cwd) return false;
+    if (prep.model !== this.model) return false;
+    if (prep.sandbox !== this.sandbox) return false;
+    if ((prep.reasoning_effort ?? null) !== this.effort) return false;
+    if (prep.resumeSessionId && this.sessionIdValue && prep.resumeSessionId !== this.sessionIdValue) {
+      return false;
+    }
+    return true;
+  }
+  deadMessage() {
+    if (this.stdio.spawnError) return this.stdio.spawnError.message;
+    const stderr = this.stdio.stderrText.trim();
+    if (stderr) return stderr.slice(-2e3);
+    if (this.stdio.exited) {
+      const code = this.stdio.exitCode;
+      const signal = this.stdio.exitSignal;
+      return `${this.protocol} process exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
+    }
+    return `${this.protocol} process is not available.`;
+  }
+  buildUserFrame(prompt) {
+    return {
+      type: "user",
+      message: {
+        role: "user",
+        content: [{ type: "text", text: prompt }]
+      },
+      ...this.sessionIdValue ? { session_id: this.sessionIdValue } : {}
+    };
+  }
+  instantiateParser(sink) {
+    if (this.protocolKind === "claude-stream-json") {
+      return new ClaudeStreamParser(sink);
+    }
+    if (this.protocolKind === "qwen-stream-json") {
+      return new QwenStreamParser(sink);
+    }
+    return new AmpStreamParser(sink);
+  }
+  handleControlRequest(msg) {
+    const requestId = msg.request_id ?? msg.id ?? null;
+    const request = asRecord8(msg.request);
+    const subtype = firstString8(request.subtype);
+    if (subtype === "can_use_tool") {
+      const turn = this.activeTurn;
+      const prep = turn?.prep;
+      const sandbox = prep?.sandbox ?? this.sandbox ?? "workspace-write";
+      const cwd = prep?.cwd ?? this.cwd;
+      const toolName = String(
+        request.tool_name ?? request.toolName ?? ""
+      );
+      const input = request.input ?? {};
+      const decision = evaluateCanUseToolDecision(
+        sandbox,
+        cwd,
+        toolName,
+        input
+      );
+      this.stdio.writeJson({
+        type: "control_response",
+        response: {
+          subtype: "success",
+          request_id: requestId,
+          response: decision
+        }
+      });
+      return;
+    }
+    this.stdio.writeJson({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: requestId,
+        response: {}
+      }
+    });
+  }
+  handleLine(line) {
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!isPlainObject2(parsed)) return;
+    const event = parsed;
+    const kind = typeof event.type === "string" ? event.type : "";
+    if (kind === "control_request") {
+      if (this.activeTurn && !this.activeTurn.settled) {
+        this.activeTurn.accepted = true;
+      }
+      this.handleControlRequest(event);
+      return;
+    }
+    if (kind === "user" && !userEventHasToolResult(event)) {
+      return;
+    }
+    const turn = this.activeTurn;
+    if (!turn || turn.settled) return;
+    if (kind && kind !== "user") turn.accepted = true;
+    try {
+      turn.parser.feedLine(line);
+    } catch {
+    }
+    if (turn.parser.sessionId && turn.parser.sessionId !== this.sessionIdValue) {
+      this.sessionIdValue = turn.parser.sessionId;
+    }
+    if (kind === "result" || turn.parser.hasTerminalResult) {
+      this.finishTurnFromResult(turn);
+    }
+  }
+  finishTurnFromResult(turn) {
+    if (turn.settled) return;
+    try {
+      turn.parser.finalize();
+    } catch {
+    }
+    const text = turn.parser.finalMessage.trim();
+    const error = turn.parser.error.trim();
+    this.finishTurn(turn, {
+      finalOutput: text || null,
+      error: error || null,
+      isError: Boolean(error),
+      exitCode: error ? 1 : 0,
+      turnAccepted: turn.accepted,
+      usage: turn.parser.usage
+    });
+  }
+  finishTurn(turn, result) {
+    if (turn.settled) return;
+    turn.settled = true;
+    if (this.activeTurn === turn) this.activeTurn = null;
+    if (turn.parser.sessionId) this.sessionIdValue = turn.parser.sessionId;
+    turn.resolve(result);
+    for (const waiter of [...turn.settleWaiters]) {
+      try {
+        waiter();
+      } catch {
+      }
+    }
+    turn.settleWaiters.clear();
+  }
+  handleExit(code, signal) {
+    const detail = this.stdio.spawnError?.message || this.stdio.stderrText.trim().slice(-2e3) || `${this.protocol} process exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
+    const turn = this.activeTurn;
+    if (turn && !turn.settled) {
+      const hadActivity = turn.tracker.activityEmitted();
+      const preTurnFailure = !turn.accepted && !hadActivity;
+      this.finishTurn(
+        turn,
+        makeErrorTurnResult(detail, {
+          preTurnFailure,
+          turnAccepted: turn.accepted,
+          exitCode: code ?? 1
+        })
+      );
+    }
+  }
+  async runTurn(job, prep) {
+    if (this.closed || !this.stdio.isAlive()) {
+      return makeErrorTurnResult(this.deadMessage(), { preTurnFailure: true });
+    }
+    if (job.cancelled || job.cancelSignal?.aborted) {
+      return {
+        finalOutput: null,
+        error: "Cancelled.",
+        isError: true,
+        exitCode: 1,
+        preTurnFailure: false,
+        turnAccepted: false
+      };
+    }
+    if (!this.initialized) {
+      this.initialized = true;
+      this.cwd = prep.cwd;
+      this.model = prep.model;
+      this.sandbox = prep.sandbox;
+      this.effort = prep.reasoning_effort ?? null;
+    }
+    if (this.sessionIdValue) {
+      job.setSessionId(this.sessionIdValue);
+    }
+    const tracker = trackTurnActivity(job);
+    const parser = this.instantiateParser(tracker.sink);
+    let resolveTurn;
+    const promise = new Promise((resolve) => {
+      resolveTurn = resolve;
+    });
+    const turn = {
+      parser,
+      job,
+      prep,
+      tracker,
+      settled: false,
+      accepted: false,
+      resolve: resolveTurn,
+      settleWaiters: /* @__PURE__ */ new Set()
+    };
+    this.activeTurn = turn;
+    const wrote = this.stdio.writeLine(JSON.stringify(this.buildUserFrame(prep.prompt)));
+    if (!wrote) {
+      const detail = this.deadMessage();
+      this.finishTurn(
+        turn,
+        makeErrorTurnResult(detail, {
+          preTurnFailure: true,
+          exitCode: 1
+        })
+      );
+    }
+    return promise;
+  }
+  async steerLive(prompt) {
+    const turn = this.activeTurn;
+    if (!this.isAlive() || !turn || turn.settled) return false;
+    return this.stdio.writeLine(JSON.stringify(this.buildUserFrame(prompt)));
+  }
+  async interruptTurn(options) {
+    if (this.closed) return false;
+    const turn = this.activeTurn;
+    if (!turn || turn.settled) return true;
+    if (this.protocolKind === "amp-stream-json") return false;
+    const wrote = this.stdio.writeJson({
+      type: "control_request",
+      request_id: `int_${++this.controlReqSeq}`,
+      request: { subtype: "interrupt" }
+    });
+    if (!wrote) return false;
+    const waitMs = options?.preserveSession === false ? 40 : INTERRUPT_WAIT_MS3;
+    return await new Promise((resolve) => {
+      if (turn.settled) {
+        resolve(true);
+        return;
+      }
+      let settled = false;
+      let timer;
+      const done = (value) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== void 0) clearTimeout(timer);
+        turn.settleWaiters.delete(onSettled);
+        resolve(value);
+      };
+      const onSettled = () => done(true);
+      turn.settleWaiters.add(onSettled);
+      timer = setTimeout(() => done(turn.settled), waitMs);
+      timer.unref?.();
+    });
+  }
+  async close(timeoutMs = 2500) {
+    if (!this.closed) {
+      this.closed = true;
+      const turn = this.activeTurn;
+      if (turn && !turn.settled) {
+        const preTurnFailure = !turn.accepted && !turn.tracker.activityEmitted();
+        this.finishTurn(
+          turn,
+          makeErrorTurnResult(`${this.protocol} session closed.`, {
+            preTurnFailure,
+            turnAccepted: turn.accepted
+          })
+        );
+      }
+    }
+    await this.stdio.close(timeoutMs);
+  }
+};
+
+// mcp-server/src/bidirectional/droid-jsonrpc.ts
+var FACTORY_API_VERSION = "1.0.0";
+var INTERRUPT_WAIT_MS4 = 1200;
+function isCompletionType(type, status) {
+  const value = type.trim().toLowerCase();
+  const lowerStatus = status.trim().toLowerCase();
+  if (value === "idle" || value === "turn_end" || value === "turn_completed" || value === "turn_complete" || value === "completed" || value === "done" || value === "completion" || value === "finished" || value === "session_idle" || value === "session_completed" || value.endsWith(":turn_end") || value.endsWith("turn_end") || value.endsWith("turn_completed") || value.endsWith("_idle")) {
+    return true;
+  }
+  if (lowerStatus === "idle" || lowerStatus === "turn_end") return true;
+  if (lowerStatus === "completed" && (!value || value === "session" || value === "turn" || value === "agent")) {
+    return true;
+  }
+  return false;
+}
+var DROID_READONLY_NAMES = /* @__PURE__ */ new Set([
+  "read",
+  "readfile",
+  "readmanyfiles",
+  "grep",
+  "grepsearch",
+  "glob",
+  "globsearch",
+  "ls",
+  "list",
+  "listdirectory",
+  "find",
+  "view",
+  "think",
+  "todoread",
+  "notebookread",
+  "getfile"
+]);
+function isDroidReadOnlyTool(toolName, params) {
+  const candidates = [
+    toolName,
+    params.kind,
+    params.action,
+    params.operation,
+    params.toolKind,
+    params.tool_name
+  ].filter((part) => typeof part === "string").map((part) => part.trim().toLowerCase().replace(/[^a-z0-9]/g, "")).filter(Boolean);
+  if (candidates.length === 0) return false;
+  return candidates.every((name) => DROID_READONLY_NAMES.has(name));
+}
+var DroidJsonRpcSession = class {
+  protocol = "droid-jsonrpc";
+  supportsLiveSteer = true;
+  stdio;
+  cwd;
+  sandbox = null;
+  model = "";
+  effort = null;
+  sessionIdValue = null;
+  initialized = false;
+  handshakeDone = false;
+  closed = false;
+  nextId = 1;
+  pending = /* @__PURE__ */ new Map();
+  activeTurn = null;
+  constructor(options) {
+    this.cwd = options.cwd;
+    this.stdio = new StdioChild(options.command, {
+      cwd: options.cwd,
+      env: options.env,
+      protocol: "droid-jsonrpc"
+    });
+    this.stdio.onLine = (line) => this.handleLine(line);
+    this.stdio.onExit = (code, signal) => this.handleExit(code, signal);
+  }
+  get child() {
+    return this.stdio.child;
+  }
+  get sessionId() {
+    return this.sessionIdValue;
+  }
+  isAlive() {
+    return !this.closed && this.stdio.isAlive();
+  }
+  canReuseFor(prep) {
+    if (!this.isAlive()) return false;
+    if (prep.cwd !== this.cwd) return false;
+    if (prep.model !== this.model) return false;
+    if (prep.sandbox !== this.sandbox) return false;
+    if ((prep.reasoning_effort ?? null) !== this.effort) return false;
+    if (!this.sessionIdValue) return false;
+    if (prep.resumeSessionId && prep.resumeSessionId !== this.sessionIdValue) {
+      return false;
+    }
+    return true;
+  }
+  deadMessage() {
+    if (this.stdio.spawnError) return this.stdio.spawnError.message;
+    const stderr = this.stdio.stderrText.trim();
+    if (stderr) return stderr.slice(-2e3);
+    if (this.stdio.exited) {
+      const code = this.stdio.exitCode;
+      const signal = this.stdio.exitSignal;
+      return `Droid JSON-RPC process exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
+    }
+    return "Droid JSON-RPC process is not available.";
+  }
+  writeMessage(payload) {
+    return this.stdio.writeJson({
+      jsonrpc: "2.0",
+      factoryApiVersion: FACTORY_API_VERSION,
+      ...payload
+    });
+  }
+  requestWithId(id, method, params) {
+    return new Promise((resolve, reject) => {
+      if (!this.isAlive()) {
+        reject(new Error(this.deadMessage()));
+        return;
+      }
+      this.pending.set(String(id), { resolve, reject });
+      const ok = this.writeMessage({
+        type: "request",
+        id,
+        method,
+        params
+      });
+      if (!ok) {
+        this.pending.delete(String(id));
+        reject(new Error(`Failed to write Droid request '${method}'.`));
+      }
+    });
+  }
+  request(method, params) {
+    const id = this.nextId++;
+    return this.requestWithId(id, method, params);
+  }
+  handleResponse(msg) {
+    const rawId = msg.id;
+    if (rawId === void 0 || rawId === null) return;
+    const id = String(rawId);
+    const entry = this.pending.get(id);
+    if (!entry) return;
+    this.pending.delete(id);
+    if (msg.error !== void 0 && msg.error !== null) {
+      const errorRecord = asRecord8(msg.error);
+      const detail = extractErrorDetail(msg.error) || "Droid RPC error.";
+      const error = new Error(detail);
+      if (errorRecord.code !== void 0) {
+        error.code = errorRecord.code;
+      }
+      entry.reject(error);
+      return;
+    }
+    entry.resolve(msg.result !== void 0 ? msg.result : msg);
+  }
+  handleLine(line) {
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!isPlainObject2(parsed)) return;
+    const msg = parsed;
+    const method = typeof msg.method === "string" ? msg.method : "";
+    if (method) {
+      if (msg.id !== void 0 && msg.id !== null) {
+        this.handleReverseRequest(msg, method);
+      } else {
+        this.handleNotification(method, asRecord8(msg.params));
+      }
+      return;
+    }
+    if (msg.id !== void 0 && msg.id !== null) {
+      this.handleResponse(msg);
+      return;
+    }
+    if (msg.type === "notification" || msg.type === "event" || msg.type === "droid.session_notification") {
+      const params = asRecord8(msg.params ?? msg);
+      this.handleNotification(
+        firstString8(msg.method, msg.event, msg.name, String(msg.type)),
+        params
+      );
+    }
+  }
+  handleReverseRequest(msg, method) {
+    const id = msg.id;
+    const params = asRecord8(msg.params);
+    const turn = this.activeTurn;
+    const turnActive = Boolean(turn && !turn.settled);
+    const sandbox = turnActive ? turn.prep.sandbox ?? this.sandbox ?? "read-only" : "read-only";
+    const cwd = turnActive ? turn.prep.cwd ?? this.cwd : this.cwd;
+    const respondResult = (result) => {
+      this.writeMessage({
+        type: "response",
+        id,
+        result
+      });
+    };
+    const respondError = (code, message) => {
+      this.writeMessage({
+        type: "response",
+        id,
+        error: { code, message }
+      });
+    };
+    if (method === "droid.request_permission") {
+      if (!turnActive) {
+        respondResult({
+          allowed: false,
+          approved: false,
+          decision: "deny"
+        });
+        return;
+      }
+      const toolName = firstString8(
+        params.toolName,
+        params.tool_name,
+        params.name,
+        asRecord8(params.tool).name,
+        params.tool,
+        params.kind,
+        params.action
+      );
+      const nestedInput = asRecord8(params.input);
+      const syntheticInput = {
+        ...params,
+        ...nestedInput
+      };
+      let allow = false;
+      if (sandbox === "danger-full-access") {
+        allow = true;
+      } else if (isDroidReadOnlyTool(toolName, params)) {
+        allow = true;
+      } else if (sandbox === "read-only") {
+        allow = false;
+      } else {
+        const decision = evaluateCanUseToolDecision(
+          "workspace-write",
+          cwd,
+          toolName,
+          syntheticInput
+        );
+        allow = decision.behavior === "allow";
+      }
+      respondResult({
+        allowed: allow,
+        approved: allow,
+        decision: allow ? "allow" : "deny"
+      });
+      return;
+    }
+    if (method === "droid.ask_user") {
+      respondResult({ cancelled: true, answer: null });
+      return;
+    }
+    respondError(-32601, "Method not supported by client");
+  }
+  unwrapNotification(params) {
+    let payload = params;
+    for (const key of ["notification", "event", "update", "data"]) {
+      const nested = payload[key];
+      if (isPlainObject2(nested)) {
+        payload = { ...payload, ...nested };
+      }
+    }
+    return payload;
+  }
+  handleNotification(method, params) {
+    const payload = this.unwrapNotification(params);
+    const turn = this.activeTurn;
+    const sessionId = firstString8(
+      payload.sessionId,
+      payload.session_id,
+      params.sessionId
+    );
+    if (sessionId && !this.sessionIdValue) {
+      this.sessionIdValue = sessionId;
+      turn?.job.setSessionId(sessionId);
+    }
+    if (turn && !turn.settled) turn.accepted = true;
+    const usageRaw = payload.usage ?? payload.tokenUsage ?? payload.token_usage ?? payload.stats;
+    if (usageRaw !== void 0) {
+      const normalized = normalizeUsage(usageRaw);
+      if (normalized && turn && !turn.settled) {
+        turn.usage = mergeUsage(turn.usage, normalized);
+        if (turn.usage) turn.job.setUsage?.(turn.usage);
+      }
+    }
+    const type = firstString8(payload.type, payload.kind, payload.event);
+    const status = firstString8(payload.status);
+    const methodTail = method.includes(".") ? method.slice(method.lastIndexOf(".") + 1) : method;
+    const kind = (type || (method !== "droid.session_notification" ? methodTail : status)).toLowerCase();
+    if (payload.error !== void 0 || kind.includes("error")) {
+      const detail = extractErrorDetail(payload.error ?? payload.message ?? payload) || "Droid error.";
+      if (turn && !turn.settled) {
+        turn.lastError = detail;
+        if (!turn.emittedErrors.has(detail)) {
+          turn.emittedErrors.add(detail);
+          turn.job.addEvent("error", "Droid error", detail);
+        }
+        turn.job.updateActivity(`Error: ${detail}`);
+      }
+    }
+    if (turn && !turn.settled && (kind === "tool_result" || kind === "toolresult" || kind === "tool_call_result" || kind === "function_response" || kind.includes("tool") && (kind.includes("result") || kind.includes("response")))) {
+      this.handleToolResult(turn, payload);
+      return;
+    }
+    if (turn && !turn.settled && (kind === "tool_call" || kind === "toolcall" || kind === "tool_use" || kind === "function_call" || kind.includes("tool") && (kind.includes("call") || kind.includes("use") || kind.includes("start")))) {
+      this.handleToolCall(turn, payload);
+      return;
+    }
+    if (turn && (!turn.settled || turn.thinkingBuffer || turn.streamText) && (kind.includes("thinking") || kind.includes("thought") || kind.includes("reasoning"))) {
+      this.handleThinking(turn, payload, kind);
+      return;
+    }
+    if (turn && (kind.includes("message") || kind.includes("assistant") || kind.includes("text") || kind.includes("delta") || kind.includes("completion") || kind.includes("result") || kind.includes("output")) && !kind.includes("tool") && !kind.includes("session") && !kind.includes("usage") && !kind.includes("token")) {
+      this.handleAssistantText(turn, payload, kind);
+      if (!turn.settled && (kind === "result" || kind === "completion")) {
+        this.finishFromCompletion(turn, payload);
+        return;
+      }
+      if (turn.settled) return;
+    }
+    if (!turn || turn.settled) {
+      if (isCompletionType(kind, status) && turn) {
+        this.finishFromCompletion(turn, payload);
+      }
+      return;
+    }
+    if (isCompletionType(kind, status)) {
+      this.finishFromCompletion(turn, payload);
+      return;
+    }
+    if (kind === "error" || kind.endsWith("_error")) {
+      this.finishTurn(
+        turn,
+        makeErrorTurnResult(turn.lastError || "Droid turn failed.", {
+          turnAccepted: turn.accepted,
+          exitCode: 1
+        })
+      );
+    }
+  }
+  flushThinking(turn) {
+    const text = turn.thinkingBuffer.trim();
+    turn.thinkingBuffer = "";
+    if (!text) return;
+    if (turn.emittedThinking.has(text)) return;
+    turn.emittedThinking.add(text);
+    turn.job.addEvent("thinking", "Thinking", text);
+  }
+  flushStreamText(turn) {
+    const text = turn.streamText.trim();
+    turn.streamText = "";
+    if (!text) return;
+    if (turn.emittedMessages.has(text)) return;
+    turn.emittedMessages.add(text);
+    turn.finalMessage = text;
+    turn.job.addEvent("message", "Assistant message", text);
+    turn.job.updateActivity(`Message: ${text.slice(0, 120)}`);
+  }
+  handleThinking(turn, payload, kind) {
+    const text = firstString8(
+      payload.delta,
+      payload.text,
+      payload.thinking,
+      payload.thought
+    ) || contentToText(payload.content ?? payload.message ?? "").trim();
+    if (!text) return;
+    turn.job.markFirstToken?.();
+    const isDelta = kind.includes("delta") || payload.delta !== void 0;
+    if (isDelta) {
+      turn.thinkingBuffer += text;
+      turn.job.updateActivity(
+        `Thinking: ${turn.thinkingBuffer.replace(/\s+/g, " ").trim().slice(0, 120)}`
+      );
+      return;
+    }
+    this.flushThinking(turn);
+    if (!turn.emittedThinking.has(text)) {
+      turn.emittedThinking.add(text);
+      turn.job.addEvent("thinking", "Thinking", text);
+    }
+    turn.job.updateActivity(`Thinking: ${text.slice(0, 120)}`);
+  }
+  handleAssistantText(turn, payload, kind) {
+    const raw = payload.delta ?? payload.text ?? payload.content ?? payload.message ?? payload.result;
+    let text = "";
+    if (typeof raw === "string") text = raw;
+    else if (raw !== void 0 && raw !== null) text = contentToText(raw);
+    if (!text.trim()) return;
+    turn.job.markFirstToken?.();
+    const isDelta = kind.includes("delta") || payload.delta !== void 0 || kind.includes("chunk");
+    if (isDelta) {
+      turn.streamText += text;
+      turn.job.updateActivity(
+        `Writing: ${turn.streamText.replace(/\s+/g, " ").trim().slice(0, 120)}`
+      );
+      return;
+    }
+    this.flushThinking(turn);
+    const combined = turn.streamText ? `${turn.streamText}${text}` : text.trim();
+    turn.streamText = "";
+    if (!turn.emittedMessages.has(combined)) {
+      turn.emittedMessages.add(combined);
+      turn.finalMessage = combined;
+      turn.job.addEvent("message", "Assistant message", combined);
+      turn.job.updateActivity(`Message: ${combined.slice(0, 120)}`);
+    }
+  }
+  handleToolCall(turn, payload) {
+    this.flushThinking(turn);
+    turn.job.markGenerationEnd?.();
+    const name = firstString8(
+      payload.toolName,
+      payload.tool_name,
+      payload.name,
+      asRecord8(payload.tool).name,
+      payload.tool,
+      "tool"
+    );
+    const id = firstString8(
+      payload.toolCallId,
+      payload.tool_call_id,
+      payload.call_id,
+      payload.id
+    );
+    if (id) turn.toolNames.set(id, name);
+    const args = payload.parameters ?? payload.arguments ?? payload.args ?? payload.input ?? {};
+    turn.job.addEvent(
+      "tool_call",
+      `Tool call: ${name}`,
+      typeof args === "string" ? args : formatToolArgs(args)
+    );
+    turn.job.updateActivity(`Calling tool: ${name}`);
+  }
+  handleToolResult(turn, payload) {
+    this.flushThinking(turn);
+    const id = firstString8(
+      payload.toolCallId,
+      payload.tool_call_id,
+      payload.tool_use_id,
+      payload.call_id,
+      payload.id
+    );
+    const name = firstString8(
+      payload.toolName,
+      payload.tool_name,
+      payload.name,
+      id ? turn.toolNames.get(id) : void 0,
+      "tool"
+    );
+    const isError = payload.isError === true || payload.is_error === true || payload.success === false || firstString8(payload.status).toLowerCase() === "failed" || firstString8(payload.status).toLowerCase() === "error";
+    const key = id || `${name}:${contentToText(payload.result ?? payload.output ?? payload.value ?? "")}`;
+    if (turn.seenToolResults.has(key)) return;
+    turn.seenToolResults.add(key);
+    const raw = payload.value ?? payload.result ?? payload.output ?? payload.content ?? payload.error;
+    const text = contentToText(raw ?? "").trim() || (isError ? "Tool returned an error." : "Tool completed.");
+    turn.job.addEvent(
+      "tool_result",
+      `${isError ? "Tool error" : "Tool result"}: ${name}`,
+      text
+    );
+    turn.job.updateActivity(
+      isError ? `Tool failed: ${name}` : `Tool finished: ${name}`
+    );
+    turn.job.markGenerationStart?.();
+  }
+  finishFromCompletion(turn, payload) {
+    this.flushThinking(turn);
+    const finalRaw = payload.finalText ?? payload.result ?? payload.text ?? payload.message ?? payload.summary;
+    let text = "";
+    if (typeof finalRaw === "string") text = finalRaw.trim();
+    else if (finalRaw !== void 0 && finalRaw !== null) {
+      text = contentToText(finalRaw).trim();
+    }
+    if (text && !turn.emittedMessages.has(text)) {
+      turn.emittedMessages.add(text);
+      turn.finalMessage = text;
+      turn.job.addEvent("message", "Assistant message", text);
+    }
+    this.flushStreamText(turn);
+    const error = turn.lastError.trim();
+    this.finishTurn(turn, {
+      finalOutput: turn.finalMessage || null,
+      error: error || null,
+      isError: Boolean(error),
+      exitCode: error ? 1 : 0,
+      turnAccepted: turn.accepted,
+      usage: turn.usage
+    });
+  }
+  finishTurn(turn, result) {
+    if (turn.settled) return;
+    turn.settled = true;
+    if (this.activeTurn === turn) this.activeTurn = null;
+    turn.resolve(result);
+    for (const waiter of [...turn.settleWaiters]) {
+      try {
+        waiter();
+      } catch {
+      }
+    }
+    turn.settleWaiters.clear();
+  }
+  handleExit(code, signal) {
+    const detail = this.stdio.spawnError?.message || this.stdio.stderrText.trim().slice(-2e3) || `Droid JSON-RPC process exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
+    for (const [id, entry] of [...this.pending.entries()]) {
+      this.pending.delete(id);
+      entry.reject(new Error(detail));
+    }
+    const turn = this.activeTurn;
+    if (turn && !turn.settled) {
+      const hadActivity = turn.tracker.activityEmitted();
+      const preTurnFailure = !turn.accepted && !hadActivity;
+      this.finishTurn(
+        turn,
+        makeErrorTurnResult(detail, {
+          preTurnFailure,
+          turnAccepted: turn.accepted,
+          exitCode: code ?? 1
+        })
+      );
+    }
+  }
+  async ensureHandshake(job, prep) {
+    if (this.handshakeDone) {
+      if (this.sessionIdValue) job.setSessionId(this.sessionIdValue);
+      return;
+    }
+    if (!this.isAlive()) throw new Error(this.deadMessage());
+    const params = {};
+    let result;
+    if (prep.resumeSessionId) {
+      params.sessionId = prep.resumeSessionId;
+      params.cwd = prep.cwd;
+      result = await this.request("droid.load_session", params);
+    } else {
+      params.cwd = prep.cwd;
+      if (prep.model && prep.model !== "default") params.model = prep.model;
+      if (prep.reasoning_effort) params.reasoningEffort = prep.reasoning_effort;
+      result = await this.request("droid.initialize_session", params);
+    }
+    const resultRec = asRecord8(result);
+    const sessionRec = asRecord8(resultRec.session);
+    const sessionId = firstString8(
+      resultRec.sessionId,
+      resultRec.session_id,
+      sessionRec.id,
+      prep.resumeSessionId ?? void 0
+    );
+    if (!sessionId) {
+      throw new Error("Droid session did not return a sessionId.");
+    }
+    this.sessionIdValue = sessionId;
+    job.setSessionId(sessionId);
+    this.handshakeDone = true;
+  }
+  async runTurn(job, prep) {
+    if (this.closed || !this.stdio.isAlive()) {
+      return makeErrorTurnResult(this.deadMessage(), {
+        preTurnFailure: true,
+        handshakeFailed: !this.handshakeDone
+      });
+    }
+    if (job.cancelled || job.cancelSignal?.aborted) {
+      return {
+        finalOutput: null,
+        error: "Cancelled.",
+        isError: true,
+        exitCode: 1,
+        preTurnFailure: false,
+        turnAccepted: false
+      };
+    }
+    if (!this.initialized) {
+      this.initialized = true;
+      this.cwd = prep.cwd;
+      this.sandbox = prep.sandbox;
+      this.model = prep.model;
+      this.effort = prep.reasoning_effort ?? null;
+    }
+    try {
+      await this.ensureHandshake(job, prep);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      if (job.cancelled || job.cancelSignal?.aborted) {
+        return {
+          finalOutput: null,
+          error: "Cancelled.",
+          isError: true,
+          exitCode: 1,
+          preTurnFailure: false,
+          turnAccepted: false
+        };
+      }
+      return makeErrorTurnResult(detail, {
+        preTurnFailure: true,
+        handshakeFailed: true
+      });
+    }
+    if (this.closed || !this.stdio.isAlive()) {
+      return makeErrorTurnResult(this.deadMessage(), { preTurnFailure: true });
+    }
+    if (job.cancelled || job.cancelSignal?.aborted) {
+      return {
+        finalOutput: null,
+        error: "Cancelled.",
+        isError: true,
+        exitCode: 1,
+        preTurnFailure: false,
+        turnAccepted: false
+      };
+    }
+    const tracker = trackTurnActivity(job);
+    let resolveTurn;
+    const promise = new Promise((resolve) => {
+      resolveTurn = resolve;
+    });
+    const turn = {
+      job,
+      prep,
+      tracker,
+      resolve: resolveTurn,
+      settleWaiters: /* @__PURE__ */ new Set(),
+      settled: false,
+      accepted: false,
+      requestId: null,
+      finalMessage: "",
+      streamText: "",
+      thinkingBuffer: "",
+      lastError: "",
+      emittedErrors: /* @__PURE__ */ new Set(),
+      usage: null,
+      toolNames: /* @__PURE__ */ new Map(),
+      seenToolResults: /* @__PURE__ */ new Set(),
+      emittedMessages: /* @__PURE__ */ new Set(),
+      emittedThinking: /* @__PURE__ */ new Set()
+    };
+    this.activeTurn = turn;
+    const requestId = this.nextId++;
+    turn.requestId = requestId;
+    void this.requestWithId(requestId, "droid.add_user_message", {
+      sessionId: this.sessionIdValue,
+      text: prep.prompt,
+      message: prep.prompt
+    }).then((result) => {
+      if (turn.settled) return;
+      turn.accepted = true;
+      if (typeof result === "string") {
+        this.finishFromCompletion(turn, { finalText: result });
+        return;
+      }
+      const resultRec = asRecord8(result);
+      if (typeof resultRec.text === "string" || typeof resultRec.finalText === "string" || typeof resultRec.message === "string" || typeof resultRec.result === "string" || typeof resultRec.content === "string") {
+        this.finishFromCompletion(turn, resultRec);
+      } else {
+        this.finishFromCompletion(turn, {});
+      }
+    }).catch((error) => {
+      if (turn.settled) return;
+      const detail = error instanceof Error ? error.message : String(error);
+      const hasRpcCode = typeof error === "object" && error !== null && typeof error.code === "number";
+      const preTurnFailure = !hasRpcCode && !turn.accepted && !turn.tracker.activityEmitted();
+      this.finishTurn(
+        turn,
+        makeErrorTurnResult(detail, {
+          preTurnFailure,
+          turnAccepted: turn.accepted,
+          exitCode: 1
+        })
+      );
+    });
+    return promise;
+  }
+  async steerLive(prompt) {
+    const turn = this.activeTurn;
+    if (!this.isAlive() || !turn || turn.settled) return false;
+    const id = this.nextId++;
+    return this.writeMessage({
+      type: "request",
+      id,
+      method: "droid.add_user_message",
+      params: {
+        sessionId: this.sessionIdValue,
+        text: prompt,
+        message: prompt
+      }
+    });
+  }
+  async interruptTurn(options) {
+    if (this.closed) return false;
+    const turn = this.activeTurn;
+    if (!turn || turn.settled) return true;
+    void this.request("droid.interrupt_session", {
+      sessionId: this.sessionIdValue
+    }).catch(() => {
+    });
+    const waitMs = options?.preserveSession === false ? 40 : INTERRUPT_WAIT_MS4;
+    return await new Promise((resolve) => {
+      if (turn.settled) {
+        resolve(true);
+        return;
+      }
+      let settled = false;
+      let timer;
+      const done = (value) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== void 0) clearTimeout(timer);
+        turn.settleWaiters.delete(onSettled);
+        resolve(value);
+      };
+      const onSettled = () => done(true);
+      turn.settleWaiters.add(onSettled);
+      timer = setTimeout(() => done(turn.settled), waitMs);
+      timer.unref?.();
+    });
+  }
+  async close(timeoutMs = 2500) {
+    if (!this.closed) {
+      this.closed = true;
+      const detail = "Droid JSON-RPC session closed.";
+      for (const [id, entry] of [...this.pending.entries()]) {
+        this.pending.delete(id);
+        entry.reject(new Error(detail));
+      }
+      const turn = this.activeTurn;
+      if (turn && !turn.settled) {
+        const preTurnFailure = !turn.accepted && !turn.tracker.activityEmitted();
+        this.finishTurn(
+          turn,
+          makeErrorTurnResult(detail, {
+            preTurnFailure,
+            turnAccepted: turn.accepted
+          })
+        );
+      }
+    }
+    await this.stdio.close(timeoutMs);
+  }
+};
+
+// mcp-server/src/bidirectional/acp-persistent.ts
+var MAX_THOUGHT_BUFFER_BYTES2 = 64 * 1024;
+var MAX_STREAM_BUFFER_BYTES2 = 2 * 1024 * 1024;
+var MAX_TRACKED_TOOLS2 = 2e3;
+var INTERRUPT_WAIT_MS5 = 1500;
+function sliceToByteLimit2(text, maxBytes) {
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (Buffer.byteLength(text.slice(0, mid), "utf8") <= maxBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return text.slice(0, low);
+}
+function appendBoundedText2(current, addition, maxBytes) {
+  if (!addition) return { value: current, truncated: false };
+  const currentBytes = Buffer.byteLength(current, "utf8");
+  if (currentBytes >= maxBytes) {
+    return { value: current, truncated: true };
+  }
+  const remaining = maxBytes - currentBytes;
+  if (Buffer.byteLength(addition, "utf8") <= remaining) {
+    return { value: current + addition, truncated: false };
+  }
+  return {
+    value: current + sliceToByteLimit2(addition, remaining),
+    truncated: true
+  };
+}
+function chunkText2(value) {
+  if (typeof value === "string") return value;
+  if (value === void 0 || value === null) return "";
+  return contentToText(value);
+}
+function toolOutputText2(value) {
+  if (value === void 0 || value === null) return "";
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return contentToText(value);
+  if (isPlainObject2(value)) {
+    if (value.text !== void 0 || value.content !== void 0 || value.output !== void 0) {
+      return contentToText(value);
+    }
+    return formatToolArgs(value);
+  }
+  return contentToText(value);
+}
+var AcpPersistentSession = class {
+  protocol = "acp";
+  supportsLiveSteer = false;
+  stdio;
+  cwd;
+  sandbox = null;
+  model = "";
+  sessionIdValue = null;
+  setupDone = false;
+  replayingHistory = false;
+  closed = false;
+  nextId = 1;
+  toolCallSeq = 0;
+  toolNames = /* @__PURE__ */ new Map();
+  pending = /* @__PURE__ */ new Map();
+  activeTurn = null;
+  constructor(options) {
+    this.cwd = options.cwd;
+    this.stdio = new StdioChild(options.command, {
+      cwd: options.cwd,
+      env: options.env,
+      protocol: "acp"
+    });
+    this.stdio.onLine = (line) => this.handleLine(line);
+    this.stdio.onExit = (code, signal) => this.handleExit(code, signal);
+  }
+  get child() {
+    return this.stdio.child;
+  }
+  get sessionId() {
+    return this.sessionIdValue;
+  }
+  isAlive() {
+    return !this.closed && this.stdio.isAlive();
+  }
+  canReuseFor(prep) {
+    if (!this.isAlive()) return false;
+    if (!this.setupDone || !this.sessionIdValue) return false;
+    if (prep.cwd !== this.cwd) return false;
+    const requestedModel = prep.model.trim();
+    const wantsDefault = !requestedModel || requestedModel.toLowerCase() === "default";
+    if (wantsDefault && this.model !== "") {
+      return false;
+    }
+    if (prep.resumeSessionId && prep.resumeSessionId !== this.sessionIdValue) {
+      return false;
+    }
+    return true;
+  }
+  deadMessage() {
+    if (this.stdio.spawnError) return this.stdio.spawnError.message;
+    const stderr = this.stdio.stderrText.trim();
+    if (stderr) return stderr.slice(-2e3);
+    if (this.stdio.exited) {
+      const code = this.stdio.exitCode;
+      const signal = this.stdio.exitSignal;
+      return `ACP process exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
+    }
+    return "ACP process is not available.";
+  }
+  requestWithId(id, method, params) {
+    return new Promise((resolve, reject) => {
+      if (!this.isAlive()) {
+        reject(new Error(this.deadMessage()));
+        return;
+      }
+      this.pending.set(String(id), { resolve, reject });
+      const ok = this.stdio.writeJson({
+        jsonrpc: "2.0",
+        id,
+        method,
+        params
+      });
+      if (!ok) {
+        this.pending.delete(String(id));
+        reject(new Error(`Failed to write ACP request '${method}'.`));
+      }
+    });
+  }
+  request(method, params) {
+    const id = this.nextId++;
+    return this.requestWithId(id, method, params);
+  }
+  handleResponse(msg) {
+    const rawId = msg.id;
+    if (rawId === void 0 || rawId === null) return;
+    const id = String(rawId);
+    const entry = this.pending.get(id);
+    if (!entry) return;
+    this.pending.delete(id);
+    if (msg.error !== void 0 && msg.error !== null) {
+      const errorRecord = asRecord8(msg.error);
+      const detail = extractErrorDetail(msg.error) || "ACP error.";
+      const error = new Error(detail);
+      if (errorRecord.code !== void 0) {
+        error.code = errorRecord.code;
+      }
+      entry.reject(error);
+      return;
+    }
+    entry.resolve(msg.result !== void 0 ? msg.result : msg);
+  }
+  handleLine(line) {
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!isPlainObject2(parsed)) return;
+    const msg = parsed;
+    const method = typeof msg.method === "string" ? msg.method : "";
+    const hasId = msg.id !== void 0 && msg.id !== null;
+    if (method && hasId) {
+      this.handleReverseRequest(msg, method);
+      return;
+    }
+    if (hasId) {
+      this.handleResponse(msg);
+      return;
+    }
+    if (method === "session/update") {
+      this.handleSessionUpdate(msg.params);
+    }
+  }
+  handleReverseRequest(msg, method) {
+    if (method === "session/request_permission") {
+      const params = asRecord8(msg.params);
+      const turn = this.activeTurn;
+      const turnActive = Boolean(turn && !turn.settled);
+      const sandbox = turnActive ? turn.prep.sandbox ?? this.sandbox ?? "read-only" : "read-only";
+      const cwd = turnActive ? turn.prep.cwd ?? this.cwd : this.cwd;
+      const decision = turnActive ? chooseAcpPermissionOption(params, sandbox, cwd) : { outcome: "cancelled" };
+      this.stdio.writeJson({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { outcome: decision }
+      });
+      return;
+    }
+    this.stdio.writeJson({
+      jsonrpc: "2.0",
+      id: msg.id,
+      error: {
+        code: -32601,
+        message: "Method not supported by client"
+      }
+    });
+  }
+  ingestTurnUsage(turn, raw) {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    turn.usage = mergeUsage(turn.usage, normalized);
+    if (turn.usage) turn.job.setUsage?.(turn.usage);
+  }
+  flushThought(turn) {
+    const text = turn.thoughtBuffer.trim();
+    turn.thoughtBuffer = "";
+    if (!text) return;
+    turn.job.addEvent("thinking", "Thinking", text);
+    turn.job.updateActivity(`Thinking: ${text.slice(0, 120)}`);
+  }
+  flushMessage(turn) {
+    const text = turn.streamText.trim();
+    turn.streamText = "";
+    if (!text || text === turn.lastEmittedMessage) return;
+    turn.lastEmittedMessage = text;
+    turn.job.addEvent("message", "Assistant message", text);
+    turn.job.updateActivity(`Message: ${text.slice(0, 120)}`);
+  }
+  notifyBufferTruncation(turn) {
+    if (turn.bufferTruncationNotified) return;
+    turn.bufferTruncationNotified = true;
+    const detail = "ACP output exceeded buffer limits; further text was truncated.";
+    turn.job.addEvent("status", "ACP output truncated", detail);
+    turn.job.updateActivity(detail);
+  }
+  setToolName(id, name) {
+    if (!this.toolNames.has(id) && this.toolNames.size >= MAX_TRACKED_TOOLS2) {
+      const oldest = this.toolNames.keys().next().value;
+      if (oldest !== void 0) this.toolNames.delete(oldest);
+    }
+    this.toolNames.set(id, name);
+  }
+  markToolResultSeen(turn, key) {
+    if (turn.seenToolResults.has(key)) return false;
+    if (turn.seenToolResults.size >= MAX_TRACKED_TOOLS2) {
+      const oldest = turn.seenToolResults.values().next().value;
+      if (oldest !== void 0) turn.seenToolResults.delete(oldest);
+    }
+    turn.seenToolResults.add(key);
+    return true;
+  }
+  handleSessionUpdate(rawParams) {
+    const turn = this.activeTurn;
+    if (!turn || turn.settled || !turn.promptSent) return;
+    if (this.replayingHistory) return;
+    const params = isPlainObject2(rawParams) ? rawParams : {};
+    const update = isPlainObject2(params.update) ? params.update : params;
+    const kindRaw = update.sessionUpdate ?? update.type ?? "";
+    const kind = typeof kindRaw === "string" ? kindRaw : "";
+    if (isPlainObject2(update.usage)) {
+      this.ingestTurnUsage(turn, update.usage);
+    }
+    if (kind === "agent_thought_chunk" || kind === "thought") {
+      const text = chunkText2(update.content ?? update.text);
+      if (text) {
+        turn.job.markFirstToken?.();
+        const appended = appendBoundedText2(
+          turn.thoughtBuffer,
+          text,
+          MAX_THOUGHT_BUFFER_BYTES2
+        );
+        turn.thoughtBuffer = appended.value;
+        if (appended.truncated) this.notifyBufferTruncation(turn);
+        turn.job.updateActivity("Thinking...");
+      }
+      return;
+    }
+    if (kind === "agent_message_chunk" || kind === "textDelta") {
+      const text = chunkText2(update.content ?? update.text);
+      if (!text) return;
+      turn.job.markFirstToken?.();
+      this.flushThought(turn);
+      const streamAppended = appendBoundedText2(
+        turn.streamText,
+        text,
+        MAX_STREAM_BUFFER_BYTES2
+      );
+      turn.streamText = streamAppended.value;
+      const fullAppended = appendBoundedText2(
+        turn.fullText,
+        text,
+        MAX_STREAM_BUFFER_BYTES2
+      );
+      turn.fullText = fullAppended.value;
+      if (streamAppended.truncated || fullAppended.truncated) {
+        this.notifyBufferTruncation(turn);
+      }
+      turn.job.updateActivity(
+        `Writing: ${turn.streamText.trim().slice(0, 120)}`
+      );
+      return;
+    }
+    if (kind === "tool_call") {
+      this.flushThought(turn);
+      this.flushMessage(turn);
+      const rawName = update.kind ?? update.name ?? update.title ?? "tool";
+      const name = typeof rawName === "string" && rawName.trim() ? rawName : "tool";
+      const rawId = update.toolCallId ?? update.tool_call_id ?? update.id ?? update.callId;
+      const id = typeof rawId === "string" && rawId.trim() ? rawId : String(rawId ?? `tool-${++this.toolCallSeq}`);
+      this.setToolName(id, name);
+      let payload = {};
+      if (typeof update.title === "string" && update.title.trim()) {
+        payload.title = update.title;
+      }
+      const rawInput = update.rawInput;
+      if (isPlainObject2(rawInput)) {
+        payload = { ...payload, ...rawInput };
+      } else if (rawInput !== void 0) {
+        payload = { ...payload, input: rawInput };
+      }
+      turn.job.markGenerationEnd?.();
+      turn.job.addEvent(
+        "tool_call",
+        `Tool call: ${name}`,
+        formatToolArgs(payload)
+      );
+      turn.job.updateActivity(`Calling tool: ${name}`);
+      return;
+    }
+    if (kind === "tool_call_update") {
+      const statusRaw = update.status;
+      const status = typeof statusRaw === "string" ? statusRaw.toLowerCase() : "";
+      const terminal = status === "completed" || status === "failed" || status === "error";
+      const rawOutput = update.rawOutput ?? update.content ?? update.output ?? update.result;
+      if (!terminal && (rawOutput === void 0 || status === "in_progress")) {
+        return;
+      }
+      if (!terminal && rawOutput === void 0) return;
+      const rawId = update.toolCallId ?? update.tool_call_id ?? update.id ?? update.callId;
+      const id = typeof rawId === "string" && rawId.trim() ? rawId : rawId !== void 0 && rawId !== null ? String(rawId) : "";
+      const mappedName = id ? this.toolNames.get(id) : void 0;
+      const fallbackName = typeof update.kind === "string" && update.kind || typeof update.name === "string" && update.name || typeof update.title === "string" && update.title || "tool";
+      const resolvedName = mappedName || fallbackName;
+      const dedupeKey = id || resolvedName;
+      if (!this.markToolResultSeen(turn, dedupeKey)) return;
+      const isError = status === "failed" || status === "error";
+      const explicitError = update.error !== void 0 ? contentToText(update.error) : "";
+      const text = toolOutputText2(rawOutput) || explicitError || (isError ? "Tool returned an error." : "Tool completed.");
+      turn.job.addEvent(
+        "tool_result",
+        `${isError ? "Tool error" : "Tool result"}: ${resolvedName}`,
+        text
+      );
+      turn.job.updateActivity(
+        isError ? `Tool failed: ${resolvedName}` : `Tool finished: ${resolvedName}`
+      );
+      turn.job.markGenerationStart?.();
+      return;
+    }
+    if (kind === "usage_update") {
+      this.ingestTurnUsage(turn, update.usage ?? update.tokens ?? update);
+    }
+  }
+  setTurnError(turn, detail) {
+    const normalized = detail.trim();
+    if (!normalized || normalized === turn.error) return;
+    turn.error = normalized;
+    turn.job.addEvent("error", "ACP error", normalized);
+    turn.job.updateActivity(`Error: ${normalized}`);
+  }
+  finishTurn(turn, result) {
+    if (turn.settled) return;
+    turn.settled = true;
+    if (this.activeTurn === turn) this.activeTurn = null;
+    turn.resolve(result);
+    for (const waiter of [...turn.settleWaiters]) {
+      try {
+        waiter();
+      } catch {
+      }
+    }
+    turn.settleWaiters.clear();
+  }
+  handlePromptResult(turn, rawResult) {
+    turn.job.markGenerationEnd?.();
+    const result = isPlainObject2(rawResult) ? rawResult : {};
+    if (result.usage !== void 0) this.ingestTurnUsage(turn, result.usage);
+    this.flushThought(turn);
+    this.flushMessage(turn);
+    const text = turn.fullText.trim();
+    if (text) turn.finalMessage = text;
+    const stopReason = typeof result.stopReason === "string" ? result.stopReason : void 0;
+    const normalizedStop = stopReason?.trim().toLowerCase() ?? "";
+    if (normalizedStop === "refusal") {
+      this.setTurnError(turn, "ACP agent refused the request.");
+    } else if (normalizedStop === "cancelled" || normalizedStop === "canceled") {
+      this.setTurnError(turn, "ACP prompt cancelled.");
+    } else if (normalizedStop && normalizedStop !== "end_turn" && normalizedStop !== "stop_sequence" && normalizedStop !== "completed" && normalizedStop !== "stop") {
+      this.setTurnError(
+        turn,
+        `ACP prompt ended with non-success stopReason '${stopReason}'.`
+      );
+    }
+    const error = turn.error.trim();
+    this.finishTurn(turn, {
+      finalOutput: turn.finalMessage.trim() || null,
+      error: error || null,
+      isError: Boolean(error),
+      exitCode: error ? 1 : 0,
+      turnAccepted: true,
+      usage: turn.usage
+    });
+  }
+  handleExit(code, signal) {
+    const detail = this.stdio.spawnError?.message || this.stdio.stderrText.trim().slice(-2e3) || `ACP process exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
+    for (const [id, entry] of [...this.pending.entries()]) {
+      this.pending.delete(id);
+      entry.reject(new Error(detail));
+    }
+    const turn = this.activeTurn;
+    if (turn && !turn.settled) {
+      const hadActivity = turn.tracker.activityEmitted();
+      const preTurnFailure = !turn.promptSent && !hadActivity;
+      this.finishTurn(
+        turn,
+        makeErrorTurnResult(detail, {
+          preTurnFailure,
+          turnAccepted: turn.promptSent,
+          exitCode: code ?? 1
+        })
+      );
+    }
+  }
+  isMethodNotFound(error) {
+    if (!error || typeof error !== "object") return false;
+    const code = error.code;
+    return code === -32601 || code === "-32601";
+  }
+  async applyModel(model, job, initial) {
+    const trimmed = model.trim();
+    const shouldSet = Boolean(trimmed) && trimmed.toLowerCase() !== "default";
+    const nextModel = shouldSet ? trimmed : "";
+    if (!initial && nextModel === this.model) return;
+    if (!shouldSet) {
+      this.model = "";
+      return;
+    }
+    try {
+      await this.request("session/set_model", {
+        sessionId: this.sessionIdValue,
+        modelId: trimmed
+      });
+      this.model = nextModel;
+    } catch (error) {
+      if (this.isMethodNotFound(error)) {
+        const detail = "ACP agent does not support session/set_model (-32601); using the agent default model.";
+        job.addEvent("status", "ACP model selection", detail);
+        job.updateActivity(detail);
+        this.model = nextModel;
+        return;
+      }
+      throw error;
+    }
+  }
+  async ensureSession(job, prep) {
+    if (this.setupDone && this.sessionIdValue) {
+      job.setSessionId(this.sessionIdValue);
+      return;
+    }
+    if (!this.isAlive()) throw new Error(this.deadMessage());
+    const initResult = await this.request("initialize", {
+      protocolVersion: 1,
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false
+      },
+      clientInfo: {
+        name: "harnesses-orchestrator",
+        version: "0.9.0"
+      }
+    });
+    const initRec = isPlainObject2(initResult) ? initResult : {};
+    const agentCapabilities = isPlainObject2(initRec.agentCapabilities) ? initRec.agentCapabilities : {};
+    if (prep.resumeSessionId && agentCapabilities.loadSession === false) {
+      throw new Error("ACP agent does not advertise session/load capability.");
+    }
+    let sessionResult;
+    if (prep.resumeSessionId) {
+      this.replayingHistory = true;
+      try {
+        sessionResult = await this.request("session/load", {
+          sessionId: prep.resumeSessionId,
+          cwd: prep.cwd,
+          mcpServers: []
+        });
+      } finally {
+        this.replayingHistory = false;
+      }
+    } else {
+      sessionResult = await this.request("session/new", {
+        cwd: prep.cwd,
+        mcpServers: []
+      });
+    }
+    const sessionRec = isPlainObject2(sessionResult) ? sessionResult : {};
+    const candidate = typeof sessionRec.sessionId === "string" && sessionRec.sessionId.trim() ? sessionRec.sessionId.trim() : prep.resumeSessionId ?? null;
+    if (!candidate) {
+      throw new Error("ACP session did not return a sessionId.");
+    }
+    this.sessionIdValue = candidate;
+    this.cwd = prep.cwd;
+    job.setSessionId(candidate);
+    job.updateActivity(`Session ${candidate}`);
+    this.setupDone = true;
+    await this.applyModel(prep.model, job, true);
+  }
+  async runTurn(job, prep) {
+    if (this.closed || !this.stdio.isAlive()) {
+      return makeErrorTurnResult(this.deadMessage(), {
+        preTurnFailure: true,
+        handshakeFailed: !this.setupDone
+      });
+    }
+    if (job.cancelled || job.cancelSignal?.aborted) {
+      return {
+        finalOutput: null,
+        error: "Cancelled.",
+        isError: true,
+        exitCode: 1,
+        preTurnFailure: false,
+        turnAccepted: false
+      };
+    }
+    this.sandbox = prep.sandbox;
+    this.cwd = prep.cwd;
+    try {
+      await this.ensureSession(job, prep);
+      if (this.setupDone) {
+        await this.applyModel(prep.model, job, false);
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      if (job.cancelled || job.cancelSignal?.aborted) {
+        return {
+          finalOutput: null,
+          error: "Cancelled.",
+          isError: true,
+          exitCode: 1,
+          preTurnFailure: false,
+          turnAccepted: false
+        };
+      }
+      return makeErrorTurnResult(detail, {
+        preTurnFailure: true,
+        handshakeFailed: true
+      });
+    }
+    if (!this.sessionIdValue) {
+      return makeErrorTurnResult("ACP session is not initialized.", {
+        preTurnFailure: true,
+        handshakeFailed: true
+      });
+    }
+    if (this.closed || !this.stdio.isAlive()) {
+      return makeErrorTurnResult(this.deadMessage(), { preTurnFailure: true });
+    }
+    if (job.cancelled || job.cancelSignal?.aborted) {
+      return {
+        finalOutput: null,
+        error: "Cancelled.",
+        isError: true,
+        exitCode: 1,
+        preTurnFailure: false,
+        turnAccepted: false
+      };
+    }
+    const tracker = trackTurnActivity(job);
+    let resolveTurn;
+    const promise = new Promise((resolve) => {
+      resolveTurn = resolve;
+    });
+    const promptId = this.nextId++;
+    const turn = {
+      job,
+      prep,
+      tracker,
+      resolve: resolveTurn,
+      settleWaiters: /* @__PURE__ */ new Set(),
+      settled: false,
+      promptId,
+      promptSent: false,
+      thoughtBuffer: "",
+      streamText: "",
+      fullText: "",
+      finalMessage: "",
+      error: "",
+      usage: null,
+      bufferTruncationNotified: false,
+      lastEmittedMessage: "",
+      seenToolResults: /* @__PURE__ */ new Set()
+    };
+    this.activeTurn = turn;
+    turn.promptSent = true;
+    try {
+      const result = await this.requestWithId(promptId, "session/prompt", {
+        sessionId: this.sessionIdValue,
+        prompt: [{ type: "text", text: prep.prompt }]
+      });
+      if (turn.settled) return promise;
+      this.handlePromptResult(turn, result);
+      return promise;
+    } catch (error) {
+      if (turn.settled) return promise;
+      const detail = error instanceof Error ? error.message : String(error);
+      this.setTurnError(turn, detail || "ACP prompt failed.");
+      turn.job.markGenerationEnd?.();
+      this.flushThought(turn);
+      this.flushMessage(turn);
+      const text = turn.fullText.trim();
+      if (text) turn.finalMessage = text;
+      const errorText2 = turn.error.trim();
+      this.finishTurn(turn, {
+        finalOutput: turn.finalMessage.trim() || null,
+        error: errorText2 || "ACP prompt failed.",
+        isError: true,
+        exitCode: 1,
+        turnAccepted: true,
+        usage: turn.usage
+      });
+      return promise;
+    }
+  }
+  async steerLive(_prompt) {
+    return false;
+  }
+  async interruptTurn(options) {
+    if (this.closed) return false;
+    const turn = this.activeTurn;
+    if (!turn || turn.settled) return true;
+    if (!this.sessionIdValue) return false;
+    this.stdio.writeJson({
+      jsonrpc: "2.0",
+      method: "session/cancel",
+      params: { sessionId: this.sessionIdValue }
+    });
+    const waitMs = options?.preserveSession === false ? 40 : INTERRUPT_WAIT_MS5;
+    return await new Promise((resolve) => {
+      if (turn.settled) {
+        resolve(true);
+        return;
+      }
+      let settled = false;
+      let timer;
+      const done = (value) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== void 0) clearTimeout(timer);
+        turn.settleWaiters.delete(onSettled);
+        resolve(value);
+      };
+      const onSettled = () => done(true);
+      turn.settleWaiters.add(onSettled);
+      timer = setTimeout(() => done(turn.settled), waitMs);
+      timer.unref?.();
+    });
+  }
+  async close(timeoutMs = 2500) {
+    if (!this.closed) {
+      this.closed = true;
+      const detail = "ACP session closed.";
+      for (const [id, entry] of [...this.pending.entries()]) {
+        this.pending.delete(id);
+        entry.reject(new Error(detail));
+      }
+      const turn = this.activeTurn;
+      if (turn && !turn.settled) {
+        const preTurnFailure = !turn.promptSent && !turn.tracker.activityEmitted();
+        this.finishTurn(
+          turn,
+          makeErrorTurnResult(detail, {
+            preTurnFailure,
+            turnAccepted: turn.promptSent
+          })
+        );
+      }
+    }
+    await this.stdio.close(timeoutMs);
+  }
+};
+
+// mcp-server/src/bidirectional/pool.ts
+async function safeClose(session, timeoutMs = 2500) {
+  if (!session) return;
+  try {
+    await session.close(timeoutMs);
+  } catch {
+  }
+}
+var LiveSessionPool = class {
+  maxIdleSessions;
+  idle = /* @__PURE__ */ new Map();
+  observedSessions = /* @__PURE__ */ new WeakSet();
+  constructor(options) {
+    this.maxIdleSessions = Math.max(1, options?.maxIdleSessions ?? 16);
+  }
+  get size() {
+    return this.idle.size;
+  }
+  keyFor(harnessId, sessionId) {
+    return `${harnessId}::${sessionId}`;
+  }
+  observeExit(session) {
+    if (this.observedSessions.has(session)) return;
+    this.observedSessions.add(session);
+    const remove = () => {
+      for (const [key, entry] of [...this.idle.entries()]) {
+        if (entry.session === session) this.idle.delete(key);
+      }
+    };
+    try {
+      session.child.on("exit", remove);
+      session.child.on("close", remove);
+    } catch {
+    }
+  }
+  checkout(harnessId, sessionId) {
+    if (!harnessId || !sessionId) return null;
+    const key = this.keyFor(harnessId, sessionId);
+    const entry = this.idle.get(key);
+    if (!entry) return null;
+    this.idle.delete(key);
+    if (!entry.session.isAlive()) {
+      void safeClose(entry.session);
+      return null;
+    }
+    return entry.session;
+  }
+  async checkin(harnessId, sessionId, session) {
+    const trimmedSessionId = typeof sessionId === "string" ? sessionId.trim() : "";
+    if (!harnessId || !trimmedSessionId || !session || !session.isAlive()) {
+      await safeClose(session);
+      return;
+    }
+    const key = this.keyFor(harnessId, trimmedSessionId);
+    const toClose = [];
+    const existing = this.idle.get(key);
+    if (existing) {
+      this.idle.delete(key);
+      if (existing.session !== session) {
+        toClose.push(existing.session);
+      }
+    }
+    this.idle.set(key, {
+      key,
+      harnessId,
+      sessionId: trimmedSessionId,
+      session
+    });
+    this.observeExit(session);
+    while (this.idle.size > this.maxIdleSessions) {
+      const oldest = this.idle.values().next().value;
+      if (!oldest) break;
+      this.idle.delete(oldest.key);
+      if (oldest.session === session && this.idle.size === 0) {
+        this.idle.set(key, {
+          key,
+          harnessId,
+          sessionId: trimmedSessionId,
+          session
+        });
+        break;
+      }
+      toClose.push(oldest.session);
+    }
+    if (toClose.length > 0) {
+      await Promise.all(toClose.map((displaced) => safeClose(displaced)));
+    }
+  }
+  async evict(harnessId, sessionId) {
+    if (!harnessId || !sessionId) return;
+    const key = this.keyFor(harnessId, sessionId);
+    const entry = this.idle.get(key);
+    if (!entry) return;
+    this.idle.delete(key);
+    await safeClose(entry.session);
+  }
+  async evictBySessionId(sessionId) {
+    if (!sessionId) return;
+    const matches = [];
+    for (const [key, entry] of [...this.idle.entries()]) {
+      if (entry.sessionId === sessionId) {
+        this.idle.delete(key);
+        matches.push(entry);
+      }
+    }
+    await Promise.all(matches.map((entry) => safeClose(entry.session)));
+  }
+  async closeAll(timeoutMs = 2500) {
+    const entries = [...this.idle.values()];
+    this.idle.clear();
+    await Promise.all(
+      entries.map((entry) => safeClose(entry.session, timeoutMs))
+    );
+  }
+};
+function createLiveBidirectionalSession(protocol, options) {
+  switch (protocol) {
+    case "pi-rpc":
+      return new PiRpcSession(options);
+    case "codex-app-server":
+      return new CodexAppServerSession(options);
+    case "claude-stream-json":
+    case "qwen-stream-json":
+    case "amp-stream-json":
+      return new StreamJsonSession({
+        ...options,
+        protocol
+      });
+    case "droid-jsonrpc":
+      return new DroidJsonRpcSession(options);
+    case "acp":
+      return new AcpPersistentSession(options);
+    default: {
+      const exhaustive = protocol;
+      throw new Error(
+        `Unsupported bidirectional protocol: ${String(exhaustive)}`
+      );
+    }
+  }
+}
+function errorText(error) {
+  if (error instanceof Error) return error.message || error.name;
+  if (typeof error === "string") return error;
+  try {
+    return JSON.stringify(error);
+  } catch {
+    return String(error);
+  }
+}
+function buildFallbackResult(options, reason) {
+  const { prep, spec } = options;
+  if (!spec.allowOneShotFallback) {
+    return {
+      kind: "completed",
+      outcome: {
+        finalOutput: null,
+        error: reason || "Bidirectional session failed before turn start.",
+        isError: true,
+        exitCode: 1,
+        transport: spec.protocol
+      }
+    };
+  }
+  try {
+    spec.validateOneShotFallback?.();
+  } catch (error) {
+    return {
+      kind: "completed",
+      outcome: {
+        finalOutput: null,
+        error: errorText(error),
+        isError: true,
+        exitCode: 1,
+        transport: spec.protocol
+      }
+    };
+  }
+  markBidirectionalUnsupported(prep.backend, spec.resolvedPath);
+  return {
+    kind: "fallback_oneshot",
+    reason: reason || "Bidirectional session failed before turn start."
+  };
+}
+function safePreserveOnAbort(options) {
+  try {
+    return options.preserveSessionOnAbort?.() === true;
+  } catch {
+    return false;
+  }
+}
+async function runBidirectionalTurn(options) {
+  const { job, prep, spec, env } = options;
+  const cancelSignal = job.cancelSignal;
+  if (job.cancelled || cancelSignal?.aborted) {
+    const error2 = job.error ?? "Cancelled.";
+    job.error = error2;
+    return {
+      kind: "completed",
+      outcome: {
+        finalOutput: job.final_output ?? null,
+        error: error2,
+        isError: true,
+        exitCode: null,
+        transport: spec.protocol
+      }
+    };
+  }
+  let session = null;
+  const pool = options.sessionPool ?? null;
+  const checkoutCapable = pool && typeof pool.checkout === "function" ? pool : null;
+  if (checkoutCapable && prep.resumeSessionId) {
+    const candidate = checkoutCapable.checkout(
+      prep.harness_id,
+      prep.resumeSessionId
+    );
+    if (candidate) {
+      if (candidate.isAlive() && candidate.canReuseFor(prep)) {
+        session = candidate;
+        if (session.sessionId) {
+          job.setSessionId(session.sessionId);
+        }
+      } else {
+        await safeClose(candidate);
+      }
+    }
+  }
+  if (!session) {
+    try {
+      const command = spec.createCommand();
+      session = createLiveBidirectionalSession(spec.protocol, {
+        command,
+        cwd: prep.cwd,
+        env
+      });
+    } catch (error2) {
+      return buildFallbackResult(options, errorText(error2));
+    }
+  }
+  job.setChild(session.child);
+  const turnHandle = {
+    protocol: spec.protocol,
+    supportsLiveSteer: session.supportsLiveSteer,
+    steerLive: (prompt) => session.steerLive(prompt),
+    interruptTurn: (opts) => session.interruptTurn(opts)
+  };
+  job.setLiveTurnHandle?.(turnHandle);
+  let cancelTeardownPromise = null;
+  let abortHandled = false;
+  const onAbort = () => {
+    if (abortHandled || !session) return;
+    abortHandled = true;
+    const activeSession = session;
+    if (safePreserveOnAbort(options)) {
+      void activeSession.interruptTurn({ preserveSession: true }).then((settled) => {
+        if (!settled) return safeClose(activeSession);
+        return void 0;
+      }).catch(() => safeClose(activeSession));
+    } else {
+      cancelTeardownPromise = activeSession.interruptTurn({ preserveSession: false }).catch(() => false).then(() => {
+        const closing = safeClose(activeSession);
+        return Promise.race([
+          closing,
+          new Promise((resolve) => {
+            const t = setTimeout(resolve, 150);
+            t.unref?.();
+          })
+        ]);
+      });
+    }
+  };
+  if (cancelSignal) {
+    if (cancelSignal.aborted) {
+      onAbort();
+    } else {
+      cancelSignal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+  const tracker = trackTurnActivity(job);
+  let result;
+  try {
+    result = await session.runTurn(tracker.sink, prep);
+  } catch (error2) {
+    result = makeErrorTurnResult(errorText(error2), {
+      preTurnFailure: !tracker.activityEmitted()
+    });
+  } finally {
+    if (cancelSignal) {
+      cancelSignal.removeEventListener("abort", onAbort);
+    }
+    job.setLiveTurnHandle?.(null);
+    job.setChild(null);
+  }
+  const cancelledNow = Boolean(job.cancelled || cancelSignal?.aborted);
+  const activityEmitted = tracker.activityEmitted() || result.turnAccepted === true;
+  const shouldFallback = !cancelledNow && spec.allowOneShotFallback === true && result.preTurnFailure === true && !activityEmitted;
+  if (shouldFallback) {
+    await safeClose(session);
+    return buildFallbackResult(
+      options,
+      result.error || "Bidirectional handshake failed before turn start."
+    );
+  }
+  const error = cancelledNow ? job.error ?? "Cancelled." : result.error ?? (result.isError ? "Bidirectional turn failed." : null);
+  const isError = Boolean(cancelledNow || result.isError || error);
+  const finalOutput = result.finalOutput ?? job.final_output ?? null;
+  const exitCode = result.exitCode ?? (isError ? 1 : 0);
+  job.final_output = finalOutput;
+  job.error = error;
+  const cancelled = Boolean(job.cancelled || cancelSignal?.aborted);
+  const preserveOnAbort = cancelled ? safePreserveOnAbort(options) : false;
+  const checkinCapable = pool && typeof pool.checkin === "function" ? pool : null;
+  const sessionId = session.sessionId?.trim() ?? "";
+  const canReuse = Boolean(checkinCapable) && session.isAlive() && sessionId.length > 0 && (!cancelled || preserveOnAbort);
+  if (canReuse && checkinCapable) {
+    try {
+      await checkinCapable.checkin(prep.harness_id, sessionId, session);
+    } catch {
+      await safeClose(session);
+    }
+  } else if (cancelled && !preserveOnAbort) {
+    if (cancelTeardownPromise) {
+      await cancelTeardownPromise;
+    } else {
+      const closing = safeClose(session);
+      await Promise.race([
+        closing,
+        new Promise((resolve) => {
+          const t = setTimeout(resolve, 150);
+          t.unref?.();
+        })
+      ]);
+    }
+  } else {
+    await safeClose(session);
+  }
+  return {
+    kind: "completed",
+    outcome: {
+      finalOutput,
+      error,
+      isError,
+      exitCode,
+      transport: spec.protocol
+    }
+  };
+}
+
 // mcp-server/src/runner.ts
 var PIPE_CLOSE_GRACE_MS = 500;
 var ACP_DONE_GRACE_MS = 250;
-var MAX_LINE_BYTES = 4 * 1024 * 1024;
+var MAX_LINE_BYTES2 = 4 * 1024 * 1024;
 var STRICT_TERMINAL_BACKENDS = /* @__PURE__ */ new Set([
   "claude",
   "codex",
@@ -8246,7 +13121,7 @@ function registerTempDir(dir) {
     process.once("exit", () => {
       for (const entry of activeTempDirs) {
         try {
-          fs7.rmSync(entry, { recursive: true, force: true });
+          fs9.rmSync(entry, { recursive: true, force: true });
         } catch {
         }
       }
@@ -8258,13 +13133,13 @@ function cleanupTempDir(dir) {
   if (!dir) return;
   activeTempDirs.delete(dir);
   try {
-    fs7.rmSync(dir, { recursive: true, force: true });
+    fs9.rmSync(dir, { recursive: true, force: true });
   } catch {
   }
 }
 function attachLineReader(stream, onLine, options = {}) {
-  const decoder = new StringDecoder("utf8");
-  const maxBytes = options.maxLineBytes ?? MAX_LINE_BYTES;
+  const decoder = new StringDecoder2("utf8");
+  const maxBytes = options.maxLineBytes ?? MAX_LINE_BYTES2;
   let buffer = "";
   let droppingOversized = false;
   let overflowNotified = false;
@@ -8713,7 +13588,7 @@ function runAcpJob(job, prep, spawnEnv) {
               job.addEvent(
                 "status",
                 "Oversized line dropped",
-                `${label} emitted a stdout line exceeding ${Math.round(MAX_LINE_BYTES / (1024 * 1024))}MB; dropped to protect memory.`
+                `${label} emitted a stdout line exceeding ${Math.round(MAX_LINE_BYTES2 / (1024 * 1024))}MB; dropped to protect memory.`
               );
             }
           },
@@ -8799,7 +13674,57 @@ function runAcpJob(job, prep, spawnEnv) {
     }
   });
 }
-function runPreparedJob(job, prep, env = process.env) {
+async function runPreparedJob(job, prep, env = process.env, options) {
+  const spawnEnv = prep.envOverrides ? { ...env, ...prep.envOverrides } : env;
+  if (prep.bidirectional) {
+    const spec = prep.bidirectional;
+    job.transport = spec.protocol;
+    const biResult = await runBidirectionalTurn({
+      job,
+      prep,
+      spec,
+      env: spawnEnv,
+      sessionPool: options?.sessionPool,
+      preserveSessionOnAbort: options?.preserveSessionOnAbort
+    });
+    if (biResult.kind === "completed") {
+      return {
+        ...biResult.outcome,
+        transport: biResult.outcome.transport ?? spec.protocol
+      };
+    }
+    try {
+      spec.validateOneShotFallback?.();
+    } catch (error) {
+      if (job.status === "running") {
+        job.addEvent("error", "Protocol fallback blocked", errorMessage(error));
+      }
+      return {
+        finalOutput: null,
+        error: errorMessage(error),
+        isError: true,
+        exitCode: null,
+        transport: "one-shot",
+        protocolFallbackUsed: true
+      };
+    }
+    job.addEvent(
+      "status",
+      "Protocol fallback",
+      `Native ${spec.protocol} handshake unavailable (${biResult.reason}); falling back to one-shot CLI mode.`
+    );
+    job.transport = "one-shot";
+    const outcome = await runOneShotPreparedJob(job, prep, env);
+    return {
+      ...outcome,
+      transport: "one-shot",
+      protocolFallbackUsed: true
+    };
+  }
+  job.transport = prep.backend === "acp" ? "acp" : "one-shot";
+  return runOneShotPreparedJob(job, prep, env);
+}
+function runOneShotPreparedJob(job, prep, env = process.env) {
   let outDir = null;
   let outFile = null;
   const spawnEnv = prep.envOverrides ? { ...env, ...prep.envOverrides } : env;
@@ -8808,9 +13733,9 @@ function runPreparedJob(job, prep, env = process.env) {
   }
   if (prep.backend === "codex") {
     try {
-      outDir = fs7.mkdtempSync(path8.join(os4.tmpdir(), "harnesses-codex-"));
+      outDir = fs9.mkdtempSync(path11.join(os5.tmpdir(), "harnesses-codex-"));
       registerTempDir(outDir);
-      outFile = path8.join(outDir, "last-message.txt");
+      outFile = path11.join(outDir, "last-message.txt");
     } catch (error) {
       return Promise.resolve({
         finalOutput: null,
@@ -8821,9 +13746,9 @@ function runPreparedJob(job, prep, env = process.env) {
     }
   } else if (prep.backend === "dsh") {
     try {
-      outDir = fs7.mkdtempSync(path8.join(os4.tmpdir(), "harnesses-dsh-"));
+      outDir = fs9.mkdtempSync(path11.join(os5.tmpdir(), "harnesses-dsh-"));
       registerTempDir(outDir);
-      outFile = path8.join(outDir, "cordis.patch.yml");
+      outFile = path11.join(outDir, "cordis.patch.yml");
       const overlay = buildDshOverlayYaml({
         model: prep.model,
         effort: prep.reasoning_effort,
@@ -8831,13 +13756,13 @@ function runPreparedJob(job, prep, env = process.env) {
         inheritLocalCredentials: prep.inheritLocalCredentials === true,
         inheritDesktopProviders: prep.inheritDesktopProviders === true
       });
-      fs7.writeFileSync(outFile, overlay, {
+      fs9.writeFileSync(outFile, overlay, {
         encoding: "utf8",
         mode: 384,
         flag: "wx"
       });
       try {
-        fs7.chmodSync(outFile, 384);
+        fs9.chmodSync(outFile, 384);
       } catch {
       }
     } catch (error) {
@@ -8937,7 +13862,7 @@ function runPreparedJob(job, prep, env = process.env) {
       let fileMessage = "";
       if (outFile && prep.backend === "codex") {
         try {
-          fileMessage = fs7.readFileSync(outFile, "utf8").trim();
+          fileMessage = fs9.readFileSync(outFile, "utf8").trim();
         } catch {
         }
       }
@@ -9051,7 +13976,7 @@ function runPreparedJob(job, prep, env = process.env) {
               job.addEvent(
                 "status",
                 "Oversized line dropped",
-                `${label} emitted a stdout line exceeding ${Math.round(MAX_LINE_BYTES / (1024 * 1024))}MB; dropped to protect memory.`
+                `${label} emitted a stdout line exceeding ${Math.round(MAX_LINE_BYTES2 / (1024 * 1024))}MB; dropped to protect memory.`
               );
             }
           }
@@ -9100,11 +14025,11 @@ function runPreparedJob(job, prep, env = process.env) {
 }
 
 // mcp-server/src/worktree.ts
-import { spawnSync as spawnSync3 } from "node:child_process";
+import { spawnSync as spawnSync4 } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import fs8 from "node:fs";
-import os5 from "node:os";
-import path9 from "node:path";
+import fs10 from "node:fs";
+import os6 from "node:os";
+import path12 from "node:path";
 var SAFE_GIT_CONFIG_ARGS = [
   "-c",
   "core.fsmonitor=",
@@ -9114,7 +14039,7 @@ var SAFE_GIT_CONFIG_ARGS = [
   "core.hooksPath="
 ];
 function createTempWorktree(baseDir) {
-  const top = spawnSync3(
+  const top = spawnSync4(
     "git",
     [...SAFE_GIT_CONFIG_ARGS, "-C", baseDir, "rev-parse", "--show-toplevel"],
     {
@@ -9127,16 +14052,16 @@ function createTempWorktree(baseDir) {
   if (top.error || top.status !== 0 || !repoRoot) {
     throw new Error(`worktree=true requires a Git repository (cwd: ${baseDir}).`);
   }
-  const repoName = path9.basename(path9.resolve(repoRoot)) || "repo";
+  const repoName = path12.basename(path12.resolve(repoRoot)) || "repo";
   const shortId = randomBytes(4).toString("hex");
-  const worktreeRoot = path9.join(os5.tmpdir(), "harnesses-worktrees");
-  const worktreeDir = path9.join(worktreeRoot, `${repoName}-${shortId}`);
-  fs8.mkdirSync(worktreeRoot, { recursive: true, mode: 448 });
+  const worktreeRoot = path12.join(os6.tmpdir(), "harnesses-worktrees");
+  const worktreeDir = path12.join(worktreeRoot, `${repoName}-${shortId}`);
+  fs10.mkdirSync(worktreeRoot, { recursive: true, mode: 448 });
   try {
-    fs8.chmodSync(worktreeRoot, 448);
+    fs10.chmodSync(worktreeRoot, 448);
   } catch {
   }
-  const added = spawnSync3(
+  const added = spawnSync4(
     "git",
     [
       ...SAFE_GIT_CONFIG_ARGS,
@@ -9161,37 +14086,37 @@ function createTempWorktree(baseDir) {
   return worktreeDir;
 }
 function normalizePath(value) {
-  const resolved = path9.resolve(value);
+  const resolved = path12.resolve(value);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 function isInsideTempWorktreeRoot(candidate) {
-  const root = path9.join(os5.tmpdir(), "harnesses-worktrees");
+  const root = path12.join(os6.tmpdir(), "harnesses-worktrees");
   let realRoot = root;
   let realCandidate = candidate;
   try {
-    realRoot = fs8.realpathSync(root);
-    realCandidate = fs8.realpathSync(candidate);
+    realRoot = fs10.realpathSync(root);
+    realCandidate = fs10.realpathSync(candidate);
   } catch {
-    realRoot = path9.resolve(root);
-    realCandidate = path9.resolve(candidate);
+    realRoot = path12.resolve(root);
+    realCandidate = path12.resolve(candidate);
   }
-  const rel = path9.relative(normalizePath(realRoot), normalizePath(realCandidate));
-  return Boolean(rel) && rel !== "." && rel !== ".." && !rel.startsWith(`..${path9.sep}`) && !path9.isAbsolute(rel);
+  const rel = path12.relative(normalizePath(realRoot), normalizePath(realCandidate));
+  return Boolean(rel) && rel !== "." && rel !== ".." && !rel.startsWith(`..${path12.sep}`) && !path12.isAbsolute(rel);
 }
 function isWorktreeDirty(worktreePath, mainWorkdir) {
   if (!worktreePath) return false;
-  const resolved = path9.resolve(worktreePath);
-  if (!fs8.existsSync(resolved)) return false;
-  const status = spawnSync3(
+  const resolved = path12.resolve(worktreePath);
+  if (!fs10.existsSync(resolved)) return false;
+  const status = spawnSync4(
     "git",
     [...SAFE_GIT_CONFIG_ARGS, "-C", resolved, "status", "--porcelain"],
     { encoding: "utf8", timeout: 1e4, windowsHide: true }
   );
   if (status.error || status.status !== 0) return true;
   if ((status.stdout || "").trim().length > 0) return true;
-  let mainRoot = mainWorkdir ? path9.resolve(mainWorkdir) : null;
+  let mainRoot = mainWorkdir ? path12.resolve(mainWorkdir) : null;
   if (!mainRoot) {
-    const listRes = spawnSync3(
+    const listRes = spawnSync4(
       "git",
       [...SAFE_GIT_CONFIG_ARGS, "-C", resolved, "worktree", "list", "--porcelain"],
       { encoding: "utf8", timeout: 1e4, windowsHide: true }
@@ -9206,12 +14131,12 @@ function isWorktreeDirty(worktreePath, mainWorkdir) {
     }
   }
   if (mainRoot && normalizePath(mainRoot) !== normalizePath(resolved)) {
-    const mainHead = spawnSync3(
+    const mainHead = spawnSync4(
       "git",
       [...SAFE_GIT_CONFIG_ARGS, "-C", mainRoot, "rev-parse", "HEAD"],
       { encoding: "utf8", timeout: 1e4, windowsHide: true }
     );
-    const wtHead = spawnSync3(
+    const wtHead = spawnSync4(
       "git",
       [...SAFE_GIT_CONFIG_ARGS, "-C", resolved, "rev-parse", "HEAD"],
       { encoding: "utf8", timeout: 1e4, windowsHide: true }
@@ -9219,7 +14144,7 @@ function isWorktreeDirty(worktreePath, mainWorkdir) {
     const mainSha = (mainHead.stdout || "").trim();
     const wtSha = (wtHead.stdout || "").trim();
     if (!mainHead.error && mainHead.status === 0 && !wtHead.error && wtHead.status === 0 && mainSha && wtSha && mainSha !== wtSha) {
-      const ahead = spawnSync3(
+      const ahead = spawnSync4(
         "git",
         [
           ...SAFE_GIT_CONFIG_ARGS,
@@ -9240,10 +14165,10 @@ function isWorktreeDirty(worktreePath, mainWorkdir) {
 }
 function removeTempWorktree(worktreePath) {
   if (!worktreePath) return false;
-  const resolved = path9.resolve(worktreePath);
+  const resolved = path12.resolve(worktreePath);
   if (!isInsideTempWorktreeRoot(resolved)) return false;
-  if (!fs8.existsSync(resolved)) return true;
-  const listRes = spawnSync3(
+  if (!fs10.existsSync(resolved)) return true;
+  const listRes = spawnSync4(
     "git",
     [...SAFE_GIT_CONFIG_ARGS, "-C", resolved, "worktree", "list", "--porcelain"],
     { encoding: "utf8", timeout: 1e4, windowsHide: true }
@@ -9257,7 +14182,7 @@ function removeTempWorktree(worktreePath) {
       }
     }
   }
-  const removed = spawnSync3(
+  const removed = spawnSync4(
     "git",
     [
       ...SAFE_GIT_CONFIG_ARGS,
@@ -9274,28 +14199,28 @@ function removeTempWorktree(worktreePath) {
     return true;
   }
   try {
-    fs8.rmSync(resolved, { recursive: true, force: true });
+    fs10.rmSync(resolved, { recursive: true, force: true });
     if (mainRoot !== resolved) {
-      spawnSync3("git", [...SAFE_GIT_CONFIG_ARGS, "-C", mainRoot, "worktree", "prune"], {
+      spawnSync4("git", [...SAFE_GIT_CONFIG_ARGS, "-C", mainRoot, "worktree", "prune"], {
         encoding: "utf8",
         timeout: 1e4,
         windowsHide: true
       });
     }
-    return !fs8.existsSync(resolved);
+    return !fs10.existsSync(resolved);
   } catch {
     return false;
   }
 }
 
 // mcp-server/src/history.ts
-import fs10 from "node:fs";
-import path11 from "node:path";
+import fs12 from "node:fs";
+import path14 from "node:path";
 
 // mcp-server/src/user-config.ts
-import fs9 from "node:fs";
-import os6 from "node:os";
-import path10 from "node:path";
+import fs11 from "node:fs";
+import os7 from "node:os";
+import path13 from "node:path";
 import { randomUUID } from "node:crypto";
 var DEFAULT_DISPATCH_POLICY = {
   advisorReviewMode: "selective",
@@ -9589,6 +14514,9 @@ function cloneHarness(harness) {
   if (harness.allowFullAccess !== void 0) {
     copy.allowFullAccess = harness.allowFullAccess;
   }
+  if (harness.transport !== void 0) {
+    copy.transport = harness.transport;
+  }
   return copy;
 }
 function cloneModel(model) {
@@ -9666,21 +14594,21 @@ function getEffectiveHomeDir(env = process.env) {
   const home = env.HOME?.trim();
   if (home) return home;
   if (env.HOMEDRIVE && env.HOMEPATH) {
-    return path10.join(env.HOMEDRIVE, env.HOMEPATH);
+    return path13.join(env.HOMEDRIVE, env.HOMEPATH);
   }
-  return os6.homedir();
+  return os7.homedir();
 }
 function resolveDataDir(env = process.env) {
   const explicitData = env.HARNESSES_DATA_DIR?.trim();
-  if (explicitData) return path10.resolve(explicitData);
+  if (explicitData) return path13.resolve(explicitData);
   const explicitConfig = env.HARNESSES_CONFIG_PATH?.trim();
-  if (explicitConfig) return path10.dirname(path10.resolve(explicitConfig));
-  return path10.join(getEffectiveHomeDir(env), ".gemini", "harnesses-orchestrator");
+  if (explicitConfig) return path13.dirname(path13.resolve(explicitConfig));
+  return path13.join(getEffectiveHomeDir(env), ".gemini", "harnesses-orchestrator");
 }
 function resolveConfigPath(env = process.env) {
   const explicitConfig = env.HARNESSES_CONFIG_PATH?.trim();
-  if (explicitConfig) return path10.resolve(explicitConfig);
-  return path10.join(resolveDataDir(env), "config.json");
+  if (explicitConfig) return path13.resolve(explicitConfig);
+  return path13.join(resolveDataDir(env), "config.json");
 }
 function defaultUserConfig(env = process.env) {
   const harnesses = {};
@@ -9703,11 +14631,11 @@ function defaultUserConfig(env = process.env) {
 function schemaError(pathLabel, detail) {
   throw new Error(`Invalid user config at '${pathLabel}': ${detail}`);
 }
-function isPlainObject2(value) {
+function isPlainObject3(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 function assertObject(value, pathLabel) {
-  if (!isPlainObject2(value)) {
+  if (!isPlainObject3(value)) {
     schemaError(pathLabel, "expected an object.");
   }
   return value;
@@ -9883,7 +14811,8 @@ function validateHarnessConfig(raw, key, pathLabel) {
       "userAdded",
       "inheritLocalCredentials",
       "inheritDesktopProviders",
-      "allowFullAccess"
+      "allowFullAccess",
+      "transport"
     ],
     pathLabel
   );
@@ -9989,6 +14918,15 @@ function validateHarnessConfig(raw, key, pathLabel) {
       );
     }
     harness.allowFullAccess = record.allowFullAccess;
+  }
+  if (record.transport !== void 0) {
+    if (record.transport !== "auto" && record.transport !== "bidirectional" && record.transport !== "oneshot") {
+      schemaError(
+        `${pathLabel}.transport`,
+        "expected one of: auto, bidirectional, oneshot."
+      );
+    }
+    harness.transport = record.transport;
   }
   return harness;
 }
@@ -10327,15 +15265,15 @@ function maskConfigEnvSecrets(config) {
   return copy;
 }
 function restoreMaskedEnvSecrets(rawConfig, existingConfig) {
-  if (!isPlainObject2(rawConfig)) return rawConfig;
+  if (!isPlainObject3(rawConfig)) return rawConfig;
   const copy = structuredClone(rawConfig);
   const harnesses = copy.harnesses;
-  if (!isPlainObject2(harnesses)) return copy;
+  if (!isPlainObject3(harnesses)) return copy;
   for (const [harnessId, rawHarness] of Object.entries(harnesses)) {
-    if (!isPlainObject2(rawHarness)) continue;
+    if (!isPlainObject3(rawHarness)) continue;
     const existingHarness = existingConfig.harnesses[harnessId];
     const env = rawHarness.env;
-    if (isPlainObject2(env)) {
+    if (isPlainObject3(env)) {
       const existingEnv = existingHarness?.env;
       for (const [key, value] of Object.entries(env)) {
         if (value !== MASKED_ENV_VALUE) continue;
@@ -10367,28 +15305,28 @@ function restoreMaskedEnvSecrets(rawConfig, existingConfig) {
   return copy;
 }
 function atomicWriteFileSync(targetPath, content) {
-  const dir = path10.dirname(targetPath);
-  fs9.mkdirSync(dir, { recursive: true, mode: 448 });
+  const dir = path13.dirname(targetPath);
+  fs11.mkdirSync(dir, { recursive: true, mode: 448 });
   try {
-    fs9.chmodSync(dir, 448);
+    fs11.chmodSync(dir, 448);
   } catch {
   }
   const tmpPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    fs9.writeFileSync(tmpPath, content, {
+    fs11.writeFileSync(tmpPath, content, {
       encoding: "utf8",
       mode: 384,
       flag: "wx"
     });
     try {
-      fs9.chmodSync(tmpPath, 384);
+      fs11.chmodSync(tmpPath, 384);
     } catch {
     }
     let renamed = false;
     let lastRenameError = null;
     for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
-        fs9.renameSync(tmpPath, targetPath);
+        fs11.renameSync(tmpPath, targetPath);
         renamed = true;
         break;
       } catch (err) {
@@ -10405,12 +15343,12 @@ function atomicWriteFileSync(targetPath, content) {
     }
     if (!renamed && lastRenameError) throw lastRenameError;
     try {
-      fs9.chmodSync(targetPath, 384);
+      fs11.chmodSync(targetPath, 384);
     } catch {
     }
   } catch (error) {
     try {
-      fs9.rmSync(tmpPath, { force: true });
+      fs11.rmSync(tmpPath, { force: true });
     } catch {
     }
     throw error;
@@ -10445,16 +15383,16 @@ var ConfigStore = class _ConfigStore {
     return this.loadedFromFile;
   }
   exists() {
-    return fs9.existsSync(this.configPath);
+    return fs11.existsSync(this.configPath);
   }
   reloadIfChanged() {
     return this.reloadFromDisk(false);
   }
   save(config) {
     const validated = validateUserConfig(config);
-    if (this.lastError && fs9.existsSync(this.configPath)) {
+    if (this.lastError && fs11.existsSync(this.configPath)) {
       try {
-        const broken = fs9.readFileSync(this.configPath, "utf8");
+        const broken = fs11.readFileSync(this.configPath, "utf8");
         atomicWriteFileSync(`${this.configPath}.bak`, broken);
       } catch {
       }
@@ -10532,10 +15470,10 @@ var ConfigStore = class _ConfigStore {
   readSnapshot() {
     let fd = null;
     try {
-      fd = fs9.openSync(this.configPath, "r");
-      const stat = fs9.fstatSync(fd);
+      fd = fs11.openSync(this.configPath, "r");
+      const stat = fs11.fstatSync(fd);
       if (!stat.isFile()) return { status: "missing" };
-      const text = fs9.readFileSync(fd, "utf8");
+      const text = fs11.readFileSync(fd, "utf8");
       return { status: "ok", stamp: `${stat.mtimeMs}:${stat.size}`, text };
     } catch (error) {
       if (_ConfigStore.isMissingError(error)) return { status: "missing" };
@@ -10547,7 +15485,7 @@ var ConfigStore = class _ConfigStore {
     } finally {
       if (fd !== null) {
         try {
-          fs9.closeSync(fd);
+          fs11.closeSync(fd);
         } catch {
         }
       }
@@ -10555,7 +15493,7 @@ var ConfigStore = class _ConfigStore {
   }
   readStamp() {
     try {
-      const stat = fs9.statSync(this.configPath);
+      const stat = fs11.statSync(this.configPath);
       if (!stat.isFile()) return { status: "missing" };
       return { status: "ok", stamp: `${stat.mtimeMs}:${stat.size}` };
     } catch (error) {
@@ -10698,29 +15636,29 @@ function snapshotRecency(snapshot) {
 }
 var HISTORY_LOCK_STALE_MS = 5e3;
 function acquireHistoryLock(lockPath) {
-  const dir = path11.dirname(lockPath);
+  const dir = path14.dirname(lockPath);
   try {
-    fs10.mkdirSync(dir, { recursive: true, mode: 448 });
+    fs12.mkdirSync(dir, { recursive: true, mode: 448 });
   } catch {
   }
   const deadline = Date.now() + 250;
   for (; ; ) {
     try {
-      const fd = fs10.openSync(lockPath, "wx", 384);
+      const fd = fs12.openSync(lockPath, "wx", 384);
       try {
-        fs10.writeFileSync(fd, `${process.pid}:${Date.now()}
+        fs12.writeFileSync(fd, `${process.pid}:${Date.now()}
 `, "utf8");
       } finally {
-        fs10.closeSync(fd);
+        fs12.closeSync(fd);
       }
       return true;
     } catch (error) {
       const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
       if (code !== "EEXIST") return false;
       try {
-        const stat = fs10.statSync(lockPath);
+        const stat = fs12.statSync(lockPath);
         if (Date.now() - stat.mtimeMs > HISTORY_LOCK_STALE_MS) {
-          fs10.rmSync(lockPath, { force: true });
+          fs12.rmSync(lockPath, { force: true });
           continue;
         }
       } catch {
@@ -10735,7 +15673,7 @@ function acquireHistoryLock(lockPath) {
 }
 function releaseHistoryLock(lockPath) {
   try {
-    fs10.rmSync(lockPath, { force: true });
+    fs12.rmSync(lockPath, { force: true });
   } catch {
   }
 }
@@ -10781,9 +15719,9 @@ var HistoryStore = class {
     }
   }
   readExisting() {
-    if (!fs10.existsSync(this.path)) return [];
+    if (!fs12.existsSync(this.path)) return [];
     try {
-      const text = fs10.readFileSync(this.path, "utf8");
+      const text = fs12.readFileSync(this.path, "utf8");
       const parsed = JSON.parse(text);
       const jobs = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" && Array.isArray(parsed.jobs) ? parsed.jobs : [];
       return jobs.filter(isSnapshotLike);
@@ -10888,7 +15826,7 @@ var HistoryStore = class {
     this.pending = null;
     this.pendingRemoved = /* @__PURE__ */ new Set();
     try {
-      fs10.rmSync(this.path, { force: true });
+      fs12.rmSync(this.path, { force: true });
     } catch {
     }
   }
@@ -11497,6 +16435,23 @@ function computeUsageAnalytics(jobs, options = {}) {
 
 // mcp-server/src/jobs.ts
 var MAX_PENDING_FOLLOWUPS = 10;
+function ensureFollowupId(item) {
+  if (typeof item.followup_id !== "string" || !item.followup_id.trim()) {
+    item.followup_id = `fu_${randomBytes2(4).toString("hex")}`;
+  }
+  return item;
+}
+function makeFollowupView(item, index) {
+  ensureFollowupId(item);
+  return {
+    followup_id: item.followup_id,
+    index,
+    prompt: item.prompt,
+    reasoning_effort: item.reasoning_effort ?? null,
+    label: item.label ?? null,
+    requested_at_ms: item.requested_at_ms
+  };
+}
 function isTerminalStatus(status) {
   return status === "done" || status === "error" || status === "cancelled";
 }
@@ -11574,8 +16529,13 @@ var Job = class {
   role = null;
   agent_name = null;
   child = null;
+  lastSpawnedChild = null;
   cancelled = false;
-  pendingFollowups = [];
+  _pendingFollowups = [];
+  transport = null;
+  steered_live_count = 0;
+  liveTurnHandle = null;
+  interruptingPreserveSession = false;
   steered_to_job_id = null;
   steered_from_job_id = null;
   originSandbox;
@@ -11620,6 +16580,14 @@ var Job = class {
   }
   get status() {
     return this._status;
+  }
+  get pendingFollowups() {
+    return this._pendingFollowups;
+  }
+  set pendingFollowups(items) {
+    this._pendingFollowups = (Array.isArray(items) ? items : []).map(
+      ensureFollowupId
+    );
   }
   set status(value) {
     if (value === "running" && this.run_started_at_ms === null && !this.from_history) {
@@ -11725,6 +16693,8 @@ var Job = class {
     this.generation_ms = null;
     this.genSpanStartMs = null;
     this.run_started_at_ms = now;
+    this.liveTurnHandle = null;
+    this.interruptingPreserveSession = false;
   }
   markFirstToken() {
     if (this._status !== "running") return;
@@ -11752,6 +16722,13 @@ var Job = class {
   }
   setChild(child) {
     this.child = child;
+    if (child) {
+      this.lastSpawnedChild = child;
+    }
+  }
+  setLiveTurnHandle(handle) {
+    this.liveTurnHandle = handle;
+    this.notifyActivity();
   }
   queueFollowup(followup) {
     if (this.pendingFollowups.length >= MAX_PENDING_FOLLOWUPS) {
@@ -11759,12 +16736,18 @@ var Job = class {
         `Job ${this.job_id} already has ${MAX_PENDING_FOLLOWUPS} queued follow-ups. Wait for the current turn to finish before queueing more.`
       );
     }
+    ensureFollowupId(followup);
     this.pendingFollowups.push(followup);
     const preview = singleLine(followup.prompt).slice(0, PROMPT_PREVIEW_CHARS);
     this.addEvent(
       "status",
       "Follow-up queued",
       `Queued follow-up: ${preview}`
+    );
+  }
+  queuedFollowupViews() {
+    return this.pendingFollowups.map(
+      (item, index) => makeFollowupView(item, index)
     );
   }
   summary(now = this.now()) {
@@ -11822,7 +16805,10 @@ var Job = class {
       generation_ms: genMs,
       ttft_ms: telemetry.ttft_ms,
       output_tps: telemetry.output_tps,
-      cache_hit_pct: telemetry.cache_hit_pct
+      cache_hit_pct: telemetry.cache_hit_pct,
+      transport: this.transport,
+      live_steerable: this.status === "running" && Boolean(this.liveTurnHandle?.supportsLiveSteer),
+      steered_live_count: this.steered_live_count
     };
   }
   detail(now = this.now()) {
@@ -11830,7 +16816,8 @@ var Job = class {
       ...this.summary(now),
       prompt: this.prompt,
       final_output: this.final_output,
-      error: this.error
+      error: this.error,
+      queued_followups: this.queuedFollowupViews()
     };
     if (this.context_files !== void 0) {
       detail.context_files = [...this.context_files];
@@ -11883,6 +16870,8 @@ var Job = class {
       checkpoint: !isTerminalStatus(this._status) ? true : void 0,
       run_started_at_ms: this.run_started_at_ms,
       first_token_at_ms: this.first_token_at_ms,
+      transport: this.transport,
+      steered_live_count: this.steered_live_count,
       ...this.effectiveGenerationMs() !== null ? { generation_ms: this.effectiveGenerationMs() } : {}
     };
   }
@@ -11904,6 +16893,8 @@ function hydrateHistoryJob(job, snapshot, options = {}) {
   job.run_started_at_ms = typeof snapshot.run_started_at_ms === "number" ? snapshot.run_started_at_ms : null;
   job.first_token_at_ms = typeof snapshot.first_token_at_ms === "number" ? snapshot.first_token_at_ms : null;
   job.generation_ms = typeof snapshot.generation_ms === "number" && snapshot.generation_ms > 0 ? snapshot.generation_ms : null;
+  job.transport = snapshot.transport ?? null;
+  job.steered_live_count = typeof snapshot.steered_live_count === "number" && Number.isFinite(snapshot.steered_live_count) ? Math.max(0, Math.floor(snapshot.steered_live_count)) : 0;
   job.originWorktreeFlag = snapshot.origin_worktree === true || Boolean(snapshot.worktree);
   job.hydrateAttemptUsage(
     snapshot.final_attempt_usage,
@@ -11922,6 +16913,7 @@ var JobManager = class _JobManager {
   jobs = /* @__PURE__ */ new Map();
   semaphore;
   sessions;
+  sessionPool = new LiveSessionPool();
   maxWorkers;
   maxStoredJobs;
   history;
@@ -11971,8 +16963,131 @@ var JobManager = class _JobManager {
   isShuttingDown() {
     return this.shuttingDown;
   }
-  queueFollowup(job, followup) {
-    job.queueFollowup(followup);
+  queueFollowup(job, followup, options) {
+    const position = options?.position === "front" ? "front" : "back";
+    if (job.pendingFollowups.length >= MAX_PENDING_FOLLOWUPS) {
+      throw new Error(
+        `Job ${job.job_id} already has ${MAX_PENDING_FOLLOWUPS} queued follow-ups. Wait for the current turn to finish before queueing more.`
+      );
+    }
+    job.pendingFollowups.forEach(ensureFollowupId);
+    const item = ensureFollowupId(followup);
+    if (position === "front") {
+      job.pendingFollowups.unshift(item);
+    } else {
+      job.pendingFollowups.push(item);
+    }
+    const preview = singleLine(item.prompt).slice(0, PROMPT_PREVIEW_CHARS);
+    job.addEvent(
+      "status",
+      position === "front" ? "Steer queued next" : "Follow-up queued",
+      `Queued follow-up: ${preview}`
+    );
+    this.emitJobStateChange(job);
+    this.persistHistorySoon();
+    const index = position === "front" ? 0 : job.pendingFollowups.length - 1;
+    return makeFollowupView(item, index);
+  }
+  locatePendingFollowup(job, selector) {
+    job.pendingFollowups.forEach(ensureFollowupId);
+    const id = typeof selector.followup_id === "string" ? selector.followup_id.trim() : "";
+    if (id) {
+      const idx = job.pendingFollowups.findIndex(
+        (item) => item.followup_id === id
+      );
+      if (idx < 0) {
+        throw new Error(
+          `Queued follow-up with followup_id '${id}' was not found on job ${job.job_id}.`
+        );
+      }
+      return idx;
+    }
+    const rawIndex = selector.index;
+    if (typeof rawIndex === "number" && Number.isInteger(rawIndex)) {
+      if (rawIndex < 0 || rawIndex >= job.pendingFollowups.length) {
+        throw new Error(
+          `Follow-up index ${rawIndex} is out of range for job ${job.job_id} (queue length: ${job.pendingFollowups.length}).`
+        );
+      }
+      return rawIndex;
+    }
+    throw new Error(
+      `Provide a non-empty followup_id or a 0-based followup_index for job ${job.job_id}.`
+    );
+  }
+  editPendingFollowup(job, selector, patch) {
+    const idx = this.locatePendingFollowup(job, selector);
+    const len = job.pendingFollowups.length;
+    if (patch.new_index !== void 0 && patch.new_index !== null) {
+      if (!Number.isInteger(patch.new_index) || patch.new_index < 0 || patch.new_index >= len) {
+        throw new Error(
+          `new_index ${String(patch.new_index)} is out of range for job ${job.job_id} (queue length: ${len}).`
+        );
+      }
+    }
+    const item = job.pendingFollowups[idx];
+    if (patch.prompt !== void 0) item.prompt = patch.prompt;
+    if (patch.has_reasoning_effort) {
+      item.reasoning_effort = patch.reasoning_effort ?? null;
+    } else if (patch.reasoning_effort !== void 0) {
+      item.reasoning_effort = patch.reasoning_effort;
+    }
+    if (patch.has_label) {
+      item.label = patch.label ?? null;
+    } else if (patch.label !== void 0) {
+      item.label = patch.label;
+    }
+    if (patch.allow_user_gated_effort !== void 0) {
+      item.allow_user_gated_effort = patch.allow_user_gated_effort;
+    }
+    let finalIndex = idx;
+    if (patch.new_index !== void 0 && patch.new_index !== null) {
+      job.pendingFollowups.splice(idx, 1);
+      job.pendingFollowups.splice(patch.new_index, 0, item);
+      finalIndex = patch.new_index;
+    }
+    const preview = singleLine(item.prompt).slice(0, PROMPT_PREVIEW_CHARS);
+    job.addEvent(
+      "status",
+      "Follow-up updated",
+      `Updated queued follow-up ${item.followup_id}: ${preview}`
+    );
+    this.emitJobStateChange(job);
+    this.persistHistorySoon();
+    return makeFollowupView(item, finalIndex);
+  }
+  removePendingFollowup(job, selector) {
+    const idx = this.locatePendingFollowup(job, selector);
+    const item = job.pendingFollowups[idx];
+    const view = makeFollowupView(item, idx);
+    job.pendingFollowups.splice(idx, 1);
+    const preview = singleLine(item.prompt).slice(0, PROMPT_PREVIEW_CHARS);
+    job.addEvent(
+      "status",
+      "Follow-up removed",
+      `Removed queued follow-up ${item.followup_id}: ${preview}`
+    );
+    this.emitJobStateChange(job);
+    this.persistHistorySoon();
+    return view;
+  }
+  replacePendingFollowups(job, items) {
+    if (items.length > MAX_PENDING_FOLLOWUPS) {
+      throw new Error(
+        `Job ${job.job_id} cannot have more than ${MAX_PENDING_FOLLOWUPS} queued follow-ups.`
+      );
+    }
+    job.pendingFollowups = items.map(
+      (item) => ensureFollowupId({ ...item })
+    );
+    job.addEvent(
+      "status",
+      "Follow-up queue updated",
+      `Queue replaced with ${job.pendingFollowups.length} follow-up(s).`
+    );
+    this.emitJobStateChange(job);
+    this.persistHistorySoon();
+    return job.queuedFollowupViews();
   }
   clearPendingFollowups(job) {
     const cleared = job.pendingFollowups.length;
@@ -12224,7 +17339,16 @@ var JobManager = class _JobManager {
         );
         this.emitJobStateChange(job);
         let activePrep = prep;
-        let outcome = await runPreparedJob(job, activePrep, this.env);
+        const runOptions = {
+          sessionPool: this.sessionPool,
+          preserveSessionOnAbort: () => job.interruptingPreserveSession
+        };
+        let outcome = await runPreparedJob(
+          job,
+          activePrep,
+          this.env,
+          runOptions
+        );
         const maxRetries = Math.max(
           0,
           Math.min(3, prep.maxRetries ?? (prep.fallbackPrep ? 1 : 0))
@@ -12250,6 +17374,7 @@ var JobManager = class _JobManager {
                 nextPrep.cwd = job.worktree;
               }
               const fallbackFrom = `${job.harness_id} \xB7 ${job.model}`;
+              await this.sessionPool.evict(job.harness_id, job.session_id);
               job.fallback_used = true;
               job.fallback_from = fallbackFrom;
               job.session_id = null;
@@ -12265,7 +17390,12 @@ var JobManager = class _JobManager {
               job.reasoning_effort = nextPrep.reasoning_effort;
               job.originSandbox = nextPrep.sandbox;
               activePrep = nextPrep;
-              outcome = await runPreparedJob(job, activePrep, this.env);
+              outcome = await runPreparedJob(
+                job,
+                activePrep,
+                this.env,
+                runOptions
+              );
               if (job.status === "cancelled") return;
               continue;
             }
@@ -12273,6 +17403,7 @@ var JobManager = class _JobManager {
           if (prep.useWorktree && !job.worktree) {
             break;
           }
+          await this.sessionPool.evict(job.harness_id, job.session_id);
           job.session_id = null;
           job.addEvent(
             "status",
@@ -12280,7 +17411,12 @@ var JobManager = class _JobManager {
             `Worker (${job.harness_id} \xB7 ${job.model}) failed: ${outcome.error ?? "Worker failed."}. Retrying (${attempt}/${maxRetries})\u2026`
           );
           job.beginNewAttempt(this.now());
-          outcome = await runPreparedJob(job, activePrep, this.env);
+          outcome = await runPreparedJob(
+            job,
+            activePrep,
+            this.env,
+            runOptions
+          );
           if (job.status === "cancelled") return;
         }
         if (job.status === "cancelled") return;
@@ -12298,6 +17434,10 @@ var JobManager = class _JobManager {
         });
         this.notifyJobTerminal(job);
       } finally {
+        if (job.cancelled && !job.interruptingPreserveSession && job.lastSpawnedChild && job.lastSpawnedChild.exitCode === null && job.lastSpawnedChild.signalCode === null) {
+          await waitForChildExit(job.lastSpawnedChild, 3e3);
+        }
+        job.lastSpawnedChild = null;
         release?.();
         job.resolveDone();
       }
@@ -12317,21 +17457,78 @@ var JobManager = class _JobManager {
     );
     return run;
   }
+  async interruptJobForSteer(job, reason = "Interrupted for steering.", options) {
+    if (isTerminalStatus(job.status)) return true;
+    const preserveQueue = options?.preserveQueue === true;
+    job.interruptingPreserveSession = true;
+    job.cancelled = true;
+    if (!preserveQueue) {
+      job.pendingFollowups = [];
+    }
+    job.status = "cancelled";
+    job.finished_at_ms = this.now();
+    job.error = job.error ?? reason;
+    job.addEvent("status", "Cancelled", reason);
+    this.emitJobStateChange(job);
+    job.abort();
+    if (!job.liveTurnHandle && job.child) {
+      terminateChild(job.child);
+    }
+    const active = this.activeRuns.get(job.job_id);
+    if (active) {
+      let settled = false;
+      await new Promise((resolve) => {
+        let done = false;
+        const finish = (didSettle) => {
+          if (done) return;
+          done = true;
+          settled = didSettle;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => finish(false), 1800);
+        timer.unref?.();
+        void active.then(
+          () => finish(true),
+          () => finish(true)
+        );
+      });
+      if (!settled) {
+        job.interruptingPreserveSession = false;
+        await this.sessionPool.evict(job.harness_id, job.session_id);
+        if (job.child) terminateChild(job.child);
+        return await this.awaitJobSettled(job.job_id, 2500);
+      }
+    }
+    return await this.awaitJobSettled(job.job_id, 2500);
+  }
   cancelJob(job, reason) {
     if (isTerminalStatus(job.status)) {
       return { cancelled: false, status: job.status };
     }
+    job.interruptingPreserveSession = false;
+    void this.sessionPool.evict(job.harness_id, job.session_id);
     const normalizedReason = reason?.trim() || "Cancelled by user.";
+    const hadLiveHandle = Boolean(job.liveTurnHandle);
+    const child = job.child;
     job.cancelled = true;
     job.pendingFollowups = [];
-    job.abort();
     job.status = "cancelled";
     job.finished_at_ms = this.now();
     job.error = job.error ?? normalizedReason;
     job.addEvent("status", "Cancelled", normalizedReason);
     this.emitJobStateChange(job);
-    const child = job.child;
-    if (child) terminateChild(child);
+    job.abort();
+    if (child && !hadLiveHandle) {
+      terminateChild(child);
+    } else if (child) {
+      const safetyTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          terminateChild(child);
+        }
+      }, 80);
+      safetyTimer.unref?.();
+    }
     this.persistHistorySoon();
     const hasLiveChild = Boolean(child) && child.exitCode === null && child.signalCode === null;
     if (!this.activeRuns.has(job.job_id) || !hasLiveChild) {
@@ -12376,17 +17573,10 @@ var JobManager = class _JobManager {
   }
   async awaitJobSettled(jobId, timeoutMs = 4e3) {
     const boundedMs = Math.max(0, timeoutMs);
+    const deadline = Date.now() + boundedMs;
     const job = this.jobs.get(jobId);
     const active = this.activeRuns.get(jobId);
-    const initialChild = job?.child ?? null;
-    const tasks = [];
     if (active) {
-      tasks.push(active.then(() => void 0, () => void 0));
-    }
-    if (initialChild) {
-      tasks.push(waitForChildExit(initialChild, boundedMs));
-    }
-    if (tasks.length > 0) {
       let timedOut = false;
       await new Promise((resolve) => {
         let settled = false;
@@ -12399,15 +17589,17 @@ var JobManager = class _JobManager {
         };
         const timer = setTimeout(() => finish(true), boundedMs);
         timer.unref?.();
-        void Promise.all(tasks).then(
+        void active.then(
           () => finish(false),
           () => finish(false)
         );
       });
       if (timedOut) return false;
     }
-    const child = job?.child ?? initialChild;
+    const child = job?.child ?? null;
     if (!child) return true;
+    const remainingMs = Math.max(0, deadline - Date.now());
+    await waitForChildExit(child, remainingMs);
     return child.exitCode !== null || child.signalCode !== null;
   }
   cancelForShutdown(job, reason) {
@@ -12433,20 +17625,33 @@ var JobManager = class _JobManager {
     for (const job of this.jobs.values()) {
       this.cancelForShutdown(job, reason);
     }
+    void this.sessionPool.closeAll();
   }
   async shutdownAndWait(timeoutMs = 2500) {
+    const reason = "Interrupted by server shutdown / reload.";
     const activeRuns = [...this.activeRuns.values()];
     const children = [];
     for (const job of this.jobs.values()) {
       if (job.child) children.push(job.child);
     }
-    this.shutdown();
+    this.shuttingDown = true;
+    for (const job of this.jobs.values()) {
+      job.pendingFollowups = [];
+    }
+    for (const job of this.jobs.values()) {
+      this.cancelForShutdown(job, reason);
+    }
+    const poolClose = this.sessionPool.closeAll(timeoutMs);
     this.flushHistory();
     const live = children.filter(
       (child) => child.exitCode === null && child.signalCode === null
     );
     const deadline = Date.now() + Math.max(0, timeoutMs);
     const tasks = [
+      poolClose.then(
+        () => void 0,
+        () => void 0
+      ),
       ...activeRuns.map((run) => run.then(() => void 0, () => void 0)),
       ...live.map(
         (child) => waitForChildExit(child, Math.max(0, deadline - Date.now()))
@@ -12551,24 +17756,24 @@ var JobManager = class _JobManager {
 };
 
 // mcp-server/src/exec.ts
-import fs11 from "node:fs";
-import path12 from "node:path";
+import fs13 from "node:fs";
+import path15 from "node:path";
 function optionString(args, key) {
   const value = args[key];
   return typeof value === "string" ? value.trim() : "";
 }
 var MAX_CONTEXT_FILES = 32;
 function normalizeForPathCompare(value) {
-  const normalized = path12.normalize(value);
+  const normalized = path15.normalize(value);
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 function isStrictlyInsidePath(root, target) {
-  const rel = path12.relative(
+  const rel = path15.relative(
     normalizeForPathCompare(root),
     normalizeForPathCompare(target)
   );
   if (!rel || rel === ".") return false;
-  if (rel === ".." || rel.startsWith(`..${path12.sep}`) || path12.isAbsolute(rel)) {
+  if (rel === ".." || rel.startsWith(`..${path15.sep}`) || path15.isAbsolute(rel)) {
     return false;
   }
   return true;
@@ -12605,10 +17810,10 @@ function resolveContextFiles(workdir, rawFiles) {
   if (candidates.length === 0) {
     return { relativePaths: [], header: "" };
   }
-  const resolvedWorkdir = path12.resolve(workdir);
+  const resolvedWorkdir = path15.resolve(workdir);
   let realRoot;
   try {
-    realRoot = fs11.realpathSync(resolvedWorkdir);
+    realRoot = fs13.realpathSync(resolvedWorkdir);
   } catch {
     throw new Error(`Working directory cannot be resolved: ${workdir}`);
   }
@@ -12616,10 +17821,10 @@ function resolveContextFiles(workdir, rawFiles) {
   const relativePaths = [];
   const lines = [];
   for (const candidate of candidates) {
-    const target = path12.resolve(resolvedWorkdir, candidate);
+    const target = path15.resolve(resolvedWorkdir, candidate);
     let stat;
     try {
-      stat = fs11.statSync(target);
+      stat = fs13.statSync(target);
     } catch {
       throw new Error(`Context file does not exist: ${candidate}`);
     }
@@ -12628,16 +17833,16 @@ function resolveContextFiles(workdir, rawFiles) {
     }
     let realTarget;
     try {
-      realTarget = fs11.realpathSync(target);
+      realTarget = fs13.realpathSync(target);
     } catch {
       throw new Error(`Context file cannot be resolved: ${candidate}`);
     }
     if (!isStrictlyInsidePath(realRoot, realTarget)) {
       throw new Error(`Refusing context file outside workdir: ${candidate}`);
     }
-    const relRaw = path12.relative(resolvedWorkdir, target);
+    const relRaw = path15.relative(resolvedWorkdir, target);
     const rel = relRaw.split(/[\\/]+/).join("/");
-    if (!rel || rel === "." || rel === ".." || rel.startsWith("../") || path12.isAbsolute(rel)) {
+    if (!rel || rel === "." || rel === ".." || rel.startsWith("../") || path15.isAbsolute(rel)) {
       throw new Error(`Refusing context file outside workdir: ${candidate}`);
     }
     if (seen.has(rel)) continue;
@@ -12710,7 +17915,7 @@ function resolveWorkdir(rawArgs) {
   if (!raw) {
     return { workdir: process.cwd(), explicit: false };
   }
-  const resolved = path12.resolve(raw);
+  const resolved = path15.resolve(raw);
   if (!isDirectory(resolved)) {
     throw new Error(`Working directory does not exist: ${raw}`);
   }
@@ -12957,6 +18162,242 @@ function mergeResolvedEnv(resolvedEnv, harnessEnv) {
   if (!resolvedEnv && !harnessEnv) return void 0;
   return { ...resolvedEnv ?? {}, ...harnessEnv ?? {} };
 }
+var AMP_BIDIRECTIONAL_MODES = /* @__PURE__ */ new Set([
+  "smart",
+  "rush",
+  "deep",
+  "free",
+  "large"
+]);
+function filterPiRpcExtraArgs(extraArgs) {
+  if (!extraArgs?.length) return [];
+  const filtered = [];
+  for (let i = 0; i < extraArgs.length; i += 1) {
+    const arg = extraArgs[i];
+    if (arg === "--print" || arg === "-p") continue;
+    if (arg === "--mode") {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--mode=")) continue;
+    filtered.push(arg);
+  }
+  return filtered;
+}
+function filterClaudeStreamExtraArgs(extraArgs) {
+  if (!extraArgs?.length) return [];
+  const filtered = [];
+  for (let i = 0; i < extraArgs.length; i += 1) {
+    const arg = extraArgs[i];
+    if (arg === "--input-format" || arg === "--output-format") {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--input-format=") || arg.startsWith("--output-format=")) {
+      continue;
+    }
+    filtered.push(arg);
+  }
+  return filtered;
+}
+function resolveCommandResolvedPath(command) {
+  const first = command[0];
+  if (!first) return void 0;
+  if (command.length > 1) {
+    const base = path15.basename(first).toLowerCase();
+    if (base === "node" || base === "node.exe" || path15.resolve(first) === path15.resolve(process.execPath)) {
+      return command[1];
+    }
+  }
+  return first;
+}
+function probeHarnessCapability(params) {
+  const { harness, command, sandbox, env } = params;
+  let capability = null;
+  try {
+    capability = probeBidirectionalCapability({
+      backend: harness.type,
+      command,
+      resolvedPath: resolveCommandResolvedPath(command),
+      sandbox,
+      env,
+      transportPreference: harness.transport
+    });
+  } catch {
+    capability = null;
+  }
+  if (harness.transport === "oneshot") return null;
+  return capability;
+}
+function allowOneShotFallbackFor(harness) {
+  return harness.type !== "acp" && harness.transport !== "bidirectional";
+}
+function createAcpBidirectionalSpec(params) {
+  const { harness, command, capability, extraArgs, validateOneShotFallback } = params;
+  return {
+    protocol: "acp",
+    createCommand: () => [
+      ...command,
+      ...capability.modeArgs ?? [],
+      ...extraArgs ?? []
+    ],
+    resolvedPath: resolveCommandResolvedPath(command),
+    allowOneShotFallback: allowOneShotFallbackFor(harness),
+    ...validateOneShotFallback ? { validateOneShotFallback } : {}
+  };
+}
+function createClaudeBidirectionalSpec(params) {
+  const {
+    command,
+    capability,
+    model,
+    effort,
+    sandbox,
+    resume,
+    sessionId,
+    extraArgs,
+    allowOneShotFallback
+  } = params;
+  return {
+    protocol: "claude-stream-json",
+    createCommand: () => {
+      const args = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        ...model && model.toLowerCase() !== "default" ? ["--model", model] : []
+      ];
+      if (capability.features?.claudeReplayUserMessages) {
+        args.push("--replay-user-messages");
+      }
+      if (effort && !resume) {
+        args.push("--effort", effort);
+      }
+      if (sandbox === "read-only") {
+        args.push(
+          "--permission-mode",
+          "plan",
+          "--allowedTools",
+          CLAUDE_READ_ONLY_ALLOWED_TOOLS.join(",")
+        );
+      } else if (sandbox === "danger-full-access") {
+        args.push("--dangerously-skip-permissions");
+      } else if (sandbox === "workspace-write") {
+        args.push("--permission-mode", "acceptEdits");
+      }
+      if (sandbox !== "danger-full-access") {
+        if (capability.features?.claudePermissionPromptTool) {
+          args.push("--permission-prompt-tool", "stdio");
+        } else if (capability.features?.claudePermissionPromptsHost) {
+          args.push("--permission-prompts", "host");
+        }
+      }
+      if (resume) {
+        if (sessionId) {
+          args.push("--resume", sessionId);
+        } else {
+          args.push("--continue");
+        }
+      }
+      args.push(...filterClaudeStreamExtraArgs(extraArgs));
+      return [...command, ...args];
+    },
+    resolvedPath: resolveCommandResolvedPath(command),
+    allowOneShotFallback
+  };
+}
+function createQwenBidirectionalSpec(params) {
+  const {
+    command,
+    capability,
+    model,
+    sandbox,
+    resume,
+    sessionId,
+    extraArgs,
+    allowOneShotFallback
+  } = params;
+  return {
+    protocol: "qwen-stream-json",
+    createCommand: () => [
+      ...command,
+      "-p",
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--include-partial-messages",
+      ...model && model.toLowerCase() !== "default" ? ["-m", model] : [],
+      ...sandbox === "read-only" ? ["--approval-mode", "plan"] : sandbox === "workspace-write" ? ["--approval-mode", "auto-edit"] : sandbox === "danger-full-access" ? ["--yolo"] : [],
+      ...resume ? ["--resume", sessionId || "latest"] : [],
+      ...extraArgs ?? []
+    ],
+    resolvedPath: resolveCommandResolvedPath(command),
+    allowOneShotFallback
+  };
+}
+function createAmpBidirectionalSpec(params) {
+  const {
+    command,
+    capability: _capability,
+    model,
+    sandbox,
+    resume,
+    sessionId,
+    extraArgs,
+    allowOneShotFallback
+  } = params;
+  return {
+    protocol: "amp-stream-json",
+    createCommand: () => [
+      ...command,
+      ...resume ? [
+        "threads",
+        "continue",
+        ...sessionId ? [sessionId] : []
+      ] : [],
+      "--execute",
+      "--stream-json",
+      "--stream-json-input",
+      ...model && AMP_BIDIRECTIONAL_MODES.has(model.toLowerCase()) ? ["--mode", model.toLowerCase()] : [],
+      ...sandbox === "danger-full-access" ? ["--dangerously-allow-all"] : [],
+      ...extraArgs ?? []
+    ],
+    resolvedPath: resolveCommandResolvedPath(command),
+    allowOneShotFallback
+  };
+}
+function createDroidBidirectionalSpec(params) {
+  const {
+    command,
+    capability: _capability,
+    model,
+    effort,
+    sandbox,
+    extraArgs,
+    allowOneShotFallback
+  } = params;
+  return {
+    protocol: "droid-jsonrpc",
+    createCommand: () => [
+      ...command,
+      "exec",
+      "--input-format",
+      "stream-jsonrpc",
+      "--output-format",
+      "stream-jsonrpc",
+      ...model && model.toLowerCase() !== "default" ? ["-m", model] : [],
+      ...effort ? ["--reasoning-effort", effort] : [],
+      ...sandbox === "workspace-write" ? ["--auto", "medium"] : sandbox === "danger-full-access" ? ["--auto", "high"] : [],
+      ...extraArgs ?? []
+    ],
+    resolvedPath: resolveCommandResolvedPath(command),
+    allowOneShotFallback
+  };
+}
 function prepareExec(args, env = process.env, configInput, internal = {}) {
   const rawPrompt = optionString(args, "prompt");
   if (!rawPrompt) {
@@ -13089,11 +18530,50 @@ ${rawPrompt}` : rawPrompt;
         sandbox,
         extraArgs
       });
-      return makePreparedRun(base, () => [...piCommand, ...piArgs]);
+      const piCap = probeHarnessCapability({
+        harness,
+        command: piCommand,
+        sandbox,
+        env: resolveEnv
+      });
+      const bidirectional = piCap?.protocol === "pi-rpc" ? {
+        protocol: "pi-rpc",
+        createCommand: () => [
+          ...piCommand,
+          "--mode",
+          "rpc",
+          ...model && model.toLowerCase() !== "default" ? ["--model", model] : [],
+          ...effort ? ["--thinking", effort] : [],
+          ...sandbox === "read-only" ? ["--tools", "read,grep,find,ls"] : [],
+          ...filterPiRpcExtraArgs(extraArgs)
+        ],
+        resolvedPath: resolveCommandResolvedPath(piCommand),
+        allowOneShotFallback: allowOneShotFallbackFor(harness)
+      } : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...piCommand,
+        ...piArgs
+      ]);
     }
     case "codex": {
       const codexCommand = findCodexCommand(resolveEnv, harness.command);
-      return makePreparedRun(base, (self, outFile) => {
+      const codexCap = probeHarnessCapability({
+        harness,
+        command: codexCommand,
+        sandbox,
+        env: resolveEnv
+      });
+      const bidirectional = codexCap?.protocol === "codex-app-server" ? {
+        protocol: "codex-app-server",
+        createCommand: () => [
+          ...codexCommand,
+          ...codexCap.modeArgs ?? [],
+          ...extraArgs ?? []
+        ],
+        resolvedPath: resolveCommandResolvedPath(codexCommand),
+        allowOneShotFallback: allowOneShotFallbackFor(harness)
+      } : null;
+      return makePreparedRun({ ...base, bidirectional }, (self, outFile) => {
         if (!outFile) {
           throw new Error("Codex execution requires a temporary output file.");
         }
@@ -13124,42 +18604,122 @@ ${rawPrompt}` : rawPrompt;
         sandbox: claudeSandbox,
         extraArgs
       });
+      const claudeCap = probeHarnessCapability({
+        harness,
+        command: claudeCommand,
+        sandbox,
+        env: resolveEnv
+      });
+      const bidirectional = claudeCap?.protocol === "claude-stream-json" ? createClaudeBidirectionalSpec({
+        command: claudeCommand,
+        capability: claudeCap,
+        model,
+        effort,
+        sandbox: claudeSandbox,
+        resume: false,
+        sessionId: null,
+        extraArgs,
+        allowOneShotFallback: allowOneShotFallbackFor(harness)
+      }) : null;
       return makePreparedRun(
-        { ...base, sandbox: claudeSandbox },
+        { ...base, sandbox: claudeSandbox, bidirectional },
         () => [...claudeCommand, ...claudeArgs]
       );
     }
     case "gemini": {
-      assertGeminiSandbox(sandbox);
       const geminiCommand = findGeminiCommand(resolveEnv, harness);
-      const geminiArgs = buildGeminiArgs({
-        model,
-        effort,
+      const geminiCap = probeHarnessCapability({
+        harness,
+        command: geminiCommand,
         sandbox,
-        extraArgs,
-        prompt: promptMode === "arg" ? prompt : void 0
+        env: resolveEnv
       });
-      return makePreparedRun(base, () => [...geminiCommand, ...geminiArgs]);
+      const geminiAcp = geminiCap?.protocol === "acp";
+      let geminiOneShotArgs = null;
+      if (!geminiAcp) {
+        assertGeminiSandbox(sandbox);
+        geminiOneShotArgs = buildGeminiArgs({
+          model,
+          effort,
+          sandbox,
+          extraArgs,
+          prompt: promptMode === "arg" ? prompt : void 0
+        });
+      }
+      const bidirectional = geminiAcp && geminiCap ? createAcpBidirectionalSpec({
+        harness,
+        command: geminiCommand,
+        capability: geminiCap,
+        extraArgs,
+        validateOneShotFallback: () => assertGeminiSandbox(sandbox)
+      }) : null;
+      return makePreparedRun({ ...base, bidirectional }, () => {
+        assertGeminiSandbox(sandbox);
+        const args2 = geminiOneShotArgs ?? buildGeminiArgs({
+          model,
+          effort,
+          sandbox,
+          extraArgs,
+          prompt: promptMode === "arg" ? prompt : void 0
+        });
+        return [...geminiCommand, ...args2];
+      });
     }
     case "opencode": {
-      assertOpencodeSandbox(sandbox);
       const opencodeCommand = findOpencodeCommand(resolveEnv, harness);
-      const opencodeArgs = buildOpencodeArgs({
-        model,
-        effort,
+      const opencodeCap = probeHarnessCapability({
+        harness,
+        command: opencodeCommand,
         sandbox,
-        extraArgs
+        env: resolveEnv
       });
-      return makePreparedRun(base, () => [
-        ...opencodeCommand,
-        ...opencodeArgs
-      ]);
+      const opencodeAcp = opencodeCap?.protocol === "acp";
+      let opencodeOneShotArgs = null;
+      if (!opencodeAcp) {
+        assertOpencodeSandbox(sandbox);
+        opencodeOneShotArgs = buildOpencodeArgs({
+          model,
+          effort,
+          sandbox,
+          extraArgs
+        });
+      }
+      const bidirectional = opencodeAcp && opencodeCap ? createAcpBidirectionalSpec({
+        harness,
+        command: opencodeCommand,
+        capability: opencodeCap,
+        extraArgs,
+        validateOneShotFallback: () => assertOpencodeSandbox(sandbox)
+      }) : null;
+      return makePreparedRun({ ...base, bidirectional }, () => {
+        assertOpencodeSandbox(sandbox);
+        const args2 = opencodeOneShotArgs ?? buildOpencodeArgs({
+          model,
+          effort,
+          sandbox,
+          extraArgs
+        });
+        return [...opencodeCommand, ...args2];
+      });
     }
     case "dsh": {
       const resolved = findDshCommand(resolveEnv, harness.command);
+      const dshCap = probeHarnessCapability({
+        harness,
+        command: resolved.command,
+        sandbox,
+        env: resolveEnv
+      });
+      const bidirectional = dshCap?.protocol === "acp" ? createAcpBidirectionalSpec({
+        harness,
+        command: resolved.command,
+        capability: dshCap,
+        extraArgs
+      }) : null;
       const dshBase = {
         ...base,
-        envOverrides: mergeResolvedEnv(resolved.env, harness.env)
+        envOverrides: mergeResolvedEnv(resolved.env, harness.env),
+        bidirectional
       };
       return makePreparedRun(dshBase, (self, patchFile) => {
         if (!patchFile) {
@@ -13184,32 +18744,80 @@ ${rawPrompt}` : rawPrompt;
       });
     }
     case "copilot": {
-      assertCopilotSandbox(sandbox);
       const copilotCommand = findCopilotCommand(resolveEnv, harness.command);
-      const copilotArgs = buildCopilotArgs({
-        model,
-        effort,
+      const copilotCap = probeHarnessCapability({
+        harness,
+        command: copilotCommand,
         sandbox,
-        prompt,
-        extraArgs
+        env: resolveEnv
       });
+      const copilotAcp = copilotCap?.protocol === "acp";
+      let copilotOneShotArgs = null;
+      if (!copilotAcp) {
+        assertCopilotSandbox(sandbox);
+        copilotOneShotArgs = buildCopilotArgs({
+          model,
+          effort,
+          sandbox,
+          prompt,
+          extraArgs
+        });
+      }
+      const bidirectional = copilotAcp && copilotCap ? createAcpBidirectionalSpec({
+        harness,
+        command: copilotCommand,
+        capability: copilotCap,
+        extraArgs,
+        validateOneShotFallback: () => assertCopilotSandbox(sandbox)
+      }) : null;
       return makePreparedRun(
-        { ...base, promptMode: "arg" },
-        () => [...copilotCommand, ...copilotArgs]
+        { ...base, promptMode: "arg", bidirectional },
+        () => {
+          assertCopilotSandbox(sandbox);
+          const args2 = copilotOneShotArgs ?? buildCopilotArgs({
+            model,
+            effort,
+            sandbox,
+            prompt,
+            extraArgs
+          });
+          return [...copilotCommand, ...args2];
+        }
       );
     }
     case "cursor": {
       const cursorCommand = findCursorCommand(resolveEnv, harness.command);
+      const cursorCap = probeHarnessCapability({
+        harness,
+        command: cursorCommand,
+        sandbox,
+        env: resolveEnv
+      });
       const cursorArgs = buildCursorArgs({
         model,
         effort,
         sandbox,
         extraArgs
       });
-      return makePreparedRun(base, () => [...cursorCommand, ...cursorArgs]);
+      const bidirectional = cursorCap?.protocol === "acp" ? createAcpBidirectionalSpec({
+        harness,
+        command: cursorCommand,
+        capability: cursorCap,
+        extraArgs
+      }) : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...cursorCommand,
+        ...cursorArgs
+      ]);
     }
     case "qwen": {
       const qwenCommand = findQwenCommand(resolveEnv, harness.command);
+      const qwenCap = probeHarnessCapability({
+        harness,
+        command: qwenCommand,
+        sandbox,
+        env: resolveEnv
+      });
       const qwenArgs = buildQwenArgs({
         model,
         effort,
@@ -13217,32 +18825,90 @@ ${rawPrompt}` : rawPrompt;
         extraArgs,
         prompt: promptMode === "arg" ? prompt : void 0
       });
-      return makePreparedRun(base, () => [...qwenCommand, ...qwenArgs]);
+      const bidirectional = qwenCap?.protocol === "qwen-stream-json" ? createQwenBidirectionalSpec({
+        command: qwenCommand,
+        capability: qwenCap,
+        model,
+        sandbox,
+        resume: false,
+        sessionId: null,
+        extraArgs,
+        allowOneShotFallback: allowOneShotFallbackFor(harness)
+      }) : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...qwenCommand,
+        ...qwenArgs
+      ]);
     }
     case "kimi": {
-      assertKimiSandbox(sandbox);
       const kimiCommand = findKimiCommand(resolveEnv, harness.command);
-      const kimiArgs = buildKimiArgs({
-        model,
-        effort,
+      const kimiCap = probeHarnessCapability({
+        harness,
+        command: kimiCommand,
         sandbox,
-        prompt,
-        extraArgs
+        env: resolveEnv
       });
+      const kimiAcp = kimiCap?.protocol === "acp";
+      let kimiOneShotArgs = null;
+      if (!kimiAcp) {
+        assertKimiSandbox(sandbox);
+        kimiOneShotArgs = buildKimiArgs({
+          model,
+          effort,
+          sandbox,
+          prompt,
+          extraArgs
+        });
+      }
+      const bidirectional = kimiAcp && kimiCap ? createAcpBidirectionalSpec({
+        harness,
+        command: kimiCommand,
+        capability: kimiCap,
+        extraArgs,
+        validateOneShotFallback: () => assertKimiSandbox(sandbox)
+      }) : null;
       return makePreparedRun(
-        { ...base, promptMode: "arg" },
-        () => [...kimiCommand, ...kimiArgs]
+        { ...base, promptMode: "arg", bidirectional },
+        () => {
+          assertKimiSandbox(sandbox);
+          const args2 = kimiOneShotArgs ?? buildKimiArgs({
+            model,
+            effort,
+            sandbox,
+            prompt,
+            extraArgs
+          });
+          return [...kimiCommand, ...args2];
+        }
       );
     }
     case "droid": {
       const droidCommand = findDroidCommand(resolveEnv, harness.command);
+      const droidCap = probeHarnessCapability({
+        harness,
+        command: droidCommand,
+        sandbox,
+        env: resolveEnv
+      });
       const droidArgs = buildDroidArgs({
         model,
         effort,
         sandbox,
         extraArgs
       });
-      return makePreparedRun(base, () => [...droidCommand, ...droidArgs]);
+      const bidirectional = droidCap?.protocol === "droid-jsonrpc" ? createDroidBidirectionalSpec({
+        command: droidCommand,
+        capability: droidCap,
+        model,
+        effort,
+        sandbox,
+        extraArgs,
+        allowOneShotFallback: allowOneShotFallbackFor(harness)
+      }) : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...droidCommand,
+        ...droidArgs
+      ]);
     }
     case "amp": {
       assertAmpSandbox(sandbox);
@@ -13253,29 +18919,84 @@ ${rawPrompt}` : rawPrompt;
         sandbox,
         extraArgs
       });
-      return makePreparedRun(base, () => [...ampCommand, ...ampArgs]);
+      const ampCap = probeHarnessCapability({
+        harness,
+        command: ampCommand,
+        sandbox,
+        env: resolveEnv
+      });
+      const bidirectional = ampCap?.protocol === "amp-stream-json" ? createAmpBidirectionalSpec({
+        command: ampCommand,
+        capability: ampCap,
+        model,
+        sandbox,
+        resume: false,
+        sessionId: null,
+        extraArgs,
+        allowOneShotFallback: allowOneShotFallbackFor(harness)
+      }) : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...ampCommand,
+        ...ampArgs
+      ]);
     }
     case "goose": {
-      assertGooseSandbox(sandbox);
       const gooseCommand = findGooseCommand(resolveEnv, harness.command);
-      const gooseArgs = buildGooseArgs({
-        model,
-        effort,
+      const gooseCap = probeHarnessCapability({
+        harness,
+        command: gooseCommand,
         sandbox,
-        extraArgs
+        env: resolveEnv
       });
+      const gooseAcp = gooseCap?.protocol === "acp";
+      let gooseOneShotArgs = null;
+      if (!gooseAcp) {
+        assertGooseSandbox(sandbox);
+        gooseOneShotArgs = buildGooseArgs({
+          model,
+          effort,
+          sandbox,
+          extraArgs
+        });
+      }
+      const bidirectional = gooseAcp && gooseCap ? createAcpBidirectionalSpec({
+        harness,
+        command: gooseCommand,
+        capability: gooseCap,
+        extraArgs,
+        validateOneShotFallback: () => assertGooseSandbox(sandbox)
+      }) : null;
       const gooseBase = {
         ...base,
-        envOverrides: mergeResolvedEnv({ GOOSE_MODE: "auto" }, harness.env)
+        envOverrides: mergeResolvedEnv({ GOOSE_MODE: "auto" }, harness.env),
+        bidirectional
       };
-      return makePreparedRun(gooseBase, () => [
-        ...gooseCommand,
-        ...gooseArgs
-      ]);
+      return makePreparedRun(gooseBase, () => {
+        assertGooseSandbox(sandbox);
+        const args2 = gooseOneShotArgs ?? buildGooseArgs({
+          model,
+          effort,
+          sandbox,
+          extraArgs
+        });
+        return [...gooseCommand, ...args2];
+      });
     }
     case "acp": {
       const acpCommand = findAcpCommand(harness, resolveEnv);
-      return makePreparedRun(base, () => [
+      const acpCap = probeHarnessCapability({
+        harness,
+        command: acpCommand,
+        sandbox,
+        env: resolveEnv
+      });
+      const bidirectional = acpCap?.protocol === "acp" ? createAcpBidirectionalSpec({
+        harness,
+        command: acpCommand,
+        capability: acpCap,
+        extraArgs
+      }) : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
         ...acpCommand,
         ...extraArgs ?? []
       ]);
@@ -13361,7 +19082,7 @@ function prepareResume(args, env = process.env, sessions, configInput) {
   const effort = effortResult.effort;
   const { workdir, explicit: explicitWorkdir } = resolveWorkdir(args);
   const recordedWorktree = recorded?.worktree ?? null;
-  const worktree = explicitWorkdir && recordedWorktree && normalizeForPathCompare(path12.resolve(workdir)) !== normalizeForPathCompare(path12.resolve(recordedWorktree)) ? null : recordedWorktree;
+  const worktree = explicitWorkdir && recordedWorktree && normalizeForPathCompare(path15.resolve(workdir)) !== normalizeForPathCompare(path15.resolve(recordedWorktree)) ? null : recordedWorktree;
   const allowUserGatedEffort = args.allow_user_gated_effort === true;
   if ((recorded?.role === "advisor" || profile?.role === "advisor") && effort && !allowUserGatedEffort) {
     const policy = config.policy;
@@ -13400,7 +19121,7 @@ function prepareResume(args, env = process.env, sessions, configInput) {
     agent_name: resolveRequestedAgentName(args) ?? recorded?.agent_name ?? null,
     workdir,
     worktree,
-    cwd: workdir,
+    cwd: worktree ?? workdir,
     sandbox,
     resumeSessionId: sessionId,
     promptMode,
@@ -13423,11 +19144,51 @@ function prepareResume(args, env = process.env, sessions, configInput) {
         sessionId,
         extraArgs
       });
-      return makePreparedRun(base, () => [...piCommand, ...piArgs]);
+      const piCap = probeHarnessCapability({
+        harness,
+        command: piCommand,
+        sandbox,
+        env: resolveEnv
+      });
+      const bidirectional = piCap?.protocol === "pi-rpc" ? {
+        protocol: "pi-rpc",
+        createCommand: () => [
+          ...piCommand,
+          "--mode",
+          "rpc",
+          ...model && model.toLowerCase() !== "default" ? ["--model", model] : [],
+          ...effort ? ["--thinking", effort] : [],
+          ...sandbox === "read-only" ? ["--tools", "read,grep,find,ls"] : [],
+          ...sessionId ? ["--session", sessionId] : ["--continue"],
+          ...filterPiRpcExtraArgs(extraArgs)
+        ],
+        resolvedPath: resolveCommandResolvedPath(piCommand),
+        allowOneShotFallback: allowOneShotFallbackFor(harness)
+      } : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...piCommand,
+        ...piArgs
+      ]);
     }
     case "codex": {
       const codexCommand = findCodexCommand(resolveEnv, harness.command);
-      return makePreparedRun(base, (_self, outFile) => {
+      const codexCap = probeHarnessCapability({
+        harness,
+        command: codexCommand,
+        sandbox,
+        env: resolveEnv
+      });
+      const bidirectional = codexCap?.protocol === "codex-app-server" ? {
+        protocol: "codex-app-server",
+        createCommand: () => [
+          ...codexCommand,
+          ...codexCap.modeArgs ?? [],
+          ...extraArgs ?? []
+        ],
+        resolvedPath: resolveCommandResolvedPath(codexCommand),
+        allowOneShotFallback: allowOneShotFallbackFor(harness)
+      } : null;
+      return makePreparedRun({ ...base, bidirectional }, (_self, outFile) => {
         if (!outFile) {
           throw new Error("Codex resume requires a temporary output file.");
         }
@@ -13459,49 +19220,133 @@ function prepareResume(args, env = process.env, sessions, configInput) {
         sessionId,
         extraArgs
       });
+      const claudeCap = probeHarnessCapability({
+        harness,
+        command: claudeCommand,
+        sandbox,
+        env: resolveEnv
+      });
+      const bidirectional = claudeCap?.protocol === "claude-stream-json" ? createClaudeBidirectionalSpec({
+        command: claudeCommand,
+        capability: claudeCap,
+        model,
+        effort,
+        sandbox: claudeSandbox,
+        resume: true,
+        sessionId,
+        extraArgs,
+        allowOneShotFallback: allowOneShotFallbackFor(harness)
+      }) : null;
       return makePreparedRun(
-        { ...base, sandbox: claudeSandbox },
+        { ...base, sandbox: claudeSandbox, bidirectional },
         () => [...claudeCommand, ...claudeArgs]
       );
     }
     case "gemini": {
-      assertGeminiSandbox(sandbox);
       const geminiCommand = findGeminiCommand(resolveEnv, harness);
-      const geminiArgs = buildGeminiArgs({
-        model,
-        effort,
+      const geminiCap = probeHarnessCapability({
+        harness,
+        command: geminiCommand,
         sandbox,
-        resume: true,
-        sessionId,
-        extraArgs,
-        prompt: promptMode === "arg" ? prompt : void 0
+        env: resolveEnv
       });
-      return makePreparedRun(base, () => [...geminiCommand, ...geminiArgs]);
+      const geminiAcp = geminiCap?.protocol === "acp";
+      let geminiOneShotArgs = null;
+      if (!geminiAcp) {
+        assertGeminiSandbox(sandbox);
+        geminiOneShotArgs = buildGeminiArgs({
+          model,
+          effort,
+          sandbox,
+          resume: true,
+          sessionId,
+          extraArgs,
+          prompt: promptMode === "arg" ? prompt : void 0
+        });
+      }
+      const bidirectional = geminiAcp && geminiCap ? createAcpBidirectionalSpec({
+        harness,
+        command: geminiCommand,
+        capability: geminiCap,
+        extraArgs,
+        validateOneShotFallback: () => assertGeminiSandbox(sandbox)
+      }) : null;
+      return makePreparedRun({ ...base, bidirectional }, () => {
+        assertGeminiSandbox(sandbox);
+        const args2 = geminiOneShotArgs ?? buildGeminiArgs({
+          model,
+          effort,
+          sandbox,
+          resume: true,
+          sessionId,
+          extraArgs,
+          prompt: promptMode === "arg" ? prompt : void 0
+        });
+        return [...geminiCommand, ...args2];
+      });
     }
     case "opencode": {
-      assertOpencodeSandbox(sandbox);
       const opencodeCommand = findOpencodeCommand(resolveEnv, harness);
-      const opencodeArgs = buildOpencodeArgs({
-        model,
-        effort,
+      const opencodeCap = probeHarnessCapability({
+        harness,
+        command: opencodeCommand,
         sandbox,
-        resume: true,
-        sessionId,
-        extraArgs
+        env: resolveEnv
       });
-      return makePreparedRun(base, () => [
-        ...opencodeCommand,
-        ...opencodeArgs
-      ]);
+      const opencodeAcp = opencodeCap?.protocol === "acp";
+      let opencodeOneShotArgs = null;
+      if (!opencodeAcp) {
+        assertOpencodeSandbox(sandbox);
+        opencodeOneShotArgs = buildOpencodeArgs({
+          model,
+          effort,
+          sandbox,
+          resume: true,
+          sessionId,
+          extraArgs
+        });
+      }
+      const bidirectional = opencodeAcp && opencodeCap ? createAcpBidirectionalSpec({
+        harness,
+        command: opencodeCommand,
+        capability: opencodeCap,
+        extraArgs,
+        validateOneShotFallback: () => assertOpencodeSandbox(sandbox)
+      }) : null;
+      return makePreparedRun({ ...base, bidirectional }, () => {
+        assertOpencodeSandbox(sandbox);
+        const args2 = opencodeOneShotArgs ?? buildOpencodeArgs({
+          model,
+          effort,
+          sandbox,
+          resume: true,
+          sessionId,
+          extraArgs
+        });
+        return [...opencodeCommand, ...args2];
+      });
     }
     case "dsh": {
       if (!sessionId) {
         throw new Error(DSH_RESUME_SESSION_REQUIRED_ERROR);
       }
       const resolved = findDshCommand(resolveEnv, harness.command);
+      const dshCap = probeHarnessCapability({
+        harness,
+        command: resolved.command,
+        sandbox,
+        env: resolveEnv
+      });
+      const bidirectional = dshCap?.protocol === "acp" ? createAcpBidirectionalSpec({
+        harness,
+        command: resolved.command,
+        capability: dshCap,
+        extraArgs
+      }) : null;
       const dshBase = {
         ...base,
-        envOverrides: mergeResolvedEnv(resolved.env, harness.env)
+        envOverrides: mergeResolvedEnv(resolved.env, harness.env),
+        bidirectional
       };
       return makePreparedRun(dshBase, (self, patchFile) => {
         if (!patchFile) {
@@ -13528,24 +19373,59 @@ function prepareResume(args, env = process.env, sessions, configInput) {
       });
     }
     case "copilot": {
-      assertCopilotSandbox(sandbox);
       const copilotCommand = findCopilotCommand(resolveEnv, harness.command);
-      const copilotArgs = buildCopilotArgs({
-        model,
-        effort,
+      const copilotCap = probeHarnessCapability({
+        harness,
+        command: copilotCommand,
         sandbox,
-        resume: true,
-        sessionId,
-        prompt,
-        extraArgs
+        env: resolveEnv
       });
+      const copilotAcp = copilotCap?.protocol === "acp";
+      let copilotOneShotArgs = null;
+      if (!copilotAcp) {
+        assertCopilotSandbox(sandbox);
+        copilotOneShotArgs = buildCopilotArgs({
+          model,
+          effort,
+          sandbox,
+          resume: true,
+          sessionId,
+          prompt,
+          extraArgs
+        });
+      }
+      const bidirectional = copilotAcp && copilotCap ? createAcpBidirectionalSpec({
+        harness,
+        command: copilotCommand,
+        capability: copilotCap,
+        extraArgs,
+        validateOneShotFallback: () => assertCopilotSandbox(sandbox)
+      }) : null;
       return makePreparedRun(
-        { ...base, promptMode: "arg" },
-        () => [...copilotCommand, ...copilotArgs]
+        { ...base, promptMode: "arg", bidirectional },
+        () => {
+          assertCopilotSandbox(sandbox);
+          const args2 = copilotOneShotArgs ?? buildCopilotArgs({
+            model,
+            effort,
+            sandbox,
+            resume: true,
+            sessionId,
+            prompt,
+            extraArgs
+          });
+          return [...copilotCommand, ...args2];
+        }
       );
     }
     case "cursor": {
       const cursorCommand = findCursorCommand(resolveEnv, harness.command);
+      const cursorCap = probeHarnessCapability({
+        harness,
+        command: cursorCommand,
+        sandbox,
+        env: resolveEnv
+      });
       const cursorArgs = buildCursorArgs({
         model,
         effort,
@@ -13554,10 +19434,25 @@ function prepareResume(args, env = process.env, sessions, configInput) {
         sessionId,
         extraArgs
       });
-      return makePreparedRun(base, () => [...cursorCommand, ...cursorArgs]);
+      const bidirectional = cursorCap?.protocol === "acp" ? createAcpBidirectionalSpec({
+        harness,
+        command: cursorCommand,
+        capability: cursorCap,
+        extraArgs
+      }) : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...cursorCommand,
+        ...cursorArgs
+      ]);
     }
     case "qwen": {
       const qwenCommand = findQwenCommand(resolveEnv, harness.command);
+      const qwenCap = probeHarnessCapability({
+        harness,
+        command: qwenCommand,
+        sandbox,
+        env: resolveEnv
+      });
       const qwenArgs = buildQwenArgs({
         model,
         effort,
@@ -13567,23 +19462,65 @@ function prepareResume(args, env = process.env, sessions, configInput) {
         extraArgs,
         prompt: promptMode === "arg" ? prompt : void 0
       });
-      return makePreparedRun(base, () => [...qwenCommand, ...qwenArgs]);
-    }
-    case "kimi": {
-      assertKimiSandbox(sandbox);
-      const kimiCommand = findKimiCommand(resolveEnv, harness.command);
-      const kimiArgs = buildKimiArgs({
+      const bidirectional = qwenCap?.protocol === "qwen-stream-json" ? createQwenBidirectionalSpec({
+        command: qwenCommand,
+        capability: qwenCap,
         model,
-        effort,
         sandbox,
         resume: true,
         sessionId,
-        prompt,
-        extraArgs
+        extraArgs,
+        allowOneShotFallback: allowOneShotFallbackFor(harness)
+      }) : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...qwenCommand,
+        ...qwenArgs
+      ]);
+    }
+    case "kimi": {
+      const kimiCommand = findKimiCommand(resolveEnv, harness.command);
+      const kimiCap = probeHarnessCapability({
+        harness,
+        command: kimiCommand,
+        sandbox,
+        env: resolveEnv
       });
+      const kimiAcp = kimiCap?.protocol === "acp";
+      let kimiOneShotArgs = null;
+      if (!kimiAcp) {
+        assertKimiSandbox(sandbox);
+        kimiOneShotArgs = buildKimiArgs({
+          model,
+          effort,
+          sandbox,
+          resume: true,
+          sessionId,
+          prompt,
+          extraArgs
+        });
+      }
+      const bidirectional = kimiAcp && kimiCap ? createAcpBidirectionalSpec({
+        harness,
+        command: kimiCommand,
+        capability: kimiCap,
+        extraArgs,
+        validateOneShotFallback: () => assertKimiSandbox(sandbox)
+      }) : null;
       return makePreparedRun(
-        { ...base, promptMode: "arg" },
-        () => [...kimiCommand, ...kimiArgs]
+        { ...base, promptMode: "arg", bidirectional },
+        () => {
+          assertKimiSandbox(sandbox);
+          const args2 = kimiOneShotArgs ?? buildKimiArgs({
+            model,
+            effort,
+            sandbox,
+            resume: true,
+            sessionId,
+            prompt,
+            extraArgs
+          });
+          return [...kimiCommand, ...args2];
+        }
       );
     }
     case "droid": {
@@ -13591,6 +19528,12 @@ function prepareResume(args, env = process.env, sessions, configInput) {
         throw new Error(DROID_RESUME_SESSION_REQUIRED_ERROR);
       }
       const droidCommand = findDroidCommand(resolveEnv, harness.command);
+      const droidCap = probeHarnessCapability({
+        harness,
+        command: droidCommand,
+        sandbox,
+        env: resolveEnv
+      });
       const droidArgs = buildDroidArgs({
         model,
         effort,
@@ -13599,7 +19542,19 @@ function prepareResume(args, env = process.env, sessions, configInput) {
         sessionId,
         extraArgs
       });
-      return makePreparedRun(base, () => [...droidCommand, ...droidArgs]);
+      const bidirectional = droidCap?.protocol === "droid-jsonrpc" ? createDroidBidirectionalSpec({
+        command: droidCommand,
+        capability: droidCap,
+        model,
+        effort,
+        sandbox,
+        extraArgs,
+        allowOneShotFallback: allowOneShotFallbackFor(harness)
+      }) : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...droidCommand,
+        ...droidArgs
+      ]);
     }
     case "amp": {
       assertAmpSandbox(sandbox);
@@ -13612,27 +19567,72 @@ function prepareResume(args, env = process.env, sessions, configInput) {
         sessionId,
         extraArgs
       });
-      return makePreparedRun(base, () => [...ampCommand, ...ampArgs]);
-    }
-    case "goose": {
-      assertGooseSandbox(sandbox);
-      const gooseCommand = findGooseCommand(resolveEnv, harness.command);
-      const gooseArgs = buildGooseArgs({
+      const ampCap = probeHarnessCapability({
+        harness,
+        command: ampCommand,
+        sandbox,
+        env: resolveEnv
+      });
+      const bidirectional = ampCap?.protocol === "amp-stream-json" ? createAmpBidirectionalSpec({
+        command: ampCommand,
+        capability: ampCap,
         model,
-        effort,
         sandbox,
         resume: true,
         sessionId,
-        extraArgs
+        extraArgs,
+        allowOneShotFallback: allowOneShotFallbackFor(harness)
+      }) : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
+        ...ampCommand,
+        ...ampArgs
+      ]);
+    }
+    case "goose": {
+      const gooseCommand = findGooseCommand(resolveEnv, harness.command);
+      const gooseCap = probeHarnessCapability({
+        harness,
+        command: gooseCommand,
+        sandbox,
+        env: resolveEnv
       });
+      const gooseAcp = gooseCap?.protocol === "acp";
+      let gooseOneShotArgs = null;
+      if (!gooseAcp) {
+        assertGooseSandbox(sandbox);
+        gooseOneShotArgs = buildGooseArgs({
+          model,
+          effort,
+          sandbox,
+          resume: true,
+          sessionId,
+          extraArgs
+        });
+      }
+      const bidirectional = gooseAcp && gooseCap ? createAcpBidirectionalSpec({
+        harness,
+        command: gooseCommand,
+        capability: gooseCap,
+        extraArgs,
+        validateOneShotFallback: () => assertGooseSandbox(sandbox)
+      }) : null;
       const gooseBase = {
         ...base,
-        envOverrides: mergeResolvedEnv({ GOOSE_MODE: "auto" }, harness.env)
+        envOverrides: mergeResolvedEnv({ GOOSE_MODE: "auto" }, harness.env),
+        bidirectional
       };
-      return makePreparedRun(gooseBase, () => [
-        ...gooseCommand,
-        ...gooseArgs
-      ]);
+      return makePreparedRun(gooseBase, () => {
+        assertGooseSandbox(sandbox);
+        const args2 = gooseOneShotArgs ?? buildGooseArgs({
+          model,
+          effort,
+          sandbox,
+          resume: true,
+          sessionId,
+          extraArgs
+        });
+        return [...gooseCommand, ...args2];
+      });
     }
     case "acp": {
       if (!sessionId) {
@@ -13641,7 +19641,19 @@ function prepareResume(args, env = process.env, sessions, configInput) {
         );
       }
       const acpCommand = findAcpCommand(harness, resolveEnv);
-      return makePreparedRun(base, () => [
+      const acpCap = probeHarnessCapability({
+        harness,
+        command: acpCommand,
+        sandbox,
+        env: resolveEnv
+      });
+      const bidirectional = acpCap?.protocol === "acp" ? createAcpBidirectionalSpec({
+        harness,
+        command: acpCommand,
+        capability: acpCap,
+        extraArgs
+      }) : null;
+      return makePreparedRun({ ...base, bidirectional }, () => [
         ...acpCommand,
         ...extraArgs ?? []
       ]);
@@ -13667,8 +19679,8 @@ function prepareResume(args, env = process.env, sessions, configInput) {
 }
 
 // mcp-server/src/html.ts
-import fs12 from "node:fs";
-import path13 from "node:path";
+import fs14 from "node:fs";
+import path16 from "node:path";
 import { fileURLToPath } from "node:url";
 var FALLBACK_MONITOR_HTML = `<!doctype html>
 <html lang="en">
@@ -13714,21 +19726,21 @@ var FALLBACK_MONITOR_HTML = `<!doctype html>
 </html>
 `;
 function defaultScriptDir() {
-  return path13.dirname(fileURLToPath(import.meta.url));
+  return path16.dirname(fileURLToPath(import.meta.url));
 }
 function resolveMonitorHtml(options = {}) {
   const env = options.env ?? process.env;
   const envPath = env.HARNESSES_APP_HTML?.trim();
   if (envPath) {
     try {
-      return fs12.readFileSync(envPath, "utf8");
+      return fs14.readFileSync(envPath, "utf8");
     } catch {
     }
   }
   const scriptDir = options.scriptDir ?? defaultScriptDir();
-  const candidate = path13.resolve(scriptDir, "..", "ui", "monitor.html");
+  const candidate = path16.resolve(scriptDir, "..", "ui", "monitor.html");
   try {
-    return fs12.readFileSync(candidate, "utf8");
+    return fs14.readFileSync(candidate, "utf8");
   } catch {
   }
   return FALLBACK_MONITOR_HTML;
@@ -13791,14 +19803,14 @@ function resolveWorkerCardHtml(options = {}) {
   const envPath = env.HARNESSES_CARD_HTML?.trim();
   if (envPath) {
     try {
-      return fs12.readFileSync(envPath, "utf8");
+      return fs14.readFileSync(envPath, "utf8");
     } catch {
     }
   }
   const scriptDir = options.scriptDir ?? defaultScriptDir();
-  const candidate = path13.resolve(scriptDir, "..", "ui", "worker-card.html");
+  const candidate = path16.resolve(scriptDir, "..", "ui", "worker-card.html");
   try {
-    return fs12.readFileSync(candidate, "utf8");
+    return fs14.readFileSync(candidate, "utf8");
   } catch {
   }
   return FALLBACK_WORKER_CARD_HTML;
@@ -13814,8 +19826,8 @@ function workerCardResourceDescriptor() {
 }
 
 // mcp-server/src/live-signals.ts
-import fs13 from "node:fs";
-import path14 from "node:path";
+import fs15 from "node:fs";
+import path17 from "node:path";
 function isTerminalJobStatus(status) {
   return status === "done" || status === "error" || status === "cancelled";
 }
@@ -13832,7 +19844,7 @@ var LiveSignalStore = class {
   now;
   writesSincePrune = 0;
   constructor(options) {
-    this.dir = path14.resolve(options.dir);
+    this.dir = path17.resolve(options.dir);
     this.redactSecrets = options.redactSecrets;
     this.now = options.now ?? (() => Date.now());
   }
@@ -13841,7 +19853,7 @@ var LiveSignalStore = class {
   }
   signalPath(jobId) {
     if (!isSafeJobId(jobId)) return null;
-    return path14.join(this.dir, `${jobId}.json`);
+    return path17.join(this.dir, `${jobId}.json`);
   }
   writeJob(job) {
     const filePath = this.signalPath(job.job_id);
@@ -13883,17 +19895,17 @@ var LiveSignalStore = class {
   }
   pruneStale() {
     try {
-      if (!fs13.existsSync(this.dir)) return;
-      const entries = fs13.readdirSync(this.dir, { withFileTypes: true }).filter((d) => d.isFile() && d.name.endsWith(".json"));
+      if (!fs15.existsSync(this.dir)) return;
+      const entries = fs15.readdirSync(this.dir, { withFileTypes: true }).filter((d) => d.isFile() && d.name.endsWith(".json"));
       if (entries.length === 0) return;
       const cutoff = this.now() - SIGNAL_TTL_MS;
       const dated = [];
       for (const entry of entries) {
-        const filePath = path14.join(this.dir, entry.name);
+        const filePath = path17.join(this.dir, entry.name);
         try {
-          const stat = fs13.statSync(filePath);
+          const stat = fs15.statSync(filePath);
           if (stat.mtimeMs < cutoff) {
-            fs13.rmSync(filePath, { force: true });
+            fs15.rmSync(filePath, { force: true });
           } else {
             dated.push({ filePath, mtimeMs: stat.mtimeMs });
           }
@@ -13905,7 +19917,7 @@ var LiveSignalStore = class {
         const excess = dated.length - MAX_SIGNAL_FILES;
         for (let i = 0; i < excess; i += 1) {
           try {
-            fs13.rmSync(dated[i].filePath, { force: true });
+            fs15.rmSync(dated[i].filePath, { force: true });
           } catch {
           }
         }
@@ -14163,12 +20175,12 @@ async function probeHarnesses(config, options = {}) {
 }
 
 // mcp-server/src/model-discovery.ts
-import fs14 from "node:fs";
-import path15 from "node:path";
+import fs16 from "node:fs";
+import path18 from "node:path";
 var DISCOVERY_COMMAND_TIMEOUT_MS = 5e3;
 var DISCOVERY_STDOUT_LIMIT_CHARS = 256 * 1024;
 var DISCOVERY_STDERR_LIMIT_CHARS = 32 * 1024;
-function isPlainObject3(value) {
+function isPlainObject4(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 function isReasoningEffort(value) {
@@ -14232,38 +20244,38 @@ ${candidate.label}`;
   return false;
 }
 function displayPath(filePath, home) {
-  const resolvedFile = path15.resolve(filePath);
-  const resolvedHome = path15.resolve(home);
-  const relative = path15.relative(resolvedHome, resolvedFile);
-  if (relative && !relative.startsWith("..") && !path15.isAbsolute(relative)) {
-    return `~/${relative.split(path15.sep).join("/")}`;
+  const resolvedFile = path18.resolve(filePath);
+  const resolvedHome = path18.resolve(home);
+  const relative = path18.relative(resolvedHome, resolvedFile);
+  if (relative && !relative.startsWith("..") && !path18.isAbsolute(relative)) {
+    return `~/${relative.split(path18.sep).join("/")}`;
   }
   if (!relative) return "~";
-  return path15.basename(resolvedFile) || "config";
+  return path18.basename(resolvedFile) || "config";
 }
 function expandHomePath(raw, home) {
   const value = raw.trim();
   if (value === "~") return home;
   if (value.startsWith("~/") || value.startsWith("~\\")) {
-    return path15.join(home, value.slice(2));
+    return path18.join(home, value.slice(2));
   }
   return value;
 }
 function resolveDirectorySetting(raw, home, fallback) {
   const value = raw?.trim();
   if (!value) return fallback;
-  return path15.resolve(expandHomePath(value, home));
+  return path18.resolve(expandHomePath(value, home));
 }
 function readTextFile(filePath) {
   try {
-    if (!fs14.statSync(filePath).isFile()) {
+    if (!fs16.statSync(filePath).isFile()) {
       return { text: null, exists: false, error: null };
     }
   } catch {
     return { text: null, exists: false, error: null };
   }
   try {
-    return { text: fs14.readFileSync(filePath, "utf8"), exists: true, error: null };
+    return { text: fs16.readFileSync(filePath, "utf8"), exists: true, error: null };
   } catch (error) {
     const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "read_error";
     return { text: null, exists: true, error: code };
@@ -14377,9 +20389,9 @@ function pathLooksLikeStubShim(resolvedPath) {
 }
 function fileLooksLikeStubShim(filePath) {
   try {
-    const stat = fs14.statSync(filePath);
+    const stat = fs16.statSync(filePath);
     if (!stat.isFile() || stat.size > 512 * 1024) return false;
-    const text = fs14.readFileSync(filePath, "utf8");
+    const text = fs16.readFileSync(filePath, "utf8");
     return STUB_SHIM_CONTENT_RE.test(text);
   } catch {
     return false;
@@ -14408,7 +20420,7 @@ function isHarnessInstalled(harness, env) {
 }
 function parsePiModelEfforts(model) {
   const map = model.thinkingLevelMap;
-  if (isPlainObject3(map)) {
+  if (isPlainObject4(map)) {
     const keys = Object.keys(map).filter(
       (key) => map[key] !== null && map[key] !== false && map[key] !== void 0
     );
@@ -14427,15 +20439,15 @@ function parsePiModelsJson(text, options = {}) {
   } catch {
     return [];
   }
-  if (!isPlainObject3(data) || !isPlainObject3(data.providers)) return [];
+  if (!isPlainObject4(data) || !isPlainObject4(data.providers)) return [];
   const results = [];
   const seen = /* @__PURE__ */ new Set();
   for (const [providerName, providerValue] of Object.entries(data.providers)) {
-    if (!isPlainObject3(providerValue)) continue;
+    if (!isPlainObject4(providerValue)) continue;
     const models = providerValue.models;
     if (!Array.isArray(models)) continue;
     for (const rawModel of models) {
-      if (!isPlainObject3(rawModel)) continue;
+      if (!isPlainObject4(rawModel)) continue;
       const id = typeof rawModel.id === "string" ? rawModel.id.trim() : typeof rawModel.model === "string" ? rawModel.model.trim() : "";
       if (!id) continue;
       const slug = `${providerName.trim()}/${id}`;
@@ -14506,9 +20518,9 @@ async function discoverPi(harness, env, home) {
   const agentDir = resolveDirectorySetting(
     env.PI_CODING_AGENT_DIR,
     home,
-    path15.join(home, ".pi", "agent")
+    path18.join(home, ".pi", "agent")
   );
-  const modelsPath = path15.join(agentDir, "models.json");
+  const modelsPath = path18.join(agentDir, "models.json");
   const modelsSource = displayPath(modelsPath, home);
   const file = readTextFile(modelsPath);
   if (file.exists && file.text !== null) {
@@ -14621,11 +20633,11 @@ function parseCodexModelCatalog(input, options = {}) {
       return [];
     }
   }
-  const entries = isPlainObject3(data) && Array.isArray(data.models) ? data.models : Array.isArray(data) ? data : [];
+  const entries = isPlainObject4(data) && Array.isArray(data.models) ? data.models : Array.isArray(data) ? data : [];
   const results = [];
   const seen = /* @__PURE__ */ new Set();
   for (const rawEntry of entries) {
-    if (!isPlainObject3(rawEntry)) continue;
+    if (!isPlainObject4(rawEntry)) continue;
     const visibility = typeof rawEntry.visibility === "string" ? rawEntry.visibility.trim().toLowerCase() : "";
     if (visibility === "hide" || visibility === "hidden") continue;
     const slug = typeof rawEntry.slug === "string" && rawEntry.slug.trim() ? rawEntry.slug.trim() : typeof rawEntry.id === "string" && rawEntry.id.trim() ? rawEntry.id.trim() : "";
@@ -14641,7 +20653,7 @@ function parseCodexModelCatalog(input, options = {}) {
       for (const level of rawLevels) {
         if (typeof level === "string") {
           effortValues.push(level);
-        } else if (isPlainObject3(level)) {
+        } else if (isPlainObject4(level)) {
           effortValues.push(level.effort ?? level.level ?? level.name);
         }
       }
@@ -14665,9 +20677,9 @@ async function discoverCodex(harness, env, home) {
   const codexHome = resolveDirectorySetting(
     env.CODEX_HOME,
     home,
-    path15.join(home, ".codex")
+    path18.join(home, ".codex")
   );
-  const configPath = path15.join(codexHome, "config.toml");
+  const configPath = path18.join(codexHome, "config.toml");
   const configSource = displayPath(configPath, home);
   let configSummary = {
     model: null,
@@ -14684,19 +20696,19 @@ async function discoverCodex(harness, env, home) {
   const catalogPaths = [];
   const addCatalogPath = (candidate) => {
     if (!candidate) return;
-    const resolved = path15.resolve(candidate);
-    if (catalogPaths.some((existing) => path15.resolve(existing) === resolved)) return;
+    const resolved = path18.resolve(candidate);
+    if (catalogPaths.some((existing) => path18.resolve(existing) === resolved)) return;
     catalogPaths.push(resolved);
   };
   if (configSummary.modelCatalogJson) {
     const expanded = expandHomePath(configSummary.modelCatalogJson, home);
-    const resolved = path15.isAbsolute(expanded) ? path15.resolve(expanded) : path15.resolve(codexHome, expanded);
-    if (fs14.existsSync(resolved) && fs14.statSync(resolved).isFile()) {
+    const resolved = path18.isAbsolute(expanded) ? path18.resolve(expanded) : path18.resolve(codexHome, expanded);
+    if (fs16.existsSync(resolved) && fs16.statSync(resolved).isFile()) {
       addCatalogPath(resolved);
     }
   }
-  addCatalogPath(path15.join(codexHome, "models_cache.json"));
-  addCatalogPath(path15.join(codexHome, "models.json"));
+  addCatalogPath(path18.join(codexHome, "models_cache.json"));
+  addCatalogPath(path18.join(codexHome, "models.json"));
   const mergeCandidate = (candidate) => {
     const key = candidate.model.toLowerCase();
     const existing = modelsByKey.get(key);
@@ -15222,11 +21234,11 @@ async function discoverDsh(harness, env, home) {
   const dshHome = resolveDirectorySetting(
     env.DSH_HOME,
     home,
-    path15.join(home, ".dsh")
+    path18.join(home, ".dsh")
   );
   const patchFiles = [
-    path15.join(dshHome, "profiles", "desktop", "cordis.patch.yml"),
-    path15.join(dshHome, "profiles", "headless", "cordis.patch.yml")
+    path18.join(dshHome, "profiles", "desktop", "cordis.patch.yml"),
+    path18.join(dshHome, "profiles", "headless", "cordis.patch.yml")
   ];
   for (const patchFile of patchFiles) {
     const source = displayPath(patchFile, home);
@@ -15282,7 +21294,7 @@ function parseClaudeSettingsJson(text, options = {}) {
   } catch {
     return [];
   }
-  if (!isPlainObject3(data)) return [];
+  if (!isPlainObject4(data)) return [];
   const names = [];
   const addName = (value) => {
     if (typeof value !== "string") return;
@@ -15293,7 +21305,7 @@ function parseClaudeSettingsJson(text, options = {}) {
   if (Array.isArray(data.availableModels)) {
     for (const item of data.availableModels) addName(item);
   }
-  if (isPlainObject3(data.env)) {
+  if (isPlainObject4(data.env)) {
     addName(data.env.ANTHROPIC_MODEL);
   }
   const results = [];
@@ -15313,7 +21325,7 @@ async function discoverClaude(harness, env, home) {
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
-  const settingsPath = path15.join(home, ".claude", "settings.json");
+  const settingsPath = path18.join(home, ".claude", "settings.json");
   const settingsSource = displayPath(settingsPath, home);
   const settingsFile = readTextFile(settingsPath);
   const settingsExists = settingsFile.exists;
@@ -15370,11 +21382,11 @@ function parseGeminiSettingsJson(text, options = {}) {
   } catch {
     return [];
   }
-  if (!isPlainObject3(data)) return [];
+  if (!isPlainObject4(data)) return [];
   let modelName = "";
   if (typeof data.model === "string" && data.model.trim()) {
     modelName = data.model.trim();
-  } else if (isPlainObject3(data.model)) {
+  } else if (isPlainObject4(data.model)) {
     const nested = typeof data.model.name === "string" ? data.model.name : typeof data.model.model === "string" ? data.model.model : "";
     modelName = nested.trim();
   }
@@ -15390,7 +21402,7 @@ async function discoverGemini(harness, env, home) {
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
-  const settingsPath = path15.join(home, ".gemini", "settings.json");
+  const settingsPath = path18.join(home, ".gemini", "settings.json");
   const settingsSource = displayPath(settingsPath, home);
   const settingsFile = readTextFile(settingsPath);
   const settingsExists = settingsFile.exists;
@@ -15438,7 +21450,7 @@ function parseOpenCodeConfigJson(text, options = {}) {
   } catch {
     return [];
   }
-  if (!isPlainObject3(data)) return [];
+  if (!isPlainObject4(data)) return [];
   const slugs = [];
   const addSlug = (value) => {
     if (typeof value !== "string") return;
@@ -15447,13 +21459,13 @@ function parseOpenCodeConfigJson(text, options = {}) {
   };
   addSlug(data.model);
   addSlug(data.small_model);
-  if (isPlainObject3(data.provider)) {
+  if (isPlainObject4(data.provider)) {
     for (const [providerId, providerValue] of Object.entries(data.provider)) {
-      if (!isPlainObject3(providerValue)) continue;
+      if (!isPlainObject4(providerValue)) continue;
       const provider = providerId.trim();
       if (!provider) continue;
       const models = providerValue.models;
-      if (isPlainObject3(models)) {
+      if (isPlainObject4(models)) {
         for (const modelKey of Object.keys(models)) {
           const id = modelKey.trim();
           if (id) slugs.push(`${provider}/${id}`);
@@ -15462,7 +21474,7 @@ function parseOpenCodeConfigJson(text, options = {}) {
         for (const item of models) {
           if (typeof item === "string" && item.trim()) {
             slugs.push(`${provider}/${item.trim()}`);
-          } else if (isPlainObject3(item)) {
+          } else if (isPlainObject4(item)) {
             const id = typeof item.id === "string" ? item.id.trim() : typeof item.name === "string" ? item.name.trim() : "";
             if (id) slugs.push(`${provider}/${id}`);
           }
@@ -15506,10 +21518,10 @@ async function discoverOpencode(harness, env, home) {
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
-  const configPaths = [path15.join(home, ".config", "opencode", "opencode.json")];
+  const configPaths = [path18.join(home, ".config", "opencode", "opencode.json")];
   if (process.platform === "win32" && env.APPDATA?.trim()) {
-    const appDataConfig = path15.join(env.APPDATA.trim(), "opencode", "opencode.json");
-    if (!configPaths.some((existing) => path15.resolve(existing) === path15.resolve(appDataConfig))) {
+    const appDataConfig = path18.join(env.APPDATA.trim(), "opencode", "opencode.json");
+    if (!configPaths.some((existing) => path18.resolve(existing) === path18.resolve(appDataConfig))) {
       configPaths.push(appDataConfig);
     }
   }
@@ -15580,7 +21592,7 @@ var JSON_MODEL_ARRAY_KEYS = [
 ];
 function modelNameFromValue(value) {
   if (typeof value === "string") return value.trim();
-  if (!isPlainObject3(value)) return "";
+  if (!isPlainObject4(value)) return "";
   for (const key of ["name", "model", "modelId", "model_id", "id"]) {
     const inner = value[key];
     if (typeof inner === "string" && inner.trim()) return inner.trim();
@@ -15588,7 +21600,7 @@ function modelNameFromValue(value) {
   return "";
 }
 function collectJsonModelNames(data) {
-  if (!isPlainObject3(data)) return [];
+  if (!isPlainObject4(data)) return [];
   const names = [];
   const add = (value) => {
     const name = modelNameFromValue(value);
@@ -15602,7 +21614,7 @@ function collectJsonModelNames(data) {
     if (!Array.isArray(value)) continue;
     for (const entry of value) add(entry);
   }
-  if (isPlainObject3(data.llm)) {
+  if (isPlainObject4(data.llm)) {
     for (const key of ["model", "defaultModel", "modelName"]) {
       if (Object.prototype.hasOwnProperty.call(data.llm, key)) {
         add(data.llm[key]);
@@ -15773,11 +21785,11 @@ async function discoverCopilot(harness, env, home) {
   const configFound = readLocalConfigModels(
     [
       {
-        filePath: path15.join(home, ".copilot", "config.json"),
+        filePath: path18.join(home, ".copilot", "config.json"),
         parse: parseCopilotConfigJson
       },
       {
-        filePath: path15.join(home, ".copilot", "settings.json"),
+        filePath: path18.join(home, ".copilot", "settings.json"),
         parse: parseCopilotConfigJson
       }
     ],
@@ -15804,15 +21816,15 @@ async function discoverCursor(harness, env, home) {
   const configFound = readLocalConfigModels(
     [
       {
-        filePath: path15.join(home, ".cursor", "cli-config.json"),
+        filePath: path18.join(home, ".cursor", "cli-config.json"),
         parse: parseCursorConfigJson
       },
       {
-        filePath: path15.join(home, ".cursor", "config.json"),
+        filePath: path18.join(home, ".cursor", "config.json"),
         parse: parseCursorConfigJson
       },
       {
-        filePath: path15.join(home, ".cursor", "agent", "config.json"),
+        filePath: path18.join(home, ".cursor", "agent", "config.json"),
         parse: parseCursorConfigJson
       }
     ],
@@ -15839,11 +21851,11 @@ async function discoverQwen(harness, env, home) {
   const configFound = readLocalConfigModels(
     [
       {
-        filePath: path15.join(home, ".qwen", "settings.json"),
+        filePath: path18.join(home, ".qwen", "settings.json"),
         parse: parseQwenSettingsJson
       },
       {
-        filePath: path15.join(home, ".qwen", "config.json"),
+        filePath: path18.join(home, ".qwen", "config.json"),
         parse: parseQwenSettingsJson
       }
     ],
@@ -15870,11 +21882,11 @@ async function discoverKimi(harness, env, home) {
   const configFound = readLocalConfigModels(
     [
       {
-        filePath: path15.join(home, ".kimi", "config.json"),
+        filePath: path18.join(home, ".kimi", "config.json"),
         parse: parseKimiConfigJson
       },
       {
-        filePath: path15.join(home, ".kimi", "config.toml"),
+        filePath: path18.join(home, ".kimi", "config.toml"),
         parse: (text, source) => parseKimiConfigToml(text, { source })
       }
     ],
@@ -15901,11 +21913,11 @@ async function discoverDroid(harness, env, home) {
   const configFound = readLocalConfigModels(
     [
       {
-        filePath: path15.join(home, ".factory", "config.json"),
+        filePath: path18.join(home, ".factory", "config.json"),
         parse: parseDroidConfigJson
       },
       {
-        filePath: path15.join(home, ".factory", "settings.json"),
+        filePath: path18.join(home, ".factory", "settings.json"),
         parse: parseDroidConfigJson
       }
     ],
@@ -15940,19 +21952,19 @@ async function discoverAmp(harness, env, home) {
   const configFound = readLocalConfigModels(
     [
       {
-        filePath: path15.join(home, ".amp", "config.json"),
+        filePath: path18.join(home, ".amp", "config.json"),
         parse: parseAmpConfigJson
       },
       {
-        filePath: path15.join(home, ".amp", "settings.json"),
+        filePath: path18.join(home, ".amp", "settings.json"),
         parse: parseAmpConfigJson
       },
       {
-        filePath: path15.join(home, ".config", "amp", "settings.json"),
+        filePath: path18.join(home, ".config", "amp", "settings.json"),
         parse: parseAmpConfigJson
       },
       {
-        filePath: path15.join(home, ".config", "amp", "config.json"),
+        filePath: path18.join(home, ".config", "amp", "config.json"),
         parse: parseAmpConfigJson
       }
     ],
@@ -15978,17 +21990,17 @@ async function discoverGoose(harness, env, home) {
   const modelsByKey = /* @__PURE__ */ new Map();
   const specs = [
     {
-      filePath: path15.join(home, ".config", "goose", "config.yaml"),
+      filePath: path18.join(home, ".config", "goose", "config.yaml"),
       parse: (text, source) => parseGooseConfigYaml(text, { source })
     },
     {
-      filePath: path15.join(home, ".config", "goose", "config.json"),
+      filePath: path18.join(home, ".config", "goose", "config.json"),
       parse: parseGooseConfigJson
     }
   ];
   if (env.APPDATA?.trim()) {
     specs.push({
-      filePath: path15.join(
+      filePath: path18.join(
         env.APPDATA.trim(),
         "Block",
         "goose",
@@ -16484,32 +22496,32 @@ function shouldSuppressDefaultTestHistory(env, dataDir) {
   if (env.HARNESSES_DATA_DIR?.trim() || env.HARNESSES_CONFIG_PATH?.trim()) {
     return false;
   }
-  const realHome = process.env.USERPROFILE?.trim() || process.env.HOME?.trim() || os7.homedir();
-  const defaultDir = path16.resolve(
-    path16.join(realHome, ".gemini", "harnesses-orchestrator")
+  const realHome = process.env.USERPROFILE?.trim() || process.env.HOME?.trim() || os8.homedir();
+  const defaultDir = path19.resolve(
+    path19.join(realHome, ".gemini", "harnesses-orchestrator")
   );
-  return path16.resolve(dataDir) === defaultDir;
+  return path19.resolve(dataDir) === defaultDir;
 }
 function getWorktreeRoot() {
-  return path16.resolve(os7.tmpdir(), "harnesses-worktrees");
+  return path19.resolve(os8.tmpdir(), "harnesses-worktrees");
 }
 function resolveContainedWorktreePath(worktreePath, root = getWorktreeRoot()) {
   const normalize = (value) => process.platform === "win32" ? value.toLowerCase() : value;
   let realRoot;
   let realTarget;
   try {
-    realRoot = fs15.realpathSync(path16.resolve(root));
-    realTarget = fs15.realpathSync(path16.resolve(worktreePath));
+    realRoot = fs17.realpathSync(path19.resolve(root));
+    realTarget = fs17.realpathSync(path19.resolve(worktreePath));
   } catch {
     return null;
   }
-  const rel = path16.relative(normalize(realRoot), normalize(realTarget));
+  const rel = path19.relative(normalize(realRoot), normalize(realTarget));
   if (!rel || rel === "." || rel === "..") return null;
-  if (rel.startsWith(`..${path16.sep}`) || path16.isAbsolute(rel)) return null;
+  if (rel.startsWith(`..${path19.sep}`) || path19.isAbsolute(rel)) return null;
   return realTarget;
 }
 function runGit(args, options = {}) {
-  const result = spawnSync4("git", [...SAFE_GIT_CONFIG_ARGS, ...args], {
+  const result = spawnSync5("git", [...SAFE_GIT_CONFIG_ARGS, ...args], {
     cwd: options.cwd,
     encoding: "utf8",
     timeout: options.timeoutMs ?? 15e3,
@@ -16531,7 +22543,7 @@ function runGit(args, options = {}) {
   };
 }
 function runGitBuffer(args, options = {}) {
-  const result = spawnSync4("git", [...SAFE_GIT_CONFIG_ARGS, ...args], {
+  const result = spawnSync5("git", [...SAFE_GIT_CONFIG_ARGS, ...args], {
     cwd: options.cwd,
     timeout: options.timeoutMs ?? 15e3,
     windowsHide: true,
@@ -16550,16 +22562,16 @@ function runGitBuffer(args, options = {}) {
   return { status: result.status, stdout, stderr };
 }
 function normalizeContainmentPath(value) {
-  const resolved = path16.resolve(value);
+  const resolved = path19.resolve(value);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 function isContainedPath(root, candidate, allowEqual) {
-  const rel = path16.relative(
+  const rel = path19.relative(
     normalizeContainmentPath(root),
     normalizeContainmentPath(candidate)
   );
   if (!rel || rel === ".") return allowEqual;
-  if (rel === ".." || rel.startsWith(`..${path16.sep}`) || path16.isAbsolute(rel)) {
+  if (rel === ".." || rel.startsWith(`..${path19.sep}`) || path19.isAbsolute(rel)) {
     return false;
   }
   return true;
@@ -16610,15 +22622,15 @@ function resolveWorktreeDiffBase(worktreePath, mainWorktree) {
 }
 function verifyWorktreeGitPointer(worktreePath, mainWorktree) {
   try {
-    const pointerPath = path16.join(worktreePath, ".git");
+    const pointerPath = path19.join(worktreePath, ".git");
     let stat;
     try {
-      stat = fs15.lstatSync(pointerPath);
+      stat = fs17.lstatSync(pointerPath);
     } catch {
       return false;
     }
     if (stat.isSymbolicLink() || !stat.isFile()) return false;
-    const content = fs15.readFileSync(pointerPath, "utf8");
+    const content = fs17.readFileSync(pointerPath, "utf8");
     let target = null;
     for (const rawLine of content.split(/\r?\n/)) {
       const line = rawLine.trim();
@@ -16631,7 +22643,7 @@ function verifyWorktreeGitPointer(worktreePath, mainWorktree) {
     if (!target) return false;
     let realTarget;
     try {
-      realTarget = fs15.realpathSync(path16.resolve(worktreePath, target));
+      realTarget = fs17.realpathSync(path19.resolve(worktreePath, target));
     } catch {
       return false;
     }
@@ -16645,15 +22657,15 @@ function verifyWorktreeGitPointer(worktreePath, mainWorktree) {
     if (!common.error && common.status === 0) {
       const rawCommon = common.stdout.trim();
       if (rawCommon) {
-        const commonDir = path16.resolve(mainWorktree, rawCommon);
-        candidateRoots.push(path16.join(commonDir, "worktrees"));
+        const commonDir = path19.resolve(mainWorktree, rawCommon);
+        candidateRoots.push(path19.join(commonDir, "worktrees"));
       }
     }
-    candidateRoots.push(path16.join(mainWorktree, ".git", "worktrees"));
+    candidateRoots.push(path19.join(mainWorktree, ".git", "worktrees"));
     for (const root of candidateRoots) {
       let realRoot;
       try {
-        realRoot = fs15.realpathSync(root);
+        realRoot = fs17.realpathSync(root);
       } catch {
         continue;
       }
@@ -16666,7 +22678,7 @@ function verifyWorktreeGitPointer(worktreePath, mainWorktree) {
 }
 function realpathNormalized(value) {
   try {
-    return normalizeContainmentPath(fs15.realpathSync(path16.resolve(value)));
+    return normalizeContainmentPath(fs17.realpathSync(path19.resolve(value)));
   } catch {
     return null;
   }
@@ -16705,7 +22717,7 @@ var OrchestratorServer = class _OrchestratorServer {
     );
     const suppressHistory = options.disableHistory === true || suppressDefaultFiles;
     const historyStore = options.historyStore ?? (suppressHistory ? void 0 : new HistoryStore({
-      path: path16.join(this.configStore.dataDir, HISTORY_FILENAME),
+      path: path19.join(this.configStore.dataDir, HISTORY_FILENAME),
       isEnabled: isHistoryEnabled,
       redactSecrets: historySecrets,
       persistThinking
@@ -16718,7 +22730,7 @@ var OrchestratorServer = class _OrchestratorServer {
     }
     const suppressLive = options.disableLiveSignals === true || !options.liveDir && suppressDefaultFiles;
     this.liveSignals = suppressLive ? void 0 : new LiveSignalStore({
-      dir: options.liveDir ?? path16.join(this.configStore.dataDir, LIVE_SIGNALS_DIRNAME),
+      dir: options.liveDir ?? path19.join(this.configStore.dataDir, LIVE_SIGNALS_DIRNAME),
       redactSecrets: historySecrets
     });
     this.liveSignals?.pruneStale();
@@ -17344,6 +23356,28 @@ var OrchestratorServer = class _OrchestratorServer {
       this.manager.persistHistorySoon();
     }
   }
+  validateAdvisorSteerEffort(job, effort, allowUserGatedEffort) {
+    const trimmed = typeof effort === "string" ? effort.trim() : "";
+    if (!trimmed || job.role !== "advisor" || allowUserGatedEffort) return;
+    const config = this.currentConfig();
+    const policy = config.policy;
+    const gatedSet = new Set(policy?.advisorUserGatedEfforts ?? []);
+    const profile = config.models.find(
+      (candidate) => candidate.harness === job.harness_id && (candidate.id === job.model || candidate.model === job.model)
+    );
+    for (const entry of profile?.userGatedEfforts ?? []) gatedSet.add(entry);
+    if (gatedSet.has(trimmed)) {
+      throw new Error(
+        `Advisor reasoning_effort '${trimmed}' is user-gated by policy (advisorUserGatedEfforts). Only use it when explicitly requested by the user with allow_user_gated_effort: true.`
+      );
+    }
+    const maxProactive = policy?.advisorMaxProactiveEffort?.trim();
+    if (maxProactive && compareEffort(trimmed, maxProactive) > 0) {
+      throw new Error(
+        `Advisor reasoning_effort '${trimmed}' exceeds policy.advisorMaxProactiveEffort ('${maxProactive}'). Lower reasoning_effort or set allow_user_gated_effort: true only when explicitly requested by the user.`
+      );
+    }
+  }
   async steerJob(args) {
     const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
     if (!jobId) return errorResult("'job_id' is required.");
@@ -17352,9 +23386,18 @@ var OrchestratorServer = class _OrchestratorServer {
     }
     const job = this.manager.get(jobId);
     if (!job) return errorResult(`Job not found: ${jobId}`);
-    const mode = args.mode === "clear_queue" ? "clear_queue" : args.mode === "interrupt" ? "interrupt" : "followup";
+    const validModes = [
+      "followup",
+      "steer",
+      "interrupt",
+      "clear_queue",
+      "edit_followup",
+      "remove_followup",
+      "replace_queue"
+    ];
+    const mode = typeof args.mode === "string" && validModes.includes(args.mode) ? args.mode : "followup";
     const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
-    if (mode !== "clear_queue" && !prompt) {
+    if ((mode === "followup" || mode === "steer" || mode === "interrupt") && !prompt) {
       return errorResult("'prompt' is required.");
     }
     const reasoningEffort = typeof args.reasoning_effort === "string" && args.reasoning_effort.trim() ? args.reasoning_effort.trim() : null;
@@ -17368,12 +23411,205 @@ var OrchestratorServer = class _OrchestratorServer {
         mode: "clear_queue",
         job_id: job.job_id,
         cleared_count: clearedCount,
-        queued_count: 0,
+        queued_count: job.pendingFollowups.length,
+        queued_followups: job.queuedFollowupViews(),
         agent_names: [displayJobTitle(job)],
         target_jobs: [summarizeTargetJob(job)],
         job: job.summary()
       };
       return textResult(formatJsonText(structured), structured);
+    }
+    const selector = {
+      followup_id: typeof args.followup_id === "string" ? args.followup_id : null,
+      index: typeof args.followup_index === "number" && Number.isInteger(args.followup_index) ? args.followup_index : null
+    };
+    if (mode === "edit_followup") {
+      const patch = {};
+      if (args.prompt !== void 0) {
+        if (typeof args.prompt !== "string" || !args.prompt.trim()) {
+          return errorResult(
+            "'prompt' must be a non-empty string when provided for edit_followup."
+          );
+        }
+        patch.prompt = args.prompt.trim();
+      }
+      if (args.reasoning_effort !== void 0) {
+        if (typeof args.reasoning_effort !== "string" || !args.reasoning_effort.trim()) {
+          return errorResult(
+            "'reasoning_effort' must be a non-empty string when provided."
+          );
+        }
+        const effort = args.reasoning_effort.trim();
+        if (!VALID_REASONING_EFFORTS.includes(effort)) {
+          return errorResult(
+            `Invalid reasoning_effort '${effort}'. Expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`
+          );
+        }
+        try {
+          this.validateAdvisorSteerEffort(
+            job,
+            effort,
+            allowUserGatedEffort || args.allow_user_gated_effort === true
+          );
+        } catch (error) {
+          return errorResult(errorMessage(error));
+        }
+        patch.reasoning_effort = effort;
+        patch.has_reasoning_effort = true;
+      }
+      if (args.label !== void 0) {
+        if (typeof args.label !== "string") {
+          return errorResult("'label' must be a string.");
+        }
+        patch.label = args.label.trim() || null;
+        patch.has_label = true;
+      }
+      if (typeof args.allow_user_gated_effort === "boolean") {
+        patch.allow_user_gated_effort = args.allow_user_gated_effort;
+      }
+      if (typeof args.new_index === "number") {
+        patch.new_index = args.new_index;
+      }
+      try {
+        const followup = this.manager.editPendingFollowup(
+          job,
+          selector,
+          patch
+        );
+        const structured = {
+          action: "steer",
+          status: "queue_updated",
+          mode: "edit_followup",
+          job_id: job.job_id,
+          followup,
+          queued_count: job.pendingFollowups.length,
+          queued_followups: job.queuedFollowupViews(),
+          agent_names: [displayJobTitle(job)],
+          target_jobs: [summarizeTargetJob(job)],
+          job: job.summary()
+        };
+        return textResult(formatJsonText(structured), structured);
+      } catch (error) {
+        return errorResult(errorMessage(error));
+      }
+    }
+    if (mode === "remove_followup") {
+      try {
+        const removed = this.manager.removePendingFollowup(job, selector);
+        const structured = {
+          action: "steer",
+          status: "queue_updated",
+          mode: "remove_followup",
+          job_id: job.job_id,
+          removed_followup: removed,
+          queued_count: job.pendingFollowups.length,
+          queued_followups: job.queuedFollowupViews(),
+          agent_names: [displayJobTitle(job)],
+          target_jobs: [summarizeTargetJob(job)],
+          job: job.summary()
+        };
+        return textResult(formatJsonText(structured), structured);
+      } catch (error) {
+        return errorResult(errorMessage(error));
+      }
+    }
+    if (mode === "replace_queue") {
+      if (!Array.isArray(args.queue)) {
+        return errorResult(
+          "'queue' is required for mode='replace_queue' and must be an array."
+        );
+      }
+      if (args.queue.length > MAX_PENDING_FOLLOWUPS) {
+        return errorResult(
+          `Job ${job.job_id} cannot have more than ${MAX_PENDING_FOLLOWUPS} queued follow-ups.`
+        );
+      }
+      const items = [];
+      const requestedAt = Date.now();
+      for (let i = 0; i < args.queue.length; i += 1) {
+        const raw = args.queue[i];
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          return errorResult(`queue[${i}] must be an object.`);
+        }
+        const record = raw;
+        const itemPrompt = typeof record.prompt === "string" ? record.prompt.trim() : "";
+        if (!itemPrompt) {
+          return errorResult(
+            `queue[${i}].prompt must be a non-empty string.`
+          );
+        }
+        let itemEffort = null;
+        if (record.reasoning_effort !== void 0 && record.reasoning_effort !== null) {
+          if (typeof record.reasoning_effort !== "string" || !record.reasoning_effort.trim()) {
+            return errorResult(
+              `queue[${i}].reasoning_effort must be a non-empty string when provided.`
+            );
+          }
+          itemEffort = record.reasoning_effort.trim();
+          if (!VALID_REASONING_EFFORTS.includes(itemEffort)) {
+            return errorResult(
+              `queue[${i}].reasoning_effort '${itemEffort}' is invalid. Expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`
+            );
+          }
+        }
+        let itemLabel = null;
+        if (record.label !== void 0 && record.label !== null) {
+          if (typeof record.label !== "string") {
+            return errorResult(`queue[${i}].label must be a string.`);
+          }
+          itemLabel = record.label.trim() || null;
+        }
+        if (record.allow_user_gated_effort !== void 0 && typeof record.allow_user_gated_effort !== "boolean") {
+          return errorResult(
+            `queue[${i}].allow_user_gated_effort must be a boolean.`
+          );
+        }
+        const itemAllow = record.allow_user_gated_effort === true;
+        if (itemEffort) {
+          try {
+            this.validateAdvisorSteerEffort(
+              job,
+              itemEffort,
+              itemAllow || allowUserGatedEffort
+            );
+          } catch (error) {
+            return errorResult(errorMessage(error));
+          }
+        }
+        let followupId;
+        if (record.followup_id !== void 0) {
+          if (typeof record.followup_id !== "string") {
+            return errorResult(`queue[${i}].followup_id must be a string.`);
+          }
+          const trimmedId = record.followup_id.trim();
+          if (trimmedId) followupId = trimmedId;
+        }
+        items.push({
+          ...followupId ? { followup_id: followupId } : {},
+          prompt: itemPrompt,
+          reasoning_effort: itemEffort,
+          label: itemLabel,
+          allow_user_gated_effort: itemAllow,
+          requested_at_ms: requestedAt
+        });
+      }
+      try {
+        this.manager.replacePendingFollowups(job, items);
+        const structured = {
+          action: "steer",
+          status: "queue_updated",
+          mode: "replace_queue",
+          job_id: job.job_id,
+          queued_count: job.pendingFollowups.length,
+          queued_followups: job.queuedFollowupViews(),
+          agent_names: [displayJobTitle(job)],
+          target_jobs: [summarizeTargetJob(job)],
+          job: job.summary()
+        };
+        return textResult(formatJsonText(structured), structured);
+      } catch (error) {
+        return errorResult(errorMessage(error));
+      }
     }
     if (this.steeringJobs.has(jobId)) {
       return errorResult(
@@ -17390,9 +23626,19 @@ var OrchestratorServer = class _OrchestratorServer {
     if (sessionLockKey) this.steeringSessions.add(sessionLockKey);
     try {
       if (mode === "followup") {
+        try {
+          this.validateAdvisorSteerEffort(
+            job,
+            reasoningEffort,
+            allowUserGatedEffort
+          );
+        } catch (error) {
+          return errorResult(errorMessage(error));
+        }
         if (job.status === "queued" || job.status === "running") {
+          let followup;
           try {
-            this.manager.queueFollowup(job, {
+            followup = this.manager.queueFollowup(job, {
               prompt,
               reasoning_effort: reasoningEffort,
               label,
@@ -17402,15 +23648,16 @@ var OrchestratorServer = class _OrchestratorServer {
           } catch (error) {
             return errorResult(errorMessage(error));
           }
-          this.manager.persistHistorySoon();
           const structured = {
             action: "steer",
             status: "queued_followup",
             mode: "followup",
             job_id: job.job_id,
+            followup,
             agent_names: [displayJobTitle(job)],
             target_jobs: [summarizeTargetJob(job)],
             queued_count: job.pendingFollowups.length,
+            queued_followups: job.queuedFollowupViews(),
             job: job.summary()
           };
           return textResult(formatJsonText(structured), structured);
@@ -17421,6 +23668,88 @@ var OrchestratorServer = class _OrchestratorServer {
         return this.startSteeredResume(job, {
           status: "started",
           mode: "followup",
+          parent_job_id: job.job_id,
+          prompt,
+          reasoning_effort: reasoningEffort,
+          label,
+          allow_user_gated_effort: allowUserGatedEffort
+        });
+      }
+      if (mode === "steer") {
+        try {
+          this.validateAdvisorSteerEffort(
+            job,
+            reasoningEffort,
+            allowUserGatedEffort
+          );
+        } catch (error) {
+          return errorResult(errorMessage(error));
+        }
+        if (job.status === "running" && job.liveTurnHandle?.supportsLiveSteer) {
+          let accepted = false;
+          try {
+            accepted = await job.liveTurnHandle.steerLive(prompt);
+          } catch {
+            accepted = false;
+          }
+          if (accepted) {
+            job.steered_live_count += 1;
+            job.addEvent("status", "Live steer injected", clipText(prompt, 240));
+            this.manager.persistHistorySoon();
+            const structured = {
+              action: "steer",
+              status: "steered_live",
+              mode: "steer",
+              delivery: "live",
+              job_id: job.job_id,
+              steered_live_count: job.steered_live_count,
+              queued_count: job.pendingFollowups.length,
+              queued_followups: job.queuedFollowupViews(),
+              agent_names: [displayJobTitle(job)],
+              target_jobs: [summarizeTargetJob(job)],
+              job: job.summary()
+            };
+            return textResult(formatJsonText(structured), structured);
+          }
+        }
+        if (job.status === "running" || job.status === "queued") {
+          let followup;
+          try {
+            followup = this.manager.queueFollowup(
+              job,
+              {
+                prompt,
+                reasoning_effort: reasoningEffort,
+                label,
+                allow_user_gated_effort: allowUserGatedEffort,
+                requested_at_ms: Date.now()
+              },
+              { position: "front" }
+            );
+          } catch (error) {
+            return errorResult(errorMessage(error));
+          }
+          const structured = {
+            action: "steer",
+            status: "queued_front",
+            mode: "steer",
+            delivery: "queued_front",
+            job_id: job.job_id,
+            followup,
+            queued_count: job.pendingFollowups.length,
+            queued_followups: job.queuedFollowupViews(),
+            agent_names: [displayJobTitle(job)],
+            target_jobs: [summarizeTargetJob(job)],
+            job: job.summary()
+          };
+          return textResult(formatJsonText(structured), structured);
+        }
+        if (!job.session_id) {
+          return errorResult(`Job ${job.job_id} has no session_id to resume.`);
+        }
+        return this.startSteeredResume(job, {
+          status: "started",
+          mode: "steer",
           parent_job_id: job.job_id,
           prompt,
           reasoning_effort: reasoningEffort,
@@ -17521,9 +23850,13 @@ ${prompt}`;
           );
         }
         const preserveQueue = args.preserve_queue === true;
-        const existing = preserveQueue ? [...job.pendingFollowups] : [];
-        this.manager.cancelJob(job, "Interrupted for steering.");
-        const settled = await this.manager.awaitJobSettled(job.job_id);
+        const settled = await this.manager.interruptJobForSteer(
+          job,
+          "Interrupted for steering.",
+          { preserveQueue }
+        );
+        const existing = preserveQueue ? job.pendingFollowups.splice(0) : [];
+        job.pendingFollowups = [];
         if (this.manager.isShuttingDown()) {
           return errorResult("Server is shutting down.");
         }
@@ -17683,15 +24016,15 @@ Detached from host wait; worker continues running in the background (job_id: ${j
     }
   }
   resolveWaitScriptPath() {
-    const moduleDir = path16.dirname(fileURLToPath2(import.meta.url));
+    const moduleDir = path19.dirname(fileURLToPath2(import.meta.url));
     const candidates = [
-      ...this.scriptDir ? [path16.join(this.scriptDir, "wait.mjs")] : [],
-      path16.join(moduleDir, "wait.mjs"),
-      path16.resolve(moduleDir, "..", "dist", "wait.mjs"),
-      path16.resolve(moduleDir, "..", "..", "plugin", "bin", "wait.mjs")
+      ...this.scriptDir ? [path19.join(this.scriptDir, "wait.mjs")] : [],
+      path19.join(moduleDir, "wait.mjs"),
+      path19.resolve(moduleDir, "..", "dist", "wait.mjs"),
+      path19.resolve(moduleDir, "..", "..", "plugin", "bin", "wait.mjs")
     ];
     for (const candidate of candidates) {
-      if (fs15.existsSync(candidate)) return candidate;
+      if (fs17.existsSync(candidate)) return candidate;
     }
     return null;
   }
@@ -17776,7 +24109,7 @@ ${formatJsonText(summary)}`;
     if (prior?.worktree) {
       if (!explicitWorkdir) {
         prep.worktree = prior.worktree;
-      } else if (normalizeContainmentPath(path16.resolve(explicitWorkdir)) !== normalizeContainmentPath(path16.resolve(prior.worktree))) {
+      } else if (normalizeContainmentPath(path19.resolve(explicitWorkdir)) !== normalizeContainmentPath(path19.resolve(prior.worktree))) {
         prep.worktree = null;
       } else {
         prep.worktree = prior.worktree;
@@ -17973,8 +24306,18 @@ ${formatJsonText(summary)}`;
     this.currentConfig();
     const secrets = this.collectActiveSecrets();
     const withRecentEvents = (job, summary) => {
-      if (tailEvents <= 0) return summary;
-      const redactedSummary = { ...summary };
+      const queuedViews = job.queuedFollowupViews();
+      const redactedQueued = secrets.length > 0 ? queuedViews.map((item) => ({
+        ...item,
+        prompt: redactTextSecrets(item.prompt, secrets),
+        ...item.label ? { label: redactTextSecrets(item.label, secrets) } : {}
+      })) : queuedViews;
+      const baseSummary = {
+        ...summary,
+        ...redactedQueued.length > 0 ? { queued_followups: redactedQueued } : {}
+      };
+      if (tailEvents <= 0) return baseSummary;
+      const redactedSummary = { ...baseSummary };
       for (const [key, value] of Object.entries(redactedSummary)) {
         if (typeof value === "string") {
           redactedSummary[key] = redactTextSecrets(value, secrets);
@@ -18391,8 +24734,8 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
         error: `Refusing worktree action: cannot resolve main worktree for ${worktreePath}.`
       };
     }
-    const mainWorktree = path16.resolve(rawMain);
-    if (!fs15.existsSync(mainWorktree)) {
+    const mainWorktree = path19.resolve(rawMain);
+    if (!fs17.existsSync(mainWorktree)) {
       return {
         mainWorktree: null,
         error: `Refusing worktree action: main worktree does not exist (${mainWorktree}).`
@@ -18404,7 +24747,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
         error: `Refusing worktree action: main worktree equals tracked worktree (${worktreePath}).`
       };
     }
-    if (job.workdir && fs15.existsSync(job.workdir)) {
+    if (job.workdir && fs17.existsSync(job.workdir)) {
       const top = runGit([
         "-C",
         job.workdir,
@@ -18424,7 +24767,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
           error: `Refusing worktree action: empty repository root for job workdir ${job.workdir}.`
         };
       }
-      const expectedMain = path16.resolve(job.workdir, rawExpected);
+      const expectedMain = path19.resolve(job.workdir, rawExpected);
       const expectedReal = realpathNormalized(expectedMain);
       const actualReal = realpathNormalized(mainWorktree);
       if (!expectedReal || !actualReal || expectedReal !== actualReal) {
@@ -18461,7 +24804,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
         `Refusing worktree action: path is outside or cannot be resolved within ${root} (${job.worktree}).`
       );
     }
-    if (!fs15.existsSync(worktreePath)) {
+    if (!fs17.existsSync(worktreePath)) {
       return errorResult(`Tracked worktree no longer exists: ${worktreePath}`);
     }
     let verifiedMainWorktree = null;
@@ -18587,8 +24930,8 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
         `Refusing worktree apply: cannot resolve main worktree for ${worktreePath}.`
       );
     }
-    const mainWorktree = path16.resolve(rawMain);
-    if (!fs15.existsSync(mainWorktree)) {
+    const mainWorktree = path19.resolve(rawMain);
+    if (!fs17.existsSync(mainWorktree)) {
       return errorResult(
         `Refusing worktree apply: main worktree does not exist (${mainWorktree}).`
       );
@@ -18668,19 +25011,19 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       const conflicts = [];
       let patchFile = null;
       if (trackedPatch.length > 0) {
-        tempDir = fs15.mkdtempSync(path16.join(os7.tmpdir(), "harnesses-apply-"));
-        patchFile = path16.join(tempDir, "tracked.patch");
-        const fd = fs15.openSync(patchFile, "wx", 384);
+        tempDir = fs17.mkdtempSync(path19.join(os8.tmpdir(), "harnesses-apply-"));
+        patchFile = path19.join(tempDir, "tracked.patch");
+        const fd = fs17.openSync(patchFile, "wx", 384);
         try {
-          fs15.writeFileSync(fd, trackedPatch);
+          fs17.writeFileSync(fd, trackedPatch);
         } finally {
-          fs15.closeSync(fd);
+          fs17.closeSync(fd);
         }
         try {
-          fs15.chmodSync(patchFile, 384);
+          fs17.chmodSync(patchFile, 384);
         } catch {
         }
-        const check = spawnSync4(
+        const check = spawnSync5(
           "git",
           [
             ...SAFE_GIT_CONFIG_ARGS,
@@ -18711,8 +25054,8 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       let realMain;
       let realWorktree;
       try {
-        realMain = fs15.realpathSync(mainWorktree);
-        realWorktree = fs15.realpathSync(worktreePath);
+        realMain = fs17.realpathSync(mainWorktree);
+        realWorktree = fs17.realpathSync(worktreePath);
       } catch (error) {
         return errorResult(
           `Failed to resolve worktree paths: ${errorMessage(error)}`
@@ -18720,7 +25063,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       }
       const validatedUntracked = [];
       for (const rel of untracked) {
-        if (path16.isAbsolute(rel)) {
+        if (path19.isAbsolute(rel)) {
           conflicts.push(`Untracked file path is unsafe: ${rel}`);
           continue;
         }
@@ -18729,14 +25072,14 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
           conflicts.push(`Untracked file path is unsafe: ${rel}`);
           continue;
         }
-        const src = path16.resolve(worktreePath, rel);
+        const src = path19.resolve(worktreePath, rel);
         if (!isContainedPath(worktreePath, src, false)) {
           conflicts.push(`Untracked file path escapes worktree: ${rel}`);
           continue;
         }
         let srcStat;
         try {
-          srcStat = fs15.lstatSync(src);
+          srcStat = fs17.lstatSync(src);
         } catch {
           conflicts.push(`Untracked file cannot be read: ${rel}`);
           continue;
@@ -18747,7 +25090,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
         }
         let realSrc;
         try {
-          realSrc = fs15.realpathSync(src);
+          realSrc = fs17.realpathSync(src);
         } catch {
           conflicts.push(`Untracked file cannot be resolved: ${rel}`);
           continue;
@@ -18756,20 +25099,20 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
           conflicts.push(`Untracked file escapes worktree via symlink: ${rel}`);
           continue;
         }
-        const dest = path16.resolve(mainWorktree, rel);
+        const dest = path19.resolve(mainWorktree, rel);
         if (!isContainedPath(mainWorktree, dest, false)) {
           conflicts.push(`Untracked file path escapes workspace: ${rel}`);
           continue;
         }
         let ancestor = dest;
-        while (!fs15.existsSync(ancestor)) {
-          const parent = path16.dirname(ancestor);
+        while (!fs17.existsSync(ancestor)) {
+          const parent = path19.dirname(ancestor);
           if (parent === ancestor) break;
           ancestor = parent;
         }
         let realAncestor;
         try {
-          realAncestor = fs15.realpathSync(ancestor);
+          realAncestor = fs17.realpathSync(ancestor);
         } catch {
           conflicts.push(`Untracked file ancestor cannot be resolved: ${rel}`);
           continue;
@@ -18779,10 +25122,10 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
           continue;
         }
         let needsCopy = true;
-        if (fs15.existsSync(dest)) {
+        if (fs17.existsSync(dest)) {
           let destStat;
           try {
-            destStat = fs15.lstatSync(dest);
+            destStat = fs17.lstatSync(dest);
           } catch {
             conflicts.push(
               `Untracked file already exists in workspace: ${rel}`
@@ -18797,7 +25140,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
           }
           let realDest;
           try {
-            realDest = fs15.realpathSync(dest);
+            realDest = fs17.realpathSync(dest);
           } catch {
             conflicts.push(
               `Untracked file already exists in workspace: ${rel}`
@@ -18810,7 +25153,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
           }
           let identical = false;
           try {
-            identical = fs15.readFileSync(src).equals(fs15.readFileSync(dest));
+            identical = fs17.readFileSync(src).equals(fs17.readFileSync(dest));
           } catch {
             identical = false;
           }
@@ -18831,7 +25174,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
         );
       }
       if (trackedPatch.length > 0 && patchFile) {
-        const applied = spawnSync4(
+        const applied = spawnSync5(
           "git",
           [...SAFE_GIT_CONFIG_ARGS, "-C", mainWorktree, "apply", patchFile],
           {
@@ -18855,8 +25198,8 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       const untrackedCopied = [];
       for (const entry of validatedUntracked) {
         if (!entry.needsCopy) continue;
-        fs15.mkdirSync(path16.dirname(entry.dest), { recursive: true });
-        fs15.copyFileSync(entry.src, entry.dest);
+        fs17.mkdirSync(path19.dirname(entry.dest), { recursive: true });
+        fs17.copyFileSync(entry.src, entry.dest);
         untrackedCopied.push(entry.rel);
       }
       const names = runGit(diffNameArgs);
@@ -18882,7 +25225,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
     } finally {
       if (tempDir) {
         try {
-          fs15.rmSync(tempDir, { recursive: true, force: true });
+          fs17.rmSync(tempDir, { recursive: true, force: true });
         } catch {
         }
       }
@@ -18904,8 +25247,8 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
     }
     if ((name === "SteerTask" || name === "app_steer_job") && rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
       const rawArgsRecord = rawArgs;
-      const rawMode = rawArgsRecord.mode === "clear_queue" ? "clear_queue" : rawArgsRecord.mode === "interrupt" ? "interrupt" : "followup";
-      if (rawMode !== "clear_queue") {
+      const rawMode = typeof rawArgsRecord.mode === "string" ? rawArgsRecord.mode : "followup";
+      if (rawMode === "followup" || rawMode === "steer" || rawMode === "interrupt") {
         const rawPrompt = rawArgsRecord.prompt;
         if (typeof rawPrompt !== "string" || !rawPrompt.trim()) {
           return this.redactToolResult(errorResult("'prompt' is required."));

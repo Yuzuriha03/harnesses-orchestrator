@@ -76,6 +76,7 @@ export interface HarnessConfig {
   inheritLocalCredentials?: boolean;
   inheritDesktopProviders?: boolean;
   allowFullAccess?: boolean;
+  transport?: "auto" | "bidirectional" | "oneshot";
 }
 
 export interface ModelProfile {
@@ -381,6 +382,9 @@ function cloneHarness(harness: HarnessConfig): HarnessConfig {
   }
   if (harness.allowFullAccess !== undefined) {
     copy.allowFullAccess = harness.allowFullAccess;
+  }
+  if (harness.transport !== undefined) {
+    copy.transport = harness.transport;
   }
   return copy;
 }
@@ -744,6 +748,7 @@ function validateHarnessConfig(
       "inheritLocalCredentials",
       "inheritDesktopProviders",
       "allowFullAccess",
+      "transport",
     ],
     pathLabel,
   );
@@ -853,6 +858,19 @@ function validateHarnessConfig(
       );
     }
     harness.allowFullAccess = record.allowFullAccess;
+  }
+  if (record.transport !== undefined) {
+    if (
+      record.transport !== "auto" &&
+      record.transport !== "bidirectional" &&
+      record.transport !== "oneshot"
+    ) {
+      schemaError(
+        `${pathLabel}.transport`,
+        "expected one of: auto, bidirectional, oneshot.",
+      );
+    }
+    harness.transport = record.transport;
   }
 
   return harness;

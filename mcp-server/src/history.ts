@@ -6,6 +6,7 @@ import type {
   SandboxMode,
   StreamEvent,
   TokenUsage,
+  TransportMode,
 } from "./types.ts";
 import { atomicWriteFileSync } from "./user-config.ts";
 import { clipText } from "./util.ts";
@@ -65,6 +66,8 @@ export interface JobSnapshot {
   run_started_at_ms?: number | null;
   first_token_at_ms?: number | null;
   generation_ms?: number | null;
+  transport?: TransportMode | null;
+  steered_live_count?: number;
   checkpoint?: boolean;
 }
 

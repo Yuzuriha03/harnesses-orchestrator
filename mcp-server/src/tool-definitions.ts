@@ -142,14 +142,56 @@ const WORKER_STEER_SCHEMA: Record<string, unknown> = {
     },
     prompt: {
       type: "string",
-      description: "Steering instruction to deliver to the worker session.",
+      description:
+        "Steering instruction to deliver to the worker session. Required for mode='followup', 'steer', and 'interrupt'; optional for mode='edit_followup' when updating a queued item.",
     },
     mode: {
       type: "string",
-      enum: ["followup", "interrupt", "clear_queue"],
+      enum: [
+        "followup",
+        "steer",
+        "interrupt",
+        "clear_queue",
+        "edit_followup",
+        "remove_followup",
+        "replace_queue",
+      ],
       default: "followup",
       description:
-        "'followup' (default) queues the instruction until the current turn finishes; 'interrupt' stops the current turn and resumes immediately with the new instruction; 'clear_queue' clears any queued pending follow-ups without interrupting the current turn.",
+        "'followup' (default) queues the instruction until the current turn finishes; 'steer' injects live mid-turn steering when the backend supports it and otherwise queues at the front; 'interrupt' stops the current turn and resumes immediately with the new instruction; 'clear_queue' clears all pending follow-ups; 'edit_followup' edits and/or reorders one queued follow-up by followup_id or followup_index; 'remove_followup' removes one queued follow-up; 'replace_queue' replaces the entire queued follow-up list.",
+    },
+    followup_id: {
+      type: "string",
+      description:
+        "Target queued follow-up ID for mode='edit_followup' or 'remove_followup' (from JobDetail.queued_followups or CheckTasks).",
+    },
+    followup_index: {
+      type: "integer",
+      minimum: 0,
+      description:
+        "0-based queue index for mode='edit_followup' or 'remove_followup' when followup_id is omitted.",
+    },
+    new_index: {
+      type: "integer",
+      minimum: 0,
+      description:
+        "Optional new 0-based queue position when reordering an item with mode='edit_followup'.",
+    },
+    queue: {
+      type: "array",
+      description:
+        "Replacement list of queued follow-ups for mode='replace_queue' (0 to 10 items).",
+      items: {
+        type: "object",
+        properties: {
+          prompt: { type: "string" },
+          reasoning_effort: { type: "string", enum: EFFORT_ENUM },
+          label: { type: "string" },
+          allow_user_gated_effort: { type: "boolean" },
+          followup_id: { type: "string" },
+        },
+        required: ["prompt"],
+      },
     },
     preserve_queue: {
       type: "boolean",
@@ -406,7 +448,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       openWorldHint: true,
     },
     description:
-      "Steer a running, queued, or finished worker session. Use mode='followup' (default) to queue a follow-up instruction that automatically resumes the same session once the current turn finishes without interrupting active edits, or mode='interrupt' to immediately stop the current turn and resume the session with the new instruction (requires an already-emitted session_id for running jobs). The Orchestrator decides which mode fits best.",
+      "Steer a running, queued, or finished worker session. Modes: 'followup' (default) queues an instruction that auto-resumes the same session after the current turn; 'steer' injects live mid-turn steering when the backend supports it and automatically falls back to front-of-queue delivery otherwise; 'interrupt' stops the current turn and resumes immediately with the new instruction (requires an already-emitted session_id for running jobs); 'clear_queue' clears pending follow-ups; 'edit_followup' edits and/or reorders a queued follow-up; 'remove_followup' removes one queued follow-up; 'replace_queue' replaces the entire queued follow-up list. The Orchestrator decides which mode fits best.",
     inputSchema: WORKER_STEER_SCHEMA,
     _meta: WORKER_CARD_META,
   },
@@ -519,7 +561,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       openWorldHint: true,
     },
     description:
-      "App-only tool: steer a running, queued, or finished worker job with followup or interrupt mode.",
+      "App-only tool: steer a running, queued, or finished worker job with modes followup, steer, interrupt, clear_queue, edit_followup, remove_followup, or replace_queue.",
     inputSchema: WORKER_STEER_SCHEMA,
     _meta: APP_ONLY_META,
   },

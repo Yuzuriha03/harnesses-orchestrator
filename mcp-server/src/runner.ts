@@ -31,6 +31,10 @@ import {
 } from "./process-utils.ts";
 import { MAX_STDERR_TAIL_CHARS } from "./config.ts";
 import { errorMessage } from "./util.ts";
+import {
+  runBidirectionalTurn,
+  type LiveSessionPoolLike,
+} from "./bidirectional/index.ts";
 
 const PIPE_CLOSE_GRACE_MS = 500;
 const ACP_DONE_GRACE_MS = 250;
@@ -713,7 +717,71 @@ function runAcpJob(
   });
 }
 
-export function runPreparedJob(
+export async function runPreparedJob(
+  job: Job,
+  prep: PreparedRun,
+  env: NodeJS.ProcessEnv = process.env,
+  options?: {
+    sessionPool?: LiveSessionPoolLike | null;
+    preserveSessionOnAbort?: () => boolean;
+  },
+): Promise<RunOutcome> {
+  const spawnEnv = prep.envOverrides
+    ? { ...env, ...prep.envOverrides }
+    : env;
+
+  if (prep.bidirectional) {
+    const spec = prep.bidirectional;
+    job.transport = spec.protocol;
+    const biResult = await runBidirectionalTurn({
+      job,
+      prep,
+      spec,
+      env: spawnEnv,
+      sessionPool: options?.sessionPool,
+      preserveSessionOnAbort: options?.preserveSessionOnAbort,
+    });
+    if (biResult.kind === "completed") {
+      return {
+        ...biResult.outcome,
+        transport: biResult.outcome.transport ?? spec.protocol,
+      };
+    }
+    // Pre-turn handshake failure: guard one-shot fallback, then fall through.
+    try {
+      spec.validateOneShotFallback?.();
+    } catch (error) {
+      if (job.status === "running") {
+        job.addEvent("error", "Protocol fallback blocked", errorMessage(error));
+      }
+      return {
+        finalOutput: null,
+        error: errorMessage(error),
+        isError: true,
+        exitCode: null,
+        transport: "one-shot",
+        protocolFallbackUsed: true,
+      };
+    }
+    job.addEvent(
+      "status",
+      "Protocol fallback",
+      `Native ${spec.protocol} handshake unavailable (${biResult.reason}); falling back to one-shot CLI mode.`,
+    );
+    job.transport = "one-shot";
+    const outcome = await runOneShotPreparedJob(job, prep, env);
+    return {
+      ...outcome,
+      transport: "one-shot",
+      protocolFallbackUsed: true,
+    };
+  }
+
+  job.transport = prep.backend === "acp" ? "acp" : "one-shot";
+  return runOneShotPreparedJob(job, prep, env);
+}
+
+function runOneShotPreparedJob(
   job: Job,
   prep: PreparedRun,
   env: NodeJS.ProcessEnv = process.env,

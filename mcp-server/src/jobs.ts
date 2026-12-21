@@ -6,12 +6,15 @@ import type {
   JobDetail,
   JobStatus,
   JobSummary,
+  LiveTurnHandle,
   PreparedRun,
+  QueuedFollowupView,
   RunOutcome,
   SandboxMode,
   StreamEvent,
   StreamSink,
   TokenUsage,
+  TransportMode,
 } from "./types.ts";
 import {
   getMaxWorkers,
@@ -25,6 +28,7 @@ import { Semaphore, type ReleaseFn } from "./semaphore.ts";
 import { SessionStore } from "./sessions.ts";
 import { terminateChild, waitForChildExit } from "./process-utils.ts";
 import { runPreparedJob } from "./runner.ts";
+import { LiveSessionPool } from "./bidirectional/index.ts";
 import { isWorktreeDirty, removeTempWorktree } from "./worktree.ts";
 import { clipText, errorMessage, singleLine } from "./util.ts";
 import {
@@ -42,11 +46,34 @@ import {
 export const MAX_PENDING_FOLLOWUPS = 10;
 
 export interface PendingFollowup {
+  followup_id?: string;
   prompt: string;
   reasoning_effort?: string | null;
   label?: string | null;
   allow_user_gated_effort?: boolean;
   requested_at_ms: number;
+}
+
+function ensureFollowupId(item: PendingFollowup): PendingFollowup {
+  if (typeof item.followup_id !== "string" || !item.followup_id.trim()) {
+    item.followup_id = `fu_${randomBytes(4).toString("hex")}`;
+  }
+  return item;
+}
+
+function makeFollowupView(
+  item: PendingFollowup,
+  index: number,
+): QueuedFollowupView {
+  ensureFollowupId(item);
+  return {
+    followup_id: item.followup_id as string,
+    index,
+    prompt: item.prompt,
+    reasoning_effort: item.reasoning_effort ?? null,
+    label: item.label ?? null,
+    requested_at_ms: item.requested_at_ms,
+  };
 }
 
 export function isTerminalStatus(status: JobStatus): boolean {
@@ -172,8 +199,13 @@ export class Job implements StreamSink {
   role: "execution" | "advisor" | null = null;
   agent_name: string | null = null;
   child: ChildProcess | null = null;
+  lastSpawnedChild: ChildProcess | null = null;
   cancelled = false;
-  pendingFollowups: PendingFollowup[] = [];
+  private _pendingFollowups: PendingFollowup[] = [];
+  transport: TransportMode | null = null;
+  steered_live_count = 0;
+  liveTurnHandle: LiveTurnHandle | null = null;
+  interruptingPreserveSession = false;
   steered_to_job_id: string | null = null;
   steered_from_job_id: string | null = null;
   originSandbox?: SandboxMode;
@@ -222,6 +254,16 @@ export class Job implements StreamSink {
 
   get status(): JobStatus {
     return this._status;
+  }
+
+  get pendingFollowups(): PendingFollowup[] {
+    return this._pendingFollowups;
+  }
+
+  set pendingFollowups(items: PendingFollowup[]) {
+    this._pendingFollowups = (Array.isArray(items) ? items : []).map(
+      ensureFollowupId,
+    );
   }
 
   set status(value: JobStatus) {
@@ -355,6 +397,8 @@ export class Job implements StreamSink {
     this.generation_ms = null;
     this.genSpanStartMs = null;
     this.run_started_at_ms = now;
+    this.liveTurnHandle = null;
+    this.interruptingPreserveSession = false;
   }
 
   markFirstToken(): void {
@@ -388,8 +432,16 @@ export class Job implements StreamSink {
     return total > 0 ? Math.round(total) : null;
   }
 
-  setChild(child: ChildProcess): void {
+  setChild(child: ChildProcess | null): void {
     this.child = child;
+    if (child) {
+      this.lastSpawnedChild = child;
+    }
+  }
+
+  setLiveTurnHandle(handle: LiveTurnHandle | null): void {
+    this.liveTurnHandle = handle;
+    this.notifyActivity();
   }
 
   queueFollowup(followup: PendingFollowup): void {
@@ -398,12 +450,19 @@ export class Job implements StreamSink {
         `Job ${this.job_id} already has ${MAX_PENDING_FOLLOWUPS} queued follow-ups. Wait for the current turn to finish before queueing more.`,
       );
     }
+    ensureFollowupId(followup);
     this.pendingFollowups.push(followup);
     const preview = singleLine(followup.prompt).slice(0, PROMPT_PREVIEW_CHARS);
     this.addEvent(
       "status",
       "Follow-up queued",
       `Queued follow-up: ${preview}`,
+    );
+  }
+
+  queuedFollowupViews(): QueuedFollowupView[] {
+    return this.pendingFollowups.map((item, index) =>
+      makeFollowupView(item, index),
     );
   }
 
@@ -467,6 +526,10 @@ export class Job implements StreamSink {
       ttft_ms: telemetry.ttft_ms,
       output_tps: telemetry.output_tps,
       cache_hit_pct: telemetry.cache_hit_pct,
+      transport: this.transport,
+      live_steerable:
+        this.status === "running" && Boolean(this.liveTurnHandle?.supportsLiveSteer),
+      steered_live_count: this.steered_live_count,
     };
   }
 
@@ -476,6 +539,7 @@ export class Job implements StreamSink {
       prompt: this.prompt,
       final_output: this.final_output,
       error: this.error,
+      queued_followups: this.queuedFollowupViews(),
     };
     if (this.context_files !== undefined) {
       detail.context_files = [...this.context_files];
@@ -548,6 +612,8 @@ export class Job implements StreamSink {
       checkpoint: !isTerminalStatus(this._status) ? true : undefined,
       run_started_at_ms: this.run_started_at_ms,
       first_token_at_ms: this.first_token_at_ms,
+      transport: this.transport,
+      steered_live_count: this.steered_live_count,
       ...(this.effectiveGenerationMs() !== null
         ? { generation_ms: this.effectiveGenerationMs() }
         : {}),
@@ -589,6 +655,12 @@ export function hydrateHistoryJob(
     typeof snapshot.generation_ms === "number" && snapshot.generation_ms > 0
       ? snapshot.generation_ms
       : null;
+  job.transport = snapshot.transport ?? null;
+  job.steered_live_count =
+    typeof snapshot.steered_live_count === "number" &&
+    Number.isFinite(snapshot.steered_live_count)
+      ? Math.max(0, Math.floor(snapshot.steered_live_count))
+      : 0;
   job.originWorktreeFlag =
     snapshot.origin_worktree === true || Boolean(snapshot.worktree);
   job.hydrateAttemptUsage(
@@ -647,6 +719,7 @@ export class JobManager {
   readonly jobs = new Map<string, Job>();
   readonly semaphore: Semaphore;
   readonly sessions: SessionStore;
+  readonly sessionPool = new LiveSessionPool();
   readonly maxWorkers: number;
   readonly maxStoredJobs: number;
   history: HistoryStore | undefined;
@@ -705,8 +778,167 @@ export class JobManager {
     return this.shuttingDown;
   }
 
-  queueFollowup(job: Job, followup: PendingFollowup): void {
-    job.queueFollowup(followup);
+  queueFollowup(
+    job: Job,
+    followup: PendingFollowup,
+    options?: { position?: "back" | "front" },
+  ): QueuedFollowupView {
+    const position = options?.position === "front" ? "front" : "back";
+    if (job.pendingFollowups.length >= MAX_PENDING_FOLLOWUPS) {
+      throw new Error(
+        `Job ${job.job_id} already has ${MAX_PENDING_FOLLOWUPS} queued follow-ups. Wait for the current turn to finish before queueing more.`,
+      );
+    }
+    job.pendingFollowups.forEach(ensureFollowupId);
+    const item = ensureFollowupId(followup);
+    if (position === "front") {
+      job.pendingFollowups.unshift(item);
+    } else {
+      job.pendingFollowups.push(item);
+    }
+    const preview = singleLine(item.prompt).slice(0, PROMPT_PREVIEW_CHARS);
+    job.addEvent(
+      "status",
+      position === "front" ? "Steer queued next" : "Follow-up queued",
+      `Queued follow-up: ${preview}`,
+    );
+    this.emitJobStateChange(job);
+    this.persistHistorySoon();
+    const index = position === "front" ? 0 : job.pendingFollowups.length - 1;
+    return makeFollowupView(item, index);
+  }
+
+  private locatePendingFollowup(
+    job: Job,
+    selector: { followup_id?: string | null; index?: number | null },
+  ): number {
+    job.pendingFollowups.forEach(ensureFollowupId);
+    const id =
+      typeof selector.followup_id === "string"
+        ? selector.followup_id.trim()
+        : "";
+    if (id) {
+      const idx = job.pendingFollowups.findIndex(
+        (item) => item.followup_id === id,
+      );
+      if (idx < 0) {
+        throw new Error(
+          `Queued follow-up with followup_id '${id}' was not found on job ${job.job_id}.`,
+        );
+      }
+      return idx;
+    }
+    const rawIndex = selector.index;
+    if (typeof rawIndex === "number" && Number.isInteger(rawIndex)) {
+      if (rawIndex < 0 || rawIndex >= job.pendingFollowups.length) {
+        throw new Error(
+          `Follow-up index ${rawIndex} is out of range for job ${job.job_id} (queue length: ${job.pendingFollowups.length}).`,
+        );
+      }
+      return rawIndex;
+    }
+    throw new Error(
+      `Provide a non-empty followup_id or a 0-based followup_index for job ${job.job_id}.`,
+    );
+  }
+
+  editPendingFollowup(
+    job: Job,
+    selector: { followup_id?: string | null; index?: number | null },
+    patch: {
+      prompt?: string;
+      reasoning_effort?: string | null;
+      has_reasoning_effort?: boolean;
+      label?: string | null;
+      has_label?: boolean;
+      allow_user_gated_effort?: boolean;
+      new_index?: number | null;
+    },
+  ): QueuedFollowupView {
+    const idx = this.locatePendingFollowup(job, selector);
+    const len = job.pendingFollowups.length;
+    if (patch.new_index !== undefined && patch.new_index !== null) {
+      if (
+        !Number.isInteger(patch.new_index) ||
+        patch.new_index < 0 ||
+        patch.new_index >= len
+      ) {
+        throw new Error(
+          `new_index ${String(patch.new_index)} is out of range for job ${job.job_id} (queue length: ${len}).`,
+        );
+      }
+    }
+    const item = job.pendingFollowups[idx]!;
+    if (patch.prompt !== undefined) item.prompt = patch.prompt;
+    if (patch.has_reasoning_effort) {
+      item.reasoning_effort = patch.reasoning_effort ?? null;
+    } else if (patch.reasoning_effort !== undefined) {
+      item.reasoning_effort = patch.reasoning_effort;
+    }
+    if (patch.has_label) {
+      item.label = patch.label ?? null;
+    } else if (patch.label !== undefined) {
+      item.label = patch.label;
+    }
+    if (patch.allow_user_gated_effort !== undefined) {
+      item.allow_user_gated_effort = patch.allow_user_gated_effort;
+    }
+    let finalIndex = idx;
+    if (patch.new_index !== undefined && patch.new_index !== null) {
+      job.pendingFollowups.splice(idx, 1);
+      job.pendingFollowups.splice(patch.new_index, 0, item);
+      finalIndex = patch.new_index;
+    }
+    const preview = singleLine(item.prompt).slice(0, PROMPT_PREVIEW_CHARS);
+    job.addEvent(
+      "status",
+      "Follow-up updated",
+      `Updated queued follow-up ${item.followup_id}: ${preview}`,
+    );
+    this.emitJobStateChange(job);
+    this.persistHistorySoon();
+    return makeFollowupView(item, finalIndex);
+  }
+
+  removePendingFollowup(
+    job: Job,
+    selector: { followup_id?: string | null; index?: number | null },
+  ): QueuedFollowupView {
+    const idx = this.locatePendingFollowup(job, selector);
+    const item = job.pendingFollowups[idx]!;
+    const view = makeFollowupView(item, idx);
+    job.pendingFollowups.splice(idx, 1);
+    const preview = singleLine(item.prompt).slice(0, PROMPT_PREVIEW_CHARS);
+    job.addEvent(
+      "status",
+      "Follow-up removed",
+      `Removed queued follow-up ${item.followup_id}: ${preview}`,
+    );
+    this.emitJobStateChange(job);
+    this.persistHistorySoon();
+    return view;
+  }
+
+  replacePendingFollowups(
+    job: Job,
+    items: PendingFollowup[],
+  ): QueuedFollowupView[] {
+    if (items.length > MAX_PENDING_FOLLOWUPS) {
+      throw new Error(
+        `Job ${job.job_id} cannot have more than ${MAX_PENDING_FOLLOWUPS} queued follow-ups.`,
+      );
+    }
+    job.pendingFollowups = items.map((item) =>
+      ensureFollowupId({ ...item }),
+    );
+    job.addEvent(
+      "status",
+      "Follow-up queue updated",
+      `Queue replaced with ${job.pendingFollowups.length} follow-up(s).`,
+    );
+    this.emitJobStateChange(job);
+    this.persistHistorySoon();
+    return job.queuedFollowupViews();
   }
 
   clearPendingFollowups(job: Job): number {
@@ -1017,7 +1249,16 @@ export class JobManager {
         );
         this.emitJobStateChange(job);
         let activePrep = prep;
-        let outcome = await runPreparedJob(job, activePrep, this.env);
+        const runOptions = {
+          sessionPool: this.sessionPool,
+          preserveSessionOnAbort: () => job.interruptingPreserveSession,
+        };
+        let outcome = await runPreparedJob(
+          job,
+          activePrep,
+          this.env,
+          runOptions,
+        );
         const maxRetries = Math.max(
           0,
           Math.min(3, prep.maxRetries ?? (prep.fallbackPrep ? 1 : 0)),
@@ -1048,6 +1289,7 @@ export class JobManager {
                 nextPrep.cwd = job.worktree;
               }
               const fallbackFrom = `${job.harness_id} · ${job.model}`;
+              await this.sessionPool.evict(job.harness_id, job.session_id);
               job.fallback_used = true;
               job.fallback_from = fallbackFrom;
               job.session_id = null;
@@ -1065,7 +1307,12 @@ export class JobManager {
               job.reasoning_effort = nextPrep.reasoning_effort;
               job.originSandbox = nextPrep.sandbox;
               activePrep = nextPrep;
-              outcome = await runPreparedJob(job, activePrep, this.env);
+              outcome = await runPreparedJob(
+                job,
+                activePrep,
+                this.env,
+                runOptions,
+              );
               if (job.status === "cancelled") return;
               continue;
             }
@@ -1077,6 +1324,7 @@ export class JobManager {
             // Never retry outside isolation if worktree creation failed.
             break;
           }
+          await this.sessionPool.evict(job.harness_id, job.session_id);
           job.session_id = null;
           job.addEvent(
             "status",
@@ -1084,7 +1332,12 @@ export class JobManager {
             `Worker (${job.harness_id} · ${job.model}) failed: ${outcome.error ?? "Worker failed."}. Retrying (${attempt}/${maxRetries})…`,
           );
           job.beginNewAttempt(this.now());
-          outcome = await runPreparedJob(job, activePrep, this.env);
+          outcome = await runPreparedJob(
+            job,
+            activePrep,
+            this.env,
+            runOptions,
+          );
           if (job.status === "cancelled") return;
         }
         if (job.status === "cancelled") return;
@@ -1102,6 +1355,16 @@ export class JobManager {
         });
         this.notifyJobTerminal(job);
       } finally {
+        if (
+          job.cancelled &&
+          !job.interruptingPreserveSession &&
+          job.lastSpawnedChild &&
+          job.lastSpawnedChild.exitCode === null &&
+          job.lastSpawnedChild.signalCode === null
+        ) {
+          await waitForChildExit(job.lastSpawnedChild, 3000);
+        }
+        job.lastSpawnedChild = null;
         release?.();
         job.resolveDone();
       }
@@ -1122,6 +1385,56 @@ export class JobManager {
     return run;
   }
 
+  async interruptJobForSteer(
+    job: Job,
+    reason = "Interrupted for steering.",
+    options?: { preserveQueue?: boolean },
+  ): Promise<boolean> {
+    if (isTerminalStatus(job.status)) return true;
+    const preserveQueue = options?.preserveQueue === true;
+    job.interruptingPreserveSession = true;
+    job.cancelled = true;
+    if (!preserveQueue) {
+      job.pendingFollowups = [];
+    }
+    job.status = "cancelled";
+    job.finished_at_ms = this.now();
+    job.error = job.error ?? reason;
+    job.addEvent("status", "Cancelled", reason);
+    this.emitJobStateChange(job);
+    job.abort();
+    if (!job.liveTurnHandle && job.child) {
+      terminateChild(job.child);
+    }
+    const active = this.activeRuns.get(job.job_id);
+    if (active) {
+      let settled = false;
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = (didSettle: boolean): void => {
+          if (done) return;
+          done = true;
+          settled = didSettle;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => finish(false), 1800);
+        timer.unref?.();
+        void active.then(
+          () => finish(true),
+          () => finish(true),
+        );
+      });
+      if (!settled) {
+        job.interruptingPreserveSession = false;
+        await this.sessionPool.evict(job.harness_id, job.session_id);
+        if (job.child) terminateChild(job.child);
+        return await this.awaitJobSettled(job.job_id, 2500);
+      }
+    }
+    return await this.awaitJobSettled(job.job_id, 2500);
+  }
+
   cancelJob(
     job: Job,
     reason?: string,
@@ -1129,17 +1442,29 @@ export class JobManager {
     if (isTerminalStatus(job.status)) {
       return { cancelled: false, status: job.status };
     }
+    job.interruptingPreserveSession = false;
+    void this.sessionPool.evict(job.harness_id, job.session_id);
     const normalizedReason = reason?.trim() || "Cancelled by user.";
+    const hadLiveHandle = Boolean(job.liveTurnHandle);
+    const child = job.child;
     job.cancelled = true;
     job.pendingFollowups = [];
-    job.abort();
     job.status = "cancelled";
     job.finished_at_ms = this.now();
     job.error = job.error ?? normalizedReason;
     job.addEvent("status", "Cancelled", normalizedReason);
     this.emitJobStateChange(job);
-    const child = job.child;
-    if (child) terminateChild(child);
+    job.abort();
+    if (child && !hadLiveHandle) {
+      terminateChild(child);
+    } else if (child) {
+      const safetyTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          terminateChild(child);
+        }
+      }, 80);
+      safetyTimer.unref?.();
+    }
     this.persistHistorySoon();
     // Tie job.done settlement to actual child exit when a run is active (H2).
     const hasLiveChild =
@@ -1194,17 +1519,10 @@ export class JobManager {
 
   async awaitJobSettled(jobId: string, timeoutMs = 4000): Promise<boolean> {
     const boundedMs = Math.max(0, timeoutMs);
+    const deadline = Date.now() + boundedMs;
     const job = this.jobs.get(jobId);
     const active = this.activeRuns.get(jobId);
-    const initialChild = job?.child ?? null;
-    const tasks: Array<Promise<unknown>> = [];
     if (active) {
-      tasks.push(active.then(() => undefined, () => undefined));
-    }
-    if (initialChild) {
-      tasks.push(waitForChildExit(initialChild, boundedMs));
-    }
-    if (tasks.length > 0) {
       let timedOut = false;
       await new Promise<void>((resolve) => {
         let settled = false;
@@ -1217,15 +1535,17 @@ export class JobManager {
         };
         const timer = setTimeout(() => finish(true), boundedMs);
         timer.unref?.();
-        void Promise.all(tasks).then(
+        void active.then(
           () => finish(false),
           () => finish(false),
         );
       });
       if (timedOut) return false;
     }
-    const child = job?.child ?? initialChild;
+    const child = job?.child ?? null;
     if (!child) return true;
+    const remainingMs = Math.max(0, deadline - Date.now());
+    await waitForChildExit(child, remainingMs);
     return child.exitCode !== null || child.signalCode !== null;
   }
 
@@ -1253,21 +1573,34 @@ export class JobManager {
     for (const job of this.jobs.values()) {
       this.cancelForShutdown(job, reason);
     }
+    void this.sessionPool.closeAll();
   }
 
   async shutdownAndWait(timeoutMs = 2500): Promise<void> {
+    const reason = "Interrupted by server shutdown / reload.";
     const activeRuns = [...this.activeRuns.values()];
     const children: ChildProcess[] = [];
     for (const job of this.jobs.values()) {
       if (job.child) children.push(job.child);
     }
-    this.shutdown();
+    this.shuttingDown = true;
+    for (const job of this.jobs.values()) {
+      job.pendingFollowups = [];
+    }
+    for (const job of this.jobs.values()) {
+      this.cancelForShutdown(job, reason);
+    }
+    const poolClose = this.sessionPool.closeAll(timeoutMs);
     this.flushHistory();
     const live = children.filter(
       (child) => child.exitCode === null && child.signalCode === null,
     );
     const deadline = Date.now() + Math.max(0, timeoutMs);
     const tasks: Array<Promise<unknown>> = [
+      poolClose.then(
+        () => undefined,
+        () => undefined,
+      ),
       ...activeRuns.map((run) => run.then(() => undefined, () => undefined)),
       ...live.map((child) =>
         waitForChildExit(child, Math.max(0, deadline - Date.now())),

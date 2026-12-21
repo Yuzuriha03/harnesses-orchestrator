@@ -619,8 +619,12 @@ test("app_steer_job is app-only, works via RPC, and preserves worktree paths acr
   assert.deepEqual(steerSchema.required, ["job_id"]);
   assert.deepEqual(steerSchema.properties.mode.enum, [
     "followup",
+    "steer",
     "interrupt",
     "clear_queue",
+    "edit_followup",
+    "remove_followup",
+    "replace_queue",
   ]);
   assert.equal(steerSchema.properties.mode.default, "followup");
 

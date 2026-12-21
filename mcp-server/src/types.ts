@@ -30,6 +30,54 @@ export type EventKind =
 
 export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
 
+export type BidirectionalProtocol =
+  | "pi-rpc"
+  | "codex-app-server"
+  | "claude-stream-json"
+  | "qwen-stream-json"
+  | "amp-stream-json"
+  | "acp"
+  | "droid-jsonrpc";
+
+export type TransportMode = BidirectionalProtocol | "one-shot";
+
+export type SteerMode =
+  | "followup"
+  | "steer"
+  | "interrupt"
+  | "clear_queue"
+  | "edit_followup"
+  | "remove_followup"
+  | "replace_queue";
+
+export interface QueuedFollowupView {
+  followup_id: string;
+  index: number;
+  prompt: string;
+  reasoning_effort: string | null;
+  label: string | null;
+  requested_at_ms: number;
+}
+
+export interface LiveTurnHandle {
+  readonly protocol: BidirectionalProtocol;
+  readonly supportsLiveSteer: boolean;
+  steerLive(prompt: string): Promise<boolean>;
+  interruptTurn(options?: { preserveSession?: boolean }): Promise<boolean>;
+}
+
+export interface BidirectionalSpec {
+  protocol: BidirectionalProtocol;
+  /** Spawnable argv for the persistent bidirectional subprocess. */
+  createCommand: () => string[];
+  /** Resolved executable/script path used for capability caching. */
+  resolvedPath?: string;
+  /** Allow automatic downgrade to one-shot PreparedRun.createCommand on pre-turn handshake failure. */
+  allowOneShotFallback: boolean;
+  /** Optional fail-closed guard run before falling back to one-shot (e.g. sandbox assertions). */
+  validateOneShotFallback?: () => void;
+}
+
 export type ReasoningEffort =
   | "low"
   | "medium"
@@ -93,6 +141,9 @@ export interface JobSummary {
   ttft_ms?: number | null;
   output_tps?: number | null;
   cache_hit_pct?: number | null;
+  transport?: TransportMode | null;
+  live_steerable?: boolean;
+  steered_live_count?: number;
 }
 
 export interface JobDetail extends JobSummary {
@@ -100,6 +151,7 @@ export interface JobDetail extends JobSummary {
   final_output: string | null;
   error: string | null;
   context_files?: string[];
+  queued_followups?: QueuedFollowupView[];
 }
 
 export interface StreamSink {
@@ -161,6 +213,7 @@ export interface PreparedRun {
   maxRetries?: number;
   fallbackPrep?: (existingWorktree?: string | null) => PreparedRun | null;
   contextFiles?: string[];
+  bidirectional?: BidirectionalSpec | null;
   createCommand: (outFile: string | null) => string[];
   /** Optional deferred workspace setup (e.g. git worktree) run after admission. */
   prepareWorkspace?: () => { worktree: string | null; cwd: string };
@@ -171,4 +224,6 @@ export interface RunOutcome {
   error: string | null;
   isError: boolean;
   exitCode: number | null;
+  transport?: TransportMode;
+  protocolFallbackUsed?: boolean;
 }
