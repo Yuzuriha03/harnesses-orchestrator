@@ -8,9 +8,12 @@ test("validateToolArguments enforces required fields and types", () => {
     () => validateToolArguments("RunTask", { prompt: "   " }),
     /non-empty string/,
   );
+  assert.doesNotThrow(() =>
+    validateToolArguments("RunTask", { prompt: "x", timeout_seconds: 0 }),
+  );
   assert.throws(
-    () => validateToolArguments("RunTask", { prompt: "x", timeout_seconds: 0 }),
-    />= 1/,
+    () => validateToolArguments("RunTask", { prompt: "x", timeout_seconds: -1 }),
+    />= 0/,
   );
   assert.throws(
     () => validateToolArguments("RunTask", { prompt: "x", timeout_seconds: 1.5 }),

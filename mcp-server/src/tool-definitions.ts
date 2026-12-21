@@ -76,7 +76,7 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
     model: {
       type: "string",
       description:
-        "Model slug or ModelProfile id/alias (for example 'pi-deepseek-flash', 'codex-astra', 'magpie/deepseek-flash', 'gpt-6.3-astra') or '<harnessId>:<model>'. Defaults to the configured defaultExecutionProfile (or defaultAdvisorProfile when role is 'advisor').",
+        "Model slug or configured ModelProfile id/alias (or '<harnessId>:<model>'). Defaults to the configured defaultExecutionProfile (or defaultAdvisorProfile when role is 'advisor').",
     },
     role: {
       type: "string",
@@ -88,7 +88,7 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
       type: "string",
       enum: EFFORT_ENUM,
       description:
-        "Reasoning depth. magpie/deepseek-flash supports low/high/max (default high); gpt-6.2-sol supports low/medium/high/xhigh/max/ultra; gpt-6.3-astra supports low/medium/high/xhigh/max/ultra/persistent (default medium).",
+        "Optional reasoning depth within the target model's supportedEfforts (for example low, medium, high, xhigh, max, ultra, or persistent). Call ListHarnesses to inspect each configured model's supported and user-gated efforts.",
     },
     allow_user_gated_effort: {
       type: "boolean",
@@ -115,10 +115,10 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
     },
     timeout_seconds: {
       type: "integer",
-      minimum: 1,
+      minimum: 0,
       maximum: MAX_TIMEOUT_SECONDS,
       description:
-        "Execution timeout in seconds (1-86400). Defaults to 600, or 3600 when reasoning_effort is 'persistent'.",
+        "Execution timeout in seconds (0-86400; 0 disables the wall-clock timeout and relies on idle_timeout_seconds or cancellation). Defaults to 600 (automatically extends while the worker is actively streaming output, up to 3600s), or 3600 when reasoning_effort is 'persistent'.",
     },
     idle_timeout_seconds: {
       type: "integer",
@@ -184,7 +184,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     title: "Run task",
     annotations: { title: "Run task", openWorldHint: true },
     description:
-      "Run a coding, debugging, or analysis task synchronously via Pi CLI (default magpie/deepseek-flash) or Codex CLI (gpt-6.3-astra, gpt-6.2-sol, etc.). Also appears live in Workers Monitor.",
+      "Run a coding, debugging, or analysis task synchronously via a configured CLI harness (native CLI, ACP, or custom template) and stream live progress in Workers Monitor.",
     inputSchema: WORKER_EXEC_SCHEMA,
     _meta: WORKER_CARD_META,
   },
@@ -193,7 +193,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     title: "Start background task",
     annotations: { title: "Start background task", openWorldHint: true },
     description:
-      "Start a Pi CLI or Codex CLI task asynchronously in the bounded background worker pool and immediately return a job summary. Use with WaitTasks for parallel execution.",
+      "Start a configured CLI harness task asynchronously in the bounded background worker pool and immediately return a job summary. Use with WaitTasks for parallel execution.",
     inputSchema: WORKER_EXEC_SCHEMA,
     _meta: WORKER_CARD_META,
   },
@@ -335,10 +335,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         },
         timeout_seconds: {
           type: "integer",
-          minimum: 1,
+          minimum: 0,
           maximum: MAX_TIMEOUT_SECONDS,
           description:
-            "Execution timeout in seconds (1-86400). Defaults to 600, or 3600 for persistent.",
+            "Execution timeout in seconds (0-86400; 0 disables wall-clock timeout). Defaults to 600 (extends while actively streaming, up to 3600s), or 3600 for persistent.",
         },
         idle_timeout_seconds: {
           type: "integer",

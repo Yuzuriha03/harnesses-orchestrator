@@ -223,6 +223,7 @@ function formatChanges(changes: unknown): string {
 export class CodexStreamParser {
   sessionId: string | null = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage: TokenUsage | null = null;
 
@@ -266,6 +267,7 @@ export class CodexStreamParser {
         break;
       }
       case "turn.started": {
+        this.hasTerminalResult = false;
         this.sink.updateActivity("Codex turn started");
         break;
       }
@@ -273,11 +275,13 @@ export class CodexStreamParser {
         this.sink.markGenerationEnd?.();
         // A cleanly completed turn supersedes transient retry errors from earlier attempts.
         if (this.error) this.clearError();
+        this.hasTerminalResult = true;
         this.ingestUsage(event.usage ?? event);
         this.sink.updateActivity("Codex turn completed");
         break;
       }
       case "item.started": {
+        this.hasTerminalResult = false;
         const item = this.asItem(event.item);
         const itemType = typeof item?.type === "string" ? item.type : "";
         if (itemType === "reasoning" || itemType === "agent_message" || !itemType) {
@@ -303,6 +307,7 @@ export class CodexStreamParser {
         break;
       }
       case "turn.failed": {
+        this.hasTerminalResult = false;
         const detail =
           extractErrorDetail(event.error ?? event.message ?? event) ||
           "Codex turn failed.";

@@ -41,7 +41,10 @@ export function buildClaudeArgs(options: ClaudeArgsOptions): string[] {
     "--model",
     options.model,
   ];
-  if (options.effort) {
+  // Never pass --effort alongside --resume/--continue: Claude Code's
+  // per-turn-control injects an empty-content system message when --effort is
+  // supplied on resume, which upstream rejects (400/403) and corrupts the session.
+  if (options.effort && !options.resume) {
     args.push("--effort", options.effort);
   }
   if (options.sandbox === "read-only") {
@@ -77,6 +80,7 @@ interface ClaudeContentPart {
 export class ClaudeStreamParser {
   sessionId: string | null = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage: TokenUsage | null = null;
 
@@ -233,6 +237,7 @@ export class ClaudeStreamParser {
   }
 
   private emitToolUse(part: ClaudeContentPart): void {
+    this.hasTerminalResult = false;
     this.sink.markGenerationEnd?.();
     const id = typeof part.id === "string" ? part.id : "";
     const name = typeof part.name === "string" && part.name ? part.name : "tool";
@@ -308,10 +313,13 @@ export class ClaudeStreamParser {
       /error|fail/i.test(subtype) ||
       (typeof event.status === "string" && /error|fail/i.test(event.status));
     if (isError) {
+      this.hasTerminalResult = false;
       const detail =
         extractErrorDetail(event.error ?? event.message ?? event.result) ||
         (text ? `Claude error: ${text}` : "Claude error.");
       this.setError(detail);
+    } else {
+      this.hasTerminalResult = true;
     }
   }
 

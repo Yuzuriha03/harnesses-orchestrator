@@ -74,6 +74,7 @@ export function buildGeminiArgs(options: GeminiArgsOptions): string[] {
 export class GeminiStreamParser {
   sessionId: string | null = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage: TokenUsage | null = null;
 
@@ -305,10 +306,13 @@ export class GeminiStreamParser {
       event.status === "failed" ||
       Boolean(event.error);
     if (isError) {
+      this.hasTerminalResult = false;
       const detail =
         extractErrorDetail(event.error ?? event.message ?? event.result) ||
         "Gemini error.";
       this.setError(detail);
+    } else {
+      this.hasTerminalResult = true;
     }
   }
 

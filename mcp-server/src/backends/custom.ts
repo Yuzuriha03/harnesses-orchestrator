@@ -146,6 +146,7 @@ export function buildCustomCommand(options: {
 export class TextStreamParser {
   sessionId: string | null = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage: TokenUsage | null = null;
 
@@ -177,6 +178,7 @@ export class TextStreamParser {
 export class CustomStreamParser {
   sessionId: string | null = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage: TokenUsage | null = null;
 
@@ -307,6 +309,7 @@ export class CustomStreamParser {
         explicitError !== false &&
         !(typeof explicitError === "string" && !explicitError.trim());
       if (hasExplicitError) {
+        this.hasTerminalResult = false;
         const detail =
           extractErrorDetail(explicitError) ||
           extractErrorDetail(event.message ?? event.text ?? event) ||
@@ -327,6 +330,7 @@ export class CustomStreamParser {
         this.streamText = "";
         this.emitMessage(this.finalMessage);
       }
+      this.hasTerminalResult = true;
       return;
     }
 

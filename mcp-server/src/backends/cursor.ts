@@ -129,6 +129,7 @@ interface CursorContentPart {
 export class CursorStreamParser {
   sessionId: string | null = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage: TokenUsage | null = null;
 
@@ -438,10 +439,13 @@ export class CursorStreamParser {
       /error|fail/i.test(subtype) ||
       (typeof event.status === "string" && /error|fail/i.test(event.status));
     if (isError) {
+      this.hasTerminalResult = false;
       const detail =
         extractErrorDetail(event.error ?? event.message ?? event.result) ||
         (text ? `Cursor error: ${text}` : "Cursor error.");
       this.setError(detail);
+    } else {
+      this.hasTerminalResult = true;
     }
   }
 

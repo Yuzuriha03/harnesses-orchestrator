@@ -911,6 +911,20 @@ export class OrchestratorServer {
     }
   }
 
+  private static isLoopbackHostPort(rawAddress: string): boolean {
+    const trimmed = rawAddress.trim();
+    if (!trimmed || /[\s/?#@\\]/.test(trimmed)) return false;
+    try {
+      const parsed = new URL(`http://${trimmed}`);
+      if (parsed.pathname !== "/" || parsed.search || parsed.hash) return false;
+      if (parsed.username || parsed.password) return false;
+      const host = parsed.hostname.toLowerCase();
+      return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+    } catch {
+      return false;
+    }
+  }
+
   private maybeResolveConversationTitleFromHost(conversationId: string): void {
     const cleanId = conversationId.trim();
     if (!cleanId) return;
@@ -919,7 +933,14 @@ export class OrchestratorServer {
     }
     const lsAddress = this.env.ANTIGRAVITY_LS_ADDRESS?.trim();
     const csrfToken = this.env.ANTIGRAVITY_CSRF_TOKEN?.trim();
-    if (!lsAddress || !csrfToken || typeof fetch !== "function") return;
+    if (
+      !lsAddress ||
+      !csrfToken ||
+      !OrchestratorServer.isLoopbackHostPort(lsAddress) ||
+      typeof fetch !== "function"
+    ) {
+      return;
+    }
     this.resolvingConversationTitles.add(cleanId);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 1500);

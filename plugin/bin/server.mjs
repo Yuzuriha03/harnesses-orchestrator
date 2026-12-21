@@ -410,7 +410,7 @@ var WORKER_EXEC_SCHEMA = {
     },
     model: {
       type: "string",
-      description: "Model slug or ModelProfile id/alias (for example 'pi-deepseek-flash', 'codex-astra', 'magpie/deepseek-flash', 'gpt-6.3-astra') or '<harnessId>:<model>'. Defaults to the configured defaultExecutionProfile (or defaultAdvisorProfile when role is 'advisor')."
+      description: "Model slug or configured ModelProfile id/alias (or '<harnessId>:<model>'). Defaults to the configured defaultExecutionProfile (or defaultAdvisorProfile when role is 'advisor')."
     },
     role: {
       type: "string",
@@ -420,7 +420,7 @@ var WORKER_EXEC_SCHEMA = {
     reasoning_effort: {
       type: "string",
       enum: EFFORT_ENUM,
-      description: "Reasoning depth. magpie/deepseek-flash supports low/high/max (default high); gpt-6.2-sol supports low/medium/high/xhigh/max/ultra; gpt-6.3-astra supports low/medium/high/xhigh/max/ultra/persistent (default medium)."
+      description: "Optional reasoning depth within the target model's supportedEfforts (for example low, medium, high, xhigh, max, ultra, or persistent). Call ListHarnesses to inspect each configured model's supported and user-gated efforts."
     },
     allow_user_gated_effort: {
       type: "boolean",
@@ -444,9 +444,9 @@ var WORKER_EXEC_SCHEMA = {
     },
     timeout_seconds: {
       type: "integer",
-      minimum: 1,
+      minimum: 0,
       maximum: MAX_TIMEOUT_SECONDS,
-      description: "Execution timeout in seconds (1-86400). Defaults to 600, or 3600 when reasoning_effort is 'persistent'."
+      description: "Execution timeout in seconds (0-86400; 0 disables the wall-clock timeout and relies on idle_timeout_seconds or cancellation). Defaults to 600 (automatically extends while the worker is actively streaming output, up to 3600s), or 3600 when reasoning_effort is 'persistent'."
     },
     idle_timeout_seconds: {
       type: "integer",
@@ -504,7 +504,7 @@ var TOOL_DEFINITIONS = [
     name: "RunTask",
     title: "Run task",
     annotations: { title: "Run task", openWorldHint: true },
-    description: "Run a coding, debugging, or analysis task synchronously via Pi CLI (default magpie/deepseek-flash) or Codex CLI (gpt-6.3-astra, gpt-6.2-sol, etc.). Also appears live in Workers Monitor.",
+    description: "Run a coding, debugging, or analysis task synchronously via a configured CLI harness (native CLI, ACP, or custom template) and stream live progress in Workers Monitor.",
     inputSchema: WORKER_EXEC_SCHEMA,
     _meta: WORKER_CARD_META
   },
@@ -512,7 +512,7 @@ var TOOL_DEFINITIONS = [
     name: "StartTask",
     title: "Start background task",
     annotations: { title: "Start background task", openWorldHint: true },
-    description: "Start a Pi CLI or Codex CLI task asynchronously in the bounded background worker pool and immediately return a job summary. Use with WaitTasks for parallel execution.",
+    description: "Start a configured CLI harness task asynchronously in the bounded background worker pool and immediately return a job summary. Use with WaitTasks for parallel execution.",
     inputSchema: WORKER_EXEC_SCHEMA,
     _meta: WORKER_CARD_META
   },
@@ -642,9 +642,9 @@ var TOOL_DEFINITIONS = [
         },
         timeout_seconds: {
           type: "integer",
-          minimum: 1,
+          minimum: 0,
           maximum: MAX_TIMEOUT_SECONDS,
-          description: "Execution timeout in seconds (1-86400). Defaults to 600, or 3600 for persistent."
+          description: "Execution timeout in seconds (0-86400; 0 disables wall-clock timeout). Defaults to 600 (extends while actively streaming, up to 3600s), or 3600 for persistent."
         },
         idle_timeout_seconds: {
           type: "integer",
@@ -1084,6 +1084,9 @@ var SessionStore = class {
     };
     if (record.harness_id && record.harness_id !== record.backend) {
       stored.harness_id = record.harness_id;
+    }
+    if (record.reasoning_effort?.trim()) {
+      stored.reasoning_effort = record.reasoning_effort.trim();
     }
     if (record.sandbox) {
       stored.sandbox = record.sandbox;
@@ -1826,6 +1829,7 @@ function formatToolResult(value) {
 var PiStreamParser = class {
   sessionId = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage = null;
   sink;
@@ -1884,6 +1888,7 @@ var PiStreamParser = class {
         break;
       }
       case "tool_execution_start": {
+        this.hasTerminalResult = false;
         this.sink.markGenerationEnd?.();
         this.handleToolExecutionStart(event);
         break;
@@ -1897,9 +1902,13 @@ var PiStreamParser = class {
         if (detail) this.setError(detail, true);
         break;
       }
+      case "agent_end":
       case "agent_settled": {
         if (event.aborted === true && !this.error) {
+          this.hasTerminalResult = false;
           this.setError("Pi session aborted.", true);
+        } else if (!this.error && this.finalMessage.trim()) {
+          this.hasTerminalResult = true;
         }
         this.sink.updateActivity("Pi agent settled");
         break;
@@ -2117,18 +2126,27 @@ var PiStreamParser = class {
     this.streamText = "";
     this.streamThinking = "";
     if (message.stopReason === "error" || message.errorMessage) {
+      this.hasTerminalResult = false;
       const detail = typeof message.errorMessage === "string" && message.errorMessage.trim() || "Pi model error";
       this.setError(detail, true);
     } else if (message.stopReason === "aborted") {
+      this.hasTerminalResult = false;
       this.setError("Pi session aborted.", true);
     } else if (message.stopReason === "length") {
+      this.hasTerminalResult = false;
       this.setError(
         "Response was truncated: the model reached its output token limit.",
         true
       );
-    } else if (message.stopReason === "stop" || message.stopReason === "toolUse") {
+    } else if (message.stopReason === "toolUse" || toolCallParts.length > 0) {
+      this.hasTerminalResult = false;
       if (!message.errorMessage) {
         this.error = "";
+      }
+    } else if (message.stopReason === "stop") {
+      if (!message.errorMessage) {
+        this.error = "";
+        this.hasTerminalResult = true;
       }
     }
   }
@@ -2366,6 +2384,7 @@ function formatChanges(changes) {
 var CodexStreamParser = class {
   sessionId = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage = null;
   sink;
@@ -2400,17 +2419,20 @@ var CodexStreamParser = class {
         break;
       }
       case "turn.started": {
+        this.hasTerminalResult = false;
         this.sink.updateActivity("Codex turn started");
         break;
       }
       case "turn.completed": {
         this.sink.markGenerationEnd?.();
         if (this.error) this.clearError();
+        this.hasTerminalResult = true;
         this.ingestUsage(event.usage ?? event);
         this.sink.updateActivity("Codex turn completed");
         break;
       }
       case "item.started": {
+        this.hasTerminalResult = false;
         const item = this.asItem(event.item);
         const itemType = typeof item?.type === "string" ? item.type : "";
         if (itemType === "reasoning" || itemType === "agent_message" || !itemType) {
@@ -2436,6 +2458,7 @@ var CodexStreamParser = class {
         break;
       }
       case "turn.failed": {
+        this.hasTerminalResult = false;
         const detail = extractErrorDetail(event.error ?? event.message ?? event) || "Codex turn failed.";
         this.setError(detail, true, false);
         break;
@@ -2625,7 +2648,7 @@ function buildClaudeArgs(options) {
     "--model",
     options.model
   ];
-  if (options.effort) {
+  if (options.effort && !options.resume) {
     args.push("--effort", options.effort);
   }
   if (options.sandbox === "read-only") {
@@ -2648,6 +2671,7 @@ function buildClaudeArgs(options) {
 var ClaudeStreamParser = class {
   sessionId = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage = null;
   sink;
@@ -2771,6 +2795,7 @@ var ClaudeStreamParser = class {
     }
   }
   emitToolUse(part) {
+    this.hasTerminalResult = false;
     this.sink.markGenerationEnd?.();
     const id = typeof part.id === "string" ? part.id : "";
     const name = typeof part.name === "string" && part.name ? part.name : "tool";
@@ -2829,8 +2854,11 @@ var ClaudeStreamParser = class {
     const subtype = typeof event.subtype === "string" ? event.subtype : "";
     const isError = event.is_error === true || /error|fail/i.test(subtype) || typeof event.status === "string" && /error|fail/i.test(event.status);
     if (isError) {
+      this.hasTerminalResult = false;
       const detail = extractErrorDetail(event.error ?? event.message ?? event.result) || (text ? `Claude error: ${text}` : "Claude error.");
       this.setError(detail);
+    } else {
+      this.hasTerminalResult = true;
     }
   }
   emitMessage(text) {
@@ -2916,6 +2944,7 @@ function buildGeminiArgs(options) {
 var GeminiStreamParser = class {
   sessionId = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage = null;
   sink;
@@ -3078,8 +3107,11 @@ var GeminiStreamParser = class {
     }
     const isError = event.is_error === true || event.isError === true || event.status === "error" || event.status === "failed" || Boolean(event.error);
     if (isError) {
+      this.hasTerminalResult = false;
       const detail = extractErrorDetail(event.error ?? event.message ?? event.result) || "Gemini error.";
       this.setError(detail);
+    } else {
+      this.hasTerminalResult = true;
     }
   }
   emitMessage(text) {
@@ -3144,6 +3176,7 @@ function buildOpencodeArgs(options) {
 var OpenCodeStreamParser = class {
   sessionId = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage = null;
   sink;
@@ -3193,6 +3226,7 @@ var OpenCodeStreamParser = class {
       return;
     }
     if (kind === "tool" || kind === "tool_call" || kind === "tool_use") {
+      this.hasTerminalResult = false;
       this.handleTool(event, part);
       return;
     }
@@ -3221,6 +3255,7 @@ var OpenCodeStreamParser = class {
         this.emitMessage(this.finalMessage);
       }
       this.ingestUsage(part.tokens ?? event.tokens ?? event);
+      if (!this.error) this.hasTerminalResult = true;
       return;
     }
     if (kind === "error" || event.error !== void 0) {
@@ -3757,6 +3792,7 @@ function dshReasonErrorDetail(reason, fallback) {
 var DshStreamParser = class {
   sessionId = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage = null;
   sink;
@@ -3961,16 +3997,22 @@ var DshStreamParser = class {
       const kind = typeof reasonRecord.kind === "string" ? reasonRecord.kind : "";
       if (kind === "completed") {
         if (this.error) this.clearError();
+        this.hasTerminalResult = true;
       } else {
+        this.hasTerminalResult = false;
         const fallback = kind === "error" ? "DeepSeek Harness error." : kind ? `DeepSeek Harness ended: ${kind}` : "DeepSeek Harness run did not complete.";
         this.setError(dshReasonErrorDetail(reasonRecord, fallback), true);
       }
     } else if (typeof reason === "string" && reason.trim()) {
       if (reason.trim() === "completed") {
         if (this.error) this.clearError();
+        this.hasTerminalResult = true;
       } else {
+        this.hasTerminalResult = false;
         this.setError(reason.trim(), true);
       }
+    } else if (!this.error) {
+      this.hasTerminalResult = true;
     }
   }
   emitMessage(text) {
@@ -4093,6 +4135,7 @@ function buildCopilotArgs(options) {
 var CopilotStreamParser = class {
   sessionId = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage = null;
   sink;
@@ -4322,10 +4365,13 @@ var CopilotStreamParser = class {
     const subtype = typeof event.subtype === "string" ? event.subtype : "";
     const isError = event.is_error === true || event.isError === true || event.success === false || Boolean(event.error) || /error|fail/i.test(subtype) || typeof event.status === "string" && /error|fail/i.test(event.status);
     if (isError) {
+      this.hasTerminalResult = false;
       const detail = extractErrorDetail(
         event.error ?? data.error ?? event.message ?? event.result
       ) || (text ? `Copilot error: ${text}` : "Copilot error.");
       this.setError(detail);
+    } else {
+      this.hasTerminalResult = true;
     }
   }
   handleClaudeAssistant(event) {
@@ -4558,6 +4604,7 @@ function buildCursorArgs(options) {
 var CursorStreamParser = class {
   sessionId = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage = null;
   sink;
@@ -4776,8 +4823,11 @@ var CursorStreamParser = class {
     const subtype = typeof event.subtype === "string" ? event.subtype : "";
     const isError = event.is_error === true || event.isError === true || event.success === false || Boolean(event.error) || /error|fail/i.test(subtype) || typeof event.status === "string" && /error|fail/i.test(event.status);
     if (isError) {
+      this.hasTerminalResult = false;
       const detail = extractErrorDetail(event.error ?? event.message ?? event.result) || (text ? `Cursor error: ${text}` : "Cursor error.");
       this.setError(detail);
+    } else {
+      this.hasTerminalResult = true;
     }
   }
   emitToolCall(id, name, rawArgs) {
@@ -4908,6 +4958,7 @@ function buildQwenArgs(options) {
 var QwenStreamParser = class {
   sessionId = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage = null;
   sink;
@@ -5158,10 +5209,13 @@ var QwenStreamParser = class {
     const subtype = typeof event.subtype === "string" ? event.subtype : "";
     const isError = event.is_error === true || event.isError === true || event.success === false || Boolean(event.error) || /error|fail/i.test(subtype) || typeof event.status === "string" && /error|fail/i.test(event.status);
     if (isError) {
+      this.hasTerminalResult = false;
       const detail = extractErrorDetail(
         event.error ?? event.message ?? event.result ?? event.text
       ) || "Qwen error.";
       this.setError(detail);
+    } else {
+      this.hasTerminalResult = true;
     }
   }
   emitToolCall(id, name, rawArgs) {
@@ -5276,6 +5330,7 @@ function buildKimiArgs(options) {
 var KimiStreamParser = class {
   sessionId = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage = null;
   sink;
@@ -5510,10 +5565,13 @@ var KimiStreamParser = class {
     const subtype = typeof event.subtype === "string" ? event.subtype : "";
     const isError = event.is_error === true || event.isError === true || event.success === false || Boolean(event.error) || /error|fail/i.test(subtype) || typeof event.status === "string" && /error|fail/i.test(event.status);
     if (isError) {
+      this.hasTerminalResult = false;
       const detail = extractErrorDetail(
         event.error ?? event.message ?? event.result ?? event.text
       ) || "Kimi error.";
       this.setError(detail);
+    } else {
+      this.hasTerminalResult = true;
     }
   }
   emitToolCall(id, name, rawArgs) {
@@ -5637,6 +5695,7 @@ function buildDroidArgs(options) {
 var DroidStreamParser = class {
   sessionId = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage = null;
   sink;
@@ -5845,10 +5904,13 @@ var DroidStreamParser = class {
     const subtype = typeof event.subtype === "string" ? event.subtype : "";
     const isError = event.is_error === true || event.isError === true || event.success === false || Boolean(event.error) || /error|fail/i.test(subtype) || typeof event.status === "string" && /error|fail/i.test(event.status);
     if (isError) {
+      this.hasTerminalResult = false;
       const detail = extractErrorDetail(
         event.error ?? event.message ?? event.result ?? event.text
       ) || "Droid error.";
       this.setError(detail);
+    } else {
+      this.hasTerminalResult = true;
     }
   }
   emitToolCall(id, name, rawArgs) {
@@ -5952,6 +6014,7 @@ function buildAmpArgs(options) {
 var AmpStreamParser = class {
   sessionId = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage = null;
   sink;
@@ -6096,10 +6159,13 @@ var AmpStreamParser = class {
     const subtype = typeof event.subtype === "string" ? event.subtype : "";
     const isError = event.is_error === true || event.isError === true || event.success === false || Boolean(event.error) || /error|fail/i.test(subtype) || typeof event.status === "string" && /error|fail/i.test(event.status);
     if (isError) {
+      this.hasTerminalResult = false;
       const detail = extractErrorDetail(
         event.error ?? event.message ?? event.result ?? event.text
       ) || "Amp error.";
       this.setError(detail);
+    } else {
+      this.hasTerminalResult = true;
     }
   }
   emitToolCall(id, name, rawArgs) {
@@ -6204,6 +6270,7 @@ function buildGooseArgs(options) {
 var GooseStreamParser = class {
   sessionId = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage = null;
   sink;
@@ -6411,10 +6478,13 @@ var GooseStreamParser = class {
     const subtype = typeof event.subtype === "string" ? event.subtype : "";
     const isError = event.is_error === true || event.isError === true || event.success === false || Boolean(event.error) || /error|fail/i.test(subtype) || typeof event.status === "string" && /error|fail/i.test(event.status);
     if (isError) {
+      this.hasTerminalResult = false;
       const detail = extractErrorDetail(
         event.error ?? event.message ?? event.result ?? event.text
       ) || "Goose error.";
       this.setError(detail);
+    } else {
+      this.hasTerminalResult = true;
     }
   }
   handleNotification(event) {
@@ -7260,6 +7330,7 @@ function buildCustomArgs(harness, values, options = {}) {
 var TextStreamParser = class {
   sessionId = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage = null;
   sink;
@@ -7282,6 +7353,7 @@ var TextStreamParser = class {
 var CustomStreamParser = class {
   sessionId = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage = null;
   sink;
@@ -7366,6 +7438,7 @@ var CustomStreamParser = class {
       const explicitError = event.error;
       const hasExplicitError = explicitError !== void 0 && explicitError !== null && explicitError !== false && !(typeof explicitError === "string" && !explicitError.trim());
       if (hasExplicitError) {
+        this.hasTerminalResult = false;
         const detail = extractErrorDetail(explicitError) || extractErrorDetail(event.message ?? event.text ?? event) || "Custom harness error.";
         this.setError(detail);
         return;
@@ -7381,6 +7454,7 @@ var CustomStreamParser = class {
         this.streamText = "";
         this.emitMessage(this.finalMessage);
       }
+      this.hasTerminalResult = true;
       return;
     }
     if (kind.includes("message") || kind.includes("assistant") || kind.includes("text") || kind.includes("delta") || kind.includes("output") || hasText) {
@@ -7596,6 +7670,8 @@ function resolveCustomTemplateValues(options) {
 // mcp-server/src/runner.ts
 var PIPE_CLOSE_GRACE_MS = 500;
 var ACP_DONE_GRACE_MS = 250;
+var ACTIVE_EXTEND_WINDOW_MS = 6e4;
+var ACTIVE_EXTEND_SLICE_MS = 3e5;
 function cleanupTempDir(dir) {
   if (!dir) return;
   try {
@@ -7746,6 +7822,7 @@ function runAcpJob(job, prep, spawnEnv) {
     let boundaryCompleting = false;
     let timedOut = false;
     let idleTimedOut = false;
+    let effectiveTimeoutSeconds = prep.timeoutSeconds;
     let stderrTail = "";
     let timer = null;
     let idleTimer = null;
@@ -7916,7 +7993,7 @@ function runAcpJob(job, prep, spawnEnv) {
       if (idleTimedOut) {
         errorDetail = `${label} stalled with no output for ${prep.idleTimeoutSeconds}s.`;
       } else if (timedOut) {
-        errorDetail = `${label} timed out after ${prep.timeoutSeconds}s.`;
+        errorDetail = `${label} timed out after ${effectiveTimeoutSeconds}s.`;
       } else if (driverError) {
         errorDetail = driverError;
       } else if (code !== 0) {
@@ -8032,8 +8109,14 @@ function runAcpJob(job, prep, spawnEnv) {
       sendMessage,
       onDone: handleDone
     });
+    const runStartedAtMs = Date.now();
+    let lastOutputAtMs = 0;
+    const noteOutputActivity = () => {
+      lastOutputAtMs = Date.now();
+      resetIdleTimer();
+    };
     if (child.stdout) {
-      child.stdout.on("data", resetIdleTimer);
+      child.stdout.on("data", noteOutputActivity);
       outReader = attachLineReader(child.stdout, (line) => {
         if (settled) return;
         if (job.status === "cancelled" || job.cancelled) {
@@ -8048,7 +8131,7 @@ function runAcpJob(job, prep, spawnEnv) {
       });
     }
     if (child.stderr) {
-      child.stderr.on("data", resetIdleTimer);
+      child.stderr.on("data", noteOutputActivity);
       errReader = attachLineReader(child.stderr, (line) => {
         if (!line.trim()) return;
         stderrTail = (stderrTail + line + "\n").slice(-MAX_STDERR_TAIL_CHARS);
@@ -8056,32 +8139,62 @@ function runAcpJob(job, prep, spawnEnv) {
         job.addEvent("stderr", "stderr", line);
       });
     }
-    timer = setTimeout(() => {
-      timer = null;
-      if (settled || doneResult) return;
-      if (job.status === "cancelled" || job.cancelled) {
-        finishCancelled(child?.exitCode ?? null);
-        return;
-      }
-      try {
-        driver?.cancel();
-      } catch {
-      }
-      endStdin();
-      if (child) terminateChild(child);
-      timedOut = true;
-      const message = `${label} timed out after ${prep.timeoutSeconds}s.`;
-      if (job.status === "running") {
-        job.addEvent("error", "Timeout", message);
-      }
-      finish({
-        finalOutput: driver?.finalMessage.trim() || job.final_output || null,
-        error: message,
-        isError: true,
-        exitCode: child?.exitCode ?? null
-      });
-    }, prep.timeoutSeconds * 1e3);
-    timer.unref?.();
+    const activeTimeoutCapMs = Math.max(prep.timeoutSeconds, PERSISTENT_TIMEOUT_SECONDS) * 1e3;
+    const scheduleAcpWallTimeout = (delayMs) => {
+      if (delayMs <= 0) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (settled || doneResult) return;
+        if (job.status === "cancelled" || job.cancelled) {
+          finishCancelled(child?.exitCode ?? null);
+          return;
+        }
+        const nowMs = Date.now();
+        const elapsedMs = nowMs - runStartedAtMs;
+        const recentlyActive = lastOutputAtMs > 0 && nowMs - lastOutputAtMs < ACTIVE_EXTEND_WINDOW_MS;
+        if (prep.explicitTimeout === false && recentlyActive && elapsedMs < activeTimeoutCapMs) {
+          const sliceMs = Math.min(
+            ACTIVE_EXTEND_SLICE_MS,
+            Math.max(1e3, activeTimeoutCapMs - elapsedMs)
+          );
+          if (job.status === "running") {
+            const idleAgoSec = Math.max(
+              0,
+              Math.round((nowMs - lastOutputAtMs) / 1e3)
+            );
+            job.addEvent(
+              "status",
+              "Timeout extended",
+              `Worker is still active (last output ${idleAgoSec}s ago); extending timeout by ${Math.round(sliceMs / 1e3)}s.`
+            );
+          }
+          scheduleAcpWallTimeout(sliceMs);
+          return;
+        }
+        try {
+          driver?.cancel();
+        } catch {
+        }
+        endStdin();
+        if (child) terminateChild(child);
+        timedOut = true;
+        const totalSec = Math.max(prep.timeoutSeconds, Math.round(elapsedMs / 1e3));
+        const message = `${label} timed out after ${totalSec}s.`;
+        if (job.status === "running") {
+          job.addEvent("error", "Timeout", message);
+        }
+        finish({
+          finalOutput: driver?.finalMessage.trim() || job.final_output || null,
+          error: message,
+          isError: true,
+          exitCode: child?.exitCode ?? null
+        });
+      }, delayMs);
+      timer.unref?.();
+    };
+    if (prep.timeoutSeconds > 0) {
+      scheduleAcpWallTimeout(prep.timeoutSeconds * 1e3);
+    }
     resetIdleTimer();
     abortHandler = () => {
       finishCancelled(child?.exitCode ?? null);
@@ -8223,6 +8336,7 @@ function runPreparedJob(job, prep, env = process.env) {
     let boundaryCompleting = false;
     let timedOut = false;
     let idleTimedOut = false;
+    let effectiveTimeoutSeconds = prep.timeoutSeconds;
     let stderrTail = "";
     let timer = null;
     let idleTimer = null;
@@ -8286,9 +8400,10 @@ function runPreparedJob(job, prep, env = process.env) {
         }
       }
       const parserMessage = parser.finalMessage.trim();
+      const hasCompletedParserResult = parser.hasTerminalResult === true && parserMessage.length > 0;
       const hasCodexFileMessage = prep.backend === "codex" && fileMessage.length > 0;
       return {
-        completed: !parser.error && (parserMessage.length > 0 || hasCodexFileMessage),
+        completed: !parser.error && (hasCompletedParserResult || hasCodexFileMessage),
         finalOutput: parserMessage || fileMessage || job.final_output || null
       };
     };
@@ -8388,7 +8503,7 @@ function runPreparedJob(job, prep, env = process.env) {
       if (idleTimedOut) {
         errorDetail = `${label} stalled with no output for ${prep.idleTimeoutSeconds}s.`;
       } else if (timedOut) {
-        errorDetail = `${label} timed out after ${prep.timeoutSeconds}s.`;
+        errorDetail = `${label} timed out after ${effectiveTimeoutSeconds}s.`;
       } else if (parser.error) {
         errorDetail = parser.error;
       } else if (code !== 0) {
@@ -8467,66 +8582,95 @@ function runPreparedJob(job, prep, env = process.env) {
       }
     } catch {
     }
-    timer = setTimeout(() => {
-      outReader?.flush();
-      errReader?.flush();
-      parser.finalize();
-      if (parser.usage) job.setUsage(parser.usage);
-      let fileMessage = "";
-      if (outFile && prep.backend === "codex") {
-        try {
-          fileMessage = fs6.readFileSync(outFile, "utf8").trim();
-        } catch {
+    const runStartedAtMs = Date.now();
+    let lastOutputAtMs = 0;
+    const noteOutputActivity = () => {
+      lastOutputAtMs = Date.now();
+      resetIdleTimer();
+    };
+    const activeTimeoutCapMs = Math.max(prep.timeoutSeconds, PERSISTENT_TIMEOUT_SECONDS) * 1e3;
+    const scheduleWallTimeout = (delayMs) => {
+      if (delayMs <= 0) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (settled || boundaryCompleting) return;
+        if (job.status === "cancelled" || job.cancelled) return;
+        const nowMs = Date.now();
+        const elapsedMs = nowMs - runStartedAtMs;
+        const recentlyActive = lastOutputAtMs > 0 && nowMs - lastOutputAtMs < ACTIVE_EXTEND_WINDOW_MS;
+        if (prep.explicitTimeout === false && recentlyActive && elapsedMs < activeTimeoutCapMs && parser.hasTerminalResult !== true) {
+          const sliceMs = Math.min(
+            ACTIVE_EXTEND_SLICE_MS,
+            Math.max(1e3, activeTimeoutCapMs - elapsedMs)
+          );
+          effectiveTimeoutSeconds = Math.round((elapsedMs + sliceMs) / 1e3);
+          if (job.status === "running") {
+            const idleAgoSec = Math.max(
+              0,
+              Math.round((nowMs - lastOutputAtMs) / 1e3)
+            );
+            job.addEvent(
+              "status",
+              "Timeout extended",
+              `Worker is still active (last output ${idleAgoSec}s ago); extending timeout by ${Math.round(sliceMs / 1e3)}s.`
+            );
+          }
+          scheduleWallTimeout(sliceMs);
+          return;
         }
-      }
-      const parserMessage = parser.finalMessage.trim();
-      const hasCodexFileMessage = prep.backend === "codex" && fileMessage.length > 0;
-      const completedAtTimeoutCheck = !parser.error && (parserMessage.length > 0 || hasCodexFileMessage);
-      if (completedAtTimeoutCheck) {
-        boundaryCompleting = true;
-        const finalOutput = parserMessage || fileMessage || job.final_output || null;
+        const boundary = completedOutputAtBoundary();
+        if (boundary.completed) {
+          boundaryCompleting = true;
+          if (job.status === "running") {
+            job.addEvent(
+              "status",
+              "Completed at timeout check",
+              "Worker already produced final output; finishing cleanly."
+            );
+          }
+          const exitCode = child?.exitCode ?? 0;
+          const activeChild2 = child;
+          if (activeChild2) terminateChild(activeChild2);
+          void (activeChild2 ? waitForChildExit(activeChild2, 2500) : Promise.resolve()).then(() => {
+            finish({
+              finalOutput: boundary.finalOutput,
+              error: null,
+              isError: false,
+              exitCode
+            });
+          });
+          return;
+        }
+        timedOut = true;
+        effectiveTimeoutSeconds = Math.max(
+          prep.timeoutSeconds,
+          Math.round(elapsedMs / 1e3)
+        );
         if (job.status === "running") {
           job.addEvent(
-            "status",
-            "Completed at timeout check",
-            "Worker already produced final output; finishing cleanly."
+            "error",
+            "Timeout",
+            `${label} timed out after ${effectiveTimeoutSeconds}s.`
           );
         }
-        const exitCode = child?.exitCode ?? 0;
-        const activeChild2 = child;
-        if (activeChild2) terminateChild(activeChild2);
-        void (activeChild2 ? waitForChildExit(activeChild2, 2500) : Promise.resolve()).then(() => {
-          finish({
-            finalOutput,
-            error: null,
-            isError: false,
-            exitCode
-          });
-        });
-        return;
-      }
-      timedOut = true;
-      if (job.status === "running") {
-        job.addEvent(
-          "error",
-          "Timeout",
-          `${label} timed out after ${prep.timeoutSeconds}s.`
-        );
-      }
-      const activeChild = child;
-      if (activeChild) terminateChild(activeChild);
-      if (!cancelGraceTimer) {
-        cancelGraceTimer = setTimeout(() => {
-          cancelGraceTimer = null;
-          if (settled) return;
-          completeFromExit(activeChild?.exitCode ?? null);
-        }, 2500);
-        cancelGraceTimer.unref?.();
-      }
-    }, prep.timeoutSeconds * 1e3);
-    timer.unref?.();
+        const activeChild = child;
+        if (activeChild) terminateChild(activeChild);
+        if (!cancelGraceTimer) {
+          cancelGraceTimer = setTimeout(() => {
+            cancelGraceTimer = null;
+            if (settled) return;
+            completeFromExit(activeChild?.exitCode ?? null);
+          }, 2500);
+          cancelGraceTimer.unref?.();
+        }
+      }, delayMs);
+      timer.unref?.();
+    };
+    if (prep.timeoutSeconds > 0) {
+      scheduleWallTimeout(prep.timeoutSeconds * 1e3);
+    }
     if (child.stdout) {
-      child.stdout.on("data", resetIdleTimer);
+      child.stdout.on("data", noteOutputActivity);
       outReader = attachLineReader(child.stdout, (line) => {
         if (job.status !== "running") return;
         try {
@@ -8537,7 +8681,7 @@ function runPreparedJob(job, prep, env = process.env) {
       });
     }
     if (child.stderr) {
-      child.stderr.on("data", resetIdleTimer);
+      child.stderr.on("data", noteOutputActivity);
       errReader = attachLineReader(child.stderr, (line) => {
         if (!line.trim()) return;
         stderrTail = (stderrTail + line + "\n").slice(-MAX_STDERR_TAIL_CHARS);
@@ -10961,6 +11105,7 @@ var JobManager = class {
           backend: job.backend,
           model: job.model,
           harness_id: job.harness_id,
+          reasoning_effort: job.reasoning_effort,
           sandbox: job.originSandbox,
           role: job.role,
           worktree: job.worktree,
@@ -11019,6 +11164,7 @@ var JobManager = class {
           backend: job.backend,
           model: job.model,
           harness_id: job.harness_id,
+          reasoning_effort: job.reasoning_effort,
           sandbox: job.originSandbox,
           role: job.role,
           worktree: job.worktree,
@@ -11575,15 +11721,18 @@ function resolveWorkdir(rawArgs) {
 function resolveTimeout(args, effort, config) {
   const raw = args.timeout_seconds;
   if (raw !== void 0 && raw !== null) {
-    if (typeof raw !== "number" || !Number.isInteger(raw) || !Number.isSafeInteger(raw) || raw < 1 || raw > MAX_TIMEOUT_SECONDS) {
+    if (typeof raw !== "number" || !Number.isInteger(raw) || !Number.isSafeInteger(raw) || raw < 0 || raw > MAX_TIMEOUT_SECONDS) {
       throw new Error(
-        `Invalid timeout_seconds '${String(raw)}': expected an integer between 1 and ${MAX_TIMEOUT_SECONDS}.`
+        `Invalid timeout_seconds '${String(raw)}': expected an integer between 0 and ${MAX_TIMEOUT_SECONDS}.`
       );
     }
-    return raw;
+    return { timeoutSeconds: raw, explicitTimeout: true };
   }
   const fallback = effort === "persistent" ? config.persistentTimeoutSeconds || PERSISTENT_TIMEOUT_SECONDS : config.defaultTimeoutSeconds || DEFAULT_TIMEOUT_SECONDS;
-  return Math.min(MAX_TIMEOUT_SECONDS, Math.max(1, fallback));
+  return {
+    timeoutSeconds: Math.min(MAX_TIMEOUT_SECONDS, Math.max(1, fallback)),
+    explicitTimeout: false
+  };
 }
 function resolveLabel(args) {
   const value = optionString(args, "label");
@@ -11869,7 +12018,7 @@ function prepareExec(args, env = process.env, configInput, internal = {}) {
   const sandbox = resolveSandbox(args, profile);
   const useWorktree = args.worktree === true;
   const skipGitRepoCheck = args.skip_git_repo_check === void 0 ? true : args.skip_git_repo_check === true;
-  const timeoutSeconds = resolveTimeout(args, effort, config);
+  const { timeoutSeconds, explicitTimeout } = resolveTimeout(args, effort, config);
   const idleTimeoutSeconds = resolveIdleTimeoutSeconds(args, config);
   let context;
   let prompt;
@@ -11920,6 +12069,7 @@ ${rawPrompt}` : rawPrompt;
     worktree: existingWorktree,
     cwd: existingWorktree ?? workdir,
     timeoutSeconds,
+    explicitTimeout,
     idleTimeoutSeconds,
     maxRetries: configuredMaxRetries,
     sandbox,
@@ -12184,17 +12334,18 @@ function prepareResume(args, env = process.env, sessions, configInput) {
   }
   const { harness, profile } = target;
   const model = harness.type === "pi" ? canonicalPiModel(target.model) : target.model;
+  const recorded = sessionId ? sessions?.get(sessionId) : void 0;
+  const requestedEffort = optionString(args, "reasoning_effort");
   const effortResult = resolveEffortForTarget(
     model,
     profile,
-    optionString(args, "reasoning_effort") || null
+    requestedEffort || recorded?.reasoning_effort || null
   );
   if (effortResult.error) throw new Error(effortResult.error);
   const effort = effortResult.effort;
   const { workdir } = resolveWorkdir(args);
-  const recorded = sessionId ? sessions?.get(sessionId) : void 0;
   const allowUserGatedEffort = args.allow_user_gated_effort === true;
-  if (recorded?.role === "advisor" && optionString(args, "reasoning_effort") && effort && !allowUserGatedEffort) {
+  if (recorded?.role === "advisor" && requestedEffort && effort && !allowUserGatedEffort) {
     const policy = config.policy;
     const gatedSet = /* @__PURE__ */ new Set([
       ...policy?.advisorUserGatedEfforts ?? [],
@@ -12214,7 +12365,7 @@ function prepareResume(args, env = process.env, sessions, configInput) {
   }
   const requestedSandbox = optionString(args, "sandbox");
   const sandbox = requestedSandbox || recorded?.sandbox || profile?.defaultSandbox || "danger-full-access";
-  const timeoutSeconds = resolveTimeout(args, effort, config);
+  const { timeoutSeconds, explicitTimeout } = resolveTimeout(args, effort, config);
   const idleTimeoutSeconds = resolveIdleTimeoutSeconds(args, config);
   const { promptMode, outputMode } = harnessModes(harness);
   const extraArgs = harness.extraArgs;
@@ -12232,6 +12383,7 @@ function prepareResume(args, env = process.env, sessions, configInput) {
     worktree: recorded?.worktree ?? null,
     cwd: workdir,
     timeoutSeconds,
+    explicitTimeout,
     idleTimeoutSeconds,
     sandbox,
     resumeSessionId: sessionId,
@@ -15656,6 +15808,19 @@ var OrchestratorServer = class _OrchestratorServer {
       }
     }
   }
+  static isLoopbackHostPort(rawAddress) {
+    const trimmed = rawAddress.trim();
+    if (!trimmed || /[\s/?#@\\]/.test(trimmed)) return false;
+    try {
+      const parsed = new URL(`http://${trimmed}`);
+      if (parsed.pathname !== "/" || parsed.search || parsed.hash) return false;
+      if (parsed.username || parsed.password) return false;
+      const host = parsed.hostname.toLowerCase();
+      return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+    } catch {
+      return false;
+    }
+  }
   maybeResolveConversationTitleFromHost(conversationId) {
     const cleanId = conversationId.trim();
     if (!cleanId) return;
@@ -15664,7 +15829,9 @@ var OrchestratorServer = class _OrchestratorServer {
     }
     const lsAddress = this.env.ANTIGRAVITY_LS_ADDRESS?.trim();
     const csrfToken = this.env.ANTIGRAVITY_CSRF_TOKEN?.trim();
-    if (!lsAddress || !csrfToken || typeof fetch !== "function") return;
+    if (!lsAddress || !csrfToken || !_OrchestratorServer.isLoopbackHostPort(lsAddress) || typeof fetch !== "function") {
+      return;
+    }
     this.resolvingConversationTitles.add(cleanId);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 1500);

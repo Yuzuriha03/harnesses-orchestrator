@@ -83,6 +83,7 @@ export function buildGooseArgs(options: GooseArgsOptions): string[] {
 export class GooseStreamParser {
   sessionId: string | null = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage: TokenUsage | null = null;
 
@@ -389,11 +390,14 @@ export class GooseStreamParser {
       /error|fail/i.test(subtype) ||
       (typeof event.status === "string" && /error|fail/i.test(event.status));
     if (isError) {
+      this.hasTerminalResult = false;
       const detail =
         extractErrorDetail(
           event.error ?? event.message ?? event.result ?? event.text,
         ) || "Goose error.";
       this.setError(detail);
+    } else {
+      this.hasTerminalResult = true;
     }
   }
 

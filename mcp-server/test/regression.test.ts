@@ -10,7 +10,10 @@ import { JobManager } from "../src/jobs.ts";
 import { runPreparedJob } from "../src/runner.ts";
 import { spawnProcess, terminateChild, resolveWindowsShim } from "../src/process-utils.ts";
 import { buildPiArgs } from "../src/backends/pi.ts";
-import { prepareExec } from "../src/exec.ts";
+import { buildClaudeArgs } from "../src/backends/claude.ts";
+import { prepareExec, prepareResume } from "../src/exec.ts";
+import { SessionStore } from "../src/sessions.ts";
+import { defaultUserConfig } from "../src/user-config.ts";
 import { CodexStreamParser } from "../src/backends/codex.ts";
 import { Semaphore } from "../src/semaphore.ts";
 import { PROTOCOL_VERSION } from "../src/config.ts";
@@ -1025,4 +1028,209 @@ setTimeout(() => {
     await server.shutdownAndWait(2500);
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("runner timeout does NOT fake done when Claude emitted only a mid-turn assistant message before tool calls", async () => {
+  const script = `
+process.stdout.write(JSON.stringify({
+  type: "assistant",
+  message: {
+    id: "msg_1",
+    stop_reason: "tool_use",
+    content: [
+      { type: "text", text: "Continuing with history/job detail redaction..." },
+      { type: "tool_use", id: "tu_1", name: "Bash", input: { command: "echo hi" } },
+    ],
+  },
+}) + "\\n");
+setInterval(() => {}, 1000);
+`;
+  const manager = new JobManager({ env: {}, maxWorkers: 1 });
+  const job = manager.createJob({
+    prompt: "audit",
+    label: null,
+    backend: "claude",
+    model: "opus",
+    reasoning_effort: "high",
+    workdir: process.cwd(),
+    worktree: null,
+  });
+  job.status = "running";
+  const outcome = await runPreparedJob(
+    job,
+    {
+      ...fakePrep(script, "pi"),
+      backend: "claude",
+      harness_id: "claude",
+      model: "opus",
+      timeoutSeconds: 1,
+      explicitTimeout: true,
+    },
+    {},
+  );
+  assert.equal(outcome.isError, true, "mid-turn timeout must report error, never fake done");
+  assert.match(outcome.error ?? "", /timed out/i);
+  assert.ok(
+    !job.events.some((event) => event.title === "Completed at timeout check"),
+  );
+});
+
+test("runner idle watchdog does NOT fake done on Pi toolUse intermediate message", async () => {
+  const script = `
+process.stdout.write(JSON.stringify({
+  type: "message_end",
+  message: {
+    role: "assistant",
+    content: [
+      { type: "text", text: "Running tool now..." },
+      { type: "toolCall", id: "tc_1", name: "bash", arguments: { command: "ls" } },
+    ],
+    stopReason: "toolUse",
+  },
+}) + "\\n");
+setInterval(() => {}, 1000);
+`;
+  const manager = new JobManager({ env: {}, maxWorkers: 1 });
+  const job = createRunningJob(manager, "pi");
+  const outcome = await runPreparedJob(
+    job,
+    { ...fakePrep(script, "pi"), timeoutSeconds: 10, idleTimeoutSeconds: 1 },
+    {},
+  );
+  assert.equal(outcome.isError, true);
+  assert.match(outcome.error ?? "", /stalled with no output for 1s\./);
+  assert.ok(
+    !job.events.some((event) => event.title === "Completed at idle check"),
+  );
+});
+
+test("runner extends non-explicit default timeout while worker is actively streaming output", async () => {
+  const script = `
+let ticks = 0;
+const emitTick = () => {
+  ticks += 1;
+  process.stdout.write(JSON.stringify({
+    type: "assistant",
+    message: {
+      id: "m_" + ticks,
+      stop_reason: "tool_use",
+      content: [{ type: "tool_use", id: "tu_" + ticks, name: "Read", input: { path: "a.ts" } }],
+    },
+  }) + "\\n");
+};
+emitTick();
+const timer = setInterval(() => {
+  emitTick();
+  if (ticks >= 7) {
+    clearInterval(timer);
+    process.stdout.write(JSON.stringify({
+      type: "result",
+      subtype: "success",
+      result: "completed after extension",
+    }) + "\\n");
+    process.exit(0);
+  }
+}, 300);
+`;
+  const manager = new JobManager({ env: {}, maxWorkers: 1 });
+  const job = manager.createJob({
+    prompt: "long audit",
+    label: null,
+    backend: "claude",
+    model: "opus",
+    reasoning_effort: "high",
+    workdir: process.cwd(),
+    worktree: null,
+  });
+  job.status = "running";
+  const outcome = await runPreparedJob(
+    job,
+    {
+      ...fakePrep(script, "pi"),
+      backend: "claude",
+      harness_id: "claude",
+      model: "opus",
+      timeoutSeconds: 1.5,
+      explicitTimeout: false,
+    },
+    {},
+  );
+  assert.equal(outcome.isError, false, outcome.error ?? "");
+  assert.equal(outcome.finalOutput, "completed after extension");
+  assert.ok(
+    job.events.some(
+      (event) =>
+        event.kind === "status" &&
+        event.title === "Timeout extended" &&
+        /still active/.test(event.text),
+    ),
+  );
+});
+
+test("timeout_seconds=0 disables wall-clock timeout and explicitTimeout flag is tracked", () => {
+  const config = defaultUserConfig();
+  config.harnesses.pi.enabled = true;
+  config.harnesses.pi.command = process.execPath;
+  const zeroPrep = prepareExec(
+    { prompt: "run", harness: "pi", timeout_seconds: 0 },
+    {},
+    config,
+  );
+  assert.equal(zeroPrep.timeoutSeconds, 0);
+  assert.equal(zeroPrep.explicitTimeout, true);
+
+  const defaultPrep = prepareExec({ prompt: "run", harness: "pi" }, {}, config);
+  assert.equal(defaultPrep.explicitTimeout, false);
+});
+
+test("Claude --resume omits --effort to avoid per-turn-control corruption and SessionStore inherits reasoning_effort", () => {
+  const resumedArgs = buildClaudeArgs({
+    model: "opus",
+    effort: "medium",
+    sandbox: "danger-full-access",
+    resume: true,
+    sessionId: "sess-claude-1",
+  });
+  assert.ok(!resumedArgs.includes("--effort"), "claude --resume must omit --effort");
+  assert.ok(resumedArgs.includes("--resume"));
+
+  const freshArgs = buildClaudeArgs({
+    model: "opus",
+    effort: "high",
+    sandbox: "danger-full-access",
+    resume: false,
+  });
+  assert.ok(freshArgs.includes("--effort"));
+  assert.equal(freshArgs[freshArgs.indexOf("--effort") + 1], "high");
+
+  const config = defaultUserConfig();
+  config.harnesses.claude.enabled = true;
+  config.harnesses.claude.command = process.execPath;
+  config.models.push({
+    id: "claude-opus",
+    label: "Claude · Opus",
+    harness: "claude",
+    model: "opus",
+    role: "advisor",
+    supportedEfforts: ["low", "medium", "high", "max"],
+    defaultEffort: "medium",
+  });
+  const sessions = new SessionStore();
+  sessions.set("sess-claude-1", {
+    backend: "claude",
+    model: "opus",
+    harness_id: "claude",
+    reasoning_effort: "high",
+    sandbox: "danger-full-access",
+    role: "advisor",
+  });
+  const prep = prepareResume(
+    { prompt: "continue", session_id: "sess-claude-1" },
+    {},
+    sessions,
+    config,
+  );
+  assert.equal(prep.reasoning_effort, "high");
+  const cmd = prep.createCommand(null);
+  assert.ok(!cmd.includes("--effort"), "prepared Claude resume command must omit --effort");
 });

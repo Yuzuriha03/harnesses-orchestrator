@@ -105,6 +105,7 @@ interface CopilotContentPart {
 export class CopilotStreamParser {
   sessionId: string | null = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage: TokenUsage | null = null;
 
@@ -433,11 +434,14 @@ export class CopilotStreamParser {
       /error|fail/i.test(subtype) ||
       (typeof event.status === "string" && /error|fail/i.test(event.status));
     if (isError) {
+      this.hasTerminalResult = false;
       const detail =
         extractErrorDetail(
           event.error ?? data.error ?? event.message ?? event.result,
         ) || (text ? `Copilot error: ${text}` : "Copilot error.");
       this.setError(detail);
+    } else {
+      this.hasTerminalResult = true;
     }
   }
 

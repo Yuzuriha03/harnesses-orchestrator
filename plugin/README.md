@@ -49,9 +49,10 @@ Orchestrate external coding CLIs in parallel from Antigravity with a real-time *
 
 ## Security & Privacy
 
-- **100% Local Execution**: Runs as a zero-dependency local `stdio` Node.js MCP server (`bin/server.mjs`) with no external telemetry or cloud relay.
-- **Shell-Free Subprocess Execution**: Spawns configured CLIs directly (`shell: false`) with Windows `.cmd` shim resolution to prevent shell injection.
-- **Secret Redaction & Restricted Permissions**: Configuration (`config.json`) and redacted job history (`history.json`) are stored locally inside `${PLUGIN_DATA}` with `0600` file permissions; environment secrets are never exposed to the model or UI.
+- **100% Local Execution**: Runs as a zero-dependency local `stdio` Node.js MCP server (`bin/server.mjs`) with no external telemetry or cloud relay. Optional conversation title resolution communicates strictly with the local loopback Antigravity `ConversationService`.
+- **Shell-Free Subprocess Execution**: Spawns configured CLIs directly (`shell: false`) with Windows `.cmd` shim resolution to prevent shell injection, and never installs binaries automatically.
+- **Explicit Sandbox & CLI Transparency**: Each task accepts an explicit `sandbox` policy (`read-only`, `workspace-write`, or `danger-full-access`). Settings auto-probes local CLI `--version` metadata and read-only local model catalogs without reading credentials. When DeepSeek Harness (`dsh`) is explicitly invoked, a temporary `0600` `--patch` overlay file is created in the OS temp directory and removed on exit.
+- **Secret Redaction & Restricted Permissions**: Configuration (`config.json`) and redacted job history (`history.json`) are stored locally inside `${PLUGIN_DATA}` with `0600` file permissions; configured harness environment secrets are never exposed to the model, history files, or progress streams.
 
 ## License
 

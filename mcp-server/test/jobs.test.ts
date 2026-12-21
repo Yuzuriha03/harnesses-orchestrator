@@ -274,5 +274,6 @@ test("JobManager records session ids emitted by jobs", () => {
   assert.deepEqual(sessions.get("sess-777"), {
     backend: "codex",
     model: "gpt-6.3-astra",
+    reasoning_effort: "medium",
   });
 });

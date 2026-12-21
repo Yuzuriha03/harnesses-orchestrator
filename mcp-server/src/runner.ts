@@ -25,14 +25,17 @@ import {
 } from "./backends/acp.ts";
 import { CustomStreamParser, TextStreamParser } from "./backends/custom.ts";
 import { spawnProcess, terminateChild, waitForChildExit } from "./process-utils.ts";
-import { MAX_STDERR_TAIL_CHARS } from "./config.ts";
+import { MAX_STDERR_TAIL_CHARS, PERSISTENT_TIMEOUT_SECONDS } from "./config.ts";
 import { errorMessage } from "./util.ts";
 
 const PIPE_CLOSE_GRACE_MS = 500;
 const ACP_DONE_GRACE_MS = 250;
+const ACTIVE_EXTEND_WINDOW_MS = 60_000;
+const ACTIVE_EXTEND_SLICE_MS = 300_000;
 
 interface ParserLike {
   finalMessage: string;
+  hasTerminalResult?: boolean;
   error: string;
   usage?: TokenUsage | null;
   feedLine(line: string): void;
@@ -220,6 +223,7 @@ function runAcpJob(
     let boundaryCompleting = false;
     let timedOut = false;
     let idleTimedOut = false;
+    let effectiveTimeoutSeconds = prep.timeoutSeconds;
     let stderrTail = "";
     let timer: ReturnType<typeof setTimeout> | null = null;
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -414,7 +418,7 @@ function runAcpJob(
       if (idleTimedOut) {
         errorDetail = `${label} stalled with no output for ${prep.idleTimeoutSeconds}s.`;
       } else if (timedOut) {
-        errorDetail = `${label} timed out after ${prep.timeoutSeconds}s.`;
+        errorDetail = `${label} timed out after ${effectiveTimeoutSeconds}s.`;
       } else if (driverError) {
         errorDetail = driverError;
       } else if (code !== 0) {
@@ -549,8 +553,16 @@ function runAcpJob(
       onDone: handleDone,
     });
 
+    const runStartedAtMs = Date.now();
+    let lastOutputAtMs = 0;
+
+    const noteOutputActivity = (): void => {
+      lastOutputAtMs = Date.now();
+      resetIdleTimer();
+    };
+
     if (child.stdout) {
-      child.stdout.on("data", resetIdleTimer);
+      child.stdout.on("data", noteOutputActivity);
       outReader = attachLineReader(child.stdout, (line) => {
         if (settled) return;
         if (job.status === "cancelled" || job.cancelled) {
@@ -566,7 +578,7 @@ function runAcpJob(
     }
 
     if (child.stderr) {
-      child.stderr.on("data", resetIdleTimer);
+      child.stderr.on("data", noteOutputActivity);
       errReader = attachLineReader(child.stderr, (line) => {
         if (!line.trim()) return;
         stderrTail = (stderrTail + line + "\n").slice(-MAX_STDERR_TAIL_CHARS);
@@ -575,33 +587,69 @@ function runAcpJob(
       });
     }
 
-    timer = setTimeout(() => {
-      timer = null;
-      if (settled || doneResult) return;
-      if (job.status === "cancelled" || job.cancelled) {
-        finishCancelled(child?.exitCode ?? null);
-        return;
-      }
-      try {
-        driver?.cancel();
-      } catch {
-        // ignore cancel write failures
-      }
-      endStdin();
-      if (child) terminateChild(child);
-      timedOut = true;
-      const message = `${label} timed out after ${prep.timeoutSeconds}s.`;
-      if (job.status === "running") {
-        job.addEvent("error", "Timeout", message);
-      }
-      finish({
-        finalOutput: driver?.finalMessage.trim() || job.final_output || null,
-        error: message,
-        isError: true,
-        exitCode: child?.exitCode ?? null,
-      });
-    }, prep.timeoutSeconds * 1000);
-    timer.unref?.();
+    const activeTimeoutCapMs =
+      Math.max(prep.timeoutSeconds, PERSISTENT_TIMEOUT_SECONDS) * 1000;
+    const scheduleAcpWallTimeout = (delayMs: number): void => {
+      if (delayMs <= 0) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (settled || doneResult) return;
+        if (job.status === "cancelled" || job.cancelled) {
+          finishCancelled(child?.exitCode ?? null);
+          return;
+        }
+        const nowMs = Date.now();
+        const elapsedMs = nowMs - runStartedAtMs;
+        const recentlyActive =
+          lastOutputAtMs > 0 && nowMs - lastOutputAtMs < ACTIVE_EXTEND_WINDOW_MS;
+        if (
+          prep.explicitTimeout === false &&
+          recentlyActive &&
+          elapsedMs < activeTimeoutCapMs
+        ) {
+          const sliceMs = Math.min(
+            ACTIVE_EXTEND_SLICE_MS,
+            Math.max(1000, activeTimeoutCapMs - elapsedMs),
+          );
+          if (job.status === "running") {
+            const idleAgoSec = Math.max(
+              0,
+              Math.round((nowMs - lastOutputAtMs) / 1000),
+            );
+            job.addEvent(
+              "status",
+              "Timeout extended",
+              `Worker is still active (last output ${idleAgoSec}s ago); extending timeout by ${Math.round(sliceMs / 1000)}s.`,
+            );
+          }
+          scheduleAcpWallTimeout(sliceMs);
+          return;
+        }
+        try {
+          driver?.cancel();
+        } catch {
+          // ignore cancel write failures
+        }
+        endStdin();
+        if (child) terminateChild(child);
+        timedOut = true;
+        const totalSec = Math.max(prep.timeoutSeconds, Math.round(elapsedMs / 1000));
+        const message = `${label} timed out after ${totalSec}s.`;
+        if (job.status === "running") {
+          job.addEvent("error", "Timeout", message);
+        }
+        finish({
+          finalOutput: driver?.finalMessage.trim() || job.final_output || null,
+          error: message,
+          isError: true,
+          exitCode: child?.exitCode ?? null,
+        });
+      }, delayMs);
+      timer.unref?.();
+    };
+    if (prep.timeoutSeconds > 0) {
+      scheduleAcpWallTimeout(prep.timeoutSeconds * 1000);
+    }
 
     resetIdleTimer();
 
@@ -764,6 +812,7 @@ export function runPreparedJob(
     let boundaryCompleting = false;
     let timedOut = false;
     let idleTimedOut = false;
+    let effectiveTimeoutSeconds = prep.timeoutSeconds;
     let stderrTail = "";
     let timer: ReturnType<typeof setTimeout> | null = null;
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -837,12 +886,14 @@ export function runPreparedJob(
         }
       }
       const parserMessage = parser.finalMessage.trim();
+      const hasCompletedParserResult =
+        parser.hasTerminalResult === true && parserMessage.length > 0;
       const hasCodexFileMessage =
         prep.backend === "codex" && fileMessage.length > 0;
       return {
         completed:
           !parser.error &&
-          (parserMessage.length > 0 || hasCodexFileMessage),
+          (hasCompletedParserResult || hasCodexFileMessage),
         finalOutput:
           parserMessage || fileMessage || job.final_output || null,
       };
@@ -966,7 +1017,7 @@ export function runPreparedJob(
       if (idleTimedOut) {
         errorDetail = `${label} stalled with no output for ${prep.idleTimeoutSeconds}s.`;
       } else if (timedOut) {
-        errorDetail = `${label} timed out after ${prep.timeoutSeconds}s.`;
+        errorDetail = `${label} timed out after ${effectiveTimeoutSeconds}s.`;
       } else if (parser.error) {
         errorDetail = parser.error;
       } else if (code !== 0) {
@@ -1062,80 +1113,116 @@ export function runPreparedJob(
       // ignore stdin write failures; close/error events will report them
     }
 
-    timer = setTimeout(() => {
-      // Flush buffered output and check whether the worker already produced
-      // its final result before treating the timeout as a failure.
-      outReader?.flush();
-      errReader?.flush();
-      parser.finalize();
-      if (parser.usage) job.setUsage(parser.usage);
+    const runStartedAtMs = Date.now();
+    let lastOutputAtMs = 0;
 
-      let fileMessage = "";
-      if (outFile && prep.backend === "codex") {
-        try {
-          fileMessage = fs.readFileSync(outFile, "utf8").trim();
-        } catch {
-          // Output file may not have been created yet.
+    const noteOutputActivity = (): void => {
+      lastOutputAtMs = Date.now();
+      resetIdleTimer();
+    };
+
+    const activeTimeoutCapMs =
+      Math.max(prep.timeoutSeconds, PERSISTENT_TIMEOUT_SECONDS) * 1000;
+    const scheduleWallTimeout = (delayMs: number): void => {
+      if (delayMs <= 0) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (settled || boundaryCompleting) return;
+        if (job.status === "cancelled" || job.cancelled) return;
+
+        // For default (non-explicit) timeouts, check activity BEFORE flushing
+        // stream readers so live workers keep streaming cleanly without being
+        // killed or having their line readers ended prematurely.
+        const nowMs = Date.now();
+        const elapsedMs = nowMs - runStartedAtMs;
+        const recentlyActive =
+          lastOutputAtMs > 0 && nowMs - lastOutputAtMs < ACTIVE_EXTEND_WINDOW_MS;
+        if (
+          prep.explicitTimeout === false &&
+          recentlyActive &&
+          elapsedMs < activeTimeoutCapMs &&
+          parser.hasTerminalResult !== true
+        ) {
+          const sliceMs = Math.min(
+            ACTIVE_EXTEND_SLICE_MS,
+            Math.max(1000, activeTimeoutCapMs - elapsedMs),
+          );
+          effectiveTimeoutSeconds = Math.round((elapsedMs + sliceMs) / 1000);
+          if (job.status === "running") {
+            const idleAgoSec = Math.max(
+              0,
+              Math.round((nowMs - lastOutputAtMs) / 1000),
+            );
+            job.addEvent(
+              "status",
+              "Timeout extended",
+              `Worker is still active (last output ${idleAgoSec}s ago); extending timeout by ${Math.round(sliceMs / 1000)}s.`,
+            );
+          }
+          scheduleWallTimeout(sliceMs);
+          return;
         }
-      }
-      const parserMessage = parser.finalMessage.trim();
-      const hasCodexFileMessage =
-        prep.backend === "codex" && fileMessage.length > 0;
-      const completedAtTimeoutCheck =
-        !parser.error &&
-        (parserMessage.length > 0 || hasCodexFileMessage);
 
-      if (completedAtTimeoutCheck) {
-        boundaryCompleting = true;
-        const finalOutput =
-          parserMessage || fileMessage || job.final_output || null;
+        // Check whether the worker already emitted a true terminal completion
+        // event (never treat mid-turn assistant text before tool calls as done).
+        const boundary = completedOutputAtBoundary();
+        if (boundary.completed) {
+          boundaryCompleting = true;
+          if (job.status === "running") {
+            job.addEvent(
+              "status",
+              "Completed at timeout check",
+              "Worker already produced final output; finishing cleanly.",
+            );
+          }
+          const exitCode = child?.exitCode ?? 0;
+          const activeChild = child;
+          if (activeChild) terminateChild(activeChild);
+          void (activeChild
+            ? waitForChildExit(activeChild, 2500)
+            : Promise.resolve()
+          ).then(() => {
+            finish({
+              finalOutput: boundary.finalOutput,
+              error: null,
+              isError: false,
+              exitCode,
+            });
+          });
+          return;
+        }
+
+        timedOut = true;
+        effectiveTimeoutSeconds = Math.max(
+          prep.timeoutSeconds,
+          Math.round(elapsedMs / 1000),
+        );
         if (job.status === "running") {
           job.addEvent(
-            "status",
-            "Completed at timeout check",
-            "Worker already produced final output; finishing cleanly.",
+            "error",
+            "Timeout",
+            `${label} timed out after ${effectiveTimeoutSeconds}s.`,
           );
         }
-        const exitCode = child?.exitCode ?? 0;
         const activeChild = child;
         if (activeChild) terminateChild(activeChild);
-        void (activeChild
-          ? waitForChildExit(activeChild, 2500)
-          : Promise.resolve()
-        ).then(() => {
-          finish({
-            finalOutput,
-            error: null,
-            isError: false,
-            exitCode,
-          });
-        });
-        return;
-      }
-
-      timedOut = true;
-      if (job.status === "running") {
-        job.addEvent(
-          "error",
-          "Timeout",
-          `${label} timed out after ${prep.timeoutSeconds}s.`,
-        );
-      }
-      const activeChild = child;
-      if (activeChild) terminateChild(activeChild);
-      if (!cancelGraceTimer) {
-        cancelGraceTimer = setTimeout(() => {
-          cancelGraceTimer = null;
-          if (settled) return;
-          completeFromExit(activeChild?.exitCode ?? null);
-        }, 2500);
-        cancelGraceTimer.unref?.();
-      }
-    }, prep.timeoutSeconds * 1000);
-    timer.unref?.();
+        if (!cancelGraceTimer) {
+          cancelGraceTimer = setTimeout(() => {
+            cancelGraceTimer = null;
+            if (settled) return;
+            completeFromExit(activeChild?.exitCode ?? null);
+          }, 2500);
+          cancelGraceTimer.unref?.();
+        }
+      }, delayMs);
+      timer.unref?.();
+    };
+    if (prep.timeoutSeconds > 0) {
+      scheduleWallTimeout(prep.timeoutSeconds * 1000);
+    }
 
     if (child.stdout) {
-      child.stdout.on("data", resetIdleTimer);
+      child.stdout.on("data", noteOutputActivity);
       outReader = attachLineReader(child.stdout, (line) => {
         if (job.status !== "running") return;
         try {
@@ -1147,7 +1234,7 @@ export function runPreparedJob(
     }
 
     if (child.stderr) {
-      child.stderr.on("data", resetIdleTimer);
+      child.stderr.on("data", noteOutputActivity);
       errReader = attachLineReader(child.stderr, (line) => {
         if (!line.trim()) return;
         stderrTail = (stderrTail + line + "\n").slice(-MAX_STDERR_TAIL_CHARS);

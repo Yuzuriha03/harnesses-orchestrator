@@ -66,6 +66,7 @@ export const buildOpenCodeArgs = buildOpencodeArgs;
 export class OpenCodeStreamParser {
   sessionId: string | null = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage: TokenUsage | null = null;
 
@@ -131,6 +132,7 @@ export class OpenCodeStreamParser {
       return;
     }
     if (kind === "tool" || kind === "tool_call" || kind === "tool_use") {
+      this.hasTerminalResult = false;
       this.handleTool(event, part);
       return;
     }
@@ -164,6 +166,7 @@ export class OpenCodeStreamParser {
         this.emitMessage(this.finalMessage);
       }
       this.ingestUsage(part.tokens ?? event.tokens ?? event);
+      if (!this.error) this.hasTerminalResult = true;
       return;
     }
     if (kind === "error" || event.error !== undefined) {

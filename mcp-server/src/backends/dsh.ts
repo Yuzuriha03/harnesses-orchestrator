@@ -536,6 +536,7 @@ function dshReasonErrorDetail(reason: unknown, fallback: string): string {
 export class DshStreamParser {
   sessionId: string | null = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage: TokenUsage | null = null;
 
@@ -798,7 +799,9 @@ export class DshStreamParser {
       const kind = typeof reasonRecord.kind === "string" ? reasonRecord.kind : "";
       if (kind === "completed") {
         if (this.error) this.clearError();
+        this.hasTerminalResult = true;
       } else {
+        this.hasTerminalResult = false;
         const fallback =
           kind === "error"
             ? "DeepSeek Harness error."
@@ -810,9 +813,13 @@ export class DshStreamParser {
     } else if (typeof reason === "string" && reason.trim()) {
       if (reason.trim() === "completed") {
         if (this.error) this.clearError();
+        this.hasTerminalResult = true;
       } else {
+        this.hasTerminalResult = false;
         this.setError(reason.trim(), true);
       }
+    } else if (!this.error) {
+      this.hasTerminalResult = true;
     }
   }
 

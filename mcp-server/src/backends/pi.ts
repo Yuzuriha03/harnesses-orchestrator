@@ -234,6 +234,7 @@ interface PiMessage {
 export class PiStreamParser {
   sessionId: string | null = null;
   finalMessage = "";
+  hasTerminalResult = false;
   error = "";
   usage: TokenUsage | null = null;
 
@@ -298,6 +299,7 @@ export class PiStreamParser {
         break;
       }
       case "tool_execution_start": {
+        this.hasTerminalResult = false;
         this.sink.markGenerationEnd?.();
         this.handleToolExecutionStart(event);
         break;
@@ -311,9 +313,13 @@ export class PiStreamParser {
         if (detail) this.setError(detail, true);
         break;
       }
+      case "agent_end":
       case "agent_settled": {
         if (event.aborted === true && !this.error) {
+          this.hasTerminalResult = false;
           this.setError("Pi session aborted.", true);
+        } else if (!this.error && this.finalMessage.trim()) {
+          this.hasTerminalResult = true;
         }
         this.sink.updateActivity("Pi agent settled");
         break;
@@ -604,20 +610,29 @@ export class PiStreamParser {
     this.streamThinking = "";
 
     if (message.stopReason === "error" || message.errorMessage) {
+      this.hasTerminalResult = false;
       const detail =
         (typeof message.errorMessage === "string" && message.errorMessage.trim()) ||
         "Pi model error";
       this.setError(detail, true);
     } else if (message.stopReason === "aborted") {
+      this.hasTerminalResult = false;
       this.setError("Pi session aborted.", true);
     } else if (message.stopReason === "length") {
+      this.hasTerminalResult = false;
       this.setError(
         "Response was truncated: the model reached its output token limit.",
         true,
       );
-    } else if (message.stopReason === "stop" || message.stopReason === "toolUse") {
+    } else if (message.stopReason === "toolUse" || toolCallParts.length > 0) {
+      this.hasTerminalResult = false;
       if (!message.errorMessage) {
         this.error = "";
+      }
+    } else if (message.stopReason === "stop") {
+      if (!message.errorMessage) {
+        this.error = "";
+        this.hasTerminalResult = true;
       }
     }
   }

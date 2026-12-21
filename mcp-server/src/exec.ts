@@ -333,27 +333,30 @@ function resolveTimeout(
   args: Record<string, unknown>,
   effort: string | null,
   config: UserConfig,
-): number {
+): { timeoutSeconds: number; explicitTimeout: boolean } {
   const raw = args.timeout_seconds;
   if (raw !== undefined && raw !== null) {
     if (
       typeof raw !== "number" ||
       !Number.isInteger(raw) ||
       !Number.isSafeInteger(raw) ||
-      raw < 1 ||
+      raw < 0 ||
       raw > MAX_TIMEOUT_SECONDS
     ) {
       throw new Error(
-        `Invalid timeout_seconds '${String(raw)}': expected an integer between 1 and ${MAX_TIMEOUT_SECONDS}.`,
+        `Invalid timeout_seconds '${String(raw)}': expected an integer between 0 and ${MAX_TIMEOUT_SECONDS}.`,
       );
     }
-    return raw;
+    return { timeoutSeconds: raw, explicitTimeout: true };
   }
   const fallback =
     effort === "persistent"
       ? config.persistentTimeoutSeconds || PERSISTENT_TIMEOUT_SECONDS
       : config.defaultTimeoutSeconds || DEFAULT_TIMEOUT_SECONDS;
-  return Math.min(MAX_TIMEOUT_SECONDS, Math.max(1, fallback));
+  return {
+    timeoutSeconds: Math.min(MAX_TIMEOUT_SECONDS, Math.max(1, fallback)),
+    explicitTimeout: false,
+  };
 }
 
 function resolveLabel(args: Record<string, unknown>): string | null {
@@ -788,7 +791,7 @@ export function prepareExec(
     args.skip_git_repo_check === undefined
       ? true
       : args.skip_git_repo_check === true;
-  const timeoutSeconds = resolveTimeout(args, effort, config);
+  const { timeoutSeconds, explicitTimeout } = resolveTimeout(args, effort, config);
   const idleTimeoutSeconds = resolveIdleTimeoutSeconds(args, config);
   let context: { relativePaths: string[]; header: string };
   let prompt: string;
@@ -845,6 +848,7 @@ export function prepareExec(
     worktree: existingWorktree,
     cwd: existingWorktree ?? workdir,
     timeoutSeconds,
+    explicitTimeout,
     idleTimeoutSeconds,
     maxRetries: configuredMaxRetries,
     sandbox,
@@ -1124,20 +1128,21 @@ export function prepareResume(
   const { harness, profile } = target;
   const model =
     harness.type === "pi" ? canonicalPiModel(target.model) : target.model;
+  const recorded = sessionId ? sessions?.get(sessionId) : undefined;
+  const requestedEffort = optionString(args, "reasoning_effort");
   const effortResult = resolveEffortForTarget(
     model,
     profile,
-    optionString(args, "reasoning_effort") || null,
+    requestedEffort || recorded?.reasoning_effort || null,
   );
   if (effortResult.error) throw new Error(effortResult.error);
   const effort = effortResult.effort;
 
   const { workdir } = resolveWorkdir(args);
-  const recorded = sessionId ? sessions?.get(sessionId) : undefined;
   const allowUserGatedEffort = args.allow_user_gated_effort === true;
   if (
     recorded?.role === "advisor" &&
-    optionString(args, "reasoning_effort") &&
+    requestedEffort &&
     effort &&
     !allowUserGatedEffort
   ) {
@@ -1165,7 +1170,7 @@ export function prepareResume(
     profile?.defaultSandbox ||
     "danger-full-access"
   ) as SandboxMode;
-  const timeoutSeconds = resolveTimeout(args, effort, config);
+  const { timeoutSeconds, explicitTimeout } = resolveTimeout(args, effort, config);
   const idleTimeoutSeconds = resolveIdleTimeoutSeconds(args, config);
   const { promptMode, outputMode } = harnessModes(harness);
   const extraArgs = harness.extraArgs;
@@ -1183,6 +1188,7 @@ export function prepareResume(
     worktree: recorded?.worktree ?? null,
     cwd: workdir,
     timeoutSeconds,
+    explicitTimeout,
     idleTimeoutSeconds,
     sandbox,
     resumeSessionId: sessionId,

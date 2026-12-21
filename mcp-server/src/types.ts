@@ -149,6 +149,7 @@ export interface PreparedRun {
   worktree: string | null;
   cwd: string;
   timeoutSeconds: number;
+  explicitTimeout?: boolean;
   sandbox: SandboxMode;
   resumeSessionId: string | null;
   promptMode?: PromptMode;

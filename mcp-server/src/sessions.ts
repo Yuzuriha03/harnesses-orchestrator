@@ -5,6 +5,7 @@ export interface SessionRecord {
   backend: Backend;
   model: string;
   harness_id?: string;
+  reasoning_effort?: string | null;
   sandbox?: SandboxMode;
   role?: "execution" | "advisor" | null;
   worktree?: string | null;
@@ -32,6 +33,9 @@ export class SessionStore {
     };
     if (record.harness_id && record.harness_id !== record.backend) {
       stored.harness_id = record.harness_id;
+    }
+    if (record.reasoning_effort?.trim()) {
+      stored.reasoning_effort = record.reasoning_effort.trim();
     }
     if (record.sandbox) {
       stored.sandbox = record.sandbox;
