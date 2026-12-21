@@ -21,6 +21,7 @@ export interface DispatchPolicy {
   advisorDefaultEffort: string;
   advisorMaxProactiveEffort: string;
   advisorUserGatedEfforts: string[];
+  executionMaxRetries: number;
   advisorMaxRetries: number;
   skipFrontend: boolean;
   skipPureText: boolean;
@@ -34,6 +35,7 @@ export const DEFAULT_DISPATCH_POLICY: Readonly<DispatchPolicy> = {
   advisorDefaultEffort: "medium",
   advisorMaxProactiveEffort: "xhigh",
   advisorUserGatedEfforts: ["max", "ultra", "persistent"],
+  executionMaxRetries: 1,
   advisorMaxRetries: 1,
   skipFrontend: true,
   skipPureText: true,
@@ -49,6 +51,7 @@ export function defaultDispatchPolicy(): DispatchPolicy {
     advisorUserGatedEfforts: [
       ...DEFAULT_DISPATCH_POLICY.advisorUserGatedEfforts,
     ],
+    executionMaxRetries: DEFAULT_DISPATCH_POLICY.executionMaxRetries,
     advisorMaxRetries: DEFAULT_DISPATCH_POLICY.advisorMaxRetries,
     skipFrontend: DEFAULT_DISPATCH_POLICY.skipFrontend,
     skipPureText: DEFAULT_DISPATCH_POLICY.skipPureText,
@@ -398,6 +401,7 @@ function cloneDispatchPolicy(policy: DispatchPolicy): DispatchPolicy {
     advisorDefaultEffort: policy.advisorDefaultEffort,
     advisorMaxProactiveEffort: policy.advisorMaxProactiveEffort,
     advisorUserGatedEfforts: [...policy.advisorUserGatedEfforts],
+    executionMaxRetries: policy.executionMaxRetries,
     advisorMaxRetries: policy.advisorMaxRetries,
     skipFrontend: policy.skipFrontend,
     skipPureText: policy.skipPureText,
@@ -623,6 +627,7 @@ function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy
       "advisorDefaultEffort",
       "advisorMaxProactiveEffort",
       "advisorUserGatedEfforts",
+      "executionMaxRetries",
       "advisorMaxRetries",
       "skipFrontend",
       "skipPureText",
@@ -673,8 +678,11 @@ function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy
     }
     policy.advisorUserGatedEfforts = gated;
   }
-  if (record.advisorMaxRetries !== undefined) {
-    const value = record.advisorMaxRetries;
+  const retryField = (
+    key: "executionMaxRetries" | "advisorMaxRetries",
+  ): void => {
+    const value = record[key];
+    if (value === undefined) return;
     if (
       typeof value !== "number" ||
       !Number.isInteger(value) ||
@@ -683,12 +691,14 @@ function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy
       value > 3
     ) {
       schemaError(
-        `${pathLabel}.advisorMaxRetries`,
+        `${pathLabel}.${key}`,
         "expected an integer between 0 and 3.",
       );
     }
-    policy.advisorMaxRetries = value;
-  }
+    policy[key] = value;
+  };
+  retryField("executionMaxRetries");
+  retryField("advisorMaxRetries");
   const booleanField = (
     key: "skipFrontend" | "skipPureText" | "skipTrivial" | "enableParallel",
   ): void => {

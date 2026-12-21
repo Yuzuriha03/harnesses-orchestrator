@@ -264,8 +264,12 @@ function buildFallbackPrep(params: {
     role === "advisor"
       ? config.fallbackAdvisorProfile
       : config.fallbackExecutionProfile;
-  // Honor advisorMaxRetries: 0 disables automatic advisor retries/fallback.
-  if (role === "advisor" && (config.policy?.advisorMaxRetries ?? 1) <= 0) {
+  // Honor executionMaxRetries / advisorMaxRetries: 0 disables automatic retries & fallback.
+  const maxRetriesForRole =
+    role === "advisor"
+      ? (config.policy?.advisorMaxRetries ?? 1)
+      : (config.policy?.executionMaxRetries ?? 1);
+  if (maxRetriesForRole <= 0) {
     return undefined;
   }
   const fallbackId = rawFallbackId?.trim();
@@ -801,6 +805,17 @@ export function prepareExec(
       : rawPrompt;
   }
   const existingWorktree = internal.existingWorktree?.trim() || null;
+  const configuredMaxRetries = internal.fromFallback
+    ? 0
+    : Math.max(
+        0,
+        Math.min(
+          3,
+          role === "advisor"
+            ? (config.policy?.advisorMaxRetries ?? 1)
+            : (config.policy?.executionMaxRetries ?? 1),
+        ),
+      );
   const fallbackPrep = internal.fromFallback
     ? undefined
     : buildFallbackPrep({
@@ -831,6 +846,7 @@ export function prepareExec(
     cwd: existingWorktree ?? workdir,
     timeoutSeconds,
     idleTimeoutSeconds,
+    maxRetries: configuredMaxRetries,
     sandbox,
     resumeSessionId: null,
     promptMode,

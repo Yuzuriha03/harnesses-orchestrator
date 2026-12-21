@@ -30,6 +30,7 @@ interface DispatchPolicy {
   advisorDefaultEffort: string;
   advisorMaxProactiveEffort: string;
   advisorUserGatedEfforts: string[];
+  executionMaxRetries: number;
   advisorMaxRetries: number;
   skipFrontend: boolean;
   skipPureText: boolean;
@@ -320,6 +321,7 @@ const el = {
   polAdvisorEffort: document.getElementById('pol-advisor-effort') as HTMLSelectElement,
   polAdvisorMaxEffort: document.getElementById('pol-advisor-max-effort') as HTMLSelectElement,
   polGatedEfforts: document.getElementById('pol-gated-efforts') as HTMLInputElement,
+  polExecRetries: document.getElementById('pol-exec-retries') as HTMLInputElement,
   polAdvisorRetries: document.getElementById('pol-advisor-retries') as HTMLInputElement,
   polParallel: document.getElementById('pol-parallel') as HTMLInputElement,
   polSkipFrontend: document.getElementById('pol-skip-frontend') as HTMLInputElement,
@@ -3555,6 +3557,7 @@ function renderSettings(cfg: UserConfig): void {
     advisorDefaultEffort: 'medium',
     advisorMaxProactiveEffort: 'xhigh',
     advisorUserGatedEfforts: ['max', 'ultra', 'persistent'],
+    executionMaxRetries: 1,
     advisorMaxRetries: 1,
     skipFrontend: true,
     skipPureText: true,
@@ -3567,6 +3570,7 @@ function renderSettings(cfg: UserConfig): void {
   el.polAdvisorEffort.value = pol.advisorDefaultEffort;
   el.polAdvisorMaxEffort.value = pol.advisorMaxProactiveEffort;
   el.polGatedEfforts.value = (pol.advisorUserGatedEfforts || []).join(', ');
+  el.polExecRetries.value = String(pol.executionMaxRetries ?? 1);
   el.polAdvisorRetries.value = String(pol.advisorMaxRetries ?? 1);
   el.polParallel.checked = Boolean(pol.enableParallel);
   el.polSkipFrontend.checked = Boolean(pol.skipFrontend);
@@ -4477,6 +4481,7 @@ el.settingsForm.addEventListener('submit', (e) => {
     advisorDefaultEffort: el.polAdvisorEffort.value || 'medium',
     advisorMaxProactiveEffort: el.polAdvisorMaxEffort.value || 'xhigh',
     advisorUserGatedEfforts: parseCsv(el.polGatedEfforts.value),
+    executionMaxRetries: Math.max(0, Math.min(3, Number(el.polExecRetries.value) || 0)),
     advisorMaxRetries: Math.max(0, Math.min(3, Number(el.polAdvisorRetries.value) || 0)),
     enableParallel: el.polParallel.checked,
     skipFrontend: el.polSkipFrontend.checked,

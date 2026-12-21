@@ -332,7 +332,10 @@
                       </div>
                     </div>
                     <label class="inline-switch-row">
-                      <span>Persist finished job history across restarts</span>
+                      <span class="switch-text">
+                        <span class="switch-title">Save finished job history</span>
+                        <span class="switch-desc">Keep completed workers in history.json across reloads — turn Off for memory-only</span>
+                      </span>
                       <input id="cfg-persist-history" name="persistHistory" type="checkbox" class="toggle-switch" />
                     </label>
                   </div>
@@ -364,29 +367,45 @@
                         </select>
                       </div>
                       <div class="field">
-                        <label for="pol-advisor-retries">Advisor retries (0–3)</label>
-                        <input id="pol-advisor-retries" name="advisorMaxRetries" type="number" min="0" max="3" required />
+                        <label for="pol-exec-retries">Execution retries (0–3)</label>
+                        <input id="pol-exec-retries" name="executionMaxRetries" type="number" min="0" max="3" title="0 disables auto-retry and fallback for execution workers" required />
                       </div>
                       <div class="field">
-                        <label for="pol-gated-efforts">User-gated efforts</label>
+                        <label for="pol-advisor-retries">Advisor retries (0–3)</label>
+                        <input id="pol-advisor-retries" name="advisorMaxRetries" type="number" min="0" max="3" title="0 disables auto-retry and fallback for advisor workers" required />
+                      </div>
+                      <div class="field field-wide">
+                        <label for="pol-gated-efforts">User-gated advisor efforts (require explicit user request)</label>
                         <input id="pol-gated-efforts" name="advisorUserGatedEfforts" type="text" placeholder="max, ultra, persistent" autocapitalize="none" spellcheck="false" />
                       </div>
                     </div>
                     <div class="switch-stack">
                       <label class="inline-switch-row">
-                        <span>Enable parallel subtask fan-out</span>
+                        <span class="switch-text">
+                          <span class="switch-title">Run independent tasks in parallel</span>
+                          <span class="switch-desc">Allow multiple workers at once — turn Off to run strictly 1 worker at a time</span>
+                        </span>
                         <input id="pol-parallel" name="enableParallel" type="checkbox" class="toggle-switch" />
                       </label>
                       <label class="inline-switch-row">
-                        <span>Handle frontend / UI tasks locally</span>
+                        <span class="switch-text">
+                          <span class="switch-title">Keep frontend / UI tasks in main chat</span>
+                          <span class="switch-desc">Main agent edits HTML/CSS/UI locally — turn Off to delegate frontend tasks to workers</span>
+                        </span>
                         <input id="pol-skip-frontend" name="skipFrontend" type="checkbox" class="toggle-switch" />
                       </label>
                       <label class="inline-switch-row">
-                        <span>Handle pure text / docs locally</span>
+                        <span class="switch-text">
+                          <span class="switch-title">Keep docs &amp; pure text in main chat</span>
+                          <span class="switch-desc">Main agent writes READMEs, prose, and translations locally — turn Off to delegate to workers</span>
+                        </span>
                         <input id="pol-skip-text" name="skipPureText" type="checkbox" class="toggle-switch" />
                       </label>
                       <label class="inline-switch-row">
-                        <span>Handle trivial Q&amp;A / 1-line tweaks locally</span>
+                        <span class="switch-text">
+                          <span class="switch-title">Keep Q&amp;A &amp; 1-line tweaks in main chat</span>
+                          <span class="switch-desc">Main agent handles questions and tiny edits locally — turn Off to delegate everything</span>
+                        </span>
                         <input id="pol-skip-trivial" name="skipTrivial" type="checkbox" class="toggle-switch" />
                       </label>
                     </div>

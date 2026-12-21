@@ -646,45 +646,71 @@ export class JobManager {
           "Started",
           `Running ${prep.backend} worker (${prep.model}${effortNote}).`,
         );
-        let outcome = await runPreparedJob(job, prep, this.env);
-        if (
-          outcome.isError === true &&
-          !job.cancelled &&
-          !this.shuttingDown &&
-          !job.fallback_used &&
-          prep.fallbackPrep
-        ) {
+        let activePrep = prep;
+        let outcome = await runPreparedJob(job, activePrep, this.env);
+        const maxRetries = Math.max(
+          0,
+          Math.min(3, prep.maxRetries ?? (prep.fallbackPrep ? 1 : 0)),
+        );
+        for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
+          if (
+            outcome.isError !== true ||
+            job.cancelled ||
+            this.shuttingDown
+          ) {
+            break;
+          }
           if (job.child) {
             await waitForChildExit(job.child, 3000);
           }
           if (job.cancelled || this.shuttingDown) return;
-          let nextPrep: PreparedRun | null = null;
-          try {
-            nextPrep = prep.fallbackPrep(job.worktree);
-          } catch {
-            nextPrep = null;
-          }
-          if (nextPrep) {
-            if (job.worktree) {
-              nextPrep.worktree = job.worktree;
-              nextPrep.cwd = job.worktree;
+
+          if (!job.fallback_used && prep.fallbackPrep) {
+            let nextPrep: PreparedRun | null = null;
+            try {
+              nextPrep = prep.fallbackPrep(job.worktree);
+            } catch {
+              nextPrep = null;
             }
-            const fallbackFrom = `${job.harness_id} · ${job.model}`;
-            job.fallback_used = true;
-            job.fallback_from = fallbackFrom;
-            job.backend = nextPrep.backend;
-            job.harness_id = nextPrep.harness_id;
-            job.model = nextPrep.model;
-            job.reasoning_effort = nextPrep.reasoning_effort;
-            job.session_id = null;
-            job.addEvent(
-              "status",
-              "Fallback triggered",
-              `Primary worker (${fallbackFrom}) failed: ${outcome.error ?? "Worker failed."}. Falling back to ${nextPrep.harness_id} · ${nextPrep.model}.`,
-            );
-            outcome = await runPreparedJob(job, nextPrep, this.env);
-            if (job.status === "cancelled") return;
+            if (nextPrep) {
+              if (job.worktree) {
+                nextPrep.worktree = job.worktree;
+                nextPrep.cwd = job.worktree;
+              }
+              const fallbackFrom = `${job.harness_id} · ${job.model}`;
+              job.fallback_used = true;
+              job.fallback_from = fallbackFrom;
+              job.backend = nextPrep.backend;
+              job.harness_id = nextPrep.harness_id;
+              job.model = nextPrep.model;
+              job.reasoning_effort = nextPrep.reasoning_effort;
+              job.session_id = null;
+              job.addEvent(
+                "status",
+                "Fallback triggered",
+                `Primary worker (${fallbackFrom}) failed: ${outcome.error ?? "Worker failed."}. Falling back to ${nextPrep.harness_id} · ${nextPrep.model}.`,
+              );
+              activePrep = nextPrep;
+              outcome = await runPreparedJob(job, activePrep, this.env);
+              if (job.status === "cancelled") return;
+              continue;
+            }
           }
+
+          // No fallback available (or fallback already tried and retries remain):
+          // retry the active worker up to maxRetries.
+          if (prep.useWorktree && !job.worktree) {
+            // Never retry outside isolation if worktree creation failed.
+            break;
+          }
+          job.session_id = null;
+          job.addEvent(
+            "status",
+            `Retry ${attempt}/${maxRetries}`,
+            `Worker (${job.harness_id} · ${job.model}) failed: ${outcome.error ?? "Worker failed."}. Retrying (${attempt}/${maxRetries})…`,
+          );
+          outcome = await runPreparedJob(job, activePrep, this.env);
+          if (job.status === "cancelled") return;
         }
         if (job.status === "cancelled") return;
         this.finishJob(job, outcome);

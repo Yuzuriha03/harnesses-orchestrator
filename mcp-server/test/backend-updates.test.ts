@@ -946,3 +946,111 @@ test("Dispatch audit fixes: H1 sandbox preservation, H3 codex worktree, H5 singl
     mock.cleanup();
   }
 });
+
+test("executionMaxRetries controls automatic execution retry and fallback budget (0 disables, 1-3 retries bounded)", async () => {
+  const dir = tmpDir("harnesses-exec-retries-");
+  try {
+    const dataDir = path.join(dir, "data");
+    fs.mkdirSync(dataDir, { recursive: true });
+    const countFile = path.join(dir, "attempts.txt");
+    const flakyScript = path.join(dir, "flaky-worker.mjs");
+    fs.writeFileSync(
+      flakyScript,
+      `import fs from "node:fs";
+const countFile = ${JSON.stringify(countFile)};
+const prev = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, "utf8")) : 0;
+const next = prev + 1;
+fs.writeFileSync(countFile, String(next), "utf8");
+if (next < 2) {
+  process.stderr.write("transient 429 rate limit\\n");
+  process.exit(1);
+}
+process.stdout.write("succeeded on attempt " + next + "\\n");
+process.exit(0);
+`,
+      "utf8",
+    );
+
+    const env: NodeJS.ProcessEnv = { ...process.env, HARNESSES_DATA_DIR: dataDir };
+    const cfg = defaultUserConfig(env);
+    cfg.harnesses["flaky"] = {
+      id: "flaky",
+      type: "custom",
+      displayName: "Flaky CLI",
+      enabled: true,
+      command: process.execPath,
+      argsTemplate: [flakyScript],
+      promptMode: "stdin",
+      outputMode: "text",
+    };
+    cfg.models.push({
+      id: "flaky-exec",
+      label: "Flaky Exec",
+      harness: "flaky",
+      model: "flaky-1",
+      role: "execution",
+    });
+    cfg.defaultExecutionProfile = "flaky-exec";
+
+    // executionMaxRetries = 0: fails immediately on first error without retry or fallback.
+    cfg.policy.executionMaxRetries = 0;
+    cfg.fallbackExecutionProfile = "codex-sol";
+    const prepZero = prepareExec(
+      { prompt: "no retries", role: "execution", workdir: dir },
+      env,
+      cfg,
+    );
+    assert.equal(prepZero.maxRetries, 0);
+    assert.equal(prepZero.fallbackPrep, undefined);
+
+    const server = new OrchestratorServer({ env, disableHistory: true });
+    try {
+      server.configStore.save(cfg);
+      const r0 = asSingle(
+        await server.handleMessage({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "RunTask",
+            arguments: { prompt: "fail once with 0 retries", role: "execution", workdir: dir },
+          },
+        }),
+      );
+      assert.equal((r0.result as Record<string, any>).isError, true);
+      assert.equal(fs.readFileSync(countFile, "utf8"), "1");
+
+      // Reset counter and set executionMaxRetries = 2 (no fallback): recovers on attempt 2.
+      fs.unlinkSync(countFile);
+      const cfg2 = cloneUserConfig(cfg);
+      cfg2.fallbackExecutionProfile = undefined;
+      cfg2.policy.executionMaxRetries = 2;
+      server.configStore.save(cfg2);
+
+      const r1 = asSingle(
+        await server.handleMessage({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "RunTask",
+            arguments: { prompt: "recover on retry", role: "execution", workdir: dir },
+          },
+        }),
+      );
+      const res1 = r1.result as Record<string, any>;
+      assert.notEqual(res1.isError, true);
+      assert.equal(fs.readFileSync(countFile, "utf8"), "2");
+      const job1 = server.manager.get(res1.structuredContent.job_id);
+      assert.ok(job1);
+      assert.ok(
+        job1.events.some((ev) => ev.title === "Retry 1/2"),
+        "expected Retry 1/2 timeline event",
+      );
+    } finally {
+      await server.shutdownAndWait(2500);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

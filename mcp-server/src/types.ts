@@ -147,6 +147,7 @@ export interface PreparedRun {
   envOverrides?: Record<string, string>;
   useWorktree?: boolean;
   idleTimeoutSeconds?: number;
+  maxRetries?: number;
   fallbackPrep?: (existingWorktree?: string | null) => PreparedRun | null;
   contextFiles?: string[];
   createCommand: (outFile: string | null) => string[];
