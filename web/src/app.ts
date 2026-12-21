@@ -363,6 +363,7 @@ const el = {
   jobSearch: document.getElementById('job-search') as HTMLInputElement,
   railViewTree: document.getElementById('rail-view-tree') as HTMLButtonElement,
   railViewList: document.getElementById('rail-view-list') as HTMLButtonElement,
+  jobListScroll: document.getElementById('job-list-scroll') as HTMLDivElement,
   orgTreeSection: document.getElementById('org-tree-section') as HTMLDivElement,
   activeSection: document.getElementById('active-section') as HTMLDivElement,
   activeCountBadge: document.getElementById('active-count-badge') as HTMLSpanElement,
@@ -2214,6 +2215,7 @@ function isNearBottom(node: HTMLElement): boolean {
 
 function syncScrollButtons(direction?: 'up' | 'down'): void {
   const pane = el.timelinePane;
+  updateFadeMasks(pane);
   const scrollable = pane.scrollHeight > pane.clientHeight + 24;
   autoFollow = !scrollable || isNearBottom(pane);
   el.jumpBottomBtn.hidden = autoFollow;
@@ -2247,6 +2249,7 @@ function scrollToBottom(smooth = false): void {
   autoFollow = true;
   el.jumpBottomBtn.hidden = true;
   el.jumpTopBtn.hidden = true;
+  updateFadeMasks(el.timelinePane);
 }
 
 async function callAppTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T | null> {
@@ -2817,6 +2820,7 @@ function renderJobList(): void {
   if (selectedDetail) {
     renderDetailLineage(selectedDetail);
   }
+  requestAnimationFrame(() => updateFadeMasks(el.jobListScroll));
 }
 
 function renderDetailChrome(job: JobDetail): void {
@@ -4675,6 +4679,19 @@ if (userBubbleEl) {
 el.copyPromptBtn.addEventListener('click', () => {
   if (currentCleanPrompt) void copyText(currentCleanPrompt, el.copyPromptBtn, 'Prompt');
 });
+
+el.jobListScroll.addEventListener('scroll', () => {
+  updateFadeMasks(el.jobListScroll);
+});
+
+if (typeof ResizeObserver === 'function') {
+  const scrollMaskRo = new ResizeObserver(() => {
+    updateFadeMasks(el.jobListScroll);
+    syncScrollButtons();
+  });
+  scrollMaskRo.observe(el.jobListScroll);
+  scrollMaskRo.observe(el.timelinePane);
+}
 
 el.timelinePane.addEventListener('scroll', () => {
   const top = el.timelinePane.scrollTop;

@@ -1515,20 +1515,38 @@
 
   .agy-collapsible-content.has-top,
   .step-terminal-out-scroll.has-top {
-    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 12%, black 100%);
-    mask-image: linear-gradient(to bottom, transparent 0%, black 12%, black 100%);
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, black 22px, black 100%);
+    mask-image: linear-gradient(to bottom, transparent 0, black 22px, black 100%);
   }
 
   .agy-collapsible-content.has-bottom,
   .step-terminal-out-scroll.has-bottom {
-    -webkit-mask-image: linear-gradient(to bottom, black 0%, black 88%, transparent 100%);
-    mask-image: linear-gradient(to bottom, black 0%, black 88%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to bottom, black 0, black calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(to bottom, black 0, black calc(100% - 22px), transparent 100%);
   }
 
   .agy-collapsible-content.has-top.has-bottom,
   .step-terminal-out-scroll.has-top.has-bottom {
-    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 12%, black 88%, transparent 100%);
-    mask-image: linear-gradient(to bottom, transparent 0%, black 12%, black 88%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, black 22px, black calc(100% - 22px), transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0, black 22px, black calc(100% - 22px), transparent 100%);
+  }
+
+  .job-list-scroll.has-top,
+  .stream-pane.has-top {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, black 28px, black 100%);
+    mask-image: linear-gradient(to bottom, transparent 0, black 28px, black 100%);
+  }
+
+  .job-list-scroll.has-bottom,
+  .stream-pane.has-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, black 0, black calc(100% - 28px), transparent 100%);
+    mask-image: linear-gradient(to bottom, black 0, black calc(100% - 28px), transparent 100%);
+  }
+
+  .job-list-scroll.has-top.has-bottom,
+  .stream-pane.has-top.has-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, black 28px, black calc(100% - 28px), transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0, black 28px, black calc(100% - 28px), transparent 100%);
   }
 
   .agy-step-list {

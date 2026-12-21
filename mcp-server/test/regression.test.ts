@@ -364,6 +364,32 @@ test("Windows .cmd/.bat shims resolve npm entries and preserve quoted arguments"
     const npmRun = await run([npmShim, "hello world", 'say "hi"']);
     assert.equal(npmRun.code, 0, npmRun.stderr);
     assert.deepEqual(JSON.parse(npmRun.stdout), ["hello world", 'say "hi"']);
+
+    // Native binary .cmd shims (e.g. Claude Code / Codex npm wrappers) resolve
+    // directly to the underlying .exe without invoking cmd.exe.
+    const nativeExe = path.join(dir, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+    fs.mkdirSync(path.dirname(nativeExe), { recursive: true });
+    fs.writeFileSync(nativeExe, "", "utf8");
+    const nativeShim = path.join(dir, "claude.cmd");
+    fs.writeFileSync(
+      nativeShim,
+      [
+        "@ECHO off",
+        "GOTO start",
+        ":find_dp0",
+        "SET dp0=%~dp0",
+        "EXIT /b",
+        ":start",
+        "SETLOCAL",
+        "CALL :find_dp0",
+        '"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*',
+      ].join("\r\n") + "\r\n",
+      "utf8",
+    );
+    assert.deepEqual(
+      resolveWindowsShim(nativeShim, ["--version"], process.env),
+      [nativeExe, "--version"],
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

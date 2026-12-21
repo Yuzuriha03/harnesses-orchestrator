@@ -32,9 +32,26 @@ function findShimNode(shimDir: string, env: NodeJS.ProcessEnv): string {
   return "node";
 }
 
+const DISALLOWED_SHIM_EXECUTABLES = new Set<string>([
+  "node.exe",
+  "cmd.exe",
+  "powershell.exe",
+  "pwsh.exe",
+  "sh.exe",
+  "bash.exe",
+]);
+
+function isAllowedNativeShimTarget(candidatePath: string): boolean {
+  const base = path.basename(candidatePath).toLowerCase();
+  if (!base.endsWith(".exe")) return false;
+  if (DISALLOWED_SHIM_EXECUTABLES.has(base)) return false;
+  return isFile(candidatePath);
+}
+
 /**
- * Resolve npm-generated .cmd/.bat shims to `node <entry.js>` when possible.
- * Returns the full command (node + entry + args) or null when not an npm shim.
+ * Resolve npm/package-manager `.cmd`/`.bat` shims to either `node <entry.js>`
+ * or a direct native `.exe` binary (e.g., Claude Code / Codex npm wrappers)
+ * without ever invoking `cmd.exe`.
  */
 export function resolveWindowsShim(
   file: string,
@@ -80,6 +97,34 @@ export function resolveWindowsShim(
     return [findShimNode(shimDir, env), entry, ...args];
   }
 
+  // Native binary .cmd shims (e.g., `"%dp0%\node_modules\...\bin\claude.exe" %*`
+  // or `"%~dp0\codex.exe" %*`): inspect executable lines invoking `%*`.
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^(?:@?echo\b|rem\b|::|set\b|if\b|goto\b|call\b|:)/i.test(line)) {
+      continue;
+    }
+    if (!/%\*/.test(line)) continue;
+    const exePatterns = [
+      /"([^"\r\n]+?\.exe)"/gi,
+      /(?:^|\s)((?:%~?dp0\\?|[A-Za-z]:\\)[^\s"\r\n]+?\.exe)\b/gi,
+    ];
+    for (const exePattern of exePatterns) {
+      for (const match of line.matchAll(exePattern)) {
+        const raw = match[1]?.trim();
+        if (!raw) continue;
+        const normalized = raw
+          .replace(/%dp0%\\?/gi, "")
+          .replace(/%~dp0\\?/gi, "");
+        const entry = path.isAbsolute(normalized)
+          ? normalized
+          : path.resolve(shimDir, normalized.replace(/[\\/]/g, path.sep));
+        if (!isAllowedNativeShimTarget(entry)) continue;
+        return [entry, ...args];
+      }
+    }
+  }
+
   return null;
 }
 
@@ -103,9 +148,9 @@ export function spawnProcess(
   if (process.platform === "win32" && /\.(cmd|bat)$/i.test(file)) {
     const env = options.env ?? process.env;
     const resolvedShim = resolveWindowsShim(file, args, env);
-    if (resolvedShim) {
-      const [nodeExe, entry, ...rest] = resolvedShim;
-      return spawn(nodeExe as string, [entry as string, ...rest], options);
+    if (resolvedShim && resolvedShim.length > 0) {
+      const [exe, ...rest] = resolvedShim;
+      return spawn(exe as string, rest, options);
     }
     throw unresolvedWindowsShimError(file);
   }
