@@ -20,9 +20,7 @@ export const WORKER_CARD_NAME = "Worker Card";
 export const WORKER_CARD_DESCRIPTION =
   "Inline live status card for delegated CLI workers in the conversation.";
 
-export const DEFAULT_TIMEOUT_SECONDS = 0;
-export const PERSISTENT_TIMEOUT_SECONDS = 0;
-/** Timer-safe ceiling (24h, well below Node's 32-bit signed setTimeout ms limit). */
+/** Timer-safe ceiling (24h, well below Node's 32-bit signed setTimeout ms limit) for WaitTasks polling. */
 export const MAX_TIMEOUT_SECONDS = 86400;
 export const MAX_STORED_JOBS = 100;
 export const MAX_EVENTS_PER_JOB = 2000;

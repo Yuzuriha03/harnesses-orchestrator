@@ -109,7 +109,7 @@ After installation:
 
 | Tool | Purpose |
 | --- | --- |
-| `StartTask` | Launch an async background worker (supports `role: "execution" \| "advisor"`, `harness`, `model`, `reasoning_effort`, `sandbox`, `worktree`, `context_files`, `idle_timeout_seconds`) and return `job_id` immediately. |
+| `StartTask` | Launch an async background worker (supports `role: "execution" \| "advisor"`, `harness`, `model`, `reasoning_effort`, `sandbox`, `worktree`, `context_files`) and return `job_id` immediately. |
 | `WaitTasks` | Wait for one or more `job_ids` with configurable `timeout_seconds`, `mode: "all" \| "any"`, and live MCP `notifications/progress` updates. |
 | `CheckTasks` | Poll current status (`queued` / `running` / `done` / `error` / `cancelled`), elapsed time, and optional `tail_events` (last N redacted events) to inspect live progress. |
 | `RunTask` | Run a single fast task synchronously while streaming live in Workers Monitor and via MCP progress notifications. |

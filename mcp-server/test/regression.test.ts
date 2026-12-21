@@ -70,7 +70,6 @@ function fakePrep(
     workdir: process.cwd(),
     worktree: null,
     cwd: process.cwd(),
-    timeoutSeconds: 10,
     sandbox: "danger-full-access",
     resumeSessionId: null,
     createCommand: () => [process.execPath, "-e", script],
@@ -951,43 +950,6 @@ setTimeout(() => {
   }
 });
 
-test("runner timeout completes cleanly when final message was already parsed", async () => {
-  const script = `
-process.stdout.write(JSON.stringify({
-  type: "message_end",
-  message: {
-    role: "assistant",
-    content: [{ type: "text", text: "finished before timeout" }],
-    stopReason: "stop",
-  },
-}) + "\\n");
-setInterval(() => {}, 1000);
-`;
-  const manager = new JobManager({ env: {}, maxWorkers: 1 });
-  const job = createRunningJob(manager, "pi");
-  const outcome = await runPreparedJob(
-    job,
-    { ...fakePrep(script, "pi"), timeoutSeconds: 1.5 },
-    {},
-  );
-  assert.equal(outcome.isError, false, outcome.error ?? "");
-  assert.equal(outcome.finalOutput, "finished before timeout");
-  assert.equal(outcome.error, null);
-  assert.ok(
-    job.events.some(
-      (event) =>
-        event.kind === "status" &&
-        event.title === "Completed at timeout check" &&
-        /finishing cleanly/.test(event.text),
-    ),
-  );
-  assert.ok(
-    !job.events.some(
-      (event) => event.kind === "error" && event.title === "Timeout",
-    ),
-  );
-});
-
 test("ResumeTask async starts background job and completes via WaitTasks", async () => {
   const dir = tmpDir("harnesses-resume-async-");
   const cli = path.join(dir, "fake-resume-pi.mjs");
@@ -1070,166 +1032,14 @@ setTimeout(() => {
   }
 });
 
-test("runner timeout does NOT fake done when Claude emitted only a mid-turn assistant message before tool calls", async () => {
-  const script = `
-process.stdout.write(JSON.stringify({
-  type: "assistant",
-  message: {
-    id: "msg_1",
-    stop_reason: "tool_use",
-    content: [
-      { type: "text", text: "Continuing with history/job detail redaction..." },
-      { type: "tool_use", id: "tu_1", name: "Bash", input: { command: "echo hi" } },
-    ],
-  },
-}) + "\\n");
-setInterval(() => {}, 1000);
-`;
-  const manager = new JobManager({ env: {}, maxWorkers: 1 });
-  const job = manager.createJob({
-    prompt: "audit",
-    label: null,
-    backend: "claude",
-    model: "opus",
-    reasoning_effort: "high",
-    workdir: process.cwd(),
-    worktree: null,
-  });
-  job.status = "running";
-  const outcome = await runPreparedJob(
-    job,
-    {
-      ...fakePrep(script, "pi"),
-      backend: "claude",
-      harness_id: "claude",
-      model: "opus",
-      timeoutSeconds: 1,
-      explicitTimeout: true,
-    },
-    {},
-  );
-  assert.equal(outcome.isError, true, "mid-turn timeout must report error, never fake done");
-  assert.match(outcome.error ?? "", /timed out/i);
-  assert.ok(
-    !job.events.some((event) => event.title === "Completed at timeout check"),
-  );
-});
-
-test("runner idle watchdog does NOT fake done on Pi toolUse intermediate message", async () => {
-  const script = `
-process.stdout.write(JSON.stringify({
-  type: "message_end",
-  message: {
-    role: "assistant",
-    content: [
-      { type: "text", text: "Running tool now..." },
-      { type: "toolCall", id: "tc_1", name: "bash", arguments: { command: "ls" } },
-    ],
-    stopReason: "toolUse",
-  },
-}) + "\\n");
-setInterval(() => {}, 1000);
-`;
-  const manager = new JobManager({ env: {}, maxWorkers: 1 });
-  const job = createRunningJob(manager, "pi");
-  const outcome = await runPreparedJob(
-    job,
-    { ...fakePrep(script, "pi"), timeoutSeconds: 10, idleTimeoutSeconds: 1 },
-    {},
-  );
-  assert.equal(outcome.isError, true);
-  assert.match(outcome.error ?? "", /stalled with no output for 1s\./);
-  assert.ok(
-    !job.events.some((event) => event.title === "Completed at idle check"),
-  );
-});
-
-test("runner extends non-explicit default timeout while worker is actively streaming output", async () => {
-  const script = `
-let ticks = 0;
-const emitTick = () => {
-  ticks += 1;
-  process.stdout.write(JSON.stringify({
-    type: "assistant",
-    message: {
-      id: "m_" + ticks,
-      stop_reason: "tool_use",
-      content: [{ type: "tool_use", id: "tu_" + ticks, name: "Read", input: { path: "a.ts" } }],
-    },
-  }) + "\\n");
-};
-emitTick();
-const timer = setInterval(() => {
-  emitTick();
-  if (ticks >= 7) {
-    clearInterval(timer);
-    process.stdout.write(JSON.stringify({
-      type: "result",
-      subtype: "success",
-      result: "completed after extension",
-    }) + "\\n");
-    process.exit(0);
+test("worker execution tools expose no timeout-kill parameters while WaitTasks keeps poll timeout_seconds", () => {
+  for (const name of ["RunTask", "StartTask", "ResumeTask"]) {
+    const schema = getToolDefinition(name)?.inputSchema as Record<string, any>;
+    assert.equal(schema.properties.timeout_seconds, undefined, `${name} must not expose timeout_seconds`);
+    assert.equal(schema.properties.idle_timeout_seconds, undefined, `${name} must not expose idle_timeout_seconds`);
   }
-}, 300);
-`;
-  const manager = new JobManager({ env: {}, maxWorkers: 1 });
-  const job = manager.createJob({
-    prompt: "long audit",
-    label: null,
-    backend: "claude",
-    model: "opus",
-    reasoning_effort: "high",
-    workdir: process.cwd(),
-    worktree: null,
-  });
-  job.status = "running";
-  const outcome = await runPreparedJob(
-    job,
-    {
-      ...fakePrep(script, "pi"),
-      backend: "claude",
-      harness_id: "claude",
-      model: "opus",
-      timeoutSeconds: 1.5,
-      explicitTimeout: false,
-    },
-    {},
-  );
-  assert.equal(outcome.isError, false, outcome.error ?? "");
-  assert.equal(outcome.finalOutput, "completed after extension");
-  assert.ok(
-    job.events.some(
-      (event) =>
-        event.kind === "status" &&
-        event.title === "Timeout extended" &&
-        /still active/.test(event.text),
-    ),
-  );
-});
-
-test("timeout_seconds=0 disables wall-clock timeout and explicitTimeout flag is tracked", () => {
-  const config = defaultUserConfig();
-  config.harnesses.pi.enabled = true;
-  config.harnesses.pi.command = process.execPath;
-  const zeroPrep = prepareExec(
-    {
-      prompt: "run",
-      harness: "pi",
-      sandbox: "read-only",
-      timeout_seconds: 0,
-    },
-    {},
-    config,
-  );
-  assert.equal(zeroPrep.timeoutSeconds, 0);
-  assert.equal(zeroPrep.explicitTimeout, true);
-
-  const defaultPrep = prepareExec(
-    { prompt: "run", harness: "pi", sandbox: "read-only" },
-    {},
-    config,
-  );
-  assert.equal(defaultPrep.explicitTimeout, false);
+  const waitSchema = getToolDefinition("WaitTasks")?.inputSchema as Record<string, any>;
+  assert.equal(waitSchema.properties.timeout_seconds?.type, "integer");
 });
 
 test("Claude --resume omits --effort to avoid per-turn-control corruption and SessionStore inherits reasoning_effort", () => {

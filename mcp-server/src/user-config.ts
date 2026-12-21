@@ -7,7 +7,7 @@ import type {
   ReasoningEffort,
   SandboxMode,
 } from "./types.ts";
-import { getMaxWorkers, MAX_TIMEOUT_SECONDS, MAX_WORKERS_LIMIT } from "./config.ts";
+import { getMaxWorkers, MAX_WORKERS_LIMIT } from "./config.ts";
 import { VALID_REASONING_EFFORTS } from "./effort.ts";
 
 export type PromptMode = "stdin" | "arg";
@@ -94,9 +94,6 @@ export interface ModelProfile {
 export interface UserConfig {
   version: 1;
   maxWorkers: number;
-  defaultTimeoutSeconds: number;
-  persistentTimeoutSeconds: number;
-  defaultIdleTimeoutSeconds?: number;
   defaultExecutionProfile: string;
   defaultAdvisorProfile: string;
   fallbackExecutionProfile?: string;
@@ -434,8 +431,6 @@ export function cloneUserConfig(config: UserConfig): UserConfig {
   const copy: UserConfig = {
     version: 1,
     maxWorkers: config.maxWorkers,
-    defaultTimeoutSeconds: config.defaultTimeoutSeconds,
-    persistentTimeoutSeconds: config.persistentTimeoutSeconds,
     defaultExecutionProfile: config.defaultExecutionProfile,
     defaultAdvisorProfile: config.defaultAdvisorProfile,
     persistHistory: config.persistHistory,
@@ -448,9 +443,6 @@ export function cloneUserConfig(config: UserConfig): UserConfig {
   }
   if (config.defaultSandbox !== undefined) {
     copy.defaultSandbox = config.defaultSandbox;
-  }
-  if (config.defaultIdleTimeoutSeconds !== undefined) {
-    copy.defaultIdleTimeoutSeconds = config.defaultIdleTimeoutSeconds;
   }
   if (config.fallbackExecutionProfile !== undefined) {
     copy.fallbackExecutionProfile = config.fallbackExecutionProfile;
@@ -506,9 +498,6 @@ export function defaultUserConfig(
   return {
     version: 1,
     maxWorkers: getMaxWorkers(env),
-    defaultTimeoutSeconds: 0,
-    persistentTimeoutSeconds: 0,
-    defaultIdleTimeoutSeconds: 0,
     defaultExecutionProfile: "codex-default",
     defaultAdvisorProfile: "claude-opus",
     persistHistory: true,
@@ -600,27 +589,6 @@ function optionalStringArray(
     result.push(entry);
   }
   return result;
-}
-
-function requireBoundedTimeoutInteger(
-  record: Record<string, unknown>,
-  key: string,
-  pathLabel: string,
-): number {
-  const value = record[key];
-  if (
-    typeof value !== "number" ||
-    !Number.isInteger(value) ||
-    !Number.isSafeInteger(value) ||
-    value < 0 ||
-    value > MAX_TIMEOUT_SECONDS
-  ) {
-    schemaError(
-      `${pathLabel}.${key}`,
-      `expected an integer between 0 and ${MAX_TIMEOUT_SECONDS}.`,
-    );
-  }
-  return value;
 }
 
 function validateEffortString(value: unknown, label: string): string {
@@ -1060,33 +1028,9 @@ export function validateUserConfig(value: unknown): UserConfig {
       `expected an integer between 1 and ${MAX_WORKERS_LIMIT}.`,
     );
   }
-  const defaultTimeoutSeconds = requireBoundedTimeoutInteger(
-    root,
-    "defaultTimeoutSeconds",
-    "$",
-  );
-  const persistentTimeoutSeconds = requireBoundedTimeoutInteger(
-    root,
-    "persistentTimeoutSeconds",
-    "$",
-  );
-  let defaultIdleTimeoutSeconds = 0;
-  if (root.defaultIdleTimeoutSeconds !== undefined) {
-    const rawIdle = root.defaultIdleTimeoutSeconds;
-    if (
-      typeof rawIdle !== "number" ||
-      !Number.isInteger(rawIdle) ||
-      !Number.isSafeInteger(rawIdle) ||
-      rawIdle < 0 ||
-      rawIdle > 86400
-    ) {
-      schemaError(
-        "defaultIdleTimeoutSeconds",
-        "expected an integer between 0 and 86400.",
-      );
-    }
-    defaultIdleTimeoutSeconds = rawIdle;
-  }
+  // Legacy timeout keys (defaultTimeoutSeconds, persistentTimeoutSeconds,
+  // defaultIdleTimeoutSeconds) are tolerated on read and stripped during
+  // normalization because workers no longer have automatic timeout kills.
   const defaultExecutionProfile = requireString(
     root,
     "defaultExecutionProfile",
@@ -1200,9 +1144,6 @@ export function validateUserConfig(value: unknown): UserConfig {
   const normalized: UserConfig = {
     version: 1,
     maxWorkers: root.maxWorkers,
-    defaultTimeoutSeconds,
-    persistentTimeoutSeconds,
-    defaultIdleTimeoutSeconds,
     defaultExecutionProfile,
     defaultAdvisorProfile,
     persistHistory: root.persistHistory,

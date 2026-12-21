@@ -2191,7 +2191,6 @@ export class OrchestratorServer {
       defaultExecutionProfile: config.defaultExecutionProfile,
       defaultAdvisorProfile: config.defaultAdvisorProfile,
       defaultSandbox: config.defaultSandbox ?? "workspace-write",
-      defaultIdleTimeoutSeconds: config.defaultIdleTimeoutSeconds ?? 0,
       fallbackExecutionProfile: activeFallback(config.fallbackExecutionProfile),
       fallbackAdvisorProfile: activeFallback(config.fallbackAdvisorProfile),
       policy: config.policy,

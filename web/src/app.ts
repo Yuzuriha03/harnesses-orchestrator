@@ -134,9 +134,6 @@ interface ModelProfile {
 interface UserConfig {
   version: 1;
   maxWorkers: number;
-  defaultTimeoutSeconds: number;
-  persistentTimeoutSeconds: number;
-  defaultIdleTimeoutSeconds?: number;
   defaultSandbox?: 'read-only' | 'workspace-write' | 'danger-full-access';
   defaultExecutionProfile: string;
   defaultAdvisorProfile: string;
@@ -450,9 +447,6 @@ const el = {
   cfgDefaultAdvisor: document.getElementById('cfg-default-advisor') as HTMLSelectElement,
   cfgFallbackExec: document.getElementById('cfg-fallback-exec') as HTMLSelectElement,
   cfgFallbackAdvisor: document.getElementById('cfg-fallback-advisor') as HTMLSelectElement,
-  cfgTimeout: document.getElementById('cfg-timeout') as HTMLInputElement,
-  cfgPersistentTimeout: document.getElementById('cfg-persistent-timeout') as HTMLInputElement,
-  cfgIdleTimeout: document.getElementById('cfg-idle-timeout') as HTMLInputElement,
   cfgPersistHistory: document.getElementById('cfg-persist-history') as HTMLInputElement,
   polReviewMode: document.getElementById('pol-review-mode') as HTMLSelectElement,
   polAdvisorEffort: document.getElementById('pol-advisor-effort') as HTMLSelectElement,
@@ -4218,9 +4212,6 @@ function renderSettings(cfg: UserConfig): void {
   el.copyConfigPathBtn.textContent = currentConfigPath || 'config.json';
   el.cfgMaxWorkers.value = String(cfg.maxWorkers);
   el.cfgDefaultSandbox.value = cfg.defaultSandbox || 'workspace-write';
-  el.cfgTimeout.value = String(cfg.defaultTimeoutSeconds);
-  el.cfgPersistentTimeout.value = String(cfg.persistentTimeoutSeconds);
-  el.cfgIdleTimeout.value = String(cfg.defaultIdleTimeoutSeconds ?? 0);
   el.cfgPersistHistory.checked = Boolean(cfg.persistHistory);
   const pol = cfg.policy || {
     advisorReviewMode: 'selective',
@@ -5574,9 +5565,6 @@ el.settingsForm.addEventListener('submit', (e) => {
   if (!currentConfig) return;
   currentConfig.maxWorkers = Math.max(1, Math.min(32, Number(el.cfgMaxWorkers.value) || 10));
   currentConfig.defaultSandbox = (el.cfgDefaultSandbox.value as 'read-only' | 'workspace-write' | 'danger-full-access') || 'workspace-write';
-  currentConfig.defaultTimeoutSeconds = Math.max(0, Math.min(86400, Number(el.cfgTimeout.value) || 0));
-  currentConfig.persistentTimeoutSeconds = Math.max(0, Math.min(86400, Number(el.cfgPersistentTimeout.value) || 0));
-  currentConfig.defaultIdleTimeoutSeconds = Math.max(0, Math.min(86400, Number(el.cfgIdleTimeout.value) || 0));
   currentConfig.defaultExecutionProfile = el.cfgDefaultExec.value;
   currentConfig.defaultAdvisorProfile = el.cfgDefaultAdvisor.value;
   currentConfig.fallbackExecutionProfile = el.cfgFallbackExec.value || undefined;

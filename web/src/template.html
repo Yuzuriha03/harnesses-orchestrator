@@ -420,9 +420,9 @@
                   </div>
                 </div>
 
-                <!-- Progressive Disclosure: Fallbacks & Timeouts -->
+                <!-- Progressive Disclosure: Fallbacks & History -->
                 <details class="flat-disclosure">
-                  <summary class="flat-disclosure-summary">Fallbacks, timeouts &amp; history</summary>
+                  <summary class="flat-disclosure-summary">Fallbacks &amp; history</summary>
                   <div class="flat-disclosure-body">
                     <div class="grid-fields">
                       <div class="field field-wide">
@@ -432,18 +432,6 @@
                       <div class="field field-wide">
                         <label for="cfg-fallback-advisor">Advisor fallback</label>
                         <select id="cfg-fallback-advisor" name="fallbackAdvisorProfile"></select>
-                      </div>
-                      <div class="field">
-                        <label for="cfg-timeout">Default timeout (s, 0 = unlimited)</label>
-                        <input id="cfg-timeout" name="defaultTimeoutSeconds" type="number" min="0" max="86400" required />
-                      </div>
-                      <div class="field">
-                        <label for="cfg-persistent-timeout">Persistent timeout (s, 0 = unlimited)</label>
-                        <input id="cfg-persistent-timeout" name="persistentTimeoutSeconds" type="number" min="0" max="86400" required />
-                      </div>
-                      <div class="field">
-                        <label for="cfg-idle-timeout">Idle watchdog (s, 0 = off)</label>
-                        <input id="cfg-idle-timeout" name="defaultIdleTimeoutSeconds" type="number" min="0" max="86400" required />
                       </div>
                     </div>
                     <label class="inline-switch-row">

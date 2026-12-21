@@ -25,8 +25,6 @@ var MONITOR_DESCRIPTION = "Real-time side pane monitor, usage analytics, and set
 var WORKER_CARD_URI = "ui://harnesses-orchestrator/worker-card.html";
 var WORKER_CARD_NAME = "Worker Card";
 var WORKER_CARD_DESCRIPTION = "Inline live status card for delegated CLI workers in the conversation.";
-var DEFAULT_TIMEOUT_SECONDS = 0;
-var PERSISTENT_TIMEOUT_SECONDS = 0;
 var MAX_TIMEOUT_SECONDS = 86400;
 var MAX_STORED_JOBS = 100;
 var MAX_EVENTS_PER_JOB = 2e3;
@@ -421,18 +419,6 @@ var WORKER_EXEC_SCHEMA = {
       default: true,
       description: "Allow Codex to run outside a Git repository. Defaults to true."
     },
-    timeout_seconds: {
-      type: "integer",
-      minimum: 0,
-      maximum: MAX_TIMEOUT_SECONDS,
-      description: "Optional execution timeout in seconds (0-86400; 0 = unlimited, no wall-clock kill). Defaults to 0 (unlimited) unless configured otherwise in config.json."
-    },
-    idle_timeout_seconds: {
-      type: "integer",
-      minimum: 0,
-      maximum: MAX_TIMEOUT_SECONDS,
-      description: "Idle output watchdog in seconds (0-86400). 0 disables the watchdog (default unless configured). When non-zero, a worker that emits no stdout/stderr output for this many seconds is terminated."
-    },
     context_files: {
       type: "array",
       items: { type: "string" },
@@ -654,18 +640,6 @@ var TOOL_DEFINITIONS = [
           type: "string",
           enum: EFFORT_ENUM,
           description: "Optional reasoning depth override."
-        },
-        timeout_seconds: {
-          type: "integer",
-          minimum: 0,
-          maximum: MAX_TIMEOUT_SECONDS,
-          description: "Optional execution timeout in seconds (0-86400; 0 = unlimited, no wall-clock kill). Defaults to 0 (unlimited) unless configured otherwise in config.json."
-        },
-        idle_timeout_seconds: {
-          type: "integer",
-          minimum: 0,
-          maximum: MAX_TIMEOUT_SECONDS,
-          description: "Idle output watchdog in seconds (0-86400). 0 disables the watchdog (default unless configured)."
         },
         async: {
           type: "boolean",
@@ -7791,8 +7765,6 @@ function resolveCustomTemplateValues(options) {
 // mcp-server/src/runner.ts
 var PIPE_CLOSE_GRACE_MS = 500;
 var ACP_DONE_GRACE_MS = 250;
-var ACTIVE_EXTEND_WINDOW_MS = 3e5;
-var ACTIVE_EXTEND_SLICE_MS = 3e5;
 function cleanupTempDir(dir) {
   if (!dir) return;
   try {
@@ -7940,13 +7912,7 @@ function runAcpJob(job, prep, spawnEnv) {
   }
   return new Promise((resolve) => {
     let settled = false;
-    let boundaryCompleting = false;
-    let timedOut = false;
-    let idleTimedOut = false;
-    let effectiveTimeoutSeconds = prep.timeoutSeconds;
     let stderrTail = "";
-    let timer = null;
-    let idleTimer = null;
     let graceTimer = null;
     let outReader = null;
     let errReader = null;
@@ -7957,18 +7923,7 @@ function runAcpJob(job, prep, spawnEnv) {
     let cancelling = false;
     let abortHandler = null;
     let observedExitCode;
-    const clearIdleTimer = () => {
-      if (idleTimer) {
-        clearTimeout(idleTimer);
-        idleTimer = null;
-      }
-    };
     const cleanup = () => {
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      clearIdleTimer();
       if (graceTimer) {
         clearTimeout(graceTimer);
         graceTimer = null;
@@ -8021,11 +7976,6 @@ function runAcpJob(job, prep, spawnEnv) {
     const finishCancelled = (exitCode) => {
       if (settled || cancelling) return;
       cancelling = true;
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      clearIdleTimer();
       try {
         driver?.cancel();
       } catch {
@@ -8066,11 +8016,6 @@ function runAcpJob(job, prep, spawnEnv) {
         clearTimeout(graceTimer);
         graceTimer = null;
       }
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      clearIdleTimer();
       if (doneResult.usage) job.setUsage(doneResult.usage);
       const finalMessage = (doneResult.finalMessage ?? "").trim();
       let errorDetail = "";
@@ -8091,7 +8036,7 @@ function runAcpJob(job, prep, spawnEnv) {
       });
     };
     const completeFromExit = (code) => {
-      if (settled || boundaryCompleting) return;
+      if (settled) return;
       outReader?.flush();
       errReader?.flush();
       if (settled) return;
@@ -8111,11 +8056,7 @@ function runAcpJob(job, prep, spawnEnv) {
       const finalMessage = (driver?.finalMessage ?? "").trim();
       const driverError = (driver?.error ?? "").trim();
       let errorDetail = "";
-      if (idleTimedOut) {
-        errorDetail = `${label} stalled with no output for ${prep.idleTimeoutSeconds}s.`;
-      } else if (timedOut) {
-        errorDetail = `${label} timed out after ${effectiveTimeoutSeconds}s.`;
-      } else if (driverError) {
+      if (driverError) {
         errorDetail = driverError;
       } else if (code !== 0) {
         errorDetail = stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || `${label} exited with code ${code ?? "unknown"}.`;
@@ -8123,7 +8064,7 @@ function runAcpJob(job, prep, spawnEnv) {
         errorDetail = stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || "No final message.";
       }
       const failed = Boolean(errorDetail);
-      if (failed && job.status === "running" && !driverError && !timedOut) {
+      if (failed && job.status === "running" && !driverError) {
         job.addEvent("error", `${label} error`, errorDetail);
       }
       finish({
@@ -8136,11 +8077,6 @@ function runAcpJob(job, prep, spawnEnv) {
     const handleDone = (result) => {
       if (settled || doneResult) return;
       doneResult = result;
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      clearIdleTimer();
       endStdin();
       if (job.status === "cancelled" || job.cancelled || cancelling) {
         finishCancelled(child?.exitCode ?? null);
@@ -8161,37 +8097,6 @@ function runAcpJob(job, prep, spawnEnv) {
         graceTimer.unref?.();
       }, ACP_DONE_GRACE_MS);
       graceTimer.unref?.();
-    };
-    const resetIdleTimer = () => {
-      if (settled || doneResult) return;
-      if (!prep.idleTimeoutSeconds || prep.idleTimeoutSeconds <= 0) return;
-      clearIdleTimer();
-      idleTimer = setTimeout(() => {
-        idleTimer = null;
-        if (settled || doneResult) return;
-        if (job.status === "cancelled" || job.cancelled) {
-          finishCancelled(child?.exitCode ?? null);
-          return;
-        }
-        try {
-          driver?.cancel();
-        } catch {
-        }
-        endStdin();
-        if (child) terminateChild(child);
-        idleTimedOut = true;
-        const message = `${label} stalled with no output for ${prep.idleTimeoutSeconds}s.`;
-        if (job.status === "running") {
-          job.addEvent("error", "Idle timeout", message);
-        }
-        finish({
-          finalOutput: driver?.finalMessage.trim() || job.final_output || null,
-          error: message,
-          isError: true,
-          exitCode: child?.exitCode ?? null
-        });
-      }, prep.idleTimeoutSeconds * 1e3);
-      idleTimer.unref?.();
     };
     try {
       if (job.status === "cancelled" || job.cancelled || job.cancelSignal.aborted) {
@@ -8230,14 +8135,7 @@ function runAcpJob(job, prep, spawnEnv) {
       sendMessage,
       onDone: handleDone
     });
-    const runStartedAtMs = Date.now();
-    let lastOutputAtMs = 0;
-    const noteOutputActivity = () => {
-      lastOutputAtMs = Date.now();
-      resetIdleTimer();
-    };
     if (child.stdout) {
-      child.stdout.on("data", noteOutputActivity);
       outReader = attachLineReader(child.stdout, (line) => {
         if (settled) return;
         if (job.status === "cancelled" || job.cancelled) {
@@ -8252,7 +8150,6 @@ function runAcpJob(job, prep, spawnEnv) {
       });
     }
     if (child.stderr) {
-      child.stderr.on("data", noteOutputActivity);
       errReader = attachLineReader(child.stderr, (line) => {
         if (!line.trim()) return;
         stderrTail = (stderrTail + line + "\n").slice(-MAX_STDERR_TAIL_CHARS);
@@ -8260,63 +8157,6 @@ function runAcpJob(job, prep, spawnEnv) {
         job.addEvent("stderr", "stderr", line);
       });
     }
-    const activeTimeoutCapMs = Math.max(prep.timeoutSeconds, PERSISTENT_TIMEOUT_SECONDS || 3600) * 1e3;
-    const scheduleAcpWallTimeout = (delayMs) => {
-      if (delayMs <= 0) return;
-      timer = setTimeout(() => {
-        timer = null;
-        if (settled || doneResult) return;
-        if (job.status === "cancelled" || job.cancelled) {
-          finishCancelled(child?.exitCode ?? null);
-          return;
-        }
-        const nowMs = Date.now();
-        const elapsedMs = nowMs - runStartedAtMs;
-        const recentlyActive = lastOutputAtMs > 0 && nowMs - lastOutputAtMs < ACTIVE_EXTEND_WINDOW_MS;
-        if (prep.explicitTimeout === false && recentlyActive && elapsedMs < activeTimeoutCapMs) {
-          const sliceMs = Math.min(
-            ACTIVE_EXTEND_SLICE_MS,
-            Math.max(1e3, activeTimeoutCapMs - elapsedMs)
-          );
-          if (job.status === "running") {
-            const idleAgoSec = Math.max(
-              0,
-              Math.round((nowMs - lastOutputAtMs) / 1e3)
-            );
-            job.addEvent(
-              "status",
-              "Timeout extended",
-              `Worker is still active (last output ${idleAgoSec}s ago); extending timeout by ${Math.round(sliceMs / 1e3)}s.`
-            );
-          }
-          scheduleAcpWallTimeout(sliceMs);
-          return;
-        }
-        try {
-          driver?.cancel();
-        } catch {
-        }
-        endStdin();
-        if (child) terminateChild(child);
-        timedOut = true;
-        const totalSec = Math.max(prep.timeoutSeconds, Math.round(elapsedMs / 1e3));
-        const message = `${label} timed out after ${totalSec}s.`;
-        if (job.status === "running") {
-          job.addEvent("error", "Timeout", message);
-        }
-        finish({
-          finalOutput: driver?.finalMessage.trim() || job.final_output || null,
-          error: message,
-          isError: true,
-          exitCode: child?.exitCode ?? null
-        });
-      }, delayMs);
-      timer.unref?.();
-    };
-    if (prep.timeoutSeconds > 0) {
-      scheduleAcpWallTimeout(prep.timeoutSeconds * 1e3);
-    }
-    resetIdleTimer();
     abortHandler = () => {
       finishCancelled(child?.exitCode ?? null);
     };
@@ -8456,13 +8296,7 @@ function runPreparedJob(job, prep, env = process.env) {
   const parser = createParser(prep, job);
   return new Promise((resolve) => {
     let settled = false;
-    let boundaryCompleting = false;
-    let timedOut = false;
-    let idleTimedOut = false;
-    let effectiveTimeoutSeconds = prep.timeoutSeconds;
     let stderrTail = "";
-    let timer = null;
-    let idleTimer = null;
     let closeGraceTimer = null;
     let cancelGraceTimer = null;
     let abortHandler = null;
@@ -8470,14 +8304,6 @@ function runPreparedJob(job, prep, env = process.env) {
     let errReader = null;
     let child = null;
     const cleanup = () => {
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if (idleTimer) {
-        clearTimeout(idleTimer);
-        idleTimer = null;
-      }
       if (closeGraceTimer) {
         clearTimeout(closeGraceTimer);
         closeGraceTimer = null;
@@ -8510,88 +8336,8 @@ function runPreparedJob(job, prep, env = process.env) {
       cleanup();
       resolve(outcome);
     };
-    const completedOutputAtBoundary = () => {
-      outReader?.flush();
-      errReader?.flush();
-      parser.finalize();
-      if (parser.usage) job.setUsage(parser.usage);
-      let fileMessage = "";
-      if (outFile && prep.backend === "codex") {
-        try {
-          fileMessage = fs6.readFileSync(outFile, "utf8").trim();
-        } catch {
-        }
-      }
-      const parserMessage = parser.finalMessage.trim();
-      const hasCompletedParserResult = parser.hasTerminalResult === true && parserMessage.length > 0;
-      const hasCodexFileMessage = prep.backend === "codex" && fileMessage.length > 0;
-      return {
-        completed: !parser.error && (hasCompletedParserResult || hasCodexFileMessage),
-        finalOutput: parserMessage || fileMessage || job.final_output || null
-      };
-    };
-    const clearIdleTimer = () => {
-      if (idleTimer) {
-        clearTimeout(idleTimer);
-        idleTimer = null;
-      }
-    };
-    const onIdleTimeout = () => {
-      if (settled) return;
-      idleTimer = null;
-      if (job.status === "cancelled" || job.cancelled) return;
-      const boundary = completedOutputAtBoundary();
-      if (boundary.completed) {
-        boundaryCompleting = true;
-        if (job.status === "running") {
-          job.addEvent(
-            "status",
-            "Completed at idle check",
-            "Worker already produced final output; finishing cleanly."
-          );
-        }
-        const exitCode = child?.exitCode ?? 0;
-        const activeChild2 = child;
-        if (activeChild2) terminateChild(activeChild2);
-        void (activeChild2 ? waitForChildExit(activeChild2, 2500) : Promise.resolve()).then(() => {
-          finish({
-            finalOutput: boundary.finalOutput,
-            error: null,
-            isError: false,
-            exitCode
-          });
-        });
-        return;
-      }
-      boundaryCompleting = true;
-      idleTimedOut = true;
-      const message = `${label} stalled with no output for ${prep.idleTimeoutSeconds}s.`;
-      if (job.status === "running") {
-        job.addEvent("error", "Idle timeout", message);
-      }
-      const activeChild = child;
-      if (activeChild) terminateChild(activeChild);
-      void (activeChild ? waitForChildExit(activeChild, 2500) : Promise.resolve()).then(() => {
-        finish({
-          finalOutput: job.final_output,
-          error: message,
-          isError: true,
-          exitCode: activeChild?.exitCode ?? null
-        });
-      });
-    };
-    const resetIdleTimer = () => {
-      if (settled) return;
-      if (!prep.idleTimeoutSeconds || prep.idleTimeoutSeconds <= 0) return;
-      clearIdleTimer();
-      idleTimer = setTimeout(
-        onIdleTimeout,
-        prep.idleTimeoutSeconds * 1e3
-      );
-      idleTimer.unref?.();
-    };
     const completeFromExit = (code) => {
-      if (settled || boundaryCompleting) return;
+      if (settled) return;
       if (job.status === "cancelled" || job.cancelled) {
         finish({
           finalOutput: job.final_output,
@@ -8623,20 +8369,16 @@ function runPreparedJob(job, prep, env = process.env) {
         parser.clearError();
       }
       let errorDetail = "";
-      if (idleTimedOut) {
-        errorDetail = `${label} stalled with no output for ${prep.idleTimeoutSeconds}s.`;
-      } else if (timedOut) {
-        errorDetail = `${label} timed out after ${effectiveTimeoutSeconds}s.`;
-      } else if (parser.error) {
+      if (parser.error) {
         errorDetail = parser.error;
       } else if (code !== 0) {
         errorDetail = stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || `${label} exited with code ${code ?? "unknown"}.`;
       } else if (!finalMessage) {
         errorDetail = stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || "No final message.";
       }
-      const failed = idleTimedOut || timedOut || code !== 0 || Boolean(parser.error) || !finalMessage;
+      const failed = code !== 0 || Boolean(parser.error) || !finalMessage;
       if (failed && job.status === "running") {
-        if (!parser.error && !timedOut) {
+        if (!parser.error) {
           job.addEvent("error", `${label} error`, errorDetail || "Worker failed.");
         }
       }
@@ -8705,95 +8447,7 @@ function runPreparedJob(job, prep, env = process.env) {
       }
     } catch {
     }
-    const runStartedAtMs = Date.now();
-    let lastOutputAtMs = 0;
-    const noteOutputActivity = () => {
-      lastOutputAtMs = Date.now();
-      resetIdleTimer();
-    };
-    const activeTimeoutCapMs = Math.max(prep.timeoutSeconds, PERSISTENT_TIMEOUT_SECONDS || 3600) * 1e3;
-    const scheduleWallTimeout = (delayMs) => {
-      if (delayMs <= 0) return;
-      timer = setTimeout(() => {
-        timer = null;
-        if (settled || boundaryCompleting) return;
-        if (job.status === "cancelled" || job.cancelled) return;
-        const nowMs = Date.now();
-        const elapsedMs = nowMs - runStartedAtMs;
-        const recentlyActive = lastOutputAtMs > 0 && nowMs - lastOutputAtMs < ACTIVE_EXTEND_WINDOW_MS;
-        if (prep.explicitTimeout === false && recentlyActive && elapsedMs < activeTimeoutCapMs && parser.hasTerminalResult !== true) {
-          const sliceMs = Math.min(
-            ACTIVE_EXTEND_SLICE_MS,
-            Math.max(1e3, activeTimeoutCapMs - elapsedMs)
-          );
-          effectiveTimeoutSeconds = Math.round((elapsedMs + sliceMs) / 1e3);
-          if (job.status === "running") {
-            const idleAgoSec = Math.max(
-              0,
-              Math.round((nowMs - lastOutputAtMs) / 1e3)
-            );
-            job.addEvent(
-              "status",
-              "Timeout extended",
-              `Worker is still active (last output ${idleAgoSec}s ago); extending timeout by ${Math.round(sliceMs / 1e3)}s.`
-            );
-          }
-          scheduleWallTimeout(sliceMs);
-          return;
-        }
-        const boundary = completedOutputAtBoundary();
-        if (boundary.completed) {
-          boundaryCompleting = true;
-          if (job.status === "running") {
-            job.addEvent(
-              "status",
-              "Completed at timeout check",
-              "Worker already produced final output; finishing cleanly."
-            );
-          }
-          const exitCode = child?.exitCode ?? 0;
-          const activeChild2 = child;
-          if (activeChild2) terminateChild(activeChild2);
-          void (activeChild2 ? waitForChildExit(activeChild2, 2500) : Promise.resolve()).then(() => {
-            finish({
-              finalOutput: boundary.finalOutput,
-              error: null,
-              isError: false,
-              exitCode
-            });
-          });
-          return;
-        }
-        timedOut = true;
-        effectiveTimeoutSeconds = Math.max(
-          prep.timeoutSeconds,
-          Math.round(elapsedMs / 1e3)
-        );
-        if (job.status === "running") {
-          job.addEvent(
-            "error",
-            "Timeout",
-            `${label} timed out after ${effectiveTimeoutSeconds}s.`
-          );
-        }
-        const activeChild = child;
-        if (activeChild) terminateChild(activeChild);
-        if (!cancelGraceTimer) {
-          cancelGraceTimer = setTimeout(() => {
-            cancelGraceTimer = null;
-            if (settled) return;
-            completeFromExit(activeChild?.exitCode ?? null);
-          }, 2500);
-          cancelGraceTimer.unref?.();
-        }
-      }, delayMs);
-      timer.unref?.();
-    };
-    if (prep.timeoutSeconds > 0) {
-      scheduleWallTimeout(prep.timeoutSeconds * 1e3);
-    }
     if (child.stdout) {
-      child.stdout.on("data", noteOutputActivity);
       outReader = attachLineReader(child.stdout, (line) => {
         if (job.status !== "running") return;
         try {
@@ -8804,7 +8458,6 @@ function runPreparedJob(job, prep, env = process.env) {
       });
     }
     if (child.stderr) {
-      child.stderr.on("data", noteOutputActivity);
       errReader = attachLineReader(child.stderr, (line) => {
         if (!line.trim()) return;
         stderrTail = (stderrTail + line + "\n").slice(-MAX_STDERR_TAIL_CHARS);
@@ -8812,7 +8465,6 @@ function runPreparedJob(job, prep, env = process.env) {
         job.addEvent("stderr", "stderr", line);
       });
     }
-    resetIdleTimer();
     let observedExitCode;
     child.once("error", (error) => {
       const detail = `Failed to start ${label} CLI: ${error.message}`;
@@ -9283,8 +8935,6 @@ function cloneUserConfig(config) {
   const copy = {
     version: 1,
     maxWorkers: config.maxWorkers,
-    defaultTimeoutSeconds: config.defaultTimeoutSeconds,
-    persistentTimeoutSeconds: config.persistentTimeoutSeconds,
     defaultExecutionProfile: config.defaultExecutionProfile,
     defaultAdvisorProfile: config.defaultAdvisorProfile,
     persistHistory: config.persistHistory,
@@ -9297,9 +8947,6 @@ function cloneUserConfig(config) {
   }
   if (config.defaultSandbox !== void 0) {
     copy.defaultSandbox = config.defaultSandbox;
-  }
-  if (config.defaultIdleTimeoutSeconds !== void 0) {
-    copy.defaultIdleTimeoutSeconds = config.defaultIdleTimeoutSeconds;
   }
   if (config.fallbackExecutionProfile !== void 0) {
     copy.fallbackExecutionProfile = config.fallbackExecutionProfile;
@@ -9339,9 +8986,6 @@ function defaultUserConfig(env = process.env) {
   return {
     version: 1,
     maxWorkers: getMaxWorkers(env),
-    defaultTimeoutSeconds: 0,
-    persistentTimeoutSeconds: 0,
-    defaultIdleTimeoutSeconds: 0,
     defaultExecutionProfile: "codex-default",
     defaultAdvisorProfile: "claude-opus",
     persistHistory: true,
@@ -9403,16 +9047,6 @@ function optionalStringArray(record, key, pathLabel) {
     result.push(entry);
   }
   return result;
-}
-function requireBoundedTimeoutInteger(record, key, pathLabel) {
-  const value = record[key];
-  if (typeof value !== "number" || !Number.isInteger(value) || !Number.isSafeInteger(value) || value < 0 || value > MAX_TIMEOUT_SECONDS) {
-    schemaError(
-      `${pathLabel}.${key}`,
-      `expected an integer between 0 and ${MAX_TIMEOUT_SECONDS}.`
-    );
-  }
-  return value;
 }
 function validateEffortString(value, label) {
   if (typeof value !== "string" || !value.trim()) {
@@ -9795,27 +9429,6 @@ function validateUserConfig(value) {
       `expected an integer between 1 and ${MAX_WORKERS_LIMIT}.`
     );
   }
-  const defaultTimeoutSeconds = requireBoundedTimeoutInteger(
-    root,
-    "defaultTimeoutSeconds",
-    "$"
-  );
-  const persistentTimeoutSeconds = requireBoundedTimeoutInteger(
-    root,
-    "persistentTimeoutSeconds",
-    "$"
-  );
-  let defaultIdleTimeoutSeconds = 0;
-  if (root.defaultIdleTimeoutSeconds !== void 0) {
-    const rawIdle = root.defaultIdleTimeoutSeconds;
-    if (typeof rawIdle !== "number" || !Number.isInteger(rawIdle) || !Number.isSafeInteger(rawIdle) || rawIdle < 0 || rawIdle > 86400) {
-      schemaError(
-        "defaultIdleTimeoutSeconds",
-        "expected an integer between 0 and 86400."
-      );
-    }
-    defaultIdleTimeoutSeconds = rawIdle;
-  }
   const defaultExecutionProfile = requireString(
     root,
     "defaultExecutionProfile",
@@ -9918,9 +9531,6 @@ function validateUserConfig(value) {
   const normalized = {
     version: 1,
     maxWorkers: root.maxWorkers,
-    defaultTimeoutSeconds,
-    persistentTimeoutSeconds,
-    defaultIdleTimeoutSeconds,
     defaultExecutionProfile,
     defaultAdvisorProfile,
     persistHistory: root.persistHistory,
@@ -11901,22 +11511,6 @@ function resolveContextFiles(workdir, rawFiles) {
 ${lines.join("\n")}` : "";
   return { relativePaths, header };
 }
-function resolveIdleTimeoutSeconds(args, config) {
-  const raw = args.idle_timeout_seconds;
-  if (raw !== void 0 && raw !== null) {
-    if (typeof raw !== "number" || !Number.isInteger(raw) || !Number.isSafeInteger(raw) || raw < 0 || raw > MAX_TIMEOUT_SECONDS) {
-      throw new Error(
-        `Invalid idle_timeout_seconds '${String(raw)}': expected an integer between 0 and ${MAX_TIMEOUT_SECONDS}.`
-      );
-    }
-    return raw;
-  }
-  const configured = config.defaultIdleTimeoutSeconds;
-  if (typeof configured === "number" && Number.isInteger(configured) && configured >= 0 && configured <= MAX_TIMEOUT_SECONDS) {
-    return configured;
-  }
-  return 0;
-}
 function buildFallbackPrep(params) {
   const {
     config,
@@ -11980,22 +11574,6 @@ function resolveWorkdir(rawArgs) {
     throw new Error(`Working directory does not exist: ${raw}`);
   }
   return { workdir: resolved, explicit: true };
-}
-function resolveTimeout(args, effort, config) {
-  const raw = args.timeout_seconds;
-  if (raw !== void 0 && raw !== null) {
-    if (typeof raw !== "number" || !Number.isInteger(raw) || !Number.isSafeInteger(raw) || raw < 0 || raw > MAX_TIMEOUT_SECONDS) {
-      throw new Error(
-        `Invalid timeout_seconds '${String(raw)}': expected an integer between 0 and ${MAX_TIMEOUT_SECONDS}.`
-      );
-    }
-    return { timeoutSeconds: raw, explicitTimeout: true };
-  }
-  const fallback = effort === "persistent" ? config.persistentTimeoutSeconds ?? PERSISTENT_TIMEOUT_SECONDS : config.defaultTimeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS;
-  return {
-    timeoutSeconds: Math.min(MAX_TIMEOUT_SECONDS, Math.max(0, fallback)),
-    explicitTimeout: false
-  };
 }
 function resolveLabel(args) {
   const value = optionString(args, "label");
@@ -12276,8 +11854,6 @@ function prepareExec(args, env = process.env, configInput, internal = {}) {
   const sandbox = resolveSandbox(args, profile, config, role);
   const useWorktree = args.worktree === true;
   const skipGitRepoCheck = args.skip_git_repo_check === void 0 ? true : args.skip_git_repo_check === true;
-  const { timeoutSeconds, explicitTimeout } = resolveTimeout(args, effort, config);
-  const idleTimeoutSeconds = resolveIdleTimeoutSeconds(args, config);
   let context;
   let prompt;
   if (internal.fromFallback && internal.fallbackContextFiles !== void 0) {
@@ -12326,9 +11902,6 @@ ${rawPrompt}` : rawPrompt;
     workdir,
     worktree: existingWorktree,
     cwd: existingWorktree ?? workdir,
-    timeoutSeconds,
-    explicitTimeout,
-    idleTimeoutSeconds,
     maxRetries: configuredMaxRetries,
     sandbox,
     resumeSessionId: null,
@@ -12625,8 +12198,6 @@ function prepareResume(args, env = process.env, sessions, configInput) {
   }
   const requestedSandbox = optionString(args, "sandbox");
   const sandbox = requestedSandbox || recorded?.sandbox || profile?.defaultSandbox || config.defaultSandbox || "workspace-write";
-  const { timeoutSeconds, explicitTimeout } = resolveTimeout(args, effort, config);
-  const idleTimeoutSeconds = resolveIdleTimeoutSeconds(args, config);
   const { promptMode, outputMode } = harnessModes(harness);
   const extraArgs = harness.extraArgs;
   const envOverrides = envOverridesFor(harness);
@@ -12642,9 +12213,6 @@ function prepareResume(args, env = process.env, sessions, configInput) {
     workdir,
     worktree: recorded?.worktree ?? null,
     cwd: workdir,
-    timeoutSeconds,
-    explicitTimeout,
-    idleTimeoutSeconds,
     sandbox,
     resumeSessionId: sessionId,
     promptMode,
@@ -17077,7 +16645,6 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       defaultExecutionProfile: config.defaultExecutionProfile,
       defaultAdvisorProfile: config.defaultAdvisorProfile,
       defaultSandbox: config.defaultSandbox ?? "workspace-write",
-      defaultIdleTimeoutSeconds: config.defaultIdleTimeoutSeconds ?? 0,
       fallbackExecutionProfile: activeFallback(config.fallbackExecutionProfile),
       fallbackAdvisorProfile: activeFallback(config.fallbackAdvisorProfile),
       policy: config.policy,

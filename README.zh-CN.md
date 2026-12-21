@@ -109,7 +109,7 @@ npm run setup
 
 | 工具名 | 说明 |
 | --- | --- |
-| `StartTask` | 异步启动后台子任务（支持 `role: "execution" \| "advisor"`、`harness`、`model`、`reasoning_effort`、`sandbox`、`worktree`、`context_files`、`idle_timeout_seconds`），立即返回 `job_id`。 |
+| `StartTask` | 异步启动后台子任务（支持 `role: "execution" \| "advisor"`、`harness`、`model`、`reasoning_effort`、`sandbox`、`worktree`、`context_files`），立即返回 `job_id`。 |
 | `WaitTasks` | 批量等待一个或多个 `job_ids`（支持 `timeout_seconds`、`mode: "all" \| "any"` 与 MCP 实时 `notifications/progress` 进度通知）。 |
 | `CheckTasks` | 查询任务实时状态、耗时及可选 `tail_events`（最近 N 条已脱敏过程事件，便于编排模型决策插话或取消）。 |
 | `RunTask` | 同步执行单个快速任务，同时在 Workers Monitor 与主对话进度条实时流式展示。 |

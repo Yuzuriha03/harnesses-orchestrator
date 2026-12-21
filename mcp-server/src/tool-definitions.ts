@@ -113,20 +113,6 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
       default: true,
       description: "Allow Codex to run outside a Git repository. Defaults to true.",
     },
-    timeout_seconds: {
-      type: "integer",
-      minimum: 0,
-      maximum: MAX_TIMEOUT_SECONDS,
-      description:
-        "Optional execution timeout in seconds (0-86400; 0 = unlimited, no wall-clock kill). Defaults to 0 (unlimited) unless configured otherwise in config.json.",
-    },
-    idle_timeout_seconds: {
-      type: "integer",
-      minimum: 0,
-      maximum: MAX_TIMEOUT_SECONDS,
-      description:
-        "Idle output watchdog in seconds (0-86400). 0 disables the watchdog (default unless configured). When non-zero, a worker that emits no stdout/stderr output for this many seconds is terminated.",
-    },
     context_files: {
       type: "array",
       items: { type: "string" },
@@ -368,20 +354,6 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           type: "string",
           enum: EFFORT_ENUM,
           description: "Optional reasoning depth override.",
-        },
-        timeout_seconds: {
-          type: "integer",
-          minimum: 0,
-          maximum: MAX_TIMEOUT_SECONDS,
-          description:
-            "Optional execution timeout in seconds (0-86400; 0 = unlimited, no wall-clock kill). Defaults to 0 (unlimited) unless configured otherwise in config.json.",
-        },
-        idle_timeout_seconds: {
-          type: "integer",
-          minimum: 0,
-          maximum: MAX_TIMEOUT_SECONDS,
-          description:
-            "Idle output watchdog in seconds (0-86400). 0 disables the watchdog (default unless configured).",
         },
         async: {
           type: "boolean",

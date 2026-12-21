@@ -870,24 +870,6 @@ test("Dispatch audit fixes: H1 sandbox preservation, H3 codex worktree, H5 singl
     );
     assert.equal(noRetryPrep.fallbackPrep, undefined);
 
-    // M4: Out-of-range timeouts rejected directly by prepareExec.
-    assert.throws(
-      () =>
-        prepareExec(
-          {
-            prompt: "bad timeout",
-            harness: "pi",
-            model: "pi-default",
-            sandbox: "read-only",
-            workdir: mock.dir,
-            timeout_seconds: 99999999,
-          },
-          mock.env,
-          config,
-        ),
-      /timeout_seconds/,
-    );
-
     // H5 + M2: Single-flight session resume & enableParallel=false concurrency cap.
     const server = new OrchestratorServer({ env: mock.env, disableHistory: true });
     try {

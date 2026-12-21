@@ -145,7 +145,6 @@ function fakePrep(
     workdir: process.cwd(),
     worktree: null,
     cwd: process.cwd(),
-    timeoutSeconds: 10,
     sandbox: "danger-full-access",
     resumeSessionId: null,
     createCommand: () => [process.execPath, "-e", script],
@@ -672,47 +671,30 @@ test("app_worktree_action(apply) applies commits ahead together with uncommitted
 });
 
 // ---------------------------------------------------------------------------
-// Feature 2: Idle Watchdog + Automatic Fallback Model
+// Feature 2: Automatic Fallback Model (legacy timeout keys cleanly stripped)
 // ---------------------------------------------------------------------------
 
-test("UserConfig validates idle timeout and fallback profiles, and ListHarnesses exposes them", async () => {
+test("UserConfig validates fallback profiles, strips legacy timeout keys, and ListHarnesses exposes them", async () => {
   const base = defaultUserConfig({});
-  assert.equal(base.defaultIdleTimeoutSeconds, 0);
 
   const configured = {
     ...base,
-    defaultIdleTimeoutSeconds: 45,
     fallbackExecutionProfile: "claude-sonnet",
     fallbackAdvisorProfile: "claude-opus",
   };
   const normalized = validateUserConfig(configured);
-  assert.equal(normalized.defaultIdleTimeoutSeconds, 45);
   assert.equal(normalized.fallbackExecutionProfile, "claude-sonnet");
   assert.equal(normalized.fallbackAdvisorProfile, "claude-opus");
 
   // Empty/omitted fallback profiles are accepted and omitted.
   const withEmptyFallbacks = validateUserConfig({
     ...base,
-    defaultIdleTimeoutSeconds: 0,
     fallbackExecutionProfile: "",
     fallbackAdvisorProfile: "   ",
   });
-  assert.equal(withEmptyFallbacks.defaultIdleTimeoutSeconds, 0);
   assert.equal(withEmptyFallbacks.fallbackExecutionProfile, undefined);
   assert.equal(withEmptyFallbacks.fallbackAdvisorProfile, undefined);
 
-  for (const bad of [-1, 86401, 1.5, "10", null]) {
-    assert.throws(
-      () => validateUserConfig({ ...base, defaultIdleTimeoutSeconds: bad }),
-      /defaultIdleTimeoutSeconds/,
-      `expected idle timeout ${String(bad)} to be rejected`,
-    );
-  }
-  assert.equal(
-    validateUserConfig({ ...base, defaultIdleTimeoutSeconds: 86400 })
-      .defaultIdleTimeoutSeconds,
-    86400,
-  );
   assert.throws(
     () =>
       validateUserConfig({
@@ -734,13 +716,19 @@ test("UserConfig validates idle timeout and fallback profiles, and ListHarnesses
     /fallbackExecutionProfile/,
   );
 
-  // Existing config files lacking the new fields remain valid.
-  const legacy = JSON.parse(JSON.stringify(base)) as Record<string, any>;
-  delete legacy.defaultIdleTimeoutSeconds;
+  // Legacy config files containing removed timeout fields validate cleanly and strip them.
+  const legacy = {
+    ...JSON.parse(JSON.stringify(base)),
+    defaultTimeoutSeconds: 600,
+    persistentTimeoutSeconds: 1800,
+    defaultIdleTimeoutSeconds: 45,
+  } as Record<string, any>;
   delete legacy.fallbackExecutionProfile;
   delete legacy.fallbackAdvisorProfile;
-  const hydrated = validateUserConfig(legacy);
-  assert.equal(hydrated.defaultIdleTimeoutSeconds, 0);
+  const hydrated = validateUserConfig(legacy) as Record<string, any>;
+  assert.equal(hydrated.defaultTimeoutSeconds, undefined);
+  assert.equal(hydrated.persistentTimeoutSeconds, undefined);
+  assert.equal(hydrated.defaultIdleTimeoutSeconds, undefined);
   assert.equal(hydrated.fallbackExecutionProfile, undefined);
 
   const dir = tmpDir("v070-list-harnesses-");
@@ -755,7 +743,7 @@ test("UserConfig validates idle timeout and fallback profiles, and ListHarnesses
   try {
     const result = await callTool(server, 1, "ListHarnesses");
     const structured = result.structuredContent as Record<string, any>;
-    assert.equal(structured.defaultIdleTimeoutSeconds, 45);
+    assert.equal(structured.defaultIdleTimeoutSeconds, undefined);
     assert.equal(structured.fallbackExecutionProfile, "claude-sonnet");
     assert.equal(structured.fallbackAdvisorProfile, "claude-opus");
   } finally {
@@ -836,57 +824,15 @@ test("Job summary tracks last_event_at_ms and idle_seconds, and history hydratio
   assert.equal(hydrated.detail().context_files, undefined);
 });
 
-test("prepareExec resolves idle_timeout_seconds and config default; prepareResume never attaches fallback", () => {
-  const dir = tmpDir("v070-prep-idle-");
+test("prepareResume never attaches fallback and schemas expose context_files without worker timeout keys", () => {
+  const dir = tmpDir("v070-prep-resume-");
   try {
     const cli = path.join(dir, "fake-pi.mjs");
     fs.writeFileSync(cli, "process.exit(0);\n", "utf8");
     const env = { ...process.env, PI_CLI_JS: cli };
     const config = defaultUserConfig({});
-    config.defaultIdleTimeoutSeconds = 12;
     config.fallbackExecutionProfile = "claude-sonnet";
     const validated = validateUserConfig(config);
-
-    const fromConfig = prepareExec(
-      {
-        prompt: "work",
-        harness: "pi",
-        model: "pi-default",
-        sandbox: "read-only",
-        workdir: dir,
-      },
-      env,
-      validated,
-    );
-    assert.equal(fromConfig.idleTimeoutSeconds, 12);
-
-    const overrideDisabled = prepareExec(
-      {
-        prompt: "work",
-        harness: "pi",
-        model: "pi-default",
-        sandbox: "read-only",
-        workdir: dir,
-        idle_timeout_seconds: 0,
-      },
-      env,
-      validated,
-    );
-    assert.equal(overrideDisabled.idleTimeoutSeconds, 0);
-
-    const overrideValue = prepareExec(
-      {
-        prompt: "work",
-        harness: "pi",
-        model: "pi-default",
-        sandbox: "read-only",
-        workdir: dir,
-        idle_timeout_seconds: 3,
-      },
-      env,
-      validated,
-    );
-    assert.equal(overrideValue.idleTimeoutSeconds, 3);
 
     const resumed = prepareResume(
       {
@@ -901,135 +847,25 @@ test("prepareExec resolves idle_timeout_seconds and config default; prepareResum
       undefined,
       validated,
     );
-    assert.equal(resumed.idleTimeoutSeconds, 12);
     assert.equal(resumed.fallbackPrep, undefined);
 
     const execSchema = getToolDefinition("RunTask")?.inputSchema as Record<
       string,
       any
     >;
-    assert.equal(execSchema.properties.idle_timeout_seconds?.type, "integer");
-    assert.equal(execSchema.properties.idle_timeout_seconds?.minimum, 0);
+    assert.equal(execSchema.properties.idle_timeout_seconds, undefined);
+    assert.equal(execSchema.properties.timeout_seconds, undefined);
     assert.equal(execSchema.properties.context_files?.type, "array");
     assert.equal(execSchema.properties.context_files?.items?.type, "string");
     const resumeSchema = getToolDefinition("ResumeTask")?.inputSchema as Record<
       string,
       any
     >;
-    assert.equal(resumeSchema.properties.idle_timeout_seconds?.type, "integer");
-    assert.equal(resumeSchema.properties.idle_timeout_seconds?.minimum, 0);
+    assert.equal(resumeSchema.properties.idle_timeout_seconds, undefined);
+    assert.equal(resumeSchema.properties.timeout_seconds, undefined);
   } finally {
     cleanupPaths(dir);
   }
-});
-
-test("runner idle watchdog terminates a silent child and reports idle timeout", async () => {
-  const manager = new JobManager({ env: {}, maxWorkers: 1 });
-  const job = createRunningJob(manager, "pi");
-  const started = Date.now();
-  const outcome = await runPreparedJob(
-    job,
-    {
-      ...fakePrep("setInterval(() => {}, 1000);\n", "pi"),
-      idleTimeoutSeconds: 1,
-    },
-    {},
-  );
-  assert.equal(outcome.isError, true);
-  assert.match(outcome.error ?? "", /stalled with no output for 1s\./);
-  assert.ok(
-    Date.now() - started < 4000,
-    "silent child should be terminated shortly after the idle timeout",
-  );
-  assert.ok(
-    job.events.some(
-      (event) =>
-        event.kind === "error" &&
-        event.title === "Idle timeout" &&
-        /stalled with no output for 1s\./.test(event.text),
-    ),
-  );
-});
-
-test("runner idle watchdog resets whenever stdout or stderr data arrives", async () => {
-  const script = `
-let ticks = 0;
-process.stderr.write("heartbeat start\\n");
-const timer = setInterval(() => {
-  ticks += 1;
-  process.stderr.write("heartbeat " + ticks + "\\n");
-  if (ticks >= 5) {
-    clearInterval(timer);
-    process.stdout.write(JSON.stringify({
-      type: "message_end",
-      message: {
-        role: "assistant",
-        content: [{ type: "text", text: "slow but alive" }],
-        stopReason: "stop",
-      },
-    }) + "\\n");
-    process.exit(0);
-  }
-}, 500);
-`;
-  const manager = new JobManager({ env: {}, maxWorkers: 1 });
-  const job = createRunningJob(manager, "pi");
-  const outcome = await runPreparedJob(
-    job,
-    {
-      ...fakePrep(script, "pi"),
-      timeoutSeconds: 10,
-      idleTimeoutSeconds: 2,
-    },
-    {},
-  );
-  assert.equal(outcome.isError, false, outcome.error ?? "");
-  assert.equal(outcome.finalOutput, "slow but alive");
-  assert.equal(outcome.error, null);
-  assert.ok(
-    !job.events.some(
-      (event) => event.kind === "error" && event.title === "Idle timeout",
-    ),
-  );
-});
-
-test("runner idle watchdog completes cleanly when final output already arrived", async () => {
-  const script = `
-process.stdout.write(JSON.stringify({
-  type: "message_end",
-  message: {
-    role: "assistant",
-    content: [{ type: "text", text: "finished before idle timeout" }],
-    stopReason: "stop",
-  },
-}) + "\\n");
-setInterval(() => {}, 1000);
-`;
-  const manager = new JobManager({ env: {}, maxWorkers: 1 });
-  const job = createRunningJob(manager, "pi");
-  const outcome = await runPreparedJob(
-    job,
-    {
-      ...fakePrep(script, "pi"),
-      timeoutSeconds: 10,
-      idleTimeoutSeconds: 1,
-    },
-    {},
-  );
-  assert.equal(outcome.isError, false, outcome.error ?? "");
-  assert.equal(outcome.finalOutput, "finished before idle timeout");
-  assert.equal(outcome.error, null);
-  assert.ok(
-    !job.events.some(
-      (event) => event.kind === "error" && event.title === "Idle timeout",
-    ),
-  );
-  assert.ok(
-    job.events.some(
-      (event) =>
-        event.kind === "status" && event.title === "Completed at idle check",
-    ),
-  );
 });
 
 test("automatic fallback runs once inside the same job and updates routing metadata", async () => {

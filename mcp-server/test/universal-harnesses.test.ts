@@ -132,7 +132,6 @@ function fakePiPrep(script: string): PreparedRun {
     workdir: process.cwd(),
     worktree: null,
     cwd: process.cwd(),
-    timeoutSeconds: 10,
     sandbox: "danger-full-access",
     resumeSessionId: null,
     createCommand: () => [process.execPath, "-e", script],
@@ -222,8 +221,6 @@ test("UserConfig generates defaults and returns independent clones", () => {
 
   assert.equal(config.version, 1);
   assert.equal(config.maxWorkers, 4);
-  assert.equal(config.defaultTimeoutSeconds, 0);
-  assert.equal(config.persistentTimeoutSeconds, 0);
   assert.equal(config.defaultExecutionProfile, "codex-default");
   assert.equal(config.defaultAdvisorProfile, "claude-opus");
   assert.equal(config.persistHistory, true);
@@ -503,7 +500,6 @@ test("UserConfig atomic save writes no temp file and ConfigStore hot-reloads on 
     const configPath = path.join(dir, "nested", "config.json");
     const config = defaultUserConfig({});
     config.maxWorkers = 3;
-    config.defaultTimeoutSeconds = 456;
     config.persistHistory = false;
 
     const saved = saveUserConfig(config, { configPath });
@@ -521,13 +517,13 @@ test("UserConfig atomic save writes no temp file and ConfigStore hot-reloads on 
     const store = new ConfigStore({ configPath, dataDir: dir });
     assert.equal(store.hasConfigFile(), true);
     assert.equal(store.getConfig().maxWorkers, 3);
-    assert.equal(store.getConfig().defaultTimeoutSeconds, 456);
+    assert.equal(store.getConfig().persistHistory, false);
     assert.equal(store.reloadIfChanged(), false);
 
     // Simulate an external editor changing config.json and its mtime.
     const onDisk = store.getConfig();
     onDisk.maxWorkers = 1;
-    onDisk.defaultTimeoutSeconds = 123;
+    onDisk.persistHistory = true;
     onDisk.defaultExecutionProfile = "claude-sonnet";
     atomicWriteFileSync(configPath, `${JSON.stringify(onDisk, null, 2)}\n`);
     const future = new Date(Date.now() + 5_000);
@@ -535,7 +531,7 @@ test("UserConfig atomic save writes no temp file and ConfigStore hot-reloads on 
 
     const reloaded = store.getConfig();
     assert.equal(reloaded.maxWorkers, 1);
-    assert.equal(reloaded.defaultTimeoutSeconds, 123);
+    assert.equal(reloaded.persistHistory, true);
     assert.equal(reloaded.defaultExecutionProfile, "claude-sonnet");
     assert.equal(store.getLastError(), null);
 
@@ -578,7 +574,7 @@ test("app_get_config, app_save_config, and app_reset_config work through RPC", a
 
     const edited = initialData.config as UserConfig;
     edited.maxWorkers = 2;
-    edited.defaultTimeoutSeconds = 777;
+    edited.persistHistory = false;
     edited.harnesses.claude = {
       ...edited.harnesses.claude!,
       enabled: true,
@@ -590,7 +586,7 @@ test("app_get_config, app_save_config, and app_reset_config work through RPC", a
     const savedData = saved.structuredContent as Record<string, any>;
     assert.equal(savedData.ok, true);
     assert.equal(savedData.config.maxWorkers, 2);
-    assert.equal(savedData.config.defaultTimeoutSeconds, 777);
+    assert.equal(savedData.config.persistHistory, false);
     assert.equal(savedData.config.harnesses.claude.enabled, true);
     assert.equal(server.manager.semaphore.max, 2);
     assert.equal(fs.existsSync(path.join(dir, "config.json")), true);
@@ -622,7 +618,7 @@ test("app_get_config, app_save_config, and app_reset_config work through RPC", a
     const resetData = reset.structuredContent as Record<string, any>;
     assert.equal(resetData.ok, true);
     assert.equal(resetData.config.maxWorkers, getMaxWorkers(env));
-    assert.equal(resetData.config.defaultTimeoutSeconds, 0);
+    assert.equal(resetData.config.persistHistory, true);
     assert.equal(resetData.config.harnesses.claude.enabled, true);
     assert.equal(server.manager.semaphore.max, getMaxWorkers(env));
     assert.equal(

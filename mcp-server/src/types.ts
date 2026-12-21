@@ -149,8 +149,6 @@ export interface PreparedRun {
   workdir: string;
   worktree: string | null;
   cwd: string;
-  timeoutSeconds: number;
-  explicitTimeout?: boolean;
   sandbox: SandboxMode;
   resumeSessionId: string | null;
   promptMode?: PromptMode;
@@ -159,7 +157,6 @@ export interface PreparedRun {
   inheritLocalCredentials?: boolean;
   inheritDesktopProviders?: boolean;
   useWorktree?: boolean;
-  idleTimeoutSeconds?: number;
   maxRetries?: number;
   fallbackPrep?: (existingWorktree?: string | null) => PreparedRun | null;
   contextFiles?: string[];

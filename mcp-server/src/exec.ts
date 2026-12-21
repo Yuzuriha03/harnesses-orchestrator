@@ -6,12 +6,7 @@ import type {
   PromptMode,
   SandboxMode,
 } from "./types.ts";
-import {
-  getMaxWorkers,
-  DEFAULT_TIMEOUT_SECONDS,
-  MAX_TIMEOUT_SECONDS,
-  PERSISTENT_TIMEOUT_SECONDS,
-} from "./config.ts";
+import { getMaxWorkers } from "./config.ts";
 import {
   canonicalPiModel,
   compareEffort,
@@ -207,37 +202,6 @@ export function resolveContextFiles(
   return { relativePaths, header };
 }
 
-function resolveIdleTimeoutSeconds(
-  args: Record<string, unknown>,
-  config: UserConfig,
-): number {
-  const raw = args.idle_timeout_seconds;
-  if (raw !== undefined && raw !== null) {
-    if (
-      typeof raw !== "number" ||
-      !Number.isInteger(raw) ||
-      !Number.isSafeInteger(raw) ||
-      raw < 0 ||
-      raw > MAX_TIMEOUT_SECONDS
-    ) {
-      throw new Error(
-        `Invalid idle_timeout_seconds '${String(raw)}': expected an integer between 0 and ${MAX_TIMEOUT_SECONDS}.`,
-      );
-    }
-    return raw;
-  }
-  const configured = config.defaultIdleTimeoutSeconds;
-  if (
-    typeof configured === "number" &&
-    Number.isInteger(configured) &&
-    configured >= 0 &&
-    configured <= MAX_TIMEOUT_SECONDS
-  ) {
-    return configured;
-  }
-  return 0;
-}
-
 function buildFallbackPrep(params: {
   config: UserConfig;
   env: NodeJS.ProcessEnv;
@@ -327,36 +291,6 @@ function resolveWorkdir(rawArgs: Record<string, unknown>): {
     throw new Error(`Working directory does not exist: ${raw}`);
   }
   return { workdir: resolved, explicit: true };
-}
-
-function resolveTimeout(
-  args: Record<string, unknown>,
-  effort: string | null,
-  config: UserConfig,
-): { timeoutSeconds: number; explicitTimeout: boolean } {
-  const raw = args.timeout_seconds;
-  if (raw !== undefined && raw !== null) {
-    if (
-      typeof raw !== "number" ||
-      !Number.isInteger(raw) ||
-      !Number.isSafeInteger(raw) ||
-      raw < 0 ||
-      raw > MAX_TIMEOUT_SECONDS
-    ) {
-      throw new Error(
-        `Invalid timeout_seconds '${String(raw)}': expected an integer between 0 and ${MAX_TIMEOUT_SECONDS}.`,
-      );
-    }
-    return { timeoutSeconds: raw, explicitTimeout: true };
-  }
-  const fallback =
-    effort === "persistent"
-      ? (config.persistentTimeoutSeconds ?? PERSISTENT_TIMEOUT_SECONDS)
-      : (config.defaultTimeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS);
-  return {
-    timeoutSeconds: Math.min(MAX_TIMEOUT_SECONDS, Math.max(0, fallback)),
-    explicitTimeout: false,
-  };
 }
 
 function resolveLabel(args: Record<string, unknown>): string | null {
@@ -788,8 +722,6 @@ export function prepareExec(
     args.skip_git_repo_check === undefined
       ? true
       : args.skip_git_repo_check === true;
-  const { timeoutSeconds, explicitTimeout } = resolveTimeout(args, effort, config);
-  const idleTimeoutSeconds = resolveIdleTimeoutSeconds(args, config);
   let context: { relativePaths: string[]; header: string };
   let prompt: string;
   if (internal.fromFallback && internal.fallbackContextFiles !== undefined) {
@@ -844,9 +776,6 @@ export function prepareExec(
     workdir,
     worktree: existingWorktree,
     cwd: existingWorktree ?? workdir,
-    timeoutSeconds,
-    explicitTimeout,
-    idleTimeoutSeconds,
     maxRetries: configuredMaxRetries,
     sandbox,
     resumeSessionId: null,
@@ -1170,8 +1099,6 @@ export function prepareResume(
     config.defaultSandbox ||
     "workspace-write"
   ) as SandboxMode;
-  const { timeoutSeconds, explicitTimeout } = resolveTimeout(args, effort, config);
-  const idleTimeoutSeconds = resolveIdleTimeoutSeconds(args, config);
   const { promptMode, outputMode } = harnessModes(harness);
   const extraArgs = harness.extraArgs;
   const envOverrides = envOverridesFor(harness);
@@ -1187,9 +1114,6 @@ export function prepareResume(
     workdir,
     worktree: recorded?.worktree ?? null,
     cwd: workdir,
-    timeoutSeconds,
-    explicitTimeout,
-    idleTimeoutSeconds,
     sandbox,
     resumeSessionId: sessionId,
     promptMode,

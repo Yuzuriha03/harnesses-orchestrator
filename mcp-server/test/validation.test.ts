@@ -9,14 +9,14 @@ test("validateToolArguments enforces required fields and types", () => {
     /non-empty string/,
   );
   assert.doesNotThrow(() =>
-    validateToolArguments("RunTask", { prompt: "x", timeout_seconds: 0 }),
+    validateToolArguments("WaitTasks", { job_ids: ["j1"], timeout_seconds: 1 }),
   );
   assert.throws(
-    () => validateToolArguments("RunTask", { prompt: "x", timeout_seconds: -1 }),
-    />= 0/,
+    () => validateToolArguments("WaitTasks", { job_ids: ["j1"], timeout_seconds: 0 }),
+    />= 1/,
   );
   assert.throws(
-    () => validateToolArguments("RunTask", { prompt: "x", timeout_seconds: 1.5 }),
+    () => validateToolArguments("WaitTasks", { job_ids: ["j1"], timeout_seconds: 1.5 }),
     /integer/,
   );
   assert.throws(
@@ -58,7 +58,6 @@ test("validateToolArguments enforces schema enums", () => {
     prompt: "x",
     reasoning_effort: "max",
     sandbox: "read-only",
-    timeout_seconds: 120,
     worktree: false,
     skip_git_repo_check: true,
   });

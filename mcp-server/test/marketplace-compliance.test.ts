@@ -761,7 +761,6 @@ test("H-2: runner forwards DSH inheritance flags to the overlay builder", async 
       workdir: dir,
       worktree: null,
       cwd: dir,
-      timeoutSeconds: 10,
       sandbox: "workspace-write",
       resumeSessionId: null,
       promptMode: "stdin",
