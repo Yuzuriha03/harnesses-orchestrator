@@ -240,6 +240,12 @@ export class Job implements StreamSink {
     this.usage = mergeUsage(this.usage, usage);
   }
 
+  markFirstToken(): void {
+    if (this._status === "running" && this.first_token_at_ms === null) {
+      this.first_token_at_ms = this.now();
+    }
+  }
+
   setChild(child: ChildProcess): void {
     this.child = child;
   }
@@ -269,6 +275,7 @@ export class Job implements StreamSink {
         run_started_at_ms: this.run_started_at_ms,
         first_token_at_ms: this.first_token_at_ms,
         finished_at_ms: this.finished_at_ms,
+        event_count: Math.max(this.lastSeq, this.events.length),
         events: this.events,
         usage: this.usage,
       },

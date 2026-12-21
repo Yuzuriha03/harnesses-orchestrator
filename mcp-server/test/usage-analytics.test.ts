@@ -240,6 +240,26 @@ test("legacy history snapshots hydrate without first_token_at_ms and derive TTFT
 
   assert.equal(manager.get("legacy-negative")!.summary().ttft_ms, null);
   assert.equal(manager.get("legacy-unreasonable")!.summary().ttft_ms, null);
+
+  // Head-truncated legacy history (events.slice(-50)) must NOT fabricate TTFT
+  // from event #68 or inflate TPS with a shrunken tail window.
+  const truncated: JobSnapshot = {
+    ...legacy,
+    job_id: "legacy-truncated",
+    started_at_ms: 0,
+    finished_at_ms: 100_000,
+    elapsed_seconds: 100,
+    event_count: 117,
+    usage: { input_tokens: 1000, output_tokens: 500 },
+    events: [
+      { seq: 68, ts_ms: 80_000, kind: "tool_call", title: "Tool call: edit", text: "{}" },
+      { seq: 69, ts_ms: 95_000, kind: "message", title: "Message", text: "done" },
+    ],
+  };
+  assert.equal(manager.loadHistory([truncated]), 1);
+  const truncSummary = manager.get("legacy-truncated")!.summary();
+  assert.equal(truncSummary.ttft_ms, null);
+  assert.equal(truncSummary.output_tps, 5);
 });
 
 test("historySnapshot persists run_started_at_ms and first_token_at_ms round-trip", () => {

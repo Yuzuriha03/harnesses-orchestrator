@@ -4,7 +4,7 @@ import type { EventKind, StreamSink } from "../types.ts";
 import { isFile } from "../discovery.ts";
 import { resolveExecutable } from "./command.ts";
 import type { TokenUsage } from "../types.ts";
-import { mergeUsage, normalizeUsage } from "../usage.ts";
+import { normalizeUsage } from "../usage.ts";
 import { formatToolArgs } from "../util.ts";
 
 export function findPiCommand(
@@ -281,11 +281,11 @@ export class PiStreamParser {
       }
       case "message_end":
       case "turn_end": {
-        this.ingestUsage(event.usage);
         const message = event.message;
         if (message && typeof message === "object") {
-          this.ingestUsage((message as Record<string, unknown>).usage);
-          this.handleMessage(message as PiMessage);
+          this.handleMessage(message as PiMessage, event.usage);
+        } else {
+          this.accumulateUsage(event.usage);
         }
         break;
       }
@@ -328,11 +328,24 @@ export class PiStreamParser {
     }
   }
 
-  private ingestUsage(raw: unknown): void {
+  private accumulateUsage(raw: unknown): void {
     const normalized = normalizeUsage(raw);
     if (!normalized) return;
-    this.usage = mergeUsage(this.usage, normalized);
-    if (this.usage) this.sink.setUsage?.(this.usage);
+    const summed: TokenUsage = { ...(this.usage ?? {}) };
+    for (const key of [
+      "input_tokens",
+      "output_tokens",
+      "cache_read_tokens",
+      "reasoning_tokens",
+      "total_tokens",
+    ] as const) {
+      const value = normalized[key];
+      if (typeof value === "number" && Number.isFinite(value)) {
+        summed[key] = (summed[key] ?? 0) + value;
+      }
+    }
+    this.usage = summed;
+    this.sink.setUsage?.(this.usage);
   }
 
   private handleMessageUpdate(event: Record<string, unknown>): void {
@@ -342,18 +355,21 @@ export class PiStreamParser {
     const updateType = typeof record.type === "string" ? record.type : "";
 
     if (updateType === "text_delta" && typeof record.delta === "string") {
+      this.sink.markFirstToken?.();
       this.streamText += record.delta;
       const preview = this.streamText.replace(/\s+/g, " ").trim().slice(0, 120);
       this.sink.updateActivity(`Writing: ${preview}`);
       return;
     }
     if (updateType === "thinking_delta" && typeof record.delta === "string") {
+      this.sink.markFirstToken?.();
       this.streamThinking += record.delta;
       const preview = this.streamThinking.replace(/\s+/g, " ").trim().slice(0, 120);
       this.sink.updateActivity(`Thinking: ${preview}`);
       return;
     }
     if (updateType === "toolcall_start") {
+      this.sink.markFirstToken?.();
       const name =
         typeof record.toolName === "string"
           ? record.toolName
@@ -377,7 +393,7 @@ export class PiStreamParser {
     }
   }
 
-  private handleMessage(message: PiMessage): void {
+  private handleMessage(message: PiMessage, fallbackUsage?: unknown): void {
     if (!message || message.role !== "assistant") return;
 
     const fingerprint = this.fingerprintMessage(message);
@@ -389,6 +405,9 @@ export class PiStreamParser {
         | undefined;
       if (oldest !== undefined) this.seenMessageFingerprints.delete(oldest);
     }
+
+    const msgUsage = (message as Record<string, unknown>).usage;
+    this.accumulateUsage(msgUsage !== undefined ? msgUsage : fallbackUsage);
 
     const parts: PiContentPart[] = Array.isArray(message.content)
       ? message.content

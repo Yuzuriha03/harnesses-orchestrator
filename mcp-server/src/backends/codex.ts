@@ -277,6 +277,7 @@ export class CodexStreamParser {
         break;
       }
       case "item.started": {
+        this.sink.markFirstToken?.();
         const item = this.asItem(event.item);
         if (item) this.handleItemStarted(item);
         break;

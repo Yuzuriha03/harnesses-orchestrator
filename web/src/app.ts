@@ -193,6 +193,8 @@ interface UsageAnalyticsTotals {
   error_count: number;
   cancelled_count: number;
   input_tokens: number;
+  uncached_input_tokens?: number;
+  prompt_tokens?: number;
   output_tokens: number;
   cache_read_tokens: number;
   reasoning_tokens: number;
@@ -213,6 +215,8 @@ interface UsageModelRow {
   model: string;
   job_count: number;
   input_tokens: number;
+  uncached_input_tokens?: number;
+  prompt_tokens?: number;
   output_tokens: number;
   cache_read_tokens: number;
   reasoning_tokens: number;
@@ -251,6 +255,8 @@ interface UsageConversationRow {
   exec_count: number;
   advisor_count: number;
   input_tokens: number;
+  uncached_input_tokens?: number;
+  prompt_tokens?: number;
   output_tokens: number;
   cache_read_tokens: number;
   total_tokens: number;
@@ -4378,8 +4384,9 @@ function renderUsageAnalytics(data: UsageAnalyticsResponse): void {
 
   // KPI Strip
   el.usageKpiTokens.textContent = hasRuns ? formatCompactNumber(t.total_tokens) : '—';
+  const uncachedIn = t.uncached_input_tokens ?? t.input_tokens;
   el.usageKpiTokensSub.textContent = hasRuns
-    ? `in ${formatCompactNumber(t.input_tokens)} · out ${formatCompactNumber(t.output_tokens)} · ${t.job_count} run${t.job_count === 1 ? '' : 's'}`
+    ? `new ${formatCompactNumber(uncachedIn)} · out ${formatCompactNumber(t.output_tokens)} · ${t.job_count} run${t.job_count === 1 ? '' : 's'}`
     : 'No runs recorded';
 
   el.usageKpiCache.textContent =
@@ -4393,8 +4400,8 @@ function renderUsageAnalytics(data: UsageAnalyticsResponse): void {
     typeof t.avg_tps === 'number' ? `${t.avg_tps.toFixed(1)} tok/s` : '—';
   el.usageKpiTpsSub.textContent =
     t.tps_sample_count > 0
-      ? `${t.tps_sample_count} run${t.tps_sample_count === 1 ? '' : 's'} measured`
-      : 'No speed samples';
+      ? `${t.tps_sample_count} run${t.tps_sample_count === 1 ? '' : 's'} · incl. tools`
+      : 'No throughput samples';
 
   const avgTtftStr = formatTtft(t.avg_ttft_ms);
   const medTtftStr = formatTtft(t.median_ttft_ms);
@@ -4468,10 +4475,11 @@ function renderUsageAnalytics(data: UsageAnalyticsResponse): void {
 
     const sub = document.createElement('div');
     sub.className = 'usage-row-sub mono';
+    const modelUncached = m.uncached_input_tokens ?? m.input_tokens;
     const subParts = [
-      `in ${formatCompactNumber(m.input_tokens)}`,
-      `out ${formatCompactNumber(m.output_tokens)}`,
+      `new ${formatCompactNumber(modelUncached)}`,
       m.cache_read_tokens > 0 ? `cache ${formatCompactNumber(m.cache_read_tokens)}` : null,
+      `out ${formatCompactNumber(m.output_tokens)}`,
       m.reasoning_tokens > 0 ? `reasoning ${formatCompactNumber(m.reasoning_tokens)}` : null,
       formatShortDuration(m.total_elapsed_seconds),
     ].filter(Boolean);

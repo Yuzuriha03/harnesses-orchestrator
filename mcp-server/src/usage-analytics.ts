@@ -110,6 +110,7 @@ export interface JobTelemetryInput {
   first_token_at_ms?: number | null;
   finished_at_ms?: number | null;
   last_event_at_ms?: number | null;
+  event_count?: number;
   events?: readonly StreamEvent[] | null;
   usage?: TokenUsage | null;
   now_ms?: number;
@@ -119,7 +120,27 @@ export interface JobTelemetryInput {
 export interface JobTelemetry {
   ttft_ms: number | null;
   output_tps: number | null;
+  output_window_seconds?: number | null;
   cache_hit_pct: number | null;
+}
+
+function isHeadTruncatedEvents(
+  events: readonly StreamEvent[] | null | undefined,
+  eventCount: number | undefined,
+): boolean {
+  if (!Array.isArray(events) || events.length === 0) return false;
+  if (
+    eventCount !== undefined &&
+    Number.isFinite(eventCount) &&
+    eventCount > events.length
+  ) {
+    return true;
+  }
+  const firstSeq = finiteNumber(events[0]?.seq);
+  if (firstSeq !== undefined && firstSeq > 2) {
+    return true;
+  }
+  return false;
 }
 
 function findFirstSubstantiveEvent(
@@ -150,9 +171,9 @@ export function computeJobTelemetry(
   if (rawFirstToken !== undefined) {
     const base = runStarted ?? startedAt;
     ttftMs = Math.max(0, Math.round(rawFirstToken - base));
-  } else {
+  } else if (!isHeadTruncatedEvents(input.events, input.event_count)) {
     // Legacy history snapshots lack first_token_at_ms; fall back to the first
-    // substantive event timestamp when it is plausible.
+    // substantive event timestamp ONLY when events were not head-truncated.
     const event = findFirstSubstantiveEvent(input.events);
     if (event) {
       const eventTs = event.ts_ms;
@@ -177,12 +198,14 @@ export function computeJobTelemetry(
 
   const outputTokens = finiteNumber(input.usage?.output_tokens);
   let outputTps: number | null = null;
+  let outputWindowSeconds: number | null = null;
   if (outputTokens !== undefined && outputTokens > 0) {
     const generationStart =
       effectiveFirstToken ?? runStarted ?? startedAt;
     const windowSeconds = (endMs - generationStart) / 1000;
     if (windowSeconds >= MIN_TPS_WINDOW_SECONDS) {
       outputTps = round1(outputTokens / windowSeconds);
+      outputWindowSeconds = windowSeconds;
     }
   }
 
@@ -191,6 +214,7 @@ export function computeJobTelemetry(
   return {
     ttft_ms: ttftMs,
     output_tps: outputTps,
+    output_window_seconds: outputWindowSeconds,
     cache_hit_pct: cacheHitPct,
   };
 }
@@ -207,6 +231,8 @@ export interface UsageAnalyticsJob {
   run_started_at_ms?: number | null;
   first_token_at_ms?: number | null;
   last_event_at_ms?: number | null;
+  event_count?: number;
+  lastSeq?: number;
   events?: readonly StreamEvent[] | null;
   usage?: TokenUsage | null;
   elapsed_seconds?: number;
@@ -230,6 +256,8 @@ export interface UsageAnalyticsOptions {
 interface UsageAggregate {
   job_count: number;
   input_tokens: number;
+  uncached_input_tokens: number;
+  prompt_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
   reasoning_tokens: number;
@@ -240,6 +268,8 @@ interface UsageAggregate {
   ttft_count: number;
   ttft_values: number[];
   tps_sum: number;
+  tps_output_tokens_sum: number;
+  tps_window_seconds_sum: number;
   tps_count: number;
   total_elapsed_seconds: number;
 }
@@ -248,6 +278,8 @@ function createAggregate(): UsageAggregate {
   return {
     job_count: 0,
     input_tokens: 0,
+    uncached_input_tokens: 0,
+    prompt_tokens: 0,
     output_tokens: 0,
     cache_read_tokens: 0,
     reasoning_tokens: 0,
@@ -258,6 +290,8 @@ function createAggregate(): UsageAggregate {
     ttft_count: 0,
     ttft_values: [],
     tps_sum: 0,
+    tps_output_tokens_sum: 0,
+    tps_window_seconds_sum: 0,
     tps_count: 0,
     total_elapsed_seconds: 0,
   };
@@ -297,8 +331,10 @@ interface JobRollup {
   usage: TokenUsage | null;
   ttftMs: number | null;
   outputTps: number | null;
+  outputWindowSeconds: number | null;
   cacheHitPct: number | null;
   inputTokens: number;
+  uncachedInputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
   reasoningTokens: number;
@@ -339,6 +375,11 @@ function buildJobRollup(
   now: number,
 ): JobRollup {
   const usage = job.usage ?? null;
+  const effectiveEventCount = Math.max(
+    finiteNumber(job.event_count) ?? 0,
+    finiteNumber(job.lastSeq) ?? 0,
+    Array.isArray(job.events) ? job.events.length : 0,
+  );
   const telemetry = computeJobTelemetry(
     {
       backend: job.backend,
@@ -347,6 +388,7 @@ function buildJobRollup(
       first_token_at_ms: job.first_token_at_ms,
       finished_at_ms: job.finished_at_ms,
       last_event_at_ms: job.last_event_at_ms,
+      event_count: effectiveEventCount > 0 ? effectiveEventCount : undefined,
       events: job.events,
       usage,
     },
@@ -382,9 +424,11 @@ function buildJobRollup(
 
   const inputTokens = nonNegative(usage?.input_tokens);
   const outputTokens = nonNegative(usage?.output_tokens);
-  const cacheReadTokens = nonNegative(usage?.cache_read_tokens);
+  const rawCacheReadTokens = nonNegative(usage?.cache_read_tokens);
   const reasoningTokens = nonNegative(usage?.reasoning_tokens);
   const promptTokens = computePromptTokens(job.backend, usage) ?? 0;
+  const cacheReadTokens = Math.min(promptTokens, rawCacheReadTokens);
+  const uncachedInputTokens = Math.max(0, promptTokens - cacheReadTokens);
   const totalTokens = computeJobTotalTokens(job.backend, usage);
 
   const eventLastTs = Array.isArray(job.events) && job.events.length > 0
@@ -430,8 +474,10 @@ function buildJobRollup(
     usage: usage ? { ...usage } : null,
     ttftMs,
     outputTps,
+    outputWindowSeconds: telemetry.output_window_seconds ?? null,
     cacheHitPct,
     inputTokens,
+    uncachedInputTokens,
     outputTokens,
     cacheReadTokens,
     reasoningTokens,
@@ -443,6 +489,8 @@ function buildJobRollup(
 function addToAggregate(agg: UsageAggregate, rollup: JobRollup): void {
   agg.job_count += 1;
   agg.input_tokens += rollup.inputTokens;
+  agg.uncached_input_tokens += rollup.uncachedInputTokens;
+  agg.prompt_tokens += rollup.promptTokens;
   agg.output_tokens += rollup.outputTokens;
   agg.cache_read_tokens += rollup.cacheReadTokens;
   agg.reasoning_tokens += rollup.reasoningTokens;
@@ -457,8 +505,23 @@ function addToAggregate(agg: UsageAggregate, rollup: JobRollup): void {
   if (rollup.outputTps !== null) {
     agg.tps_sum += rollup.outputTps;
     agg.tps_count += 1;
+    if (
+      rollup.outputWindowSeconds !== null &&
+      rollup.outputWindowSeconds >= MIN_TPS_WINDOW_SECONDS &&
+      rollup.outputTokens > 0
+    ) {
+      agg.tps_output_tokens_sum += rollup.outputTokens;
+      agg.tps_window_seconds_sum += rollup.outputWindowSeconds;
+    }
   }
   agg.total_elapsed_seconds += rollup.elapsedSeconds;
+}
+
+function aggregateThroughput(agg: UsageAggregate): number | null {
+  if (agg.tps_window_seconds_sum >= MIN_TPS_WINDOW_SECONDS && agg.tps_output_tokens_sum > 0) {
+    return round1(agg.tps_output_tokens_sum / agg.tps_window_seconds_sum);
+  }
+  return average(agg.tps_sum, agg.tps_count);
 }
 
 function average(sum: number, count: number): number | null {
@@ -533,6 +596,8 @@ export function computeUsageAnalytics(
     error_count: errorCount,
     cancelled_count: cancelledCount,
     input_tokens: totalsAgg.input_tokens,
+    uncached_input_tokens: totalsAgg.uncached_input_tokens,
+    prompt_tokens: totalsAgg.prompt_tokens,
     output_tokens: totalsAgg.output_tokens,
     cache_read_tokens: totalsAgg.cache_read_tokens,
     reasoning_tokens: totalsAgg.reasoning_tokens,
@@ -540,7 +605,7 @@ export function computeUsageAnalytics(
     cache_hit_pct: aggregateCacheHitPct(totalsAgg),
     avg_ttft_ms: average(totalsAgg.ttft_sum, totalsAgg.ttft_count),
     median_ttft_ms: median(totalsAgg.ttft_values),
-    avg_tps: average(totalsAgg.tps_sum, totalsAgg.tps_count),
+    avg_tps: aggregateThroughput(totalsAgg),
     tps_sample_count: totalsAgg.tps_count,
     ttft_sample_count: totalsAgg.ttft_count,
     total_elapsed_seconds: round2(totalsAgg.total_elapsed_seconds),
@@ -578,13 +643,15 @@ export function computeUsageAnalytics(
       model: bucket.model,
       job_count: bucket.agg.job_count,
       input_tokens: bucket.agg.input_tokens,
+      uncached_input_tokens: bucket.agg.uncached_input_tokens,
+      prompt_tokens: bucket.agg.prompt_tokens,
       output_tokens: bucket.agg.output_tokens,
       cache_read_tokens: bucket.agg.cache_read_tokens,
       reasoning_tokens: bucket.agg.reasoning_tokens,
       total_tokens: bucket.agg.total_tokens,
       cache_hit_pct: aggregateCacheHitPct(bucket.agg),
       avg_ttft_ms: average(bucket.agg.ttft_sum, bucket.agg.ttft_count),
-      avg_tps: average(bucket.agg.tps_sum, bucket.agg.tps_count),
+      avg_tps: aggregateThroughput(bucket.agg),
       total_elapsed_seconds: round2(bucket.agg.total_elapsed_seconds),
     }))
     .sort((a, b) => {
@@ -679,12 +746,14 @@ export function computeUsageAnalytics(
         exec_count: bucket.exec_count,
         advisor_count: bucket.advisor_count,
         input_tokens: bucket.agg.input_tokens,
+        uncached_input_tokens: bucket.agg.uncached_input_tokens,
+        prompt_tokens: bucket.agg.prompt_tokens,
         output_tokens: bucket.agg.output_tokens,
         cache_read_tokens: bucket.agg.cache_read_tokens,
         total_tokens: bucket.agg.total_tokens,
         cache_hit_pct: aggregateCacheHitPct(bucket.agg),
         avg_ttft_ms: average(bucket.agg.ttft_sum, bucket.agg.ttft_count),
-        avg_tps: average(bucket.agg.tps_sum, bucket.agg.tps_count),
+        avg_tps: aggregateThroughput(bucket.agg),
         total_elapsed_seconds: round2(bucket.agg.total_elapsed_seconds),
         last_activity_ms: bucket.last_activity_ms,
         workers,

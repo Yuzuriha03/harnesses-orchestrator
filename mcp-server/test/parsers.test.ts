@@ -122,6 +122,58 @@ test("PiStreamParser parses session, tool events, messages, and dedupes", () => 
   assert.equal(streamSink.events.at(-1)?.text, "streamed final");
 });
 
+test("PiStreamParser accumulates multi-turn usage without double-counting turn_end duplicates and marks first token", () => {
+  let firstTokenMarks = 0;
+  const sink: StreamSink = {
+    addEvent() {},
+    updateActivity() {},
+    setSessionId() {},
+    markFirstToken() {
+      firstTokenMarks += 1;
+    },
+  };
+  const parser = new PiStreamParser(sink);
+
+  parser.feedLine(
+    JSON.stringify({
+      type: "message_update",
+      assistantMessageEvent: { type: "thinking_delta", delta: "plan" },
+    }),
+  );
+  assert.equal(firstTokenMarks, 1);
+
+  const turn1Msg = {
+    role: "assistant",
+    content: [{ type: "text", text: "turn 1" }],
+    stopReason: "toolUse",
+    usage: { input: 1000, output: 200, cacheRead: 500, totalTokens: 1700 },
+  };
+  parser.feedLine(JSON.stringify({ type: "message_end", message: turn1Msg }));
+  // Duplicate turn_end carrying the same message must NOT double-count usage.
+  parser.feedLine(JSON.stringify({ type: "turn_end", message: turn1Msg }));
+  assert.deepEqual(parser.usage, {
+    input_tokens: 1000,
+    output_tokens: 200,
+    cache_read_tokens: 500,
+    total_tokens: 1700,
+  });
+
+  const turn2Msg = {
+    role: "assistant",
+    content: [{ type: "text", text: "turn 2" }],
+    stopReason: "stop",
+    usage: { input: 300, output: 450, cacheRead: 1600, totalTokens: 2350 },
+  };
+  parser.feedLine(JSON.stringify({ type: "message_end", message: turn2Msg }));
+  parser.feedLine(JSON.stringify({ type: "turn_end", message: turn2Msg }));
+  assert.deepEqual(parser.usage, {
+    input_tokens: 1300,
+    output_tokens: 650,
+    cache_read_tokens: 2100,
+    total_tokens: 4050,
+  });
+});
+
 test("PiStreamParser records errors and ignores garbage lines", () => {
   const sink = new FakeSink();
   const parser = new PiStreamParser(sink);

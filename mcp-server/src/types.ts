@@ -104,6 +104,7 @@ export interface StreamSink {
   updateActivity(text: string): void;
   setSessionId(sessionId: string): void;
   setUsage?: (usage: TokenUsage) => void;
+  markFirstToken?: () => void;
 }
 
 export interface ToolTextContent {
