@@ -220,7 +220,8 @@ test("legacy worker_* and open_monitor names are rejected as unknown tools", asy
           arguments: {
             prompt: "canonical call",
             harness: "pi",
-            model: "magpie/deepseek-flash",
+            model: "pi-default",
+            sandbox: "read-only",
             workdir: mock.dir,
           },
         },
@@ -255,7 +256,8 @@ test("RunTask emits progress notifications with _meta.progressToken and clears t
         arguments: {
           prompt: "[HOLD] progress task",
           harness: "pi",
-          model: "magpie/deepseek-flash",
+          model: "pi-default",
+            sandbox: "read-only",
           workdir: mock.dir,
         },
         _meta: { progressToken: "tok-1" },
@@ -276,7 +278,7 @@ test("RunTask emits progress notifications with _meta.progressToken and clears t
       assert.match(String(notification.params.message), /—/);
     }
     const finalMessage = String(notifications.at(-1)?.params.message);
-    assert.match(finalMessage, /Pi · DeepSeek Flash/);
+    assert.match(finalMessage, /Pi · Default/);
 
     const countAfterCompletion = notifications.length;
     await delay(650);
@@ -308,7 +310,8 @@ test("WaitTasks emits progress for active/completed jobs and clears timers on ca
           arguments: {
             prompt: "[HOLD] wait progress",
             harness: "pi",
-            model: "magpie/deepseek-flash",
+            model: "pi-default",
+            sandbox: "read-only",
             workdir: mock.dir,
           },
         },
@@ -361,7 +364,8 @@ test("WaitTasks emits progress for active/completed jobs and clears timers on ca
           arguments: {
             prompt: "[HOLD] wait cancel",
             harness: "pi",
-            model: "magpie/deepseek-flash",
+            model: "pi-default",
+            sandbox: "read-only",
             workdir: mock.dir,
           },
         },
@@ -523,7 +527,8 @@ test("notifications/progress redacts configured harness env secrets and WaitTask
           arguments: {
             prompt: "[HOLD] progress secret test",
             harness: "pi",
-            model: "magpie/deepseek-flash",
+            model: "pi-default",
+            sandbox: "read-only",
             workdir: mock.dir,
           },
         },
@@ -593,7 +598,8 @@ test("conversation_id, conversation_title, and role persist across history and i
             label: "initial-task",
             role: "execution",
             harness: "pi",
-            model: "magpie/deepseek-flash",
+            model: "pi-default",
+            sandbox: "read-only",
             workdir: mock.dir,
             conversation_id: "conv-main-1111",
             conversation_title: "Orchestrator Org Tree",
@@ -675,7 +681,8 @@ test("AGY-style agent_name assigns, deduplicates, inherits on ResumeTask, and po
             agent_name: "Dispatch Auditor",
             role: "execution",
             harness: "pi",
-            model: "magpie/deepseek-flash",
+            model: "pi-default",
+            sandbox: "read-only",
             workdir: mock.dir,
             conversation_id: "conv-naming-1",
           },
@@ -697,7 +704,8 @@ test("AGY-style agent_name assigns, deduplicates, inherits on ResumeTask, and po
             agent_name: "Dispatch Auditor",
             role: "execution",
             harness: "pi",
-            model: "magpie/deepseek-flash",
+            model: "pi-default",
+            sandbox: "read-only",
             workdir: mock.dir,
             conversation_id: "conv-naming-1",
           },
@@ -785,7 +793,8 @@ test("Dispatch audit fixes: H1 sandbox preservation, H3 codex worktree, H5 singl
     const sessions = new SessionStore();
     sessions.set("sess-ro-1", {
       backend: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
+            sandbox: "read-only",
       harness_id: "pi",
       sandbox: "read-only",
       role: "execution",
@@ -811,7 +820,7 @@ test("Dispatch audit fixes: H1 sandbox preservation, H3 codex worktree, H5 singl
       {
         prompt: "isolated codex work",
         harness: "codex",
-        model: "gpt-6.2-sol",
+        model: "gpt-5.4",
         workdir: mock.dir,
         worktree: true,
       },
@@ -852,7 +861,7 @@ test("Dispatch audit fixes: H1 sandbox preservation, H3 codex worktree, H5 singl
 
     // H7: advisorMaxRetries=0 disables automatic advisor fallback.
     const noRetryCfg = cloneUserConfig(codexCfg);
-    noRetryCfg.fallbackAdvisorProfile = "codex-sol";
+    noRetryCfg.fallbackAdvisorProfile = "codex-default";
     noRetryCfg.policy.advisorMaxRetries = 0;
     const noRetryPrep = prepareExec(
       { prompt: "audit", role: "advisor", workdir: mock.dir },
@@ -868,7 +877,8 @@ test("Dispatch audit fixes: H1 sandbox preservation, H3 codex worktree, H5 singl
           {
             prompt: "bad timeout",
             harness: "pi",
-            model: "magpie/deepseek-flash",
+            model: "pi-default",
+            sandbox: "read-only",
             workdir: mock.dir,
             timeout_seconds: 99999999,
           },
@@ -904,7 +914,8 @@ test("Dispatch audit fixes: H1 sandbox preservation, H3 codex worktree, H5 singl
             arguments: {
               prompt: "[HOLD] active session",
               harness: "pi",
-              model: "magpie/deepseek-flash",
+              model: "pi-default",
+            sandbox: "read-only",
               workdir: mock.dir,
             },
           },
@@ -994,7 +1005,7 @@ process.exit(0);
 
     // executionMaxRetries = 0: fails immediately on first error without retry or fallback.
     cfg.policy.executionMaxRetries = 0;
-    cfg.fallbackExecutionProfile = "codex-sol";
+    cfg.fallbackExecutionProfile = "codex-default";
     const prepZero = prepareExec(
       { prompt: "no retries", role: "execution", workdir: dir },
       env,

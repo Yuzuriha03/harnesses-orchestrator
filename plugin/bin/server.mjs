@@ -25,8 +25,8 @@ var MONITOR_DESCRIPTION = "Real-time side pane monitor, usage analytics, and set
 var WORKER_CARD_URI = "ui://harnesses-orchestrator/worker-card.html";
 var WORKER_CARD_NAME = "Worker Card";
 var WORKER_CARD_DESCRIPTION = "Inline live status card for delegated CLI workers in the conversation.";
-var DEFAULT_TIMEOUT_SECONDS = 600;
-var PERSISTENT_TIMEOUT_SECONDS = 3600;
+var DEFAULT_TIMEOUT_SECONDS = 0;
+var PERSISTENT_TIMEOUT_SECONDS = 0;
 var MAX_TIMEOUT_SECONDS = 86400;
 var MAX_STORED_JOBS = 100;
 var MAX_EVENTS_PER_JOB = 2e3;
@@ -323,32 +323,11 @@ function compareEffort(a, b) {
   if (rankA === -1 || rankB === -1) return 0;
   return rankA - rankB;
 }
-var PI_MODEL_ALIASES = {
-  "deepseek-flash": "magpie/deepseek-flash",
-  "magpie/deepseek-flash": "magpie/deepseek-flash"
-};
-var MODEL_SUPPORTED_EFFORTS = {
-  "magpie/deepseek-flash": ["low", "high", "max"],
-  "deepseek-flash": ["low", "high", "max"],
-  "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
-  "gpt-6.3-astra": [
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-    "ultra",
-    "persistent"
-  ]
-};
-var MODEL_DEFAULT_EFFORT = {
-  "magpie/deepseek-flash": "high",
-  "deepseek-flash": "high",
-  "gpt-6.3-astra": "medium"
-};
+var PI_MODEL_ALIASES = {};
+var MODEL_SUPPORTED_EFFORTS = {};
+var MODEL_DEFAULT_EFFORT = {};
 function getDefaultModel(env = process.env) {
-  const configured = env.HARNESSES_DEFAULT_MODEL?.trim() || env.CODEX_DEFAULT_MODEL?.trim();
-  return configured || "magpie/deepseek-flash";
+  return env.HARNESSES_DEFAULT_MODEL?.trim() || env.CODEX_DEFAULT_MODEL?.trim() || "";
 }
 function canonicalPiModel(model) {
   const alias = PI_MODEL_ALIASES[model];
@@ -430,8 +409,8 @@ var WORKER_EXEC_SCHEMA = {
     sandbox: {
       type: "string",
       enum: SANDBOX_ENUM,
-      default: "danger-full-access",
-      description: "Sandbox policy. Codex, DeepSeek Harness (dsh), Claude, Gemini, OpenCode, Cursor, Qwen, Droid, and universal ACP harnesses support read-only, workspace-write, and danger-full-access (ACP enforces permissions per tool request). Pi CLI supports only 'read-only' (tools restricted to read,grep,find,ls) and 'danger-full-access'; requesting 'workspace-write' for Pi is rejected. Copilot, Kimi, Amp, and Goose headless modes require 'danger-full-access' and reject stricter sandbox modes. Defaults to danger-full-access."
+      default: "workspace-write",
+      description: "Sandbox policy. Codex, DeepSeek Harness (dsh), Claude, Gemini, OpenCode, Cursor, Qwen, Droid, and universal ACP harnesses support read-only, workspace-write, and danger-full-access (ACP enforces permissions per tool request). Pi CLI supports only 'read-only' (tools restricted to read,grep,find,ls) and 'danger-full-access'; requesting 'workspace-write' for Pi is rejected. Copilot, Kimi, Amp, and Goose headless modes require 'danger-full-access' and reject stricter sandbox modes. Defaults to workspace-write for execution tasks; Advisor role defaults to 'read-only'. 'danger-full-access' is explicit opt-in or configured via a per-profile defaultSandbox (or top-level defaultSandbox)."
     },
     worktree: {
       type: "boolean",
@@ -446,7 +425,7 @@ var WORKER_EXEC_SCHEMA = {
       type: "integer",
       minimum: 0,
       maximum: MAX_TIMEOUT_SECONDS,
-      description: "Execution timeout in seconds (0-86400; 0 disables the wall-clock timeout and relies on idle_timeout_seconds or cancellation). Defaults to 600 (automatically extends while the worker is actively streaming output, up to 3600s), or 3600 when reasoning_effort is 'persistent'."
+      description: "Optional execution timeout in seconds (0-86400; 0 = unlimited, no wall-clock kill). Defaults to 0 (unlimited) unless configured otherwise in config.json."
     },
     idle_timeout_seconds: {
       type: "integer",
@@ -503,7 +482,13 @@ var TOOL_DEFINITIONS = [
   {
     name: "RunTask",
     title: "Run task",
-    annotations: { title: "Run task", openWorldHint: true },
+    annotations: {
+      title: "Run task",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true
+    },
     description: "Run a coding, debugging, or analysis task synchronously via a configured CLI harness (native CLI, ACP, or custom template) and stream live progress in Workers Monitor.",
     inputSchema: WORKER_EXEC_SCHEMA,
     _meta: WORKER_CARD_META
@@ -511,7 +496,13 @@ var TOOL_DEFINITIONS = [
   {
     name: "StartTask",
     title: "Start background task",
-    annotations: { title: "Start background task", openWorldHint: true },
+    annotations: {
+      title: "Start background task",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true
+    },
     description: "Start a configured CLI harness task asynchronously in the bounded background worker pool and immediately return a job summary. Use with WaitTasks for parallel execution.",
     inputSchema: WORKER_EXEC_SCHEMA,
     _meta: WORKER_CARD_META
@@ -519,7 +510,13 @@ var TOOL_DEFINITIONS = [
   {
     name: "CheckTasks",
     title: "Check task status",
-    annotations: { title: "Check task status", readOnlyHint: true },
+    annotations: {
+      title: "Check task status",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     description: "Return JSON summaries for specified tracked jobs, or all tracked jobs when job_ids is omitted.",
     inputSchema: {
       type: "object",
@@ -542,7 +539,13 @@ var TOOL_DEFINITIONS = [
   {
     name: "WaitTasks",
     title: "Wait for tasks",
-    annotations: { title: "Wait for tasks", readOnlyHint: true },
+    annotations: {
+      title: "Wait for tasks",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     description: "Wait up to timeout_seconds for the specified jobs to finish, then return formatted output blocks including [session_id: ...] and [worktree: ...] when present.",
     inputSchema: {
       type: "object",
@@ -572,7 +575,13 @@ var TOOL_DEFINITIONS = [
   {
     name: "CancelTask",
     title: "Cancel task",
-    annotations: { title: "Cancel task", destructiveHint: true },
+    annotations: {
+      title: "Cancel task",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     description: "Cancel one or more queued or running worker jobs (terminating child process trees, clearing queued follow-ups, and releasing worker pool slots once child processes settle).",
     inputSchema: {
       type: "object",
@@ -597,7 +606,13 @@ var TOOL_DEFINITIONS = [
   {
     name: "ResumeTask",
     title: "Resume task",
-    annotations: { title: "Resume task", openWorldHint: true },
+    annotations: {
+      title: "Resume task",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true
+    },
     description: "Resume a previous worker session with a follow-up prompt across the 13 native CLI harnesses (Pi, Codex, Claude, Gemini, OpenCode, DeepSeek Harness, Copilot, Cursor, Qwen, Kimi, Droid, Amp, Goose \u2014 using each CLI's native resume flag/continue mode), the universal 'acp' harness (session/load with an explicit session_id), or custom harnesses (resumeArgsTemplate). DeepSeek Harness and Droid require an explicit session_id. Routes to the originally recorded backend/model when model is omitted.",
     inputSchema: {
       type: "object",
@@ -644,7 +659,7 @@ var TOOL_DEFINITIONS = [
           type: "integer",
           minimum: 0,
           maximum: MAX_TIMEOUT_SECONDS,
-          description: "Execution timeout in seconds (0-86400; 0 disables wall-clock timeout). Defaults to 600 (extends while actively streaming, up to 3600s), or 3600 for persistent."
+          description: "Optional execution timeout in seconds (0-86400; 0 = unlimited, no wall-clock kill). Defaults to 0 (unlimited) unless configured otherwise in config.json."
         },
         idle_timeout_seconds: {
           type: "integer",
@@ -673,7 +688,13 @@ var TOOL_DEFINITIONS = [
   {
     name: "SteerTask",
     title: "Steer task",
-    annotations: { title: "Steer task", openWorldHint: true },
+    annotations: {
+      title: "Steer task",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true
+    },
     description: "Steer a running, queued, or finished worker session. Use mode='followup' (default) to queue a follow-up instruction that automatically resumes the same session once the current turn finishes without interrupting active edits, or mode='interrupt' to immediately stop the current turn and resume the session with the new instruction (requires an already-emitted session_id for running jobs). The Orchestrator decides which mode fits best.",
     inputSchema: WORKER_STEER_SCHEMA,
     _meta: WORKER_CARD_META
@@ -681,7 +702,13 @@ var TOOL_DEFINITIONS = [
   {
     name: "ListHarnesses",
     title: "List harnesses & policy",
-    annotations: { title: "List harnesses & policy", readOnlyHint: true },
+    annotations: {
+      title: "List harnesses & policy",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     description: "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supported/default/user-gated efforts), active default/fallback profiles, maxWorkers, and dispatch policy (runtime-enforced enableParallel & advisor effort limits, plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
     inputSchema: {
       type: "object",
@@ -691,7 +718,13 @@ var TOOL_DEFINITIONS = [
   {
     name: "OpenMonitor",
     title: "Open Workers Monitor",
-    annotations: { title: "Open Workers Monitor", readOnlyHint: true },
+    annotations: {
+      title: "Open Workers Monitor",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     description: "Open the real-time Workers Monitor side pane showing all running and finished worker jobs.",
     inputSchema: {
       type: "object",
@@ -701,6 +734,12 @@ var TOOL_DEFINITIONS = [
   },
   {
     name: "app_list_jobs",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     description: "App-only tool: list all tracked worker jobs newest-first for the Workers Monitor UI.",
     inputSchema: {
       type: "object",
@@ -710,6 +749,12 @@ var TOOL_DEFINITIONS = [
   },
   {
     name: "app_get_job",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     description: "App-only tool: fetch a job summary, prompt, final output, error, and incremental events since since_seq.",
     inputSchema: {
       type: "object",
@@ -730,6 +775,12 @@ var TOOL_DEFINITIONS = [
   },
   {
     name: "app_cancel_job",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     description: "App-only tool: cancel a queued or running worker job and terminate its child process.",
     inputSchema: {
       type: "object",
@@ -745,12 +796,24 @@ var TOOL_DEFINITIONS = [
   },
   {
     name: "app_steer_job",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true
+    },
     description: "App-only tool: steer a running, queued, or finished worker job with followup or interrupt mode.",
     inputSchema: WORKER_STEER_SCHEMA,
     _meta: APP_ONLY_META
   },
   {
     name: "app_clear_finished",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     description: "App-only tool: remove all finished (done/error/cancelled) jobs from the tracked job list.",
     inputSchema: {
       type: "object",
@@ -760,6 +823,12 @@ var TOOL_DEFINITIONS = [
   },
   {
     name: "app_get_config",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     description: "App-only tool: return the active user config, config.json path, and data directory.",
     inputSchema: {
       type: "object",
@@ -774,6 +843,12 @@ var TOOL_DEFINITIONS = [
   },
   {
     name: "app_save_config",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     description: "App-only tool: validate and atomically save a full user config object, applying live reload and maxWorkers changes.",
     inputSchema: {
       type: "object",
@@ -789,6 +864,12 @@ var TOOL_DEFINITIONS = [
   },
   {
     name: "app_reset_config",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     description: "App-only tool: reset config.json to the built-in defaults and apply them live.",
     inputSchema: {
       type: "object",
@@ -798,14 +879,25 @@ var TOOL_DEFINITIONS = [
   },
   {
     name: "app_probe_harnesses",
-    description: "App-only tool: probe configured harness binaries in parallel (resolved path plus --version with a 5s timeout).",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true
+    },
+    description: "App-only tool: probe configured harness binaries in parallel (resolved path plus --version with a 5s timeout). Defaults to enabled harnesses only unless include_disabled is true or harness_ids are explicitly provided.",
     inputSchema: {
       type: "object",
       properties: {
         harness_ids: {
           type: "array",
           items: { type: "string" },
-          description: "Optional list of harness ids to probe. Defaults to all configured harnesses."
+          description: "Optional list of harness ids to probe. Defaults to enabled configured harnesses."
+        },
+        include_disabled: {
+          type: "boolean",
+          default: false,
+          description: "When true, also probe configured disabled harnesses. Defaults to false (enabled harnesses only) unless explicit harness_ids are provided."
         },
         force: {
           type: "boolean",
@@ -817,14 +909,25 @@ var TOOL_DEFINITIONS = [
   },
   {
     name: "app_discover_models",
-    description: "App-only tool: discover locally available models from harness config files and read-only CLI listing commands. Never returns credentials.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true
+    },
+    description: "App-only tool: discover locally available models from harness config files and read-only CLI listing commands. Never returns credentials. Defaults to enabled harnesses only unless include_disabled is true or harness_ids are explicitly provided.",
     inputSchema: {
       type: "object",
       properties: {
         harness_ids: {
           type: "array",
           items: { type: "string" },
-          description: "Optional list of harness ids to discover. Defaults to all configured harnesses."
+          description: "Optional list of harness ids to discover. Defaults to enabled configured harnesses."
+        },
+        include_disabled: {
+          type: "boolean",
+          default: false,
+          description: "When true, also discover models for configured disabled harnesses. Defaults to false (enabled harnesses only) unless explicit harness_ids are provided."
         },
         force: {
           type: "boolean",
@@ -836,6 +939,12 @@ var TOOL_DEFINITIONS = [
   },
   {
     name: "app_worktree_action",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false
+    },
     description: "App-only tool: inspect a tracked job worktree diff, safely apply its changes to the main workspace, or remove it (only paths inside <tmpdir>/harnesses-worktrees/).",
     inputSchema: {
       type: "object",
@@ -856,6 +965,12 @@ var TOOL_DEFINITIONS = [
   },
   {
     name: "app_usage_analytics",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     description: "App-only tool: aggregate per-job TTFT, TPS, cache-hit, token usage, and elapsed-time analytics by model and conversation.",
     inputSchema: {
       type: "object",
@@ -875,6 +990,12 @@ var TOOL_DEFINITIONS = [
   },
   {
     name: "app_select_job",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false
+    },
     description: "App-only tool: focus a specific worker job_id in the Workers Monitor side pane.",
     inputSchema: {
       type: "object",
@@ -3659,10 +3780,10 @@ function extractLlmPiAiBlock(text) {
 function buildDshOverlayYaml(options = {}) {
   const env = options.env ?? process.env;
   const entries = [];
-  if (env.DSH_HEADLESS_LOCAL_CREDENTIALS !== "0") {
+  if (options.inheritLocalCredentials === true || env.DSH_HEADLESS_LOCAL_CREDENTIALS === "1") {
     entries.push("- id: credentials\n  disabled: false");
   }
-  if (env.DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS !== "0") {
+  if (options.inheritDesktopProviders === true || env.DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS === "1") {
     const home = options.homeDir?.trim() || homeDirFromEnv(env);
     const dshHome = options.dshHome?.trim() || env.DSH_HOME?.trim() || path5.join(home, ".dsh");
     const desktopPatch = path5.join(
@@ -7670,7 +7791,7 @@ function resolveCustomTemplateValues(options) {
 // mcp-server/src/runner.ts
 var PIPE_CLOSE_GRACE_MS = 500;
 var ACP_DONE_GRACE_MS = 250;
-var ACTIVE_EXTEND_WINDOW_MS = 6e4;
+var ACTIVE_EXTEND_WINDOW_MS = 3e5;
 var ACTIVE_EXTEND_SLICE_MS = 3e5;
 function cleanupTempDir(dir) {
   if (!dir) return;
@@ -8139,7 +8260,7 @@ function runAcpJob(job, prep, spawnEnv) {
         job.addEvent("stderr", "stderr", line);
       });
     }
-    const activeTimeoutCapMs = Math.max(prep.timeoutSeconds, PERSISTENT_TIMEOUT_SECONDS) * 1e3;
+    const activeTimeoutCapMs = Math.max(prep.timeoutSeconds, PERSISTENT_TIMEOUT_SECONDS || 3600) * 1e3;
     const scheduleAcpWallTimeout = (delayMs) => {
       if (delayMs <= 0) return;
       timer = setTimeout(() => {
@@ -8286,7 +8407,9 @@ function runPreparedJob(job, prep, env = process.env) {
       const overlay = buildDshOverlayYaml({
         model: prep.model,
         effort: prep.reasoning_effort,
-        env: spawnEnv
+        env: spawnEnv,
+        inheritLocalCredentials: prep.inheritLocalCredentials === true,
+        inheritDesktopProviders: prep.inheritDesktopProviders === true
       });
       fs6.writeFileSync(outFile, overlay, {
         encoding: "utf8",
@@ -8588,7 +8711,7 @@ function runPreparedJob(job, prep, env = process.env) {
       lastOutputAtMs = Date.now();
       resetIdleTimer();
     };
-    const activeTimeoutCapMs = Math.max(prep.timeoutSeconds, PERSISTENT_TIMEOUT_SECONDS) * 1e3;
+    const activeTimeoutCapMs = Math.max(prep.timeoutSeconds, PERSISTENT_TIMEOUT_SECONDS || 3600) * 1e3;
     const scheduleWallTimeout = (delayMs) => {
       if (delayMs <= 0) return;
       timer = setTimeout(() => {
@@ -8849,6 +8972,7 @@ function defaultDispatchPolicy() {
     enableParallel: DEFAULT_DISPATCH_POLICY.enableParallel
   };
 }
+var MASKED_ENV_VALUE = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
 var HARNESS_TYPES = [
   "pi",
   "codex",
@@ -8884,7 +9008,7 @@ var DEFAULT_HARNESSES = {
     id: "claude",
     type: "claude",
     displayName: "Claude Code",
-    enabled: false
+    enabled: true
   },
   gemini: {
     id: "gemini",
@@ -8949,22 +9073,22 @@ var DEFAULT_HARNESSES = {
 };
 var DEFAULT_MODELS = [
   {
-    id: "pi-deepseek-flash",
-    label: "Pi \xB7 DeepSeek Flash",
+    id: "pi-default",
+    label: "Pi \xB7 Default",
     harness: "pi",
-    model: "magpie/deepseek-flash",
-    aliases: ["magpie/deepseek-flash", "deepseek-flash"],
+    model: "default",
+    aliases: ["pi-default"],
     role: "execution",
-    supportedEfforts: ["low", "high", "max"],
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
     defaultEffort: "high"
   },
   {
-    id: "codex-astra",
-    label: "Codex \xB7 GPT-6.3 Astra",
+    id: "codex-default",
+    label: "Codex \xB7 Default",
     harness: "codex",
-    model: "gpt-6.3-astra",
-    aliases: ["gpt-6.3-astra"],
-    role: "advisor",
+    model: "gpt-5.4",
+    aliases: ["codex-default", "gpt-5.4"],
+    role: "both",
     supportedEfforts: [
       "low",
       "medium",
@@ -8978,22 +9102,22 @@ var DEFAULT_MODELS = [
     userGatedEfforts: ["max", "ultra", "persistent"]
   },
   {
-    id: "codex-sol",
-    label: "Codex \xB7 GPT-6.2 Sol",
-    harness: "codex",
-    model: "gpt-6.2-sol",
-    aliases: ["gpt-6.2-sol"],
-    role: "both",
-    supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
-    defaultEffort: "medium"
-  },
-  {
     id: "claude-sonnet",
     label: "Claude \xB7 Sonnet",
     harness: "claude",
     model: "sonnet",
     aliases: ["claude-sonnet", "sonnet"],
     role: "both",
+    supportedEfforts: ["low", "medium", "high", "max"],
+    defaultEffort: "medium"
+  },
+  {
+    id: "claude-opus",
+    label: "Claude \xB7 Opus",
+    harness: "claude",
+    model: "opus",
+    aliases: ["claude-opus", "opus"],
+    role: "advisor",
     supportedEfforts: ["low", "medium", "high", "max"],
     defaultEffort: "medium"
   },
@@ -9016,13 +9140,13 @@ var DEFAULT_MODELS = [
     role: "both"
   },
   {
-    id: "dsh-deepseek-flash",
-    label: "DSH \xB7 DeepSeek Flash",
+    id: "dsh-default",
+    label: "DSH \xB7 DeepSeek Chat",
     harness: "dsh",
-    model: "deepseek-official/deepseek-flash",
-    aliases: ["dsh-flash"],
+    model: "deepseek-official/deepseek-chat",
+    aliases: ["dsh-default", "dsh-chat"],
     role: "both",
-    supportedEfforts: ["low", "high", "max"],
+    supportedEfforts: ["low", "medium", "high", "max"],
     defaultEffort: "high"
   },
   {
@@ -9103,6 +9227,12 @@ function cloneHarness(harness) {
   if (harness.promptMode !== void 0) copy.promptMode = harness.promptMode;
   if (harness.outputMode !== void 0) copy.outputMode = harness.outputMode;
   if (harness.userAdded !== void 0) copy.userAdded = harness.userAdded;
+  if (harness.inheritLocalCredentials !== void 0) {
+    copy.inheritLocalCredentials = harness.inheritLocalCredentials;
+  }
+  if (harness.inheritDesktopProviders !== void 0) {
+    copy.inheritDesktopProviders = harness.inheritDesktopProviders;
+  }
   return copy;
 }
 function cloneModel(model) {
@@ -9162,6 +9292,12 @@ function cloneUserConfig(config) {
     harnesses,
     models: config.models.map(cloneModel)
   };
+  if (config.persistThinking !== void 0) {
+    copy.persistThinking = config.persistThinking;
+  }
+  if (config.defaultSandbox !== void 0) {
+    copy.defaultSandbox = config.defaultSandbox;
+  }
   if (config.defaultIdleTimeoutSeconds !== void 0) {
     copy.defaultIdleTimeoutSeconds = config.defaultIdleTimeoutSeconds;
   }
@@ -9203,12 +9339,14 @@ function defaultUserConfig(env = process.env) {
   return {
     version: 1,
     maxWorkers: getMaxWorkers(env),
-    defaultTimeoutSeconds: 600,
-    persistentTimeoutSeconds: 3600,
+    defaultTimeoutSeconds: 0,
+    persistentTimeoutSeconds: 0,
     defaultIdleTimeoutSeconds: 0,
-    defaultExecutionProfile: "pi-deepseek-flash",
-    defaultAdvisorProfile: "codex-astra",
+    defaultExecutionProfile: "codex-default",
+    defaultAdvisorProfile: "claude-opus",
     persistHistory: true,
+    persistThinking: false,
+    defaultSandbox: "workspace-write",
     policy: defaultDispatchPolicy(),
     harnesses,
     models: DEFAULT_MODELS.map(cloneModel)
@@ -9268,10 +9406,10 @@ function optionalStringArray(record, key, pathLabel) {
 }
 function requireBoundedTimeoutInteger(record, key, pathLabel) {
   const value = record[key];
-  if (typeof value !== "number" || !Number.isInteger(value) || !Number.isSafeInteger(value) || value < 1 || value > MAX_TIMEOUT_SECONDS) {
+  if (typeof value !== "number" || !Number.isInteger(value) || !Number.isSafeInteger(value) || value < 0 || value > MAX_TIMEOUT_SECONDS) {
     schemaError(
       `${pathLabel}.${key}`,
-      `expected an integer between 1 and ${MAX_TIMEOUT_SECONDS}.`
+      `expected an integer between 0 and ${MAX_TIMEOUT_SECONDS}.`
     );
   }
   return value;
@@ -9404,7 +9542,9 @@ function validateHarnessConfig(raw, key, pathLabel) {
       "resumeArgsTemplate",
       "promptMode",
       "outputMode",
-      "userAdded"
+      "userAdded",
+      "inheritLocalCredentials",
+      "inheritDesktopProviders"
     ],
     pathLabel
   );
@@ -9483,6 +9623,24 @@ function validateHarnessConfig(raw, key, pathLabel) {
       schemaError(`${pathLabel}.userAdded`, "expected a boolean.");
     }
     harness.userAdded = record.userAdded;
+  }
+  if (record.inheritLocalCredentials !== void 0) {
+    if (typeof record.inheritLocalCredentials !== "boolean") {
+      schemaError(
+        `${pathLabel}.inheritLocalCredentials`,
+        "expected a boolean."
+      );
+    }
+    harness.inheritLocalCredentials = record.inheritLocalCredentials;
+  }
+  if (record.inheritDesktopProviders !== void 0) {
+    if (typeof record.inheritDesktopProviders !== "boolean") {
+      schemaError(
+        `${pathLabel}.inheritDesktopProviders`,
+        "expected a boolean."
+      );
+    }
+    harness.inheritDesktopProviders = record.inheritDesktopProviders;
   }
   return harness;
 }
@@ -9620,6 +9778,8 @@ function validateUserConfig(value) {
       "fallbackAdvisorProfile",
       "defaultReviewProfile",
       "persistHistory",
+      "persistThinking",
+      "defaultSandbox",
       "policy",
       "harnesses",
       "models"
@@ -9674,6 +9834,24 @@ function validateUserConfig(value) {
   }
   if (typeof root.persistHistory !== "boolean") {
     schemaError("persistHistory", "expected a boolean.");
+  }
+  let persistThinking = false;
+  if (root.persistThinking !== void 0) {
+    if (typeof root.persistThinking !== "boolean") {
+      schemaError("persistThinking", "expected a boolean.");
+    }
+    persistThinking = root.persistThinking;
+  }
+  let defaultSandbox = "workspace-write";
+  if (root.defaultSandbox !== void 0) {
+    const rawSandbox = requireString(root, "defaultSandbox", "$");
+    if (rawSandbox !== "read-only" && rawSandbox !== "workspace-write" && rawSandbox !== "danger-full-access") {
+      schemaError(
+        "defaultSandbox",
+        "expected one of: read-only, workspace-write, danger-full-access."
+      );
+    }
+    defaultSandbox = rawSandbox;
   }
   const policy = validateDispatchPolicy(root.policy, "policy");
   const harnessesRaw = assertObject(root.harnesses, "harnesses");
@@ -9746,6 +9924,8 @@ function validateUserConfig(value) {
     defaultExecutionProfile,
     defaultAdvisorProfile,
     persistHistory: root.persistHistory,
+    persistThinking,
+    defaultSandbox,
     policy,
     harnesses,
     models
@@ -9768,7 +9948,8 @@ function parseUserConfigJson(text) {
   }
   return validateUserConfig(parsed);
 }
-function collectHarnessEnvSecrets(config) {
+var SENSITIVE_ENV_KEY_PATTERN = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|PRIVATE|BEARER|CSRF)/i;
+function collectHarnessEnvSecrets(config, env = process.env) {
   const secrets = /* @__PURE__ */ new Set();
   for (const harness of Object.values(config.harnesses)) {
     if (!harness.env) continue;
@@ -9778,7 +9959,51 @@ function collectHarnessEnvSecrets(config) {
       }
     }
   }
+  const collectEnvSecrets = (source) => {
+    for (const [key, value] of Object.entries(source)) {
+      if (typeof value !== "string" || value.length < 8) continue;
+      if (/^PUBLIC_/i.test(key)) continue;
+      if (SENSITIVE_ENV_KEY_PATTERN.test(key)) {
+        secrets.add(value);
+      }
+    }
+  };
+  collectEnvSecrets(process.env);
+  if (env !== process.env) collectEnvSecrets(env);
   return [...secrets].sort((a, b) => b.length - a.length);
+}
+function maskConfigEnvSecrets(config) {
+  const copy = cloneUserConfig(config);
+  for (const harness of Object.values(copy.harnesses)) {
+    if (!harness.env) continue;
+    for (const key of Object.keys(harness.env)) {
+      const value = harness.env[key];
+      if (typeof value === "string" && value.length > 0) {
+        harness.env[key] = MASKED_ENV_VALUE;
+      }
+    }
+  }
+  return copy;
+}
+function restoreMaskedEnvSecrets(rawConfig, existingConfig) {
+  if (!isPlainObject2(rawConfig)) return rawConfig;
+  const copy = structuredClone(rawConfig);
+  const harnesses = copy.harnesses;
+  if (!isPlainObject2(harnesses)) return copy;
+  for (const [harnessId, rawHarness] of Object.entries(harnesses)) {
+    if (!isPlainObject2(rawHarness)) continue;
+    const env = rawHarness.env;
+    if (!isPlainObject2(env)) continue;
+    const existingEnv = existingConfig.harnesses[harnessId]?.env;
+    for (const [key, value] of Object.entries(env)) {
+      if (value !== MASKED_ENV_VALUE) continue;
+      const existingValue = existingEnv?.[key];
+      if (typeof existingValue === "string") {
+        env[key] = existingValue;
+      }
+    }
+  }
+  return copy;
 }
 function atomicWriteFileSync(targetPath, content) {
   const dir = path10.dirname(targetPath);
@@ -9964,9 +10189,26 @@ function isSnapshotLike(value) {
   return typeof record.job_id === "string" && typeof record.backend === "string" && typeof record.model === "string" && typeof record.status === "string" && typeof record.started_at_ms === "number";
 }
 var REDACTED_SECRET = "[REDACTED]";
-function redactString(text, secrets) {
-  if (!text || secrets.length === 0) return text;
+var SECRET_PATTERNS = [
+  /sk-ant-[A-Za-z0-9_-]{16,}/g,
+  /sk-[A-Za-z0-9_-]{16,}/g,
+  /github_pat_[A-Za-z0-9_]{20,}/g,
+  /gh[pou]_[A-Za-z0-9]{20,}/g,
+  /AIza[0-9A-Za-z_-]{20,}/g,
+  /Bearer [A-Za-z0-9._-]{16,}/g
+];
+function redactPatterns(text) {
+  if (!text) return text;
   let result = text;
+  for (const pattern of SECRET_PATTERNS) {
+    const fresh = new RegExp(pattern.source, pattern.flags);
+    result = result.replace(fresh, REDACTED_SECRET);
+  }
+  return result;
+}
+function redactString(text, secrets) {
+  if (!text) return text;
+  let result = redactPatterns(text);
   for (const secret of secrets) {
     if (!secret) continue;
     if (result.includes(secret)) {
@@ -9994,12 +10236,14 @@ function orderSecrets(secrets) {
 }
 function redactTextSecrets(text, secrets) {
   const ordered = orderSecrets(secrets);
-  if (ordered.length === 0) return text;
   return redactString(text, ordered);
+}
+function redactValueSecrets(value, secrets) {
+  const ordered = orderSecrets(secrets);
+  return redactValue(value, ordered);
 }
 function redactSnapshotSecrets(snapshot, secrets) {
   const ordered = orderSecrets(secrets);
-  if (ordered.length === 0) return snapshot;
   return redactValue(snapshot, ordered);
 }
 function snapshotRecency(snapshot) {
@@ -10925,6 +11169,7 @@ var Job = class {
       conversation_title: this.conversation_title,
       role: this.role,
       agent_name: this.agent_name,
+      sandbox: this.originSandbox ?? null,
       run_started_at_ms: this.run_started_at_ms,
       first_token_at_ms: this.first_token_at_ms,
       generation_ms: genMs,
@@ -10945,7 +11190,9 @@ var Job = class {
     }
     return detail;
   }
-  historySnapshot() {
+  historySnapshot(options = {}) {
+    const persistThinking = options.persistThinking === true;
+    const snapshotEvents = persistThinking ? this.events.map((event) => ({ ...event })) : this.events.filter((event) => event.kind !== "thinking").map((event) => ({ ...event }));
     return {
       job_id: this.job_id,
       label: this.label,
@@ -10967,7 +11214,7 @@ var Job = class {
       prompt: this.prompt,
       final_output: this.final_output,
       error: this.error,
-      events: this.events.map((event) => ({ ...event })),
+      events: snapshotEvents,
       pending_followups: this.pendingFollowups.length,
       steered_to_job_id: this.steered_to_job_id,
       steered_from_job_id: this.steered_from_job_id,
@@ -11022,6 +11269,7 @@ var JobManager = class {
   env;
   isHistoryEnabled;
   redactSecrets;
+  persistThinkingProvider;
   activeRuns = /* @__PURE__ */ new Map();
   orderCounter = 0;
   onJobTerminal;
@@ -11036,6 +11284,7 @@ var JobManager = class {
     this.history = options.history;
     this.isHistoryEnabled = options.isHistoryEnabled;
     this.redactSecrets = options.redactSecrets;
+    this.persistThinkingProvider = options.persistThinking;
     if (this.history && this.isHistoryEnabled) {
       this.history.setEnabledPredicate(this.isHistoryEnabled);
     }
@@ -11060,6 +11309,9 @@ var JobManager = class {
   }
   setRedactionSecretsProvider(fn) {
     this.redactSecrets = fn;
+  }
+  setPersistThinkingProvider(fn) {
+    this.persistThinkingProvider = fn;
   }
   get size() {
     return this.jobs.size;
@@ -11177,11 +11429,22 @@ var JobManager = class {
   }
   exportHistorySnapshots(limit = this.maxHistoryJobs) {
     const secrets = this.redactSecrets?.() ?? [];
+    let persistThinking = false;
+    try {
+      persistThinking = this.persistThinkingProvider?.() === true;
+    } catch {
+      persistThinking = false;
+    }
     return [...this.jobs.values()].filter((job) => isTerminalStatus(job.status)).sort((a, b) => {
       const aFinished = a.finished_at_ms ?? a.started_at_ms;
       const bFinished = b.finished_at_ms ?? b.started_at_ms;
       return bFinished - aFinished;
-    }).slice(0, this.maxHistoryJobs).map((job) => redactSnapshotSecrets(job.historySnapshot(), secrets)).slice(0, Math.max(1, limit));
+    }).slice(0, this.maxHistoryJobs).map(
+      (job) => redactSnapshotSecrets(
+        job.historySnapshot({ persistThinking }),
+        secrets
+      )
+    ).slice(0, Math.max(1, limit));
   }
   persistHistorySoon(removedJobIds = []) {
     if (!this.history) return;
@@ -11728,9 +11991,9 @@ function resolveTimeout(args, effort, config) {
     }
     return { timeoutSeconds: raw, explicitTimeout: true };
   }
-  const fallback = effort === "persistent" ? config.persistentTimeoutSeconds || PERSISTENT_TIMEOUT_SECONDS : config.defaultTimeoutSeconds || DEFAULT_TIMEOUT_SECONDS;
+  const fallback = effort === "persistent" ? config.persistentTimeoutSeconds ?? PERSISTENT_TIMEOUT_SECONDS : config.defaultTimeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS;
   return {
-    timeoutSeconds: Math.min(MAX_TIMEOUT_SECONDS, Math.max(1, fallback)),
+    timeoutSeconds: Math.min(MAX_TIMEOUT_SECONDS, Math.max(0, fallback)),
     explicitTimeout: false
   };
 }
@@ -11918,19 +12181,14 @@ function resolveEffortForTarget(model, profile, requestedRaw) {
     }
     return { effort: resolved };
   }
-  if (resolved === "persistent") {
-    return {
-      effort: null,
-      error: `Error: reasoning_effort 'persistent' is only supported on 'gpt-6.3-astra' (got '${model}').`
-    };
-  }
   return { effort: resolved };
 }
-function resolveSandbox(args, profile) {
+function resolveSandbox(args, profile, config, role) {
   const fromArgs = optionString(args, "sandbox");
   if (fromArgs) return fromArgs;
   if (profile?.defaultSandbox) return profile.defaultSandbox;
-  return "danger-full-access";
+  if (role === "advisor") return "read-only";
+  return config.defaultSandbox ?? "workspace-write";
 }
 function makePreparedRun(params, createCommand) {
   const prepared = {
@@ -12015,7 +12273,7 @@ function prepareExec(args, env = process.env, configInput, internal = {}) {
     }
   }
   const { workdir, explicit: explicitWorkdir } = resolveWorkdir(args);
-  const sandbox = resolveSandbox(args, profile);
+  const sandbox = resolveSandbox(args, profile, config, role);
   const useWorktree = args.worktree === true;
   const skipGitRepoCheck = args.skip_git_repo_check === void 0 ? true : args.skip_git_repo_check === true;
   const { timeoutSeconds, explicitTimeout } = resolveTimeout(args, effort, config);
@@ -12077,6 +12335,8 @@ ${rawPrompt}` : rawPrompt;
     promptMode,
     outputMode,
     envOverrides,
+    inheritLocalCredentials: harness.inheritLocalCredentials === true,
+    inheritDesktopProviders: harness.inheritDesktopProviders === true,
     useWorktree,
     ...context.relativePaths.length > 0 ? { contextFiles: context.relativePaths } : {},
     ...fallbackPrep ? { fallbackPrep } : {}
@@ -12364,7 +12624,7 @@ function prepareResume(args, env = process.env, sessions, configInput) {
     }
   }
   const requestedSandbox = optionString(args, "sandbox");
-  const sandbox = requestedSandbox || recorded?.sandbox || profile?.defaultSandbox || "danger-full-access";
+  const sandbox = requestedSandbox || recorded?.sandbox || profile?.defaultSandbox || config.defaultSandbox || "workspace-write";
   const { timeoutSeconds, explicitTimeout } = resolveTimeout(args, effort, config);
   const idleTimeoutSeconds = resolveIdleTimeoutSeconds(args, config);
   const { promptMode, outputMode } = harnessModes(harness);
@@ -12389,7 +12649,9 @@ function prepareResume(args, env = process.env, sessions, configInput) {
     resumeSessionId: sessionId,
     promptMode,
     outputMode,
-    envOverrides
+    envOverrides,
+    inheritLocalCredentials: harness.inheritLocalCredentials === true,
+    inheritDesktopProviders: harness.inheritDesktopProviders === true
   };
   switch (harness.type) {
     case "pi": {
@@ -12702,32 +12964,38 @@ function resolveMonitorHtml(options = {}) {
   }
   return FALLBACK_MONITOR_HTML;
 }
+var MONITOR_RESOURCE_META = {
+  ui: {
+    prefersBorder: false,
+    csp: {
+      connectDomains: [],
+      resourceDomains: [],
+      frameDomains: []
+    }
+  }
+};
+var CARD_RESOURCE_META = {
+  ui: {
+    prefersBorder: false,
+    csp: {
+      connectDomains: [],
+      resourceDomains: [],
+      frameDomains: []
+    }
+  },
+  "com.google.antigravity/ui": {
+    scrollable: false
+  }
+};
 function monitorResourceDescriptor() {
   return {
     uri: MONITOR_URI,
     name: MONITOR_NAME,
     description: MONITOR_DESCRIPTION,
     mimeType: MONITOR_MIME,
-    _meta: {
-      ui: {
-        prefersBorder: false
-      }
-    }
+    _meta: MONITOR_RESOURCE_META
   };
 }
-var MONITOR_RESOURCE_META = {
-  ui: {
-    prefersBorder: false
-  }
-};
-var CARD_RESOURCE_META = {
-  ui: {
-    prefersBorder: false
-  },
-  "com.google.antigravity/ui": {
-    scrollable: false
-  }
-};
 var FALLBACK_WORKER_CARD_HTML = `<!doctype html>
 <html lang="en">
   <head>
@@ -15172,6 +15440,45 @@ function errorResult(text) {
     isError: true
   };
 }
+var UI_EXTENSION_IDS = [
+  "io.modelcontextprotocol/ui",
+  "com.google.antigravity/ui"
+];
+function capabilitiesSupportUi(capabilities) {
+  if (!capabilities || typeof capabilities !== "object" || Array.isArray(capabilities)) {
+    return false;
+  }
+  const extensions = capabilities.extensions;
+  if (!extensions) return false;
+  if (Array.isArray(extensions)) {
+    return extensions.some((entry) => {
+      if (typeof entry === "string") {
+        return UI_EXTENSION_IDS.includes(entry);
+      }
+      if (entry && typeof entry === "object") {
+        const rec = entry;
+        const id = typeof rec.id === "string" ? rec.id : typeof rec.name === "string" ? rec.name : "";
+        return UI_EXTENSION_IDS.includes(id);
+      }
+      return false;
+    });
+  }
+  if (typeof extensions === "object") {
+    return Object.keys(extensions).some(
+      (key) => UI_EXTENSION_IDS.includes(key)
+    );
+  }
+  return false;
+}
+function isAppOnlyTool(definition) {
+  const meta = definition._meta;
+  if (!meta || typeof meta !== "object") return false;
+  const ui = meta.ui;
+  if (!ui || typeof ui !== "object") return false;
+  const visibility = ui.visibility;
+  if (!Array.isArray(visibility)) return false;
+  return visibility.includes("app") && !visibility.includes("model");
+}
 function displayJobTitle(job) {
   return job.agent_name || job.label || job.job_id;
 }
@@ -15403,6 +15710,8 @@ var OrchestratorServer = class _OrchestratorServer {
   conversationTitles = /* @__PURE__ */ new Map();
   resolvingConversationTitles = /* @__PURE__ */ new Set();
   pinnedMaxWorkers;
+  initialized = false;
+  clientSupportsUi = false;
   constructor(options = {}) {
     this.env = options.env ?? process.env;
     this.scriptDir = options.scriptDir;
@@ -15410,7 +15719,8 @@ var OrchestratorServer = class _OrchestratorServer {
     const config = this.configStore.getConfig();
     this.pinnedMaxWorkers = options.manager !== void 0 || options.maxWorkers !== void 0;
     const isHistoryEnabled = () => this.configStore.getConfig().persistHistory;
-    const historySecrets = () => collectHarnessEnvSecrets(this.configStore.getConfig());
+    const persistThinking = () => this.configStore.getConfig().persistThinking === true;
+    const historySecrets = () => collectHarnessEnvSecrets(this.configStore.getConfig(), this.env);
     const suppressHistory = options.disableHistory === true || shouldSuppressDefaultTestHistory(this.env, this.configStore.dataDir);
     const historyStore = options.historyStore ?? (suppressHistory ? void 0 : new HistoryStore({
       path: path14.join(this.configStore.dataDir, HISTORY_FILENAME),
@@ -15425,6 +15735,7 @@ var OrchestratorServer = class _OrchestratorServer {
     if (options.manager) {
       this.manager = options.manager;
       this.manager.setRedactionSecretsProvider(historySecrets);
+      this.manager.setPersistThinkingProvider(persistThinking);
       if (options.historyStore) {
         this.manager.attachHistory(options.historyStore, isHistoryEnabled);
         if (config.persistHistory) {
@@ -15438,7 +15749,8 @@ var OrchestratorServer = class _OrchestratorServer {
         maxStoredJobs: options.maxStoredJobs,
         history: historyStore,
         isHistoryEnabled,
-        redactSecrets: historySecrets
+        redactSecrets: historySecrets,
+        persistThinking
       });
       if (historyStore && config.persistHistory) {
         this.manager.loadHistory(historyStore.load());
@@ -15455,7 +15767,10 @@ var OrchestratorServer = class _OrchestratorServer {
   emitProgressNotification(progressToken, progress, message, total) {
     const sink = this.notificationSink;
     if (!sink) return;
-    const secrets = collectHarnessEnvSecrets(this.configStore.getConfig());
+    const secrets = collectHarnessEnvSecrets(
+      this.configStore.getConfig(),
+      this.env
+    );
     const safeMessage = redactTextSecrets(message, secrets);
     const params = {
       progressToken,
@@ -15641,6 +15956,9 @@ var OrchestratorServer = class _OrchestratorServer {
     const params = rawParams && typeof rawParams === "object" && !Array.isArray(rawParams) ? rawParams : {};
     switch (method) {
       case "initialize": {
+        const caps = params.capabilities && typeof params.capabilities === "object" ? params.capabilities : void 0;
+        this.initialized = true;
+        this.clientSupportsUi = capabilitiesSupportUi(caps);
         return {
           protocolVersion: negotiateProtocolVersion(params.protocolVersion),
           capabilities: {
@@ -15655,7 +15973,9 @@ var OrchestratorServer = class _OrchestratorServer {
       case "ping":
         return {};
       case "tools/list":
-        return { tools: TOOL_DEFINITIONS };
+        return {
+          tools: this.initialized && !this.clientSupportsUi ? TOOL_DEFINITIONS.filter((tool) => !isAppOnlyTool(tool)) : TOOL_DEFINITIONS
+        };
       case "tools/call":
         return this.handleToolsCall(params, inflight);
       case "resources/list":
@@ -15911,6 +16231,13 @@ var OrchestratorServer = class _OrchestratorServer {
       options?.protectJobIds ? { protectJobIds: options.protectJobIds } : void 0
     );
   }
+  fallbackSandboxForJob(job) {
+    const config = this.currentConfig();
+    const profile = config.models.find(
+      (candidate) => candidate.harness === job.harness_id && (candidate.id === job.model || candidate.model === job.model)
+    );
+    return job.originSandbox ?? profile?.defaultSandbox ?? config.defaultSandbox ?? "workspace-write";
+  }
   resumeFromJob(parent, args) {
     const sessionId = parent.session_id;
     if (!sessionId) {
@@ -15931,7 +16258,7 @@ var OrchestratorServer = class _OrchestratorServer {
         session_id: sessionId,
         harness: parent.harness_id,
         model: parent.model,
-        sandbox: parent.originSandbox ?? "danger-full-access",
+        sandbox: this.fallbackSandboxForJob(parent),
         workdir: parent.worktree ?? parent.workdir ?? void 0,
         reasoning_effort: args.reasoning_effort ?? void 0,
         label: args.label ?? void 0
@@ -16081,7 +16408,7 @@ ${prompt}`,
               model: job.model,
               workdir: job.worktree ?? job.workdir ?? void 0,
               reasoning_effort: reasoningEffort ?? job.reasoning_effort ?? void 0,
-              sandbox: job.originSandbox ?? "danger-full-access",
+              sandbox: this.fallbackSandboxForJob(job),
               ...job.originWorktreeFlag ? { worktree: true } : {},
               label: label ?? job.label ?? void 0,
               agent_name: job.agent_name ?? void 0
@@ -16517,7 +16844,7 @@ ${formatJsonText(summary)}`;
     const ids = Array.isArray(args.job_ids) ? args.job_ids : null;
     const rawTail = typeof args.tail_events === "number" && Number.isInteger(args.tail_events) ? args.tail_events : 0;
     const tailEvents = rawTail > 0 ? Math.min(50, Math.max(1, rawTail)) : 0;
-    const secrets = tailEvents > 0 ? collectHarnessEnvSecrets(this.currentConfig()) : [];
+    const secrets = collectHarnessEnvSecrets(this.currentConfig(), this.env);
     const withRecentEvents = (job, summary) => {
       if (tailEvents <= 0) return summary;
       const redactedSummary = { ...summary };
@@ -16749,6 +17076,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       models,
       defaultExecutionProfile: config.defaultExecutionProfile,
       defaultAdvisorProfile: config.defaultAdvisorProfile,
+      defaultSandbox: config.defaultSandbox ?? "workspace-write",
       defaultIdleTimeoutSeconds: config.defaultIdleTimeoutSeconds ?? 0,
       fallbackExecutionProfile: activeFallback(config.fallbackExecutionProfile),
       fallbackAdvisorProfile: activeFallback(config.fallbackAdvisorProfile),
@@ -16758,7 +17086,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
     return textResult(formatJsonText(structured), structured);
   }
   appGetConfig(args = {}) {
-    const config = this.currentConfig();
+    const config = maskConfigEnvSecrets(this.currentConfig());
     if (args.prewarm === true) {
       this.prewarmSettingsCaches();
     }
@@ -16770,14 +17098,16 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
     return textResult(formatJsonText(structured), structured);
   }
   appSaveConfig(args) {
-    const config = this.configStore.save(args.config);
+    const existing = this.configStore.getConfig();
+    const restored = restoreMaskedEnvSecrets(args.config, existing);
+    const config = this.configStore.save(restored);
     this.pinnedMaxWorkers = false;
     this.syncSemaphore(config.maxWorkers);
     this.probeCache = null;
     this.discoveryCache = null;
     const structured = {
       ok: true,
-      config,
+      config: maskConfigEnvSecrets(config),
       config_path: this.configStore.configPath
     };
     return textResult(formatJsonText(structured), structured);
@@ -16790,7 +17120,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
     this.discoveryCache = null;
     const structured = {
       ok: true,
-      config,
+      config: maskConfigEnvSecrets(config),
       config_path: this.configStore.configPath
     };
     return textResult(formatJsonText(structured), structured);
@@ -16799,8 +17129,8 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
   probeCache = null;
   discoveryCache = null;
   prewarmSettingsCaches() {
-    void this.cachedProbes(false).catch(() => void 0);
-    void this.cachedDiscovery(false).catch(() => void 0);
+    void this.cachedProbes(false, false).catch(() => void 0);
+    void this.cachedDiscovery(false, false).catch(() => void 0);
   }
   settingsPathFingerprint() {
     return JSON.stringify({
@@ -16809,10 +17139,15 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       path: this.env.path ?? ""
     });
   }
-  cachedProbes(force) {
+  cachedProbes(force, includeDisabled = false) {
     const config = this.currentConfig();
+    const enabledIds = Object.values(config.harnesses).filter((harness) => harness.enabled).map((harness) => harness.id);
+    const scopedHarnesses = includeDisabled ? config.harnesses : Object.fromEntries(
+      enabledIds.map((id) => [id, config.harnesses[id]])
+    );
     const key = JSON.stringify({
-      harnesses: config.harnesses,
+      harnesses: scopedHarnesses,
+      includeDisabled,
       path: this.settingsPathFingerprint()
     });
     const now = Date.now();
@@ -16820,9 +17155,10 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
     if (!force && hit && hit.key === key && now - hit.at < _OrchestratorServer.SETTINGS_CACHE_TTL_MS) {
       return hit.promise;
     }
-    const promise = probeHarnesses(config, { env: this.env }).then(
-      (p) => p
-    );
+    const promise = !includeDisabled && enabledIds.length === 0 ? Promise.resolve([]) : probeHarnesses(
+      config,
+      includeDisabled ? { env: this.env } : { harnessIds: enabledIds, env: this.env }
+    ).then((p) => p);
     const entry = { key, at: now, promise };
     this.probeCache = entry;
     promise.catch(() => {
@@ -16830,11 +17166,16 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
     });
     return promise;
   }
-  cachedDiscovery(force) {
+  cachedDiscovery(force, includeDisabled = false) {
     const config = this.configStore.getConfig();
+    const enabledIds = Object.values(config.harnesses).filter((harness) => harness.enabled).map((harness) => harness.id);
+    const scopedHarnesses = includeDisabled ? config.harnesses : Object.fromEntries(
+      enabledIds.map((id) => [id, config.harnesses[id]])
+    );
     const key = JSON.stringify({
-      h: config.harnesses,
+      h: scopedHarnesses,
       m: config.models,
+      includeDisabled,
       path: this.settingsPathFingerprint()
     });
     const now = Date.now();
@@ -16842,7 +17183,10 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
     if (!force && hit && hit.key === key && now - hit.at < _OrchestratorServer.SETTINGS_CACHE_TTL_MS) {
       return hit.promise;
     }
-    const promise = discoverModels(config, { env: this.env });
+    const promise = !includeDisabled && enabledIds.length === 0 ? Promise.resolve({ models: [], harnesses: [] }) : discoverModels(
+      config,
+      includeDisabled ? { env: this.env } : { harnessIds: enabledIds, env: this.env }
+    );
     const entry = { key, at: now, promise };
     this.discoveryCache = entry;
     promise.catch(() => {
@@ -16852,19 +17196,24 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
   }
   async appProbeHarnesses(args) {
     const config = this.currentConfig();
-    const harnessIds = Array.isArray(args.harness_ids) ? args.harness_ids : void 0;
-    const probes = harnessIds ? await probeHarnesses(config, { harnessIds, env: this.env }) : await this.cachedProbes(args.force === true);
+    const rawHarnessIds = Array.isArray(args.harness_ids) ? args.harness_ids : void 0;
+    const harnessIds = rawHarnessIds && rawHarnessIds.length > 0 ? rawHarnessIds : void 0;
+    const includeDisabled = args.include_disabled === true;
+    const probes = harnessIds ? await probeHarnesses(config, { harnessIds, env: this.env }) : await this.cachedProbes(args.force === true, includeDisabled);
     const structured = {
       probes
     };
     return textResult(formatJsonText(structured), structured);
   }
   async appDiscoverModels(args) {
-    const harnessIds = Array.isArray(args.harness_ids) ? args.harness_ids : void 0;
-    const result = harnessIds ? await discoverModels(this.configStore.getConfig(), {
+    const config = this.currentConfig();
+    const rawHarnessIds = Array.isArray(args.harness_ids) ? args.harness_ids : void 0;
+    const harnessIds = rawHarnessIds && rawHarnessIds.length > 0 ? rawHarnessIds : void 0;
+    const includeDisabled = args.include_disabled === true;
+    const result = harnessIds ? await discoverModels(config, {
       harnessIds,
       env: this.env
-    }) : await this.cachedDiscovery(args.force === true);
+    }) : await this.cachedDiscovery(args.force === true, includeDisabled);
     return textResult(
       formatJsonText(result),
       result
@@ -17299,79 +17648,114 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       }
     }
   }
+  redactToolResult(result) {
+    const secrets = collectHarnessEnvSecrets(
+      this.configStore.getConfig(),
+      this.env
+    );
+    return redactValueSecrets(result, secrets);
+  }
   async callTool(name, rawArgs, inflight) {
     const definition = getToolDefinition(name);
     if (!definition) {
       throw new RpcError(-32602, `Unknown tool: ${name}`);
     }
+    if (this.initialized && !this.clientSupportsUi && isAppOnlyTool(definition)) {
+      return this.redactToolResult(
+        errorResult(`Tool '${name}' is restricted to MCP App UI hosts.`)
+      );
+    }
     if ((name === "SteerTask" || name === "app_steer_job") && rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
       const rawPrompt = rawArgs.prompt;
       if (typeof rawPrompt === "string" && !rawPrompt.trim()) {
-        return errorResult("'prompt' is required.");
+        return this.redactToolResult(errorResult("'prompt' is required."));
       }
     }
     let args;
     try {
       args = validateToolArguments(name, rawArgs);
     } catch (error) {
-      return errorResult(errorMessage(error));
+      return this.redactToolResult(errorResult(errorMessage(error)));
     }
     try {
       this.currentConfig();
+      let result;
       switch (name) {
         case "RunTask":
-          return await this.runJobSync(args, inflight);
+          result = await this.runJobSync(args, inflight);
+          break;
         case "StartTask":
-          return this.startJobAsync(args, inflight);
+          result = this.startJobAsync(args, inflight);
+          break;
         case "CheckTasks":
-          return this.jobStatus(args);
+          result = this.jobStatus(args);
+          break;
         case "WaitTasks":
-          return await this.waitForJobs(
+          result = await this.waitForJobs(
             args,
             inflight?.controller.signal,
             inflight?.progressToken
           );
+          break;
         case "CancelTask":
-          return this.cancelJobs(args);
+          result = this.cancelJobs(args);
+          break;
         case "ResumeTask":
-          return args.async === true ? this.startResumeAsync(args, inflight) : await this.resumeJobSync(args, inflight);
+          result = args.async === true ? this.startResumeAsync(args, inflight) : await this.resumeJobSync(args, inflight);
+          break;
         case "SteerTask":
         case "app_steer_job":
-          return await this.steerJob(args);
+          result = await this.steerJob(args);
+          break;
         case "ListHarnesses":
-          return this.workerListHarnesses();
+          result = this.workerListHarnesses();
+          break;
         case "OpenMonitor":
-          return this.openMonitor();
+          result = this.openMonitor();
+          break;
         case "app_list_jobs":
-          return this.appListJobs();
+          result = this.appListJobs();
+          break;
         case "app_usage_analytics":
-          return this.appUsageAnalytics(args);
+          result = this.appUsageAnalytics(args);
+          break;
         case "app_get_job":
-          return this.appGetJob(args);
+          result = this.appGetJob(args);
+          break;
         case "app_cancel_job":
-          return this.appCancelJob(args);
+          result = this.appCancelJob(args);
+          break;
         case "app_clear_finished":
-          return this.appClearFinished();
+          result = this.appClearFinished();
+          break;
         case "app_get_config":
-          return this.appGetConfig(args);
+          result = this.appGetConfig(args);
+          break;
         case "app_save_config":
-          return this.appSaveConfig(args);
+          result = this.appSaveConfig(args);
+          break;
         case "app_reset_config":
-          return this.appResetConfig();
+          result = this.appResetConfig();
+          break;
         case "app_probe_harnesses":
-          return await this.appProbeHarnesses(args);
+          result = await this.appProbeHarnesses(args);
+          break;
         case "app_discover_models":
-          return await this.appDiscoverModels(args);
+          result = await this.appDiscoverModels(args);
+          break;
         case "app_worktree_action":
-          return this.appWorktreeAction(args);
+          result = this.appWorktreeAction(args);
+          break;
         case "app_select_job":
-          return this.appSelectJob(args);
+          result = this.appSelectJob(args);
+          break;
         default:
           throw new RpcError(-32602, `Unknown tool: ${name}`);
       }
+      return this.redactToolResult(result);
     } catch (error) {
       if (error instanceof RpcError) throw error;
-      return errorResult(errorMessage(error));
+      return this.redactToolResult(errorResult(errorMessage(error)));
     }
   }
 };

@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Zero-dependency stdio MCP orchestrator for Pi CLI, Codex CLI, and universal CLI harness workers with a real-time Workers Monitor MCP App.",
   "engines": {
-    "node": ">=24"
+    "node": ">=20"
   },
   "scripts": {
     "build": "node build.mjs",

@@ -29,11 +29,18 @@ import {
   workerCardResourceDescriptor,
 } from "./html.ts";
 import { errorMessage, formatJsonText } from "./util.ts";
-import { ConfigStore, collectHarnessEnvSecrets } from "./user-config.ts";
+import {
+  ConfigStore,
+  MASKED_ENV_VALUE,
+  collectHarnessEnvSecrets,
+  maskConfigEnvSecrets,
+  restoreMaskedEnvSecrets,
+} from "./user-config.ts";
 import {
   HistoryStore,
   HISTORY_FILENAME,
   redactTextSecrets,
+  redactValueSecrets,
 } from "./history.ts";
 import { probeHarnesses } from "./probe.ts";
 import { computeUsageAnalytics } from "./usage-analytics.ts";
@@ -42,8 +49,12 @@ import type {
   JobSummary,
   JsonRpcResponse,
   PreparedRun,
+  SandboxMode,
   ToolResult,
 } from "./types.ts";
+import type { ToolDefinition } from "./tool-definitions.ts";
+
+export { MASKED_ENV_VALUE };
 
 export class RpcError extends Error {
   readonly code: number;
@@ -94,6 +105,48 @@ function errorResult(text: string): ToolResult {
     content: [{ type: "text", text }],
     isError: true,
   };
+}
+
+const UI_EXTENSION_IDS = [
+  "io.modelcontextprotocol/ui",
+  "com.google.antigravity/ui",
+] as const;
+
+function capabilitiesSupportUi(capabilities: unknown): boolean {
+  if (!capabilities || typeof capabilities !== "object" || Array.isArray(capabilities)) {
+    return false;
+  }
+  const extensions = (capabilities as Record<string, unknown>).extensions;
+  if (!extensions) return false;
+  if (Array.isArray(extensions)) {
+    return extensions.some((entry) => {
+      if (typeof entry === "string") {
+        return (UI_EXTENSION_IDS as readonly string[]).includes(entry);
+      }
+      if (entry && typeof entry === "object") {
+        const rec = entry as Record<string, unknown>;
+        const id = typeof rec.id === "string" ? rec.id : typeof rec.name === "string" ? rec.name : "";
+        return (UI_EXTENSION_IDS as readonly string[]).includes(id);
+      }
+      return false;
+    });
+  }
+  if (typeof extensions === "object") {
+    return Object.keys(extensions as Record<string, unknown>).some((key) =>
+      (UI_EXTENSION_IDS as readonly string[]).includes(key),
+    );
+  }
+  return false;
+}
+
+function isAppOnlyTool(definition: ToolDefinition): boolean {
+  const meta = definition._meta;
+  if (!meta || typeof meta !== "object") return false;
+  const ui = (meta as Record<string, unknown>).ui;
+  if (!ui || typeof ui !== "object") return false;
+  const visibility = (ui as Record<string, unknown>).visibility;
+  if (!Array.isArray(visibility)) return false;
+  return visibility.includes("app") && !visibility.includes("model");
 }
 
 function displayJobTitle(job: Job): string {
@@ -409,6 +462,8 @@ export class OrchestratorServer {
   private readonly conversationTitles = new Map<string, string>();
   private readonly resolvingConversationTitles = new Set<string>();
   private pinnedMaxWorkers: boolean;
+  private initialized = false;
+  private clientSupportsUi = false;
 
   constructor(options: McpServerOptions = {}) {
     this.env = options.env ?? process.env;
@@ -419,8 +474,10 @@ export class OrchestratorServer {
       options.manager !== undefined || options.maxWorkers !== undefined;
 
     const isHistoryEnabled = () => this.configStore.getConfig().persistHistory;
+    const persistThinking = () =>
+      this.configStore.getConfig().persistThinking === true;
     const historySecrets = () =>
-      collectHarnessEnvSecrets(this.configStore.getConfig());
+      collectHarnessEnvSecrets(this.configStore.getConfig(), this.env);
     const suppressHistory =
       options.disableHistory === true ||
       shouldSuppressDefaultTestHistory(this.env, this.configStore.dataDir);
@@ -442,6 +499,7 @@ export class OrchestratorServer {
     if (options.manager) {
       this.manager = options.manager;
       this.manager.setRedactionSecretsProvider(historySecrets);
+      this.manager.setPersistThinkingProvider(persistThinking);
       if (options.historyStore) {
         this.manager.attachHistory(options.historyStore, isHistoryEnabled);
         if (config.persistHistory) {
@@ -456,6 +514,7 @@ export class OrchestratorServer {
         history: historyStore,
         isHistoryEnabled,
         redactSecrets: historySecrets,
+        persistThinking,
       });
       if (historyStore && config.persistHistory) {
         this.manager.loadHistory(historyStore.load());
@@ -481,7 +540,10 @@ export class OrchestratorServer {
   ): void {
     const sink = this.notificationSink;
     if (!sink) return;
-    const secrets = collectHarnessEnvSecrets(this.configStore.getConfig());
+    const secrets = collectHarnessEnvSecrets(
+      this.configStore.getConfig(),
+      this.env,
+    );
     const safeMessage = redactTextSecrets(message, secrets);
     const params: Record<string, unknown> = {
       progressToken,
@@ -715,6 +777,12 @@ export class OrchestratorServer {
 
     switch (method) {
       case "initialize": {
+        const caps =
+          params.capabilities && typeof params.capabilities === "object"
+            ? params.capabilities
+            : undefined;
+        this.initialized = true;
+        this.clientSupportsUi = capabilitiesSupportUi(caps);
         return {
           protocolVersion: negotiateProtocolVersion(params.protocolVersion),
           capabilities: {
@@ -729,7 +797,12 @@ export class OrchestratorServer {
       case "ping":
         return {};
       case "tools/list":
-        return { tools: TOOL_DEFINITIONS };
+        return {
+          tools:
+            this.initialized && !this.clientSupportsUi
+              ? TOOL_DEFINITIONS.filter((tool) => !isAppOnlyTool(tool))
+              : TOOL_DEFINITIONS,
+        };
       case "tools/call":
         return this.handleToolsCall(params, inflight);
       case "resources/list":
@@ -1073,6 +1146,21 @@ export class OrchestratorServer {
     );
   }
 
+  private fallbackSandboxForJob(job: Job): SandboxMode {
+    const config = this.currentConfig();
+    const profile = config.models.find(
+      (candidate) =>
+        candidate.harness === job.harness_id &&
+        (candidate.id === job.model || candidate.model === job.model),
+    );
+    return (
+      job.originSandbox ??
+      profile?.defaultSandbox ??
+      config.defaultSandbox ??
+      "workspace-write"
+    );
+  }
+
   private resumeFromJob(
     parent: Job,
     args: {
@@ -1100,7 +1188,7 @@ export class OrchestratorServer {
         session_id: sessionId,
         harness: parent.harness_id,
         model: parent.model,
-        sandbox: parent.originSandbox ?? "danger-full-access",
+        sandbox: this.fallbackSandboxForJob(parent),
         workdir: parent.worktree ?? parent.workdir ?? undefined,
         reasoning_effort: args.reasoning_effort ?? undefined,
         label: args.label ?? undefined,
@@ -1260,7 +1348,7 @@ export class OrchestratorServer {
               workdir: job.worktree ?? job.workdir ?? undefined,
               reasoning_effort:
                 reasoningEffort ?? job.reasoning_effort ?? undefined,
-              sandbox: job.originSandbox ?? "danger-full-access",
+              sandbox: this.fallbackSandboxForJob(job),
               ...(job.originWorktreeFlag ? { worktree: true } : {}),
               label: label ?? job.label ?? undefined,
               agent_name: job.agent_name ?? undefined,
@@ -1823,8 +1911,7 @@ export class OrchestratorServer {
         ? args.tail_events
         : 0;
     const tailEvents = rawTail > 0 ? Math.min(50, Math.max(1, rawTail)) : 0;
-    const secrets =
-      tailEvents > 0 ? collectHarnessEnvSecrets(this.currentConfig()) : [];
+    const secrets = collectHarnessEnvSecrets(this.currentConfig(), this.env);
     const withRecentEvents = (
       job: Job,
       summary: JobSummary,
@@ -2103,6 +2190,7 @@ export class OrchestratorServer {
       models,
       defaultExecutionProfile: config.defaultExecutionProfile,
       defaultAdvisorProfile: config.defaultAdvisorProfile,
+      defaultSandbox: config.defaultSandbox ?? "workspace-write",
       defaultIdleTimeoutSeconds: config.defaultIdleTimeoutSeconds ?? 0,
       fallbackExecutionProfile: activeFallback(config.fallbackExecutionProfile),
       fallbackAdvisorProfile: activeFallback(config.fallbackAdvisorProfile),
@@ -2113,7 +2201,7 @@ export class OrchestratorServer {
   }
 
   private appGetConfig(args: Record<string, unknown> = {}): ToolResult {
-    const config = this.currentConfig();
+    const config = maskConfigEnvSecrets(this.currentConfig());
     // Only prewarm probe/discovery caches when explicitly requested by the UI
     // (avoid spawning stray background CLI processes in unit tests).
     if (args.prewarm === true) {
@@ -2128,14 +2216,16 @@ export class OrchestratorServer {
   }
 
   private appSaveConfig(args: Record<string, unknown>): ToolResult {
-    const config = this.configStore.save(args.config);
+    const existing = this.configStore.getConfig();
+    const restored = restoreMaskedEnvSecrets(args.config, existing);
+    const config = this.configStore.save(restored);
     this.pinnedMaxWorkers = false;
     this.syncSemaphore(config.maxWorkers);
     this.probeCache = null;
     this.discoveryCache = null;
     const structured: Record<string, unknown> = {
       ok: true,
-      config,
+      config: maskConfigEnvSecrets(config),
       config_path: this.configStore.configPath,
     };
     return textResult(formatJsonText(structured), structured);
@@ -2149,7 +2239,7 @@ export class OrchestratorServer {
     this.discoveryCache = null;
     const structured: Record<string, unknown> = {
       ok: true,
-      config,
+      config: maskConfigEnvSecrets(config),
       config_path: this.configStore.configPath,
     };
     return textResult(formatJsonText(structured), structured);
@@ -2164,8 +2254,8 @@ export class OrchestratorServer {
     | null = null;
 
   private prewarmSettingsCaches(): void {
-    void this.cachedProbes(false).catch(() => undefined);
-    void this.cachedDiscovery(false).catch(() => undefined);
+    void this.cachedProbes(false, false).catch(() => undefined);
+    void this.cachedDiscovery(false, false).catch(() => undefined);
   }
 
   private settingsPathFingerprint(): string {
@@ -2176,10 +2266,22 @@ export class OrchestratorServer {
     });
   }
 
-  private cachedProbes(force: boolean): Promise<unknown[]> {
+  private cachedProbes(
+    force: boolean,
+    includeDisabled = false,
+  ): Promise<unknown[]> {
     const config = this.currentConfig();
+    const enabledIds = Object.values(config.harnesses)
+      .filter((harness) => harness.enabled)
+      .map((harness) => harness.id);
+    const scopedHarnesses = includeDisabled
+      ? config.harnesses
+      : Object.fromEntries(
+          enabledIds.map((id) => [id, config.harnesses[id]]),
+        );
     const key = JSON.stringify({
-      harnesses: config.harnesses,
+      harnesses: scopedHarnesses,
+      includeDisabled,
       path: this.settingsPathFingerprint(),
     });
     const now = Date.now();
@@ -2192,8 +2294,15 @@ export class OrchestratorServer {
     ) {
       return hit.promise;
     }
-    const promise = probeHarnesses(config, { env: this.env }).then(
-      (p) => p as unknown as unknown[],
+    const promise = (
+      !includeDisabled && enabledIds.length === 0
+        ? Promise.resolve([])
+        : probeHarnesses(
+            config,
+            includeDisabled
+              ? { env: this.env }
+              : { harnessIds: enabledIds, env: this.env },
+          ).then((p) => p as unknown as unknown[])
     );
     const entry = { key, at: now, promise };
     this.probeCache = entry;
@@ -2203,11 +2312,23 @@ export class OrchestratorServer {
     return promise;
   }
 
-  private cachedDiscovery(force: boolean): Promise<ModelDiscoveryResult> {
+  private cachedDiscovery(
+    force: boolean,
+    includeDisabled = false,
+  ): Promise<ModelDiscoveryResult> {
     const config = this.configStore.getConfig();
+    const enabledIds = Object.values(config.harnesses)
+      .filter((harness) => harness.enabled)
+      .map((harness) => harness.id);
+    const scopedHarnesses = includeDisabled
+      ? config.harnesses
+      : Object.fromEntries(
+          enabledIds.map((id) => [id, config.harnesses[id]]),
+        );
     const key = JSON.stringify({
-      h: config.harnesses,
+      h: scopedHarnesses,
       m: config.models,
+      includeDisabled,
       path: this.settingsPathFingerprint(),
     });
     const now = Date.now();
@@ -2220,7 +2341,15 @@ export class OrchestratorServer {
     ) {
       return hit.promise;
     }
-    const promise = discoverModels(config, { env: this.env });
+    const promise =
+      !includeDisabled && enabledIds.length === 0
+        ? Promise.resolve({ models: [], harnesses: [] })
+        : discoverModels(
+            config,
+            includeDisabled
+              ? { env: this.env }
+              : { harnessIds: enabledIds, env: this.env },
+          );
     const entry = { key, at: now, promise };
     this.discoveryCache = entry;
     promise.catch(() => {
@@ -2233,12 +2362,15 @@ export class OrchestratorServer {
     args: Record<string, unknown>,
   ): Promise<ToolResult> {
     const config = this.currentConfig();
-    const harnessIds = Array.isArray(args.harness_ids)
+    const rawHarnessIds = Array.isArray(args.harness_ids)
       ? (args.harness_ids as string[])
       : undefined;
+    const harnessIds =
+      rawHarnessIds && rawHarnessIds.length > 0 ? rawHarnessIds : undefined;
+    const includeDisabled = args.include_disabled === true;
     const probes = harnessIds
       ? await probeHarnesses(config, { harnessIds, env: this.env })
-      : await this.cachedProbes(args.force === true);
+      : await this.cachedProbes(args.force === true, includeDisabled);
     const structured: Record<string, unknown> = {
       probes: probes as unknown as unknown[],
     };
@@ -2248,15 +2380,19 @@ export class OrchestratorServer {
   private async appDiscoverModels(
     args: Record<string, unknown>,
   ): Promise<ToolResult> {
-    const harnessIds = Array.isArray(args.harness_ids)
+    const config = this.currentConfig();
+    const rawHarnessIds = Array.isArray(args.harness_ids)
       ? (args.harness_ids as string[])
       : undefined;
+    const harnessIds =
+      rawHarnessIds && rawHarnessIds.length > 0 ? rawHarnessIds : undefined;
+    const includeDisabled = args.include_disabled === true;
     const result = harnessIds
-      ? await discoverModels(this.configStore.getConfig(), {
+      ? await discoverModels(config, {
           harnessIds,
           env: this.env,
         })
-      : await this.cachedDiscovery(args.force === true);
+      : await this.cachedDiscovery(args.force === true, includeDisabled);
     return textResult(
       formatJsonText(result),
       result as unknown as Record<string, unknown>,
@@ -2748,6 +2884,14 @@ export class OrchestratorServer {
     }
   }
 
+  private redactToolResult(result: ToolResult): ToolResult {
+    const secrets = collectHarnessEnvSecrets(
+      this.configStore.getConfig(),
+      this.env,
+    );
+    return redactValueSecrets(result, secrets);
+  }
+
   async callTool(
     name: string,
     rawArgs: unknown,
@@ -2756,6 +2900,15 @@ export class OrchestratorServer {
     const definition = getToolDefinition(name);
     if (!definition) {
       throw new RpcError(-32602, `Unknown tool: ${name}`);
+    }
+    if (
+      this.initialized &&
+      !this.clientSupportsUi &&
+      isAppOnlyTool(definition)
+    ) {
+      return this.redactToolResult(
+        errorResult(`Tool '${name}' is restricted to MCP App UI hosts.`),
+      );
     }
 
     if (
@@ -2766,7 +2919,7 @@ export class OrchestratorServer {
     ) {
       const rawPrompt = (rawArgs as Record<string, unknown>).prompt;
       if (typeof rawPrompt === "string" && !rawPrompt.trim()) {
-        return errorResult("'prompt' is required.");
+        return this.redactToolResult(errorResult("'prompt' is required."));
       }
     }
 
@@ -2774,67 +2927,91 @@ export class OrchestratorServer {
     try {
       args = validateToolArguments(name, rawArgs);
     } catch (error) {
-      return errorResult(errorMessage(error));
+      return this.redactToolResult(errorResult(errorMessage(error)));
     }
 
     try {
       this.currentConfig();
+      let result: ToolResult;
       switch (name) {
         case "RunTask":
-          return await this.runJobSync(args, inflight);
+          result = await this.runJobSync(args, inflight);
+          break;
         case "StartTask":
-          return this.startJobAsync(args, inflight);
+          result = this.startJobAsync(args, inflight);
+          break;
         case "CheckTasks":
-          return this.jobStatus(args);
+          result = this.jobStatus(args);
+          break;
         case "WaitTasks":
-          return await this.waitForJobs(
+          result = await this.waitForJobs(
             args,
             inflight?.controller.signal,
             inflight?.progressToken,
           );
+          break;
         case "CancelTask":
-          return this.cancelJobs(args);
+          result = this.cancelJobs(args);
+          break;
         case "ResumeTask":
-          return args.async === true
-            ? this.startResumeAsync(args, inflight)
-            : await this.resumeJobSync(args, inflight);
+          result =
+            args.async === true
+              ? this.startResumeAsync(args, inflight)
+              : await this.resumeJobSync(args, inflight);
+          break;
         case "SteerTask":
         case "app_steer_job":
-          return await this.steerJob(args);
+          result = await this.steerJob(args);
+          break;
         case "ListHarnesses":
-          return this.workerListHarnesses();
+          result = this.workerListHarnesses();
+          break;
         case "OpenMonitor":
-          return this.openMonitor();
+          result = this.openMonitor();
+          break;
         case "app_list_jobs":
-          return this.appListJobs();
+          result = this.appListJobs();
+          break;
         case "app_usage_analytics":
-          return this.appUsageAnalytics(args);
+          result = this.appUsageAnalytics(args);
+          break;
         case "app_get_job":
-          return this.appGetJob(args);
+          result = this.appGetJob(args);
+          break;
         case "app_cancel_job":
-          return this.appCancelJob(args);
+          result = this.appCancelJob(args);
+          break;
         case "app_clear_finished":
-          return this.appClearFinished();
+          result = this.appClearFinished();
+          break;
         case "app_get_config":
-          return this.appGetConfig(args);
+          result = this.appGetConfig(args);
+          break;
         case "app_save_config":
-          return this.appSaveConfig(args);
+          result = this.appSaveConfig(args);
+          break;
         case "app_reset_config":
-          return this.appResetConfig();
+          result = this.appResetConfig();
+          break;
         case "app_probe_harnesses":
-          return await this.appProbeHarnesses(args);
+          result = await this.appProbeHarnesses(args);
+          break;
         case "app_discover_models":
-          return await this.appDiscoverModels(args);
+          result = await this.appDiscoverModels(args);
+          break;
         case "app_worktree_action":
-          return this.appWorktreeAction(args);
+          result = this.appWorktreeAction(args);
+          break;
         case "app_select_job":
-          return this.appSelectJob(args);
+          result = this.appSelectJob(args);
+          break;
         default:
           throw new RpcError(-32602, `Unknown tool: ${name}`);
       }
+      return this.redactToolResult(result);
     } catch (error) {
       if (error instanceof RpcError) throw error;
-      return errorResult(errorMessage(error));
+      return this.redactToolResult(errorResult(errorMessage(error)));
     }
   }
 }

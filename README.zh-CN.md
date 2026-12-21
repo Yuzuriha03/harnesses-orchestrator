@@ -24,8 +24,8 @@
   - **Tier 3 · 增强版自定义模板（`type: "custom"`）**：Settings 内置 **Aider**、**Continue CLI**、**Kiro CLI**、**Mistral Vibe** 等一键预设；通过 `command` + `argsTemplate` 占位符、`stdin`/`arg` 传参、`jsonl`/`text` 输出模式接入任意工具（全程 `shell: false` 防注入），且支持 JSONL 到纯文本的自动降级。
 - **执行模型 / 顾问模型分工 + 可定制调度策略**：
   - **Orchestrator（编排总控）** = Antigravity 主代理（始终负责拆解边界、验收 diff 与测试，并按实时策略调度）。
-  - **执行模型（`role: "execution"`）**：由用户指定的编码主力（默认 Pi CLI `magpie/deepseek-flash`），负责功能实现、排错、单测、脚本与多路并发执行。
-  - **顾问模型（`role: "advisor"`）**：由用户指定的高阶顾问（默认 Codex CLI `gpt-6.3-astra`），负责独立代码审查、架构咨询与跨模块疑难升级。
+  - **执行模型（`role: "execution"`）**：由用户指定的编码主力（默认 `sandbox: "workspace-write"`），负责功能实现、排错、单测、脚本与多路并发执行。
+  - **顾问模型（`role: "advisor"`）**：由用户指定的高阶顾问（默认 `sandbox: "read-only"`），负责独立代码审查、架构咨询与跨模块疑难升级。
   - **可视化调度策略（Dispatch Policy）**：在 **Workers Monitor → Settings** 或 `config.json` 中随时调整顾问审查频率（`off` / `selective` / `always`）、顾问默认/主动最高思考深度、仅限用户指令档位（`max`/`ultra`/`persistent`）、失败最大重试次数、并发开关、本地直出例外（前端 / 纯文字 / 琐碎改动）以及自定义调度备注，保存即热生效，且支持一键 **Probe CLIs** 探测本机各 CLI 安装与版本状态。
 - **实时流式侧栏 — Workers Monitor（MCP App）**：
   - 在 Antigravity 右侧辅助栏（`aux_pane`）或左侧栏（`global`）实时监控最多 **10+ 路并发 Worker**；
@@ -99,7 +99,7 @@ npm run setup
 安装完成后：
 1. 在 Antigravity 的 **Plugins / Customizations** 中确认 **Harnesses Orchestrator** 已启用；
 2. 从侧栏 `+` 菜单打开 **Workers Monitor**（或让主模型调用 `OpenMonitor`）；
-3. 切到 **Settings** 标签页会自动探测本机已装 CLI 与本地模型（未探测到的内置 CLI 与模型默认隐藏，需要时可通过 **+ Add** 手动添加），也可点击 **Discover** 勾选导入更多本地模型。
+3. 切到 **Settings** 标签页会自动探测已启用 CLI；需要扫描其他本机 CLI 或导入本地模型目录时，点击 **Probe CLIs** / **Discover** 显式触发即可。
 
 ---
 
@@ -148,19 +148,17 @@ npm run setup
 | --- | --- | --- |
 | `HARNESSES_DATA_DIR` | `${PLUGIN_DATA}` | 持久化目录，存放 `config.json` 与 `history.json`。 |
 | `HARNESSES_CONFIG_PATH` | `<data_dir>/config.json` | 可选显式指定 `config.json` 路径。 |
-| `HARNESSES_DEFAULT_MODEL` | `magpie/deepseek-flash` | 尚无 `config.json` 时的初始默认执行模型。 |
+| `HARNESSES_DEFAULT_MODEL` | *（读取 `config.json`）* | 可选：尚无 `config.json` 时的初始默认执行模型覆写。 |
 | `HARNESSES_MAX_WORKERS` | `10` | 尚无 `config.json` 时的初始并发上限。 |
 | `PI_CLI_JS` / `PI_NODE_EXE` | 自动探测 | 可选覆写 Pi CLI 入口脚本与 Node 路径。 |
 | `CODEX_CLI_PATH` | 自动探测 | 可选覆写 Codex CLI 可执行文件路径。 |
 | `DSH_CLI_PATH` | 自动探测 | 可选覆写 DeepSeek Harness（`dsh` / `DeepSeek Harness.exe`）路径。 |
 | `HARNESSES_APP_HTML` | `<plugin>/ui/monitor.html` | 可选覆写 UI HTML 路径，方便不重编译直接热调面板。 |
 
-### 内置默认 Profile
+### 内置默认 Profile 与安全沙箱
 
-- **`pi-deepseek-flash`**（Pi CLI · `magpie/deepseek-flash`，默认执行）：`low`、`high` *（默认）*、`max`
-- **`codex-astra`**（Codex CLI · `gpt-6.3-astra`，默认审查）：`low`、`medium` *（默认）*、`high`、`xhigh`、`max`、`ultra`、`persistent` *（默认超时 3600 秒；`max`/`ultra`/`persistent` 在 `rules/AGENTS.md` 中约定仅由用户显式下令启用）*
-- **`codex-sol`**（Codex CLI · `gpt-6.2-sol`）：`low`、`medium` *（默认）*、`high`、`xhigh`、`max`、`ultra`
-- 同时预置了 **DeepSeek Harness (`dsh`)**（模型格式为 `<provider>/<model>`，例如 `deepseek-official/deepseek-flash` 或 `magpie/group/deepseek-v4.1-flash-1214`，通过临时 `--patch` 自动开启本地凭据并继承桌面端 `llm-pi-ai` 提供商）、**Claude Code**、**Gemini CLI** 与 **OpenCode** 模板，装好对应 CLI 后在 Settings 中一键启用即可使用。
+- 内置 **Codex CLI**、**Claude Code**（`sonnet` / `opus`）、**Pi CLI**、**Gemini CLI**（`gemini-2.5-pro`）、**OpenCode**、**DeepSeek Harness (`dsh`)**（本地 `~/.dsh` 凭据与桌面端 `llm-pi-ai` 继承在 Settings 中按需显式开启）、**GitHub Copilot CLI**、**Cursor CLI**、**Qwen Code**、**Kimi CLI**、**Factory Droid**、**Amp CLI** 与 **Goose CLI** 模板，以及通用 **ACP** 与 **自定义模板**。
+- 执行任务默认 **`sandbox: "workspace-write"`**，顾问审查默认 **`sandbox: "read-only"`**；`danger-full-access` 仅在显式指定或单个模型 Profile 中显式配置时启用。
 
 ---
 
@@ -170,7 +168,7 @@ npm run setup
 
 由于两者都包含“规划 + 执行”的分工机制，同时启用属于**两层编排叠加**：
 
-- **互补优势**：本插件默认把前端 UI、纯文字/文档、简单改动以及本地 `git diff` / 测试验收保留在主代理本地处理（`skipFrontend` / `skipPureText` / `skipTrivial`）。搭配 AGY 自带 Orchestrator 时，这些本地工作可由轻量执行模型（如 Hydrogen）低成本承担，而后端重实现、隔离 Git `worktree` 多路并发与跨模型顾问审查（如 Codex `gpt-6.3-astra`）继续由外部 CLI 承接。
+- **互补优势**：本插件默认把前端 UI、纯文字/文档、简单改动以及本地 `git diff` / 测试验收保留在主代理本地处理（`skipFrontend` / `skipPureText` / `skipTrivial`）。搭配 AGY 自带 Orchestrator 时，这些本地工作可由轻量执行模型低成本承担，而后端重实现、隔离 Git `worktree` 多路并发与跨模型顾问审查继续由外部 CLI 承接。
 - **需要注意的权衡**：
   - **两级转包**：AGY 规划模型可能先切给内置执行模型，再由其调用 `StartTask` 委派给外部 CLI，多一层中转。
   - **规则遵从度差异**：当对话切换到轻量执行模型处理工具循环时，对同轮多路并发 `StartTask` 等复杂调度细则的遵循度，有时不如直接单选前沿模型（Neon / Carbon）当主代理稳定。

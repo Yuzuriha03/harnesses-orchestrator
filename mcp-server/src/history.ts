@@ -98,9 +98,28 @@ function isSnapshotLike(value: unknown): value is JobSnapshot {
 
 const REDACTED_SECRET = "[REDACTED]";
 
-function redactString(text: string, secrets: readonly string[]): string {
-  if (!text || secrets.length === 0) return text;
+const SECRET_PATTERNS: readonly RegExp[] = [
+  /sk-ant-[A-Za-z0-9_-]{16,}/g,
+  /sk-[A-Za-z0-9_-]{16,}/g,
+  /github_pat_[A-Za-z0-9_]{20,}/g,
+  /gh[pou]_[A-Za-z0-9]{20,}/g,
+  /AIza[0-9A-Za-z_-]{20,}/g,
+  /Bearer [A-Za-z0-9._-]{16,}/g,
+];
+
+function redactPatterns(text: string): string {
+  if (!text) return text;
   let result = text;
+  for (const pattern of SECRET_PATTERNS) {
+    const fresh = new RegExp(pattern.source, pattern.flags);
+    result = result.replace(fresh, REDACTED_SECRET);
+  }
+  return result;
+}
+
+function redactString(text: string, secrets: readonly string[]): string {
+  if (!text) return text;
+  let result = redactPatterns(text);
   for (const secret of secrets) {
     if (!secret) continue;
     if (result.includes(secret)) {
@@ -118,6 +137,7 @@ function redactValue(value: unknown, secrets: readonly string[]): unknown {
   if (value && typeof value === "object") {
     const result: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(value)) {
+      // Keep keys intact but redact any string values (including nested maps).
       result[key] = redactValue(entry, secrets);
     }
     return result;
@@ -135,8 +155,15 @@ export function redactTextSecrets(
   secrets: readonly string[],
 ): string {
   const ordered = orderSecrets(secrets);
-  if (ordered.length === 0) return text;
   return redactString(text, ordered);
+}
+
+export function redactValueSecrets<T>(
+  value: T,
+  secrets: readonly string[],
+): T {
+  const ordered = orderSecrets(secrets);
+  return redactValue(value, ordered) as T;
 }
 
 export function redactSnapshotSecrets(
@@ -144,7 +171,6 @@ export function redactSnapshotSecrets(
   secrets: readonly string[],
 ): JobSnapshot {
   const ordered = orderSecrets(secrets);
-  if (ordered.length === 0) return snapshot;
   return redactValue(snapshot, ordered) as JobSnapshot;
 }
 

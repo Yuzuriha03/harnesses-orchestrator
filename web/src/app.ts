@@ -77,6 +77,7 @@ interface JobSummary {
   conversation_title?: string | null;
   role?: 'execution' | 'advisor' | null;
   agent_name?: string | null;
+  sandbox?: 'read-only' | 'workspace-write' | 'danger-full-access' | null;
   run_started_at_ms?: number | null;
   first_token_at_ms?: number | null;
   ttft_ms?: number | null;
@@ -112,6 +113,8 @@ interface HarnessConfig {
   resumeArgsTemplate?: string[];
   promptMode?: 'stdin' | 'arg';
   outputMode?: 'text' | 'jsonl';
+  inheritLocalCredentials?: boolean;
+  inheritDesktopProviders?: boolean;
 }
 
 interface ModelProfile {
@@ -134,11 +137,13 @@ interface UserConfig {
   defaultTimeoutSeconds: number;
   persistentTimeoutSeconds: number;
   defaultIdleTimeoutSeconds?: number;
+  defaultSandbox?: 'read-only' | 'workspace-write' | 'danger-full-access';
   defaultExecutionProfile: string;
   defaultAdvisorProfile: string;
   fallbackExecutionProfile?: string;
   fallbackAdvisorProfile?: string;
   persistHistory: boolean;
+  persistThinking?: boolean;
   policy: DispatchPolicy;
   harnesses: Record<string, HarnessConfig>;
   models: ModelProfile[];
@@ -291,6 +296,9 @@ let selectedJobId: string | null = null;
 let selectedDetail: JobDetail | null = null;
 let loadedEvents: StreamEvent[] = [];
 let nextSeq = 0;
+const chainTurnCache = new Map<string, { detail: JobDetail; events: StreamEvent[] }>();
+const expandedTurnPrompts = new Set<string>();
+let lastRailRenderKey = '';
 let searchQuery = '';
 let autoFollow = true;
 let lastTimelineScrollTop = 0;
@@ -437,6 +445,7 @@ const el = {
   discoverClearSelBtn: document.getElementById('discover-clear-sel-btn') as HTMLButtonElement,
   discoverImportBtn: document.getElementById('discover-import-btn') as HTMLButtonElement,
   cfgMaxWorkers: document.getElementById('cfg-max-workers') as HTMLInputElement,
+  cfgDefaultSandbox: document.getElementById('cfg-default-sandbox') as HTMLSelectElement,
   cfgDefaultExec: document.getElementById('cfg-default-exec') as HTMLSelectElement,
   cfgDefaultAdvisor: document.getElementById('cfg-default-advisor') as HTMLSelectElement,
   cfgFallbackExec: document.getElementById('cfg-fallback-exec') as HTMLSelectElement,
@@ -803,6 +812,8 @@ function createRailStatusIcon(status: JobStatus): HTMLElement {
     c.setAttribute('r', '5.5');
     c.setAttribute('stroke-dasharray', '22 12');
     svg.append(c);
+    // Phase-lock rotation to a shared clock so periodic rail re-renders never jump back to 0deg.
+    svg.style.animationDelay = `-${Math.round(performance.now() % 850)}ms`;
   } else {
     const c = document.createElementNS(SVG_NS, 'circle');
     c.setAttribute('cx', '8');
@@ -2077,40 +2088,140 @@ function updateLiveTimers(job: JobDetail): void {
   }
 }
 
-function renderThread(job: JobDetail, force = false): void {
-  const isActive = job.status === 'running' || job.status === 'queued';
-  const sig = `${job.job_id}:${job.status}:${loadedEvents.length}:${job.final_output?.length ?? 0}:${job.error ?? ''}`;
-  if (!force && sig === lastRenderedSignature) {
-    updateLiveTimers(job);
-    return;
-  }
-  lastRenderedSignature = sig;
+function buildUserBubbleElement(job: JobDetail): HTMLElement | null {
+  const cleanPrompt = stripContextHeader(job.prompt || job.prompt_preview || '');
+  const ctxFiles = Array.isArray(job.context_files) ? job.context_files : [];
+  if (!cleanPrompt && ctxFiles.length === 0) return null;
 
-  const shouldStick = autoFollow;
-  const blocks = buildThreadBlocks(loadedEvents, job);
-  const lastRawEvent = loadedEvents.at(-1);
+  const wrap = document.createElement('div');
+  wrap.className = 'user-bubble-wrap';
+
+  const bubble = document.createElement('div');
+  bubble.className = 'user-bubble';
+
+  const textEl = document.createElement('div');
+  textEl.className = 'user-bubble-text';
+  textEl.textContent = cleanPrompt;
+
+  const isExpanded = expandedTurnPrompts.has(job.job_id);
+  const applyClampState = (expanded: boolean): void => {
+    if (expanded) {
+      textEl.classList.remove('clamped');
+      textEl.classList.add('expanded');
+      bubble.setAttribute('data-expandable', 'true');
+      bubble.setAttribute('role', 'button');
+      bubble.setAttribute('tabindex', '0');
+      bubble.setAttribute('aria-expanded', 'true');
+    } else {
+      textEl.classList.remove('expanded');
+      textEl.classList.add('clamped');
+      requestAnimationFrame(() => {
+        if (expandedTurnPrompts.has(job.job_id)) return;
+        const overflows = textEl.scrollHeight > textEl.clientHeight + 2;
+        if (overflows) {
+          textEl.classList.add('clamped');
+          bubble.setAttribute('data-expandable', 'true');
+          bubble.setAttribute('role', 'button');
+          bubble.setAttribute('tabindex', '0');
+          bubble.setAttribute('aria-expanded', 'false');
+        } else {
+          textEl.classList.remove('clamped');
+          bubble.removeAttribute('data-expandable');
+          bubble.removeAttribute('role');
+          bubble.removeAttribute('tabindex');
+          bubble.removeAttribute('aria-expanded');
+        }
+      });
+    }
+  };
+  applyClampState(isExpanded);
+
+  const toggleExpand = (): void => {
+    if (bubble.getAttribute('data-expandable') !== 'true') return;
+    if (expandedTurnPrompts.has(job.job_id)) expandedTurnPrompts.delete(job.job_id);
+    else expandedTurnPrompts.add(job.job_id);
+    applyClampState(expandedTurnPrompts.has(job.job_id));
+  };
+
+  bubble.addEventListener('click', (e) => {
+    const sel = window.getSelection?.()?.toString();
+    if (sel && sel.length > 0) return;
+    if ((e.target as HTMLElement | null)?.closest('.bubble-files')) return;
+    toggleExpand();
+  });
+  bubble.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (bubble.getAttribute('data-expandable') !== 'true') return;
+    e.preventDefault();
+    toggleExpand();
+  });
+
+  bubble.append(textEl);
+
+  if (ctxFiles.length > 0) {
+    const foot = document.createElement('div');
+    foot.className = 'user-bubble-foot';
+    const filesBar = document.createElement('div');
+    filesBar.className = 'bubble-files';
+    for (const f of ctxFiles) {
+      const pill = document.createElement('span');
+      pill.className = 'file-pill';
+      pill.textContent = baseName(f);
+      pill.title = f;
+      filesBar.append(pill);
+    }
+    foot.append(filesBar);
+    bubble.append(foot);
+  }
+
+  const meta = document.createElement('div');
+  meta.className = 'user-bubble-meta';
+  const timeSpan = document.createElement('span');
+  timeSpan.textContent = formatRelativeTime(job.started_at_ms);
+  const copyBtn = document.createElement('button');
+  copyBtn.type = 'button';
+  copyBtn.className = 'subtle-action-btn icon-action-btn';
+  copyBtn.title = 'Copy prompt';
+  copyBtn.setAttribute('aria-label', 'Copy prompt');
+  copyBtn.append(createCopyIconSvg(false));
+  copyBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (cleanPrompt) void copyText(cleanPrompt, copyBtn, 'Prompt');
+  });
+  meta.append(timeSpan, copyBtn);
+
+  wrap.append(bubble, meta);
+  return wrap;
+}
+
+function appendTurnAssistantNodes(
+  target: DocumentFragment | HTMLElement,
+  job: JobDetail,
+  events: StreamEvent[],
+  animateNew: boolean,
+): { blocks: ThreadBlock[]; hasMessage: boolean; hasError: boolean } {
+  const isActive = job.status === 'running' || job.status === 'queued';
+  const blocks = buildThreadBlocks(events, job);
+  const lastRawEvent = events.at(-1);
   const idleLabel = lastRawEvent?.kind === 'thinking' ? 'Thinking' : 'Working';
-  const animateNew = renderedStepKeys.size > 0;
-  const frag = document.createDocumentFragment();
 
   let hasMessage = false;
   let hasError = false;
 
   if (isActive) {
-    // Active turn: NO "Worked for" wrapper; render tool groups & intermediate prose directly.
     blocks.forEach((block, idx) => {
       if (block.kind === 'work') {
         const isLiveTail = idx === blocks.length - 1;
-        frag.append(buildToolGroupElement(block, job, isLiveTail, isLiveTail, idleLabel, animateNew));
+        target.append(buildToolGroupElement(block, job, isLiveTail, isLiveTail, idleLabel, animateNew));
       } else if (block.kind === 'message') {
         hasMessage = true;
-        frag.append(buildAssistantTurn(block.text));
+        target.append(buildAssistantTurn(block.text));
       } else if (block.kind === 'error') {
         hasError = true;
         const errDiv = document.createElement('div');
         errDiv.className = 'error-callout';
         errDiv.textContent = block.text;
-        frag.append(errDiv);
+        target.append(errDiv);
       }
     });
 
@@ -2127,10 +2238,9 @@ function renderThread(job: JobDetail, force = false): void {
           true,
         ),
       );
-      frag.append(line);
+      target.append(line);
     }
   } else {
-    // Done turn: pop final message as tailMessage outside; wrap all remaining body blocks in ONE "Worked for" collapsible.
     let bodyBlocks = blocks;
     let tailMessage: string | null = null;
     if (blocks.length > 0 && blocks[blocks.length - 1].kind === 'message') {
@@ -2171,7 +2281,7 @@ function renderThread(job: JobDetail, force = false): void {
       workedLbl.className = 'agy-trigger-label';
       workedLbl.textContent = `Worked for ${formatWorkedDuration(job.elapsed_seconds)}`;
 
-      frag.append(
+      target.append(
         buildCollapsible({
           key: `turn:${job.job_id}`,
           defaultOpen: false,
@@ -2183,19 +2293,85 @@ function renderThread(job: JobDetail, force = false): void {
     }
 
     if (tailMessage) {
-      frag.append(buildAssistantTurn(tailMessage));
+      target.append(buildAssistantTurn(tailMessage));
     }
     if (!hasError && job.error?.trim()) {
       hasError = true;
       const errDiv = document.createElement('div');
       errDiv.className = 'error-callout';
       errDiv.textContent = job.error.trim();
-      frag.append(errDiv);
+      target.append(errDiv);
     }
   }
 
+  return { blocks, hasMessage, hasError };
+}
+
+function renderThread(job: JobDetail, force = false): void {
+  const isActive = job.status === 'running' || job.status === 'queued';
+  const chain = findChainForJob(job.job_id);
+  const isMultiTurn = chain.length > 1;
+  const priorTurns = isMultiTurn
+    ? chain
+        .filter((entry) => entry.job_id !== job.job_id)
+        .map((entry) => chainTurnCache.get(entry.job_id))
+        .filter((cached): cached is { detail: JobDetail; events: StreamEvent[] } => Boolean(cached))
+    : [];
+
+  const priorSig = priorTurns
+    .map((t) => `${t.detail.job_id}:${t.detail.status}:${t.events.length}:${t.detail.final_output?.length ?? 0}`)
+    .join('|');
+  const sig = `${priorSig}||${job.job_id}:${job.status}:${loadedEvents.length}:${job.final_output?.length ?? 0}:${job.error ?? ''}`;
+  if (!force && sig === lastRenderedSignature) {
+    updateLiveTimers(job);
+    return;
+  }
+  lastRenderedSignature = sig;
+
+  const shouldStick = autoFollow;
+  const animateNew = renderedStepKeys.size > 0;
+  const frag = document.createDocumentFragment();
+
+  let latestBlocks: ThreadBlock[] = [];
+  let hasMessage = false;
+  let hasError = false;
+
+  if (isMultiTurn) {
+    // Render all turns of this session vertically inside one continuous conversation thread.
+    el.promptBubble.hidden = true;
+    const orderedTurns: Array<{ detail: JobDetail; events: StreamEvent[]; isCurrent: boolean }> = [];
+    for (const entry of chain) {
+      if (entry.job_id === job.job_id) {
+        orderedTurns.push({ detail: job, events: loadedEvents, isCurrent: true });
+      } else {
+        const cached = chainTurnCache.get(entry.job_id);
+        if (cached) {
+          orderedTurns.push({ detail: cached.detail, events: cached.events, isCurrent: false });
+        }
+      }
+    }
+    for (const turn of orderedTurns) {
+      const turnEl = document.createElement('div');
+      turnEl.className = 'thread-turn';
+      const bubble = buildUserBubbleElement(turn.detail);
+      if (bubble) turnEl.append(bubble);
+      const outcome = appendTurnAssistantNodes(turnEl, turn.detail, turn.events, turn.isCurrent && animateNew);
+      if (turn.isCurrent) {
+        latestBlocks = outcome.blocks;
+        hasMessage = outcome.hasMessage;
+        hasError = outcome.hasError;
+      }
+      frag.append(turnEl);
+    }
+  } else {
+    const outcome = appendTurnAssistantNodes(frag, job, loadedEvents, animateNew);
+    latestBlocks = outcome.blocks;
+    hasMessage = outcome.hasMessage;
+    hasError = outcome.hasError;
+  }
+
   el.eventStream.replaceChildren(frag);
-  renderChangesBar(job, blocks);
+  renderChangesBar(job, latestBlocks);
 
   // Quiet AGY message action bar below finished response (hidden while still running)
   el.responseActions.hidden = isActive || (!hasMessage && !hasError);
@@ -2477,14 +2653,29 @@ function makeRolePill(role: 'execution' | 'advisor' | 'agent'): HTMLSpanElement 
   return pill;
 }
 
+function chainRepresentative(chain: JobSummary[]): JobSummary {
+  for (let i = chain.length - 1; i >= 0; i -= 1) {
+    const j = chain[i];
+    if (j.status === 'running' || j.status === 'queued') return j;
+  }
+  return chain[chain.length - 1];
+}
+
+function findChainForJob(jobId: string | null): JobSummary[] {
+  if (!jobId) return [];
+  const allChains = groupJobChains(jobs);
+  return allChains.find((c) => c.some((j) => j.job_id === jobId)) ?? [];
+}
+
 function buildRailItemButton(
-  job: JobSummary,
-  options: { childTurn?: number; showRole?: boolean } = {},
+  chain: JobSummary[],
+  options: { showRole?: boolean } = {},
 ): HTMLButtonElement {
+  const job = chainRepresentative(chain);
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'job-card';
-  if (job.job_id === selectedJobId) {
+  if (chain.some((entry) => entry.job_id === selectedJobId)) {
     btn.setAttribute('aria-current', 'true');
   }
   btn.addEventListener('click', () => {
@@ -2500,15 +2691,8 @@ function buildRailItemButton(
 
   const title = document.createElement('span');
   title.className = 'job-card-title';
-  const displayName = job.agent_name || job.label || job.job_id;
-  if (options.childTurn) {
-    const turnPill = document.createElement('span');
-    turnPill.className = 'org-turn-pill mono';
-    turnPill.textContent = `#${options.childTurn}`;
-    title.append(turnPill, document.createTextNode(displayName));
-  } else {
-    title.textContent = displayName;
-  }
+  const displayName = job.agent_name || chain[0]?.agent_name || job.label || job.job_id;
+  title.textContent = displayName;
 
   const sub = document.createElement('span');
   sub.className = 'job-card-sub org-worker-meta';
@@ -2516,10 +2700,7 @@ function buildRailItemButton(
     sub.append(makeRolePill(inferJobRole(job)));
   }
   const subParts = [job.model];
-  if (options.childTurn) {
-    subParts.push(job.steered_from_job_id ? 'steer' : 'resume');
-  }
-  if (job.worktree) subParts.push('wt');
+  if (job.worktree || chain.some((entry) => Boolean(entry.worktree))) subParts.push('wt');
   if (job.fallback_used) subParts.push('fallback');
   else if (job.status === 'running' && (job.idle_seconds ?? 0) >= 60) {
     subParts.push(`idle ${formatShortDuration(job.idle_seconds ?? 0)}`);
@@ -2532,9 +2713,13 @@ function buildRailItemButton(
   textWrap.append(title, sub);
   left.append(textWrap);
 
+  const isRunning = job.status === 'running' || job.status === 'queued';
+  const displaySeconds = isRunning
+    ? job.elapsed_seconds
+    : chain.reduce((sum, entry) => sum + (entry.elapsed_seconds || 0), 0);
   const elapsed = document.createElement('span');
   elapsed.className = 'job-card-elapsed mono';
-  elapsed.textContent = formatShortDuration(job.elapsed_seconds);
+  elapsed.textContent = formatShortDuration(displaySeconds);
 
   btn.append(left, elapsed);
   return btn;
@@ -2547,28 +2732,9 @@ function appendChainsToList(
 ): void {
   target.replaceChildren();
   for (const chain of chains) {
+    if (chain.length === 0) continue;
     const li = document.createElement('li');
-    if (chain.length === 1) {
-      li.append(buildRailItemButton(chain[0], { showRole: options.showRole }));
-      target.append(li);
-      continue;
-    }
-    li.className = 'job-chain';
-    li.append(buildRailItemButton(chain[0], { showRole: options.showRole }));
-    const childrenList = document.createElement('ul');
-    childrenList.className = 'job-chain-children';
-    childrenList.setAttribute('role', 'list');
-    for (let i = 1; i < chain.length; i += 1) {
-      const childLi = document.createElement('li');
-      childLi.append(
-        buildRailItemButton(chain[i], {
-          childTurn: i + 1,
-          showRole: options.showRole,
-        }),
-      );
-      childrenList.append(childLi);
-    }
-    li.append(childrenList);
+    li.append(buildRailItemButton(chain, { showRole: options.showRole }));
     target.append(li);
   }
 }
@@ -2640,6 +2806,7 @@ function renderOrgTree(visible: JobSummary[]): void {
   if (groups.length === 0) return;
 
   const activeTotal = visible.filter((j) => j.status === 'running' || j.status === 'queued').length;
+  const totalChains = groups.reduce((sum, g) => sum + groupJobChains(g.jobs).length, 0);
   const maxSlots = currentConfig?.maxWorkers ?? 10;
 
   // Compact summary header showing conversations & pool slots
@@ -2658,7 +2825,7 @@ function renderOrgTree(visible: JobSummary[]): void {
   const rootMeta = document.createElement('span');
   rootMeta.className = 'org-root-meta mono';
   rootMeta.textContent =
-    activeTotal > 0 ? `${activeTotal}/${maxSlots} active` : `${visible.length} workers`;
+    activeTotal > 0 ? `${activeTotal}/${maxSlots} active` : `${totalChains} worker${totalChains === 1 ? '' : 's'}`;
   root.append(rootLeft, rootMeta);
   el.orgTreeSection.append(root);
 
@@ -2710,11 +2877,12 @@ function renderOrgTree(visible: JobSummary[]): void {
 
     left.append(dot, icon, textCol);
 
+    const chains = groupJobChains(group.jobs);
     const right = document.createElement('div');
     right.className = 'org-agent-right';
     const countBadge = document.createElement('span');
     countBadge.className = 'rail-count';
-    countBadge.textContent = String(group.jobs.length);
+    countBadge.textContent = String(chains.length);
     const chevron = document.createElement('span');
     chevron.className = 'org-chevron';
     chevron.setAttribute('aria-hidden', 'true');
@@ -2729,7 +2897,6 @@ function renderOrgTree(visible: JobSummary[]): void {
     childrenUl.setAttribute('role', 'list');
     childrenUl.hidden = collapsed;
 
-    const chains = groupJobChains(group.jobs);
     chains.sort((a, b) => {
       const aActive = a.some((j) => j.status === 'running' || j.status === 'queued');
       const bActive = b.some((j) => j.status === 'running' || j.status === 'queued');
@@ -2777,31 +2944,22 @@ function renderDetailLineage(job: JobSummary): void {
 
   el.detailLineage.append(convNode, sep1, workerNode);
 
-  // Find sibling turns in the same session chain
-  const allChains = groupJobChains(jobs);
-  const myChain = allChains.find((c) => c.some((j) => j.job_id === job.job_id));
-  if (myChain && myChain.length > 1) {
-    const sep2 = document.createElement('span');
-    sep2.className = 'lineage-sep';
-    sep2.textContent = '›';
-    const turnsWrap = document.createElement('span');
-    turnsWrap.className = 'lineage-turns';
-    myChain.forEach((turn, idx) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'lineage-turn-btn mono';
-      btn.textContent = `#${idx + 1}`;
-      btn.title = turn.label || turn.job_id;
-      if (turn.job_id === job.job_id) {
-        btn.setAttribute('aria-current', 'true');
-      }
-      btn.addEventListener('click', () => {
-        if (turn.job_id !== selectedJobId) void selectJob(turn.job_id);
-      });
-      turnsWrap.append(btn);
-    });
-    el.detailLineage.append(sep2, turnsWrap);
-  } else if (job.session_id) {
+  if (job.sandbox) {
+    const sbPill = document.createElement('span');
+    sbPill.className = 'sandbox-pill';
+    sbPill.dataset.sandbox = job.sandbox;
+    sbPill.textContent =
+      job.sandbox === 'danger-full-access'
+        ? 'full-access'
+        : job.sandbox;
+    sbPill.title =
+      job.sandbox === 'danger-full-access'
+        ? 'Sandbox: danger-full-access (headless CLI approvals bypassed)'
+        : `Sandbox: ${job.sandbox}`;
+    el.detailLineage.append(sbPill);
+  }
+
+  if (job.session_id) {
     const sep2 = document.createElement('span');
     sep2.className = 'lineage-sep';
     sep2.textContent = '›';
@@ -2825,6 +2983,32 @@ function renderJobList(): void {
   el.railViewTree.setAttribute('aria-pressed', String(isTree));
   el.railViewList.setAttribute('aria-pressed', String(!isTree));
 
+  const railKey = JSON.stringify([
+    railViewMode,
+    selectedJobId,
+    searchQuery,
+    currentConfig?.maxWorkers ?? 10,
+    [...collapsedOrgNodes].sort(),
+    visible.map((j) => [
+      j.job_id,
+      j.status,
+      j.agent_name,
+      j.label,
+      j.model,
+      j.session_id,
+      j.conversation_id,
+      j.conversation_title,
+      j.worktree,
+      j.fallback_used,
+      formatShortDuration(j.elapsed_seconds),
+      j.status === 'running' && (j.idle_seconds ?? 0) >= 60 ? formatShortDuration(j.idle_seconds ?? 0) : '',
+    ]),
+  ]);
+  if (railKey === lastRailRenderKey) {
+    return;
+  }
+  lastRailRenderKey = railKey;
+
   if (isTree) {
     el.orgTreeSection.hidden = visible.length === 0;
     el.activeSection.hidden = true;
@@ -2841,15 +3025,12 @@ function renderJobList(): void {
       else recentChains.push(chain);
     }
 
-    const activeJobCount = activeChains.reduce((sum, c) => sum + c.length, 0);
-    const recentJobCount = recentChains.reduce((sum, c) => sum + c.length, 0);
-
     el.activeSection.hidden = activeChains.length === 0;
-    el.activeCountBadge.textContent = String(activeJobCount);
+    el.activeCountBadge.textContent = String(activeChains.length);
     appendChainsToList(el.activeJobList, activeChains, { showRole: true });
 
     el.recentSection.hidden = recentChains.length === 0;
-    el.recentCountBadge.textContent = String(recentJobCount);
+    el.recentCountBadge.textContent = String(recentChains.length);
     appendChainsToList(el.recentJobList, recentChains, { showRole: true });
   }
 
@@ -2900,11 +3081,12 @@ function renderDetailChrome(job: JobDetail): void {
   el.sendChatBtn.hidden = !canSendChat;
   el.inlineSendBtn.hidden = !canSendChat;
 
-  // User prompt bubble (AGY 4-line fade clamp + click-to-expand + hover meta row)
+  // User prompt bubble (single-turn only; multi-turn threads render each turn's bubble inline)
+  const isMultiTurn = findChainForJob(job.job_id).length > 1;
   const cleanPrompt = stripContextHeader(job.prompt || job.prompt_preview || '');
   currentCleanPrompt = cleanPrompt;
   const ctxFiles = Array.isArray(job.context_files) ? job.context_files : [];
-  el.promptBubble.hidden = !cleanPrompt && ctxFiles.length === 0;
+  el.promptBubble.hidden = isMultiTurn || (!cleanPrompt && ctxFiles.length === 0);
   el.promptTime.textContent = formatRelativeTime(job.started_at_ms);
 
   const promptChromeKey = `${job.job_id}:${cleanPrompt}:${ctxFiles.join('\0')}:${promptExpanded}`;
@@ -2971,8 +3153,10 @@ function renderDetailChrome(job: JobDetail): void {
 }
 
 async function selectJob(jobId: string): Promise<void> {
-  if (selectedJobId !== jobId) {
-    selectedJobId = jobId;
+  const chain = findChainForJob(jobId);
+  const targetId = chain.length > 0 ? chainRepresentative(chain).job_id : jobId;
+  if (selectedJobId !== targetId) {
+    selectedJobId = targetId;
     loadedEvents = [];
     nextSeq = 0;
     autoFollow = true;
@@ -2982,6 +3166,7 @@ async function selectJob(jobId: string): Promise<void> {
     collapsibleState.clear();
     openSteps.clear();
     renderedStepKeys.clear();
+    expandedTurnPrompts.clear();
     liveScroll = { key: '', pinned: true, top: 0 };
     el.eventStream.replaceChildren();
     lastTimelineScrollTop = 0;
@@ -3001,11 +3186,35 @@ async function selectJob(jobId: string): Promise<void> {
 
 async function refreshSelectedJob(): Promise<void> {
   if (!selectedJobId) return;
+  const requestedId = selectedJobId;
+  const chain = findChainForJob(requestedId);
+  if (chain.length > 1) {
+    // Load any uncached prior turns sequentially to stay well below the 4-concurrent-call host limit.
+    for (const entry of chain) {
+      if (entry.job_id === requestedId) continue;
+      const cached = chainTurnCache.get(entry.job_id);
+      const cachedTerminal =
+        cached && cached.detail.status !== 'running' && cached.detail.status !== 'queued';
+      if (cachedTerminal) continue;
+      const priorData = await callAppTool<{ job?: JobDetail; events?: StreamEvent[] }>('app_get_job', {
+        job_id: entry.job_id,
+        since_seq: 0,
+      });
+      if (selectedJobId !== requestedId) return;
+      if (priorData?.job) {
+        chainTurnCache.set(entry.job_id, {
+          detail: priorData.job,
+          events: Array.isArray(priorData.events) ? priorData.events : [],
+        });
+      }
+    }
+  }
+
   const data = await callAppTool<{ job?: JobDetail; events?: StreamEvent[]; next_seq?: number }>('app_get_job', {
-    job_id: selectedJobId,
+    job_id: requestedId,
     since_seq: nextSeq,
   });
-  if (!data?.job) return;
+  if (selectedJobId !== requestedId || !data?.job) return;
   selectedDetail = data.job;
   renderDetailChrome(data.job);
   if (Array.isArray(data.events) && data.events.length > 0) {
@@ -3020,6 +3229,7 @@ async function refreshSelectedJob(): Promise<void> {
   if (typeof data.next_seq === 'number') {
     nextSeq = Math.max(nextSeq, data.next_seq);
   }
+  chainTurnCache.set(data.job.job_id, { detail: data.job, events: [...loadedEvents] });
   renderThread(data.job);
 }
 
@@ -3027,21 +3237,44 @@ function applyJobList(nextJobs: JobSummary[]): void {
   jobs = nextJobs;
   if (!selectedJobId && jobs.length > 0) {
     const firstActive = jobs.find((j) => j.status === 'running' || j.status === 'queued');
-    selectedJobId = (firstActive || jobs[0]).job_id;
-  } else if (selectedJobId && !jobs.some((j) => j.job_id === selectedJobId)) {
-    selectedJobId = jobs.length > 0 ? jobs[0].job_id : null;
-    loadedEvents = [];
-    nextSeq = 0;
-    lastRenderedSignature = '';
-    el.eventStream.replaceChildren();
-    if (!selectedJobId) {
-      selectedDetail = null;
-      el.detailEmpty.hidden = false;
-      el.detailBody.hidden = true;
-      el.topbarDivider.hidden = true;
-      el.topbarJobTitle.hidden = true;
-      el.moreActionsMenu.hidden = true;
-      el.cancelBtn.hidden = true;
+    const initialId = (firstActive || jobs[0]).job_id;
+    const chain = findChainForJob(initialId);
+    selectedJobId = chain.length > 0 ? chainRepresentative(chain).job_id : initialId;
+  } else if (selectedJobId) {
+    if (!jobs.some((j) => j.job_id === selectedJobId)) {
+      selectedJobId = jobs.length > 0 ? jobs[0].job_id : null;
+      loadedEvents = [];
+      nextSeq = 0;
+      lastRenderedSignature = '';
+      el.eventStream.replaceChildren();
+      if (!selectedJobId) {
+        selectedDetail = null;
+        el.detailEmpty.hidden = false;
+        el.detailBody.hidden = true;
+        el.topbarDivider.hidden = true;
+        el.topbarJobTitle.hidden = true;
+        el.moreActionsMenu.hidden = true;
+        el.cancelBtn.hidden = true;
+      }
+    } else {
+      // If a newer turn (steer/resume) joined the currently viewed session chain, follow it seamlessly.
+      const chain = findChainForJob(selectedJobId);
+      if (chain.length > 1) {
+        const rep = chainRepresentative(chain);
+        if (rep.job_id !== selectedJobId) {
+          if (selectedDetail) {
+            chainTurnCache.set(selectedDetail.job_id, {
+              detail: selectedDetail,
+              events: [...loadedEvents],
+            });
+          }
+          selectedJobId = rep.job_id;
+          loadedEvents = [];
+          nextSeq = 0;
+          lastRenderedSignature = '';
+          lastPromptChromeKey = '';
+        }
+      }
     }
   }
   renderJobList();
@@ -3058,8 +3291,10 @@ function applyRequestedFocus(focusJobId?: string | null, focusSeq?: number): boo
   if (activeTab !== 'workers') {
     switchMainTab('workers');
   }
-  if (selectedJobId !== focusJobId) {
-    void selectJob(focusJobId);
+  const chain = findChainForJob(focusJobId);
+  const targetId = chain.length > 0 ? chainRepresentative(chain).job_id : focusJobId;
+  if (selectedJobId !== targetId) {
+    void selectJob(targetId);
     return true;
   }
   return false;
@@ -3135,13 +3370,13 @@ const STOCK_NATIVE_HARNESS_IDS = new Set<string>([
 ]);
 
 const STOCK_MODEL_KEYS = new Set<string>([
-  'pi-deepseek-flash\0pi\0magpie/deepseek-flash',
-  'codex-astra\0codex\0gpt-6.3-astra',
-  'codex-sol\0codex\0gpt-6.2-sol',
+  'pi-default\0pi\0default',
+  'codex-default\0codex\0default',
   'claude-sonnet\0claude\0sonnet',
+  'claude-opus\0claude\0opus',
   'gemini-pro\0gemini\0gemini-2.5-pro',
   'opencode-default\0opencode\0default',
-  'dsh-deepseek-flash\0dsh\0deepseek-official/deepseek-flash',
+  'dsh-default\0dsh\0deepseek-official/deepseek-chat',
   'copilot-default\0copilot\0default',
   'cursor-auto\0cursor\0auto',
   'qwen-coder\0qwen\0default',
@@ -3265,7 +3500,7 @@ const NATIVE_HARNESS_PRESETS: readonly HarnessPreset[] = [
     label: 'Pi CLI',
     idBase: 'pi',
     harness: { type: 'pi', displayName: 'Pi CLI', enabled: true },
-    model: { id: 'pi-deepseek-flash', label: 'Pi · DeepSeek Flash', model: 'magpie/deepseek-flash', aliases: ['magpie/deepseek-flash', 'deepseek-flash'], role: 'execution', supportedEfforts: ['low', 'high', 'max'], defaultEffort: 'high' },
+    model: { id: 'pi-default', label: 'Pi · Default', model: 'default', aliases: ['pi-default'], role: 'execution', supportedEfforts: ['low', 'high', 'max'], defaultEffort: 'high' },
   },
   {
     key: 'native:codex',
@@ -3273,7 +3508,7 @@ const NATIVE_HARNESS_PRESETS: readonly HarnessPreset[] = [
     label: 'Codex CLI',
     idBase: 'codex',
     harness: { type: 'codex', displayName: 'Codex CLI', enabled: true },
-    model: { id: 'codex-sol', label: 'Codex · GPT-6.2 Sol', model: 'gpt-6.2-sol', aliases: ['gpt-6.2-sol'], role: 'both', supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'medium' },
+    model: { id: 'codex-default', label: 'Codex · Default', model: 'default', aliases: ['codex-default'], role: 'both', supportedEfforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium' },
   },
   {
     key: 'native:claude',
@@ -3692,6 +3927,62 @@ function renderHarnessesEditor(cfg: UserConfig): void {
 
     body.append(grid);
 
+    if (h.type === 'dsh') {
+      const dshOpts = document.createElement('div');
+      dshOpts.className = 'switch-stack';
+      const makeDshToggle = (
+        id: string,
+        titleText: string,
+        descText: string,
+        checked: boolean,
+        onChange: (v: boolean) => void,
+      ) => {
+        const lbl = document.createElement('label');
+        lbl.className = 'inline-switch-row';
+        const txt = document.createElement('span');
+        txt.className = 'switch-text';
+        const t = document.createElement('span');
+        t.className = 'switch-title';
+        t.textContent = titleText;
+        const d = document.createElement('span');
+        d.className = 'switch-desc';
+        d.textContent = descText;
+        txt.append(t, d);
+        const inp = document.createElement('input');
+        inp.type = 'checkbox';
+        inp.id = id;
+        inp.className = 'toggle-switch';
+        inp.checked = checked;
+        inp.addEventListener('change', () => {
+          onChange(inp.checked);
+          syncRawJson();
+        });
+        lbl.append(txt, inp);
+        return lbl;
+      };
+      dshOpts.append(
+        makeDshToggle(
+          `h-dsh-creds-${h.id}`,
+          'Inherit local ~/.dsh credentials',
+          'Opt-in: enable local ~/.dsh/.credentials.yaml in headless DSH runs',
+          h.inheritLocalCredentials === true,
+          (v) => {
+            h.inheritLocalCredentials = v || undefined;
+          },
+        ),
+        makeDshToggle(
+          `h-dsh-desktop-${h.id}`,
+          'Inherit desktop llm-pi-ai providers',
+          'Opt-in: copy llm-pi-ai provider config from ~/.dsh/profiles/desktop/cordis.patch.yml',
+          h.inheritDesktopProviders === true,
+          (v) => {
+            h.inheritDesktopProviders = v || undefined;
+          },
+        ),
+      );
+      body.append(dshOpts);
+    }
+
     const canRemove = h.type === 'custom' || h.type === 'acp' || h.userAdded === true;
     if (canRemove) {
       const foot = document.createElement('div');
@@ -3926,6 +4217,7 @@ function renderSettings(cfg: UserConfig): void {
   settingsRendered = true;
   el.copyConfigPathBtn.textContent = currentConfigPath || 'config.json';
   el.cfgMaxWorkers.value = String(cfg.maxWorkers);
+  el.cfgDefaultSandbox.value = cfg.defaultSandbox || 'workspace-write';
   el.cfgTimeout.value = String(cfg.defaultTimeoutSeconds);
   el.cfgPersistentTimeout.value = String(cfg.persistentTimeoutSeconds);
   el.cfgIdleTimeout.value = String(cfg.defaultIdleTimeoutSeconds ?? 0);
@@ -3981,13 +4273,12 @@ function refreshSettingsDetectionViews(cfg: UserConfig): void {
 }
 
 async function loadSettings(options: { force?: boolean } = {}): Promise<void> {
-  // Render the saved config immediately; CLI probe and model discovery results
-  // progressively refine badges and visibility when they land (server-side cached).
+  // Render the saved config immediately; auto-probe ONLY enabled CLIs.
+  // Scanning disabled CLIs or local model catalogs runs only on explicit user action.
   const force = options.force === true;
   const seq = ++settingsLoadSeq;
   const needConfig = !currentConfig || force;
   const needProbes = force || !probesLoaded;
-  const needDiscovery = force || !discoveryLoaded;
 
   if (!needConfig && currentConfig && !settingsRendered) {
     renderSettings(currentConfig);
@@ -3998,9 +4289,6 @@ async function loadSettings(options: { force?: boolean } = {}): Promise<void> {
     : Promise.resolve(null);
   const probeP = needProbes
     ? callAppTool<{ probes?: ProbeResult[] }>('app_probe_harnesses', force ? { force: true } : {})
-    : Promise.resolve(null);
-  const discP = needDiscovery
-    ? callAppTool<ModelDiscoveryResult>('app_discover_models', force ? { force: true } : {})
     : Promise.resolve(null);
 
   const cfgDone = cfgP.then((cfg) => {
@@ -4022,16 +4310,9 @@ async function loadSettings(options: { force?: boolean } = {}): Promise<void> {
     probesLoaded = true;
     await applyDetectionUpdate();
   });
-  const discDone = discP.then(async (res) => {
-    if (seq !== settingsLoadSeq || !res || !Array.isArray(res.models)) return;
-    discoveredModels = res.models;
-    discoveredHarnesses = Array.isArray(res.harnesses) ? res.harnesses : [];
-    discoveryLoaded = true;
-    await applyDetectionUpdate();
-  });
 
-  await Promise.allSettled([cfgDone, probeDone, discDone]);
-  if (seq === settingsLoadSeq && (probesLoaded || discoveryLoaded)) {
+  await Promise.allSettled([cfgDone, probeDone]);
+  if (seq === settingsLoadSeq && probesLoaded) {
     settingsMetaLoaded = true;
   }
 }
@@ -4040,7 +4321,10 @@ async function runProbes(): Promise<void> {
   el.probeAllBtn.disabled = true;
   el.probeAllBtn.textContent = 'Probing...';
   try {
-    const data = await callAppTool<{ probes?: ProbeResult[] }>('app_probe_harnesses', { force: true });
+    const data = await callAppTool<{ probes?: ProbeResult[] }>('app_probe_harnesses', {
+      force: true,
+      include_disabled: true,
+    });
     if (data?.probes) {
       probesById = new Map(data.probes.map((p) => [p.id, p]));
       probesLoaded = true;
@@ -4763,6 +5047,8 @@ el.refreshBtn.addEventListener('click', () => {
 
 el.clearBtn.addEventListener('click', async () => {
   await callAppTool('app_clear_finished', {});
+  chainTurnCache.clear();
+  lastRailRenderKey = '';
   announce('Cleared finished sessions');
   await refreshAll();
 });
@@ -5287,8 +5573,9 @@ el.settingsForm.addEventListener('submit', (e) => {
   e.preventDefault();
   if (!currentConfig) return;
   currentConfig.maxWorkers = Math.max(1, Math.min(32, Number(el.cfgMaxWorkers.value) || 10));
-  currentConfig.defaultTimeoutSeconds = Math.max(10, Number(el.cfgTimeout.value) || 600);
-  currentConfig.persistentTimeoutSeconds = Math.max(60, Number(el.cfgPersistentTimeout.value) || 3600);
+  currentConfig.defaultSandbox = (el.cfgDefaultSandbox.value as 'read-only' | 'workspace-write' | 'danger-full-access') || 'workspace-write';
+  currentConfig.defaultTimeoutSeconds = Math.max(0, Math.min(86400, Number(el.cfgTimeout.value) || 0));
+  currentConfig.persistentTimeoutSeconds = Math.max(0, Math.min(86400, Number(el.cfgPersistentTimeout.value) || 0));
   currentConfig.defaultIdleTimeoutSeconds = Math.max(0, Math.min(86400, Number(el.cfgIdleTimeout.value) || 0));
   currentConfig.defaultExecutionProfile = el.cfgDefaultExec.value;
   currentConfig.defaultAdvisorProfile = el.cfgDefaultAdvisor.value;
@@ -5362,7 +5649,7 @@ el.railViewList.addEventListener('click', () => {
 
 async function bootstrapLightConfig(): Promise<void> {
   if (currentConfig) return;
-  const data = await callAppTool<{ config?: UserConfig; config_path?: string }>('app_get_config', { prewarm: true });
+  const data = await callAppTool<{ config?: UserConfig; config_path?: string }>('app_get_config', {});
   if (data?.config && !currentConfig) {
     currentConfig = structuredClone(data.config);
     currentConfigPath = data.config_path || '';

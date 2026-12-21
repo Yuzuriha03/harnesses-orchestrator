@@ -404,6 +404,7 @@ export class Job implements StreamSink {
       conversation_title: this.conversation_title,
       role: this.role,
       agent_name: this.agent_name,
+      sandbox: this.originSandbox ?? null,
       run_started_at_ms: this.run_started_at_ms,
       first_token_at_ms: this.first_token_at_ms,
       generation_ms: genMs,
@@ -426,7 +427,15 @@ export class Job implements StreamSink {
     return detail;
   }
 
-  historySnapshot(): JobSnapshot {
+  historySnapshot(
+    options: { persistThinking?: boolean } = {},
+  ): JobSnapshot {
+    const persistThinking = options.persistThinking === true;
+    const snapshotEvents = persistThinking
+      ? this.events.map((event) => ({ ...event }))
+      : this.events
+          .filter((event) => event.kind !== "thinking")
+          .map((event) => ({ ...event }));
     return {
       job_id: this.job_id,
       label: this.label,
@@ -448,7 +457,7 @@ export class Job implements StreamSink {
       prompt: this.prompt,
       final_output: this.final_output,
       error: this.error,
-      events: this.events.map((event) => ({ ...event })),
+      events: snapshotEvents,
       pending_followups: this.pendingFollowups.length,
       steered_to_job_id: this.steered_to_job_id,
       steered_from_job_id: this.steered_from_job_id,
@@ -525,6 +534,7 @@ export interface JobManagerOptions {
   history?: HistoryStore;
   isHistoryEnabled?: () => boolean;
   redactSecrets?: () => string[];
+  persistThinking?: () => boolean;
   maxHistoryJobs?: number;
   onJobTerminal?: (job: Job) => void;
 }
@@ -560,6 +570,7 @@ export class JobManager {
   private readonly env: NodeJS.ProcessEnv;
   private isHistoryEnabled: (() => boolean) | undefined;
   private redactSecrets: (() => string[]) | undefined;
+  private persistThinkingProvider: (() => boolean) | undefined;
   private readonly activeRuns = new Map<string, Promise<void>>();
   private orderCounter = 0;
   private onJobTerminal: ((job: Job) => void) | undefined;
@@ -575,6 +586,7 @@ export class JobManager {
     this.history = options.history;
     this.isHistoryEnabled = options.isHistoryEnabled;
     this.redactSecrets = options.redactSecrets;
+    this.persistThinkingProvider = options.persistThinking;
     if (this.history && this.isHistoryEnabled) {
       this.history.setEnabledPredicate(this.isHistoryEnabled);
     }
@@ -607,6 +619,10 @@ export class JobManager {
 
   setRedactionSecretsProvider(fn: (() => string[]) | undefined): void {
     this.redactSecrets = fn;
+  }
+
+  setPersistThinkingProvider(fn: (() => boolean) | undefined): void {
+    this.persistThinkingProvider = fn;
   }
 
   get size(): number {
@@ -753,6 +769,12 @@ export class JobManager {
 
   exportHistorySnapshots(limit: number = this.maxHistoryJobs): JobSnapshot[] {
     const secrets = this.redactSecrets?.() ?? [];
+    let persistThinking = false;
+    try {
+      persistThinking = this.persistThinkingProvider?.() === true;
+    } catch {
+      persistThinking = false;
+    }
     return [...this.jobs.values()]
       .filter((job) => isTerminalStatus(job.status))
       .sort((a, b) => {
@@ -761,7 +783,12 @@ export class JobManager {
         return bFinished - aFinished;
       })
       .slice(0, this.maxHistoryJobs)
-      .map((job) => redactSnapshotSecrets(job.historySnapshot(), secrets))
+      .map((job) =>
+        redactSnapshotSecrets(
+          job.historySnapshot({ persistThinking }),
+          secrets,
+        ),
+      )
       .slice(0, Math.max(1, limit));
   }
 

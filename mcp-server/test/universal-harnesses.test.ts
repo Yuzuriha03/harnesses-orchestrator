@@ -222,10 +222,10 @@ test("UserConfig generates defaults and returns independent clones", () => {
 
   assert.equal(config.version, 1);
   assert.equal(config.maxWorkers, 4);
-  assert.equal(config.defaultTimeoutSeconds, 600);
-  assert.equal(config.persistentTimeoutSeconds, 3600);
-  assert.equal(config.defaultExecutionProfile, "pi-deepseek-flash");
-  assert.equal(config.defaultAdvisorProfile, "codex-astra");
+  assert.equal(config.defaultTimeoutSeconds, 0);
+  assert.equal(config.persistentTimeoutSeconds, 0);
+  assert.equal(config.defaultExecutionProfile, "codex-default");
+  assert.equal(config.defaultAdvisorProfile, "claude-opus");
   assert.equal(config.persistHistory, true);
   assert.equal(config.policy.advisorReviewMode, "selective");
   assert.equal(config.policy.advisorDefaultEffort, "medium");
@@ -248,7 +248,7 @@ test("UserConfig generates defaults and returns independent clones", () => {
   );
   assert.equal(config.harnesses.pi?.enabled, true);
   assert.equal(config.harnesses.codex?.enabled, true);
-  assert.equal(config.harnesses.claude?.enabled, false);
+  assert.equal(config.harnesses.claude?.enabled, true);
   assert.equal(config.harnesses.gemini?.enabled, false);
   assert.equal(config.harnesses.opencode?.enabled, false);
   assert.equal(config.models.length, DEFAULT_MODELS.length);
@@ -299,7 +299,7 @@ test("UserConfig validation rejects bad maxWorkers, missing harness refs, and du
   };
   assert.throws(
     () => validateUserConfig(duplicateModels),
-    /duplicate model id 'pi-deepseek-flash'/,
+    /duplicate model id 'pi-default'/,
   );
 
   assert.throws(() => parseUserConfigJson("{not json"), /Invalid user config JSON/);
@@ -316,19 +316,19 @@ test("legacy review role and defaultReviewProfile migrate to advisor", () => {
     const legacy = JSON.parse(JSON.stringify(base)) as Record<string, any>;
     delete legacy.policy;
     delete legacy.defaultAdvisorProfile;
-    legacy.defaultReviewProfile = "codex-astra";
+    legacy.defaultReviewProfile = "codex-default";
     legacy.models = legacy.models.map((model: Record<string, any>) =>
-      model.id === "codex-astra" ? { ...model, role: "review" } : model,
+      model.id === "codex-default" ? { ...model, role: "review" } : model,
     );
 
     const normalized = validateUserConfig(legacy);
-    assert.equal(normalized.defaultAdvisorProfile, "codex-astra");
+    assert.equal(normalized.defaultAdvisorProfile, "codex-default");
     assert.equal(
       Object.prototype.hasOwnProperty.call(normalized, "defaultReviewProfile"),
       false,
     );
     assert.equal(
-      normalized.models.find((model) => model.id === "codex-astra")?.role,
+      normalized.models.find((model) => model.id === "codex-default")?.role,
       "advisor",
     );
     assert.deepEqual(normalized.policy, base.policy);
@@ -340,15 +340,15 @@ test("legacy review role and defaultReviewProfile migrate to advisor", () => {
     // Saving a legacy object writes canonical role/defaultAdvisorProfile fields.
     const configPath = path.join(dir, "config.json");
     const saved = saveUserConfig(legacy, { configPath });
-    assert.equal(saved.config.defaultAdvisorProfile, "codex-astra");
+    assert.equal(saved.config.defaultAdvisorProfile, "codex-default");
     const onDisk = JSON.parse(fs.readFileSync(configPath, "utf8"));
-    assert.equal(onDisk.defaultAdvisorProfile, "codex-astra");
+    assert.equal(onDisk.defaultAdvisorProfile, "codex-default");
     assert.equal(
       Object.prototype.hasOwnProperty.call(onDisk, "defaultReviewProfile"),
       false,
     );
     assert.equal(
-      onDisk.models.find((model: Record<string, any>) => model.id === "codex-astra")
+      onDisk.models.find((model: Record<string, any>) => model.id === "codex-default")
         .role,
       "advisor",
     );
@@ -446,12 +446,12 @@ test("DispatchPolicy defaults, strict validation, and save/reload via app_save_c
   try {
     const initial = await callTool(server, 1, "app_get_config");
     const initialConfig = initial.structuredContent.config as UserConfig;
-    assert.equal(initialConfig.defaultAdvisorProfile, "codex-astra");
+    assert.equal(initialConfig.defaultAdvisorProfile, "claude-opus");
     assert.deepEqual(initialConfig.policy, base.policy);
 
     const edited = structuredClone(initialConfig);
-    edited.defaultExecutionProfile = "codex-sol";
-    edited.defaultAdvisorProfile = "codex-astra";
+    edited.defaultExecutionProfile = "claude-sonnet";
+    edited.defaultAdvisorProfile = "claude-opus";
     edited.policy = {
       ...edited.policy,
       advisorReviewMode: "always",
@@ -470,18 +470,18 @@ test("DispatchPolicy defaults, strict validation, and save/reload via app_save_c
     });
     assert.notEqual(saved.isError, true, saved.content?.[0]?.text);
     assert.deepEqual(saved.structuredContent.config.policy, edited.policy);
-    assert.equal(saved.structuredContent.config.defaultAdvisorProfile, "codex-astra");
-    assert.equal(saved.structuredContent.config.defaultExecutionProfile, "codex-sol");
+    assert.equal(saved.structuredContent.config.defaultAdvisorProfile, "claude-opus");
+    assert.equal(saved.structuredContent.config.defaultExecutionProfile, "claude-sonnet");
 
     const onDisk = JSON.parse(
       fs.readFileSync(path.join(dir, "config.json"), "utf8"),
     );
     assert.deepEqual(onDisk.policy, edited.policy);
-    assert.equal(onDisk.defaultAdvisorProfile, "codex-astra");
+    assert.equal(onDisk.defaultAdvisorProfile, "claude-opus");
 
     const fetched = await callTool(server, 3, "app_get_config");
     assert.deepEqual(fetched.structuredContent.config.policy, edited.policy);
-    assert.equal(fetched.structuredContent.config.defaultAdvisorProfile, "codex-astra");
+    assert.equal(fetched.structuredContent.config.defaultAdvisorProfile, "claude-opus");
 
     const invalid = structuredClone(edited);
     invalid.policy.advisorMaxRetries = 4;
@@ -528,7 +528,7 @@ test("UserConfig atomic save writes no temp file and ConfigStore hot-reloads on 
     const onDisk = store.getConfig();
     onDisk.maxWorkers = 1;
     onDisk.defaultTimeoutSeconds = 123;
-    onDisk.defaultExecutionProfile = "codex-sol";
+    onDisk.defaultExecutionProfile = "claude-sonnet";
     atomicWriteFileSync(configPath, `${JSON.stringify(onDisk, null, 2)}\n`);
     const future = new Date(Date.now() + 5_000);
     fs.utimesSync(configPath, future, future);
@@ -536,7 +536,7 @@ test("UserConfig atomic save writes no temp file and ConfigStore hot-reloads on 
     const reloaded = store.getConfig();
     assert.equal(reloaded.maxWorkers, 1);
     assert.equal(reloaded.defaultTimeoutSeconds, 123);
-    assert.equal(reloaded.defaultExecutionProfile, "codex-sol");
+    assert.equal(reloaded.defaultExecutionProfile, "claude-sonnet");
     assert.equal(store.getLastError(), null);
 
     // Corrupt config on disk: keep last known-good config and record error.
@@ -572,7 +572,7 @@ test("app_get_config, app_save_config, and app_reset_config work through RPC", a
     assert.equal(initialData.config.version, 1);
     assert.equal(
       initialData.config.defaultExecutionProfile,
-      "pi-deepseek-flash",
+      "codex-default",
     );
     assert.equal(fs.existsSync(path.join(dir, "config.json")), false);
 
@@ -622,8 +622,8 @@ test("app_get_config, app_save_config, and app_reset_config work through RPC", a
     const resetData = reset.structuredContent as Record<string, any>;
     assert.equal(resetData.ok, true);
     assert.equal(resetData.config.maxWorkers, getMaxWorkers(env));
-    assert.equal(resetData.config.defaultTimeoutSeconds, 600);
-    assert.equal(resetData.config.harnesses.claude.enabled, false);
+    assert.equal(resetData.config.defaultTimeoutSeconds, 0);
+    assert.equal(resetData.config.harnesses.claude.enabled, true);
     assert.equal(server.manager.semaphore.max, getMaxWorkers(env));
     assert.equal(
       JSON.parse(fs.readFileSync(path.join(dir, "config.json"), "utf8"))
@@ -1053,6 +1053,7 @@ test("prepareExec/prepareResume wire universal harnesses with shell-free argv an
     assert.ok(resumeCmd.includes("--custom-extra"));
 
     const disabledConfig = defaultUserConfig({});
+    disabledConfig.harnesses.claude!.enabled = false;
     assert.throws(
       () =>
         prepareExec(
@@ -1519,8 +1520,9 @@ test("ListHarnesses lists enabled harnesses/models/defaults and never leaks env 
     assert.notEqual(result.isError, true);
     const structured = result.structuredContent as Record<string, any>;
     assert.equal(structured.maxWorkers, 3);
-    assert.equal(structured.defaultExecutionProfile, "pi-deepseek-flash");
-    assert.equal(structured.defaultAdvisorProfile, "codex-astra");
+    assert.equal(structured.defaultExecutionProfile, "codex-default");
+    assert.equal(structured.defaultAdvisorProfile, "claude-opus");
+    assert.equal(structured.defaultSandbox, "workspace-write");
     assert.equal(structured.policy.advisorReviewMode, "selective");
     assert.equal(structured.policy.advisorDefaultEffort, "medium");
     assert.equal(structured.policy.advisorMaxProactiveEffort, "xhigh");
@@ -1577,15 +1579,15 @@ test("ListHarnesses lists enabled harnesses/models/defaults and never leaks env 
         `ListHarnesses must not return models for disabled harness ${model.harness}`,
       );
     }
-    const astra = models.find((model) => model.id === "codex-astra");
-    assert.ok(astra);
-    assert.equal(astra?.harness, "codex");
-    assert.equal(astra?.model, "gpt-6.3-astra");
-    assert.equal(astra?.role, "advisor");
-    assert.equal(astra?.defaultEffort, "medium");
-    assert.deepEqual(astra?.userGatedEfforts, ["max", "ultra", "persistent"]);
-    assert.ok(astra?.aliases.includes("gpt-6.3-astra"));
-    assert.ok(astra?.supportedEfforts.includes("persistent"));
+    const codexDefault = models.find((model) => model.id === "codex-default");
+    assert.ok(codexDefault);
+    assert.equal(codexDefault?.harness, "codex");
+    assert.equal(codexDefault?.model, "gpt-5.4");
+    assert.equal(codexDefault?.role, "both");
+    assert.equal(codexDefault?.defaultEffort, "medium");
+    assert.deepEqual(codexDefault?.userGatedEfforts, ["max", "ultra", "persistent"]);
+    assert.ok(codexDefault?.aliases.includes("gpt-5.4"));
+    assert.ok(codexDefault?.supportedEfforts.includes("persistent"));
 
     const serialized = JSON.stringify(result);
     const text = result.content[0].text as string;
@@ -1649,7 +1651,7 @@ test("app_probe_harnesses reports configured and missing commands", async () => 
     const probes = allResult.structuredContent.probes as Array<
       Record<string, any>
     >;
-    assert.equal(probes.length, 2);
+    assert.equal(probes.length, 1, "default probe must only include enabled harnesses");
 
     const ok = probes.find((probe) => probe.id === "probe-ok");
     assert.ok(ok);
@@ -1663,7 +1665,14 @@ test("app_probe_harnesses reports configured and missing commands", async () => 
     );
     assert.match(String(ok?.version), /^v?\d+\./);
 
-    const missing = probes.find((probe) => probe.id === "probe-missing");
+    const withDisabled = await callTool(server, 1, "app_probe_harnesses", {
+      include_disabled: true,
+    });
+    const allProbes = withDisabled.structuredContent.probes as Array<
+      Record<string, any>
+    >;
+    assert.equal(allProbes.length, 2);
+    const missing = allProbes.find((probe) => probe.id === "probe-missing");
     assert.ok(missing);
     assert.equal(missing?.installed, false);
     assert.equal(missing?.enabled, false);
@@ -2876,7 +2885,11 @@ test("OpenCode omits -m for empty or default models and keeps it for real models
   assert.equal(withModel[modelIndex + 1], "anthropic/claude-sonnet");
   const config = customTestConfig();
   const prep = prepareExec(
-    { prompt: "hello opencode", harness: "opencode" },
+    {
+      prompt: "hello opencode",
+      harness: "opencode",
+      sandbox: "danger-full-access",
+    },
     {},
     config,
   );

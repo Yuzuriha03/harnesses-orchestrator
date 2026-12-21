@@ -30,7 +30,7 @@ import { errorMessage } from "./util.ts";
 
 const PIPE_CLOSE_GRACE_MS = 500;
 const ACP_DONE_GRACE_MS = 250;
-const ACTIVE_EXTEND_WINDOW_MS = 60_000;
+const ACTIVE_EXTEND_WINDOW_MS = 300_000;
 const ACTIVE_EXTEND_SLICE_MS = 300_000;
 
 interface ParserLike {
@@ -588,7 +588,7 @@ function runAcpJob(
     }
 
     const activeTimeoutCapMs =
-      Math.max(prep.timeoutSeconds, PERSISTENT_TIMEOUT_SECONDS) * 1000;
+      Math.max(prep.timeoutSeconds, PERSISTENT_TIMEOUT_SECONDS || 3600) * 1000;
     const scheduleAcpWallTimeout = (delayMs: number): void => {
       if (delayMs <= 0) return;
       timer = setTimeout(() => {
@@ -759,6 +759,8 @@ export function runPreparedJob(
         model: prep.model,
         effort: prep.reasoning_effort,
         env: spawnEnv,
+        inheritLocalCredentials: prep.inheritLocalCredentials === true,
+        inheritDesktopProviders: prep.inheritDesktopProviders === true,
       });
       fs.writeFileSync(outFile, overlay, {
         encoding: "utf8",
@@ -1122,7 +1124,7 @@ export function runPreparedJob(
     };
 
     const activeTimeoutCapMs =
-      Math.max(prep.timeoutSeconds, PERSISTENT_TIMEOUT_SECONDS) * 1000;
+      Math.max(prep.timeoutSeconds, PERSISTENT_TIMEOUT_SECONDS || 3600) * 1000;
     const scheduleWallTimeout = (delayMs: number): void => {
       if (delayMs <= 0) return;
       timer = setTimeout(() => {

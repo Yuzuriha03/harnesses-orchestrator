@@ -21,43 +21,27 @@ export function compareEffort(a: string, b: string): number {
   return rankA - rankB;
 }
 
-export const PI_MODEL_ALIASES: Readonly<Record<string, string>> = {
-  "deepseek-flash": "magpie/deepseek-flash",
-  "magpie/deepseek-flash": "magpie/deepseek-flash",
-};
+export const PI_MODEL_ALIASES: Readonly<Record<string, string>> = {};
 
 export const MODEL_SUPPORTED_EFFORTS: Readonly<
   Record<string, readonly ReasoningEffort[]>
-> = {
-  "magpie/deepseek-flash": ["low", "high", "max"],
-  "deepseek-flash": ["low", "high", "max"],
-  "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
-  "gpt-6.3-astra": [
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-    "ultra",
-    "persistent",
-  ],
-};
+> = {};
 
-export const MODEL_DEFAULT_EFFORT: Readonly<Record<string, ReasoningEffort>> = {
-  "magpie/deepseek-flash": "high",
-  "deepseek-flash": "high",
-  "gpt-6.3-astra": "medium",
-};
+export const MODEL_DEFAULT_EFFORT: Readonly<Record<string, ReasoningEffort>> = {};
 
 export function getDefaultModel(env: NodeJS.ProcessEnv = process.env): string {
-  const configured =
-    env.HARNESSES_DEFAULT_MODEL?.trim() || env.CODEX_DEFAULT_MODEL?.trim();
-  return configured || "magpie/deepseek-flash";
+  return (
+    env.HARNESSES_DEFAULT_MODEL?.trim() ||
+    env.CODEX_DEFAULT_MODEL?.trim() ||
+    ""
+  );
 }
 
 export function isPiModel(model: string): boolean {
-  return Object.prototype.hasOwnProperty.call(PI_MODEL_ALIASES, model) ||
-    model.startsWith("pi:");
+  return (
+    Object.prototype.hasOwnProperty.call(PI_MODEL_ALIASES, model) ||
+    model.startsWith("pi:")
+  );
 }
 
 export function canonicalPiModel(model: string): string {
@@ -102,13 +86,6 @@ export function resolveReasoningEffort(
       };
     }
     return { effort: resolved };
-  }
-
-  if (resolved === "persistent") {
-    return {
-      effort: null,
-      error: `Error: reasoning_effort 'persistent' is only supported on 'gpt-6.3-astra' (got '${model}').`,
-    };
   }
 
   return { effort: resolved };

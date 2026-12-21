@@ -4,6 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:;" />
     <title>Workers Monitor | Harnesses Orchestrator</title>
     <style>
 /*__INLINE_CSS__*/
@@ -396,6 +397,20 @@
 
                   <div class="pref-row">
                     <div class="pref-info">
+                      <label for="cfg-default-sandbox" class="pref-label">Default sandbox</label>
+                      <span class="pref-desc">Default permission level for execution tasks (Advisor defaults to read-only)</span>
+                    </div>
+                    <div class="pref-control">
+                      <select id="cfg-default-sandbox" name="defaultSandbox">
+                        <option value="workspace-write">Workspace write (Recommended)</option>
+                        <option value="read-only">Read only</option>
+                        <option value="danger-full-access">Full access (Bypass approvals)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div class="pref-row">
+                    <div class="pref-info">
                       <label for="cfg-max-workers" class="pref-label">Max parallel workers</label>
                       <span class="pref-desc">Concurrent background CLI slots (1–32)</span>
                     </div>
@@ -419,12 +434,12 @@
                         <select id="cfg-fallback-advisor" name="fallbackAdvisorProfile"></select>
                       </div>
                       <div class="field">
-                        <label for="cfg-timeout">Default timeout (s)</label>
-                        <input id="cfg-timeout" name="defaultTimeoutSeconds" type="number" min="10" max="86400" required />
+                        <label for="cfg-timeout">Default timeout (s, 0 = unlimited)</label>
+                        <input id="cfg-timeout" name="defaultTimeoutSeconds" type="number" min="0" max="86400" required />
                       </div>
                       <div class="field">
-                        <label for="cfg-persistent-timeout">Persistent timeout (s)</label>
-                        <input id="cfg-persistent-timeout" name="persistentTimeoutSeconds" type="number" min="60" max="86400" required />
+                        <label for="cfg-persistent-timeout">Persistent timeout (s, 0 = unlimited)</label>
+                        <input id="cfg-persistent-timeout" name="persistentTimeoutSeconds" type="number" min="0" max="86400" required />
                       </div>
                       <div class="field">
                         <label for="cfg-idle-timeout">Idle watchdog (s, 0 = off)</label>

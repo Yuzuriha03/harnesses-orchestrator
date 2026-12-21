@@ -351,10 +351,10 @@ function resolveTimeout(
   }
   const fallback =
     effort === "persistent"
-      ? config.persistentTimeoutSeconds || PERSISTENT_TIMEOUT_SECONDS
-      : config.defaultTimeoutSeconds || DEFAULT_TIMEOUT_SECONDS;
+      ? (config.persistentTimeoutSeconds ?? PERSISTENT_TIMEOUT_SECONDS)
+      : (config.defaultTimeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS);
   return {
-    timeoutSeconds: Math.min(MAX_TIMEOUT_SECONDS, Math.max(1, fallback)),
+    timeoutSeconds: Math.min(MAX_TIMEOUT_SECONDS, Math.max(0, fallback)),
     explicitTimeout: false,
   };
 }
@@ -643,23 +643,20 @@ function resolveEffortForTarget(
     return { effort: resolved };
   }
 
-  if (resolved === "persistent") {
-    return {
-      effort: null,
-      error: `Error: reasoning_effort 'persistent' is only supported on 'gpt-6.3-astra' (got '${model}').`,
-    };
-  }
   return { effort: resolved };
 }
 
 function resolveSandbox(
   args: Record<string, unknown>,
   profile: ModelProfile | undefined,
+  config: UserConfig,
+  role: "execution" | "advisor" | undefined,
 ): SandboxMode {
   const fromArgs = optionString(args, "sandbox");
   if (fromArgs) return fromArgs as SandboxMode;
   if (profile?.defaultSandbox) return profile.defaultSandbox;
-  return "danger-full-access";
+  if (role === "advisor") return "read-only";
+  return config.defaultSandbox ?? "workspace-write";
 }
 
 function makePreparedRun(
@@ -785,7 +782,7 @@ export function prepareExec(
   }
 
   const { workdir, explicit: explicitWorkdir } = resolveWorkdir(args);
-  const sandbox = resolveSandbox(args, profile);
+  const sandbox = resolveSandbox(args, profile, config, role);
   const useWorktree = args.worktree === true;
   const skipGitRepoCheck =
     args.skip_git_repo_check === undefined
@@ -856,6 +853,8 @@ export function prepareExec(
     promptMode,
     outputMode,
     envOverrides,
+    inheritLocalCredentials: harness.inheritLocalCredentials === true,
+    inheritDesktopProviders: harness.inheritDesktopProviders === true,
     useWorktree,
     ...(context.relativePaths.length > 0
       ? { contextFiles: context.relativePaths }
@@ -1168,7 +1167,8 @@ export function prepareResume(
     requestedSandbox ||
     recorded?.sandbox ||
     profile?.defaultSandbox ||
-    "danger-full-access"
+    config.defaultSandbox ||
+    "workspace-write"
   ) as SandboxMode;
   const { timeoutSeconds, explicitTimeout } = resolveTimeout(args, effort, config);
   const idleTimeoutSeconds = resolveIdleTimeoutSeconds(args, config);
@@ -1195,6 +1195,8 @@ export function prepareResume(
     promptMode,
     outputMode,
     envOverrides,
+    inheritLocalCredentials: harness.inheritLocalCredentials === true,
+    inheritDesktopProviders: harness.inheritDesktopProviders === true,
   } as const;
 
   switch (harness.type) {

@@ -181,7 +181,8 @@ test("SteerTask(mode=followup) queues on a running job and auto-resumes the same
     const started = await callTool(server, 1, "StartTask", {
       prompt: "turn one work",
       harness: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
+      sandbox: "read-only",
       workdir: mock.dir,
     });
     assert.notEqual(started.isError, true);
@@ -269,7 +270,8 @@ test("SteerTask(mode=interrupt) terminates a running job, waits for exit, and re
     const started = await callTool(server, 1, "StartTask", {
       prompt: "long original turn",
       harness: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
+      sandbox: "read-only",
       workdir: mock.dir,
     });
     const jobId = started.structuredContent.job_id as string;
@@ -346,7 +348,8 @@ test("SteerTask(mode=interrupt) refuses to kill a running job without a session_
     const started = await callTool(server, 1, "StartTask", {
       prompt: "starting without session yet",
       harness: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
+      sandbox: "read-only",
       workdir: mock.dir,
     });
     const jobId = started.structuredContent.job_id as string;
@@ -385,7 +388,8 @@ test("SteerTask(mode=interrupt) on a queued job cancels it and starts a combined
     const blocker = await callTool(server, 1, "StartTask", {
       prompt: "occupy the only worker",
       harness: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
+      sandbox: "read-only",
       workdir: mock.dir,
     });
     const blockerJob = server.manager.get(
@@ -397,7 +401,8 @@ test("SteerTask(mode=interrupt) on a queued job cancels it and starts a combined
     const queuedStart = await callTool(server, 2, "StartTask", {
       prompt: "original queued task",
       harness: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
+      sandbox: "read-only",
       workdir: mock.dir,
       reasoning_effort: "low",
       label: "queued-task",
@@ -459,7 +464,8 @@ test("SteerTask on a finished job immediately resumes the session in background"
       label: "finished",
       backend: "pi",
       harness_id: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
+      originSandbox: "read-only",
       reasoning_effort: "high",
       workdir: mock.dir,
       worktree: null,
@@ -514,7 +520,8 @@ test("explicit cancel and shutdown clear queued follow-ups without spawning orph
       const started = await callTool(server, 1, "StartTask", {
         prompt: "cancel me",
         harness: "pi",
-        model: "magpie/deepseek-flash",
+        model: "pi-default",
+        sandbox: "read-only",
         workdir: mock.dir,
       });
       const jobId = started.structuredContent.job_id as string;
@@ -560,7 +567,8 @@ test("explicit cancel and shutdown clear queued follow-ups without spawning orph
       const started = await callTool(server, 1, "StartTask", {
         prompt: "shutdown me",
         harness: "pi",
-        model: "magpie/deepseek-flash",
+        model: "pi-default",
+        sandbox: "read-only",
         workdir: mock.dir,
       });
       const jobId = started.structuredContent.job_id as string;
@@ -629,7 +637,8 @@ test("app_steer_job is app-only, works via RPC, and preserves worktree paths acr
       label: "worktree-job",
       backend: "pi",
       harness_id: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
+      originSandbox: "read-only",
       reasoning_effort: "high",
       workdir: mock.dir,
       worktree: path.resolve(worktreeDir),
@@ -704,7 +713,8 @@ test("concurrent interrupt steering calls spawn at most one resumed job", async 
     const started = await callTool(server, 1, "StartTask", {
       prompt: "concurrent steer target",
       harness: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
+      sandbox: "read-only",
       workdir: mock.dir,
     });
     const jobId = started.structuredContent.job_id as string;
@@ -771,7 +781,8 @@ test("shutdown while interrupt steering awaits settlement does not spawn a resum
     const started = await callTool(server, 1, "StartTask", {
       prompt: "shutdown during steer",
       harness: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
+      sandbox: "read-only",
       workdir: mock.dir,
     });
     const jobId = started.structuredContent.job_id as string;
@@ -835,7 +846,8 @@ test("interrupt steering refuses to overlap when awaitJobSettled times out", asy
       label: "unresponsive",
       backend: "pi",
       harness_id: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
+      originSandbox: "read-only",
       reasoning_effort: "high",
       workdir: mock.dir,
       worktree: null,

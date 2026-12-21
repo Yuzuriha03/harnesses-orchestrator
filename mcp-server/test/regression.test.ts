@@ -48,7 +48,7 @@ function createRunningJob(manager: JobManager, backend: "pi" | "codex" = "pi"): 
     prompt: "test",
     label: null,
     backend,
-    model: backend === "pi" ? "magpie/deepseek-flash" : "gpt-6.3-astra",
+    model: backend === "pi" ? "pi-default" : "gpt-5.4",
     reasoning_effort: null,
     workdir: null,
     worktree: null,
@@ -63,7 +63,7 @@ function fakePrep(
 ): PreparedRun {
   return {
     backend,
-    model: backend === "pi" ? "magpie/deepseek-flash" : "gpt-6.3-astra",
+    model: backend === "pi" ? "pi-default" : "gpt-5.4",
     reasoning_effort: null,
     prompt: "test",
     label: null,
@@ -193,7 +193,12 @@ test("notifications/cancelled cancels an in-flight RunTask job", async () => {
       method: "tools/call",
       params: {
         name: "RunTask",
-        arguments: { prompt: "long task", model: "magpie/deepseek-flash" },
+        arguments: {
+          prompt: "long task",
+          model: "pi-default",
+          harness: "pi",
+          sandbox: "read-only",
+        },
       },
     });
     await waitFor(() => {
@@ -489,7 +494,7 @@ test("Pi rejects workspace-write sandbox and documents the limitation", () => {
   assert.throws(
     () =>
       buildPiArgs({
-        model: "magpie/deepseek-flash",
+        model: "pi-default",
         effort: null,
         sandbox: "workspace-write",
       }),
@@ -500,7 +505,8 @@ test("Pi rejects workspace-write sandbox and documents the limitation", () => {
       prepareExec(
         {
           prompt: "x",
-          model: "magpie/deepseek-flash",
+          harness: "pi",
+          model: "pi-default",
           sandbox: "workspace-write",
         },
         {},
@@ -616,7 +622,7 @@ test("queued job cancellation removes semaphore waiter and defers workspace crea
       prompt: "queued",
       label: null,
       backend: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
       reasoning_effort: null,
       workdir: null,
       worktree: null,
@@ -636,7 +642,7 @@ test("queued job cancellation removes semaphore waiter and defers workspace crea
       prompt: "admitted",
       label: null,
       backend: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
       reasoning_effort: null,
       workdir: null,
       worktree: null,
@@ -672,9 +678,11 @@ test("Pi worktree add is deferred so cancelled-before-start creates no orphan", 
     const prep = prepareExec(
       {
         prompt: "worktree task",
-        model: "magpie/deepseek-flash",
+        harness: "pi",
+        model: "pi-default",
         workdir: repo,
         worktree: true,
+        sandbox: "read-only",
       },
       env,
     );
@@ -774,7 +782,32 @@ test("MCP protocol version negotiation returns latest supported for unknown vers
       "2025-06-18",
     );
 
-    const tools = asSingle(await server.handleMessage({ jsonrpc: "2.0", id: 3, method: "tools/list" }));
+    // After initialize without a UI extension capability, app-only tools are hidden.
+    const hiddenTools = asSingle(
+      await server.handleMessage({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+    );
+    const hiddenList = (hiddenTools.result as { tools: Array<Record<string, any>> })
+      .tools;
+    for (const name of ["app_list_jobs", "app_get_job", "app_cancel_job", "app_clear_finished"]) {
+      assert.equal(
+        hiddenList.some((entry) => entry.name === name),
+        false,
+        `${name} must be hidden on non-UI hosts`,
+      );
+    }
+
+    // Re-initialize as a UI-capable MCP App host: app-only tools are visible.
+    await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-11-25",
+        capabilities: { extensions: { "io.modelcontextprotocol/ui": {} } },
+        clientInfo: { name: "ui-host", version: "1" },
+      },
+    });
+    const tools = asSingle(await server.handleMessage({ jsonrpc: "2.0", id: 5, method: "tools/list" }));
     const list = (tools.result as { tools: Array<Record<string, any>> }).tools;
     for (const name of ["app_list_jobs", "app_get_job", "app_cancel_job", "app_clear_finished"]) {
       const tool = list.find((entry) => entry.name === name);
@@ -863,7 +896,12 @@ setTimeout(() => {
       method: "tools/call",
       params: {
         name: "RunTask",
-        arguments: { prompt: "long task", model: "magpie/deepseek-flash" },
+        arguments: {
+          prompt: "long task",
+          model: "pi-default",
+          harness: "pi",
+          sandbox: "read-only",
+        },
       },
     });
     let targetJob: Job | undefined;
@@ -991,7 +1029,9 @@ setTimeout(() => {
           arguments: {
             prompt: "follow up",
             session_id: "sess-async-1",
-            model: "magpie/deepseek-flash",
+            harness: "pi",
+            model: "pi-default",
+            sandbox: "read-only",
             async: true,
           },
         },
@@ -1172,14 +1212,23 @@ test("timeout_seconds=0 disables wall-clock timeout and explicitTimeout flag is 
   config.harnesses.pi.enabled = true;
   config.harnesses.pi.command = process.execPath;
   const zeroPrep = prepareExec(
-    { prompt: "run", harness: "pi", timeout_seconds: 0 },
+    {
+      prompt: "run",
+      harness: "pi",
+      sandbox: "read-only",
+      timeout_seconds: 0,
+    },
     {},
     config,
   );
   assert.equal(zeroPrep.timeoutSeconds, 0);
   assert.equal(zeroPrep.explicitTimeout, true);
 
-  const defaultPrep = prepareExec({ prompt: "run", harness: "pi" }, {}, config);
+  const defaultPrep = prepareExec(
+    { prompt: "run", harness: "pi", sandbox: "read-only" },
+    {},
+    config,
+  );
   assert.equal(defaultPrep.explicitTimeout, false);
 });
 

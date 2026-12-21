@@ -73,6 +73,8 @@ export interface HarnessConfig {
   promptMode?: PromptMode;
   outputMode?: OutputMode;
   userAdded?: boolean;
+  inheritLocalCredentials?: boolean;
+  inheritDesktopProviders?: boolean;
 }
 
 export interface ModelProfile {
@@ -100,10 +102,14 @@ export interface UserConfig {
   fallbackExecutionProfile?: string;
   fallbackAdvisorProfile?: string;
   persistHistory: boolean;
+  persistThinking?: boolean;
+  defaultSandbox?: SandboxMode;
   policy: DispatchPolicy;
   harnesses: Record<string, HarnessConfig>;
   models: ModelProfile[];
 }
+
+export const MASKED_ENV_VALUE = "••••••••";
 
 export interface ResolvedConfigPaths {
   configPath: string;
@@ -148,7 +154,7 @@ export const DEFAULT_HARNESSES: Readonly<Record<string, HarnessConfig>> = {
     id: "claude",
     type: "claude",
     displayName: "Claude Code",
-    enabled: false,
+    enabled: true,
   },
   gemini: {
     id: "gemini",
@@ -214,22 +220,22 @@ export const DEFAULT_HARNESSES: Readonly<Record<string, HarnessConfig>> = {
 
 export const DEFAULT_MODELS: readonly ModelProfile[] = [
   {
-    id: "pi-deepseek-flash",
-    label: "Pi · DeepSeek Flash",
+    id: "pi-default",
+    label: "Pi · Default",
     harness: "pi",
-    model: "magpie/deepseek-flash",
-    aliases: ["magpie/deepseek-flash", "deepseek-flash"],
+    model: "default",
+    aliases: ["pi-default"],
     role: "execution",
-    supportedEfforts: ["low", "high", "max"],
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
     defaultEffort: "high",
   },
   {
-    id: "codex-astra",
-    label: "Codex · GPT-6.3 Astra",
+    id: "codex-default",
+    label: "Codex · Default",
     harness: "codex",
-    model: "gpt-6.3-astra",
-    aliases: ["gpt-6.3-astra"],
-    role: "advisor",
+    model: "gpt-5.4",
+    aliases: ["codex-default", "gpt-5.4"],
+    role: "both",
     supportedEfforts: [
       "low",
       "medium",
@@ -243,22 +249,22 @@ export const DEFAULT_MODELS: readonly ModelProfile[] = [
     userGatedEfforts: ["max", "ultra", "persistent"],
   },
   {
-    id: "codex-sol",
-    label: "Codex · GPT-6.2 Sol",
-    harness: "codex",
-    model: "gpt-6.2-sol",
-    aliases: ["gpt-6.2-sol"],
-    role: "both",
-    supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
-    defaultEffort: "medium",
-  },
-  {
     id: "claude-sonnet",
     label: "Claude · Sonnet",
     harness: "claude",
     model: "sonnet",
     aliases: ["claude-sonnet", "sonnet"],
     role: "both",
+    supportedEfforts: ["low", "medium", "high", "max"],
+    defaultEffort: "medium",
+  },
+  {
+    id: "claude-opus",
+    label: "Claude · Opus",
+    harness: "claude",
+    model: "opus",
+    aliases: ["claude-opus", "opus"],
+    role: "advisor",
     supportedEfforts: ["low", "medium", "high", "max"],
     defaultEffort: "medium",
   },
@@ -281,13 +287,13 @@ export const DEFAULT_MODELS: readonly ModelProfile[] = [
     role: "both",
   },
   {
-    id: "dsh-deepseek-flash",
-    label: "DSH · DeepSeek Flash",
+    id: "dsh-default",
+    label: "DSH · DeepSeek Chat",
     harness: "dsh",
-    model: "deepseek-official/deepseek-flash",
-    aliases: ["dsh-flash"],
+    model: "deepseek-official/deepseek-chat",
+    aliases: ["dsh-default", "dsh-chat"],
     role: "both",
-    supportedEfforts: ["low", "high", "max"],
+    supportedEfforts: ["low", "medium", "high", "max"],
     defaultEffort: "high",
   },
   {
@@ -369,6 +375,12 @@ function cloneHarness(harness: HarnessConfig): HarnessConfig {
   if (harness.promptMode !== undefined) copy.promptMode = harness.promptMode;
   if (harness.outputMode !== undefined) copy.outputMode = harness.outputMode;
   if (harness.userAdded !== undefined) copy.userAdded = harness.userAdded;
+  if (harness.inheritLocalCredentials !== undefined) {
+    copy.inheritLocalCredentials = harness.inheritLocalCredentials;
+  }
+  if (harness.inheritDesktopProviders !== undefined) {
+    copy.inheritDesktopProviders = harness.inheritDesktopProviders;
+  }
   return copy;
 }
 
@@ -431,6 +443,12 @@ export function cloneUserConfig(config: UserConfig): UserConfig {
     harnesses,
     models: config.models.map(cloneModel),
   };
+  if (config.persistThinking !== undefined) {
+    copy.persistThinking = config.persistThinking;
+  }
+  if (config.defaultSandbox !== undefined) {
+    copy.defaultSandbox = config.defaultSandbox;
+  }
   if (config.defaultIdleTimeoutSeconds !== undefined) {
     copy.defaultIdleTimeoutSeconds = config.defaultIdleTimeoutSeconds;
   }
@@ -488,12 +506,14 @@ export function defaultUserConfig(
   return {
     version: 1,
     maxWorkers: getMaxWorkers(env),
-    defaultTimeoutSeconds: 600,
-    persistentTimeoutSeconds: 3600,
+    defaultTimeoutSeconds: 0,
+    persistentTimeoutSeconds: 0,
     defaultIdleTimeoutSeconds: 0,
-    defaultExecutionProfile: "pi-deepseek-flash",
-    defaultAdvisorProfile: "codex-astra",
+    defaultExecutionProfile: "codex-default",
+    defaultAdvisorProfile: "claude-opus",
     persistHistory: true,
+    persistThinking: false,
+    defaultSandbox: "workspace-write",
     policy: defaultDispatchPolicy(),
     harnesses,
     models: DEFAULT_MODELS.map(cloneModel),
@@ -592,12 +612,12 @@ function requireBoundedTimeoutInteger(
     typeof value !== "number" ||
     !Number.isInteger(value) ||
     !Number.isSafeInteger(value) ||
-    value < 1 ||
+    value < 0 ||
     value > MAX_TIMEOUT_SECONDS
   ) {
     schemaError(
       `${pathLabel}.${key}`,
-      `expected an integer between 1 and ${MAX_TIMEOUT_SECONDS}.`,
+      `expected an integer between 0 and ${MAX_TIMEOUT_SECONDS}.`,
     );
   }
   return value;
@@ -749,6 +769,8 @@ function validateHarnessConfig(
       "promptMode",
       "outputMode",
       "userAdded",
+      "inheritLocalCredentials",
+      "inheritDesktopProviders",
     ],
     pathLabel,
   );
@@ -831,6 +853,24 @@ function validateHarnessConfig(
       schemaError(`${pathLabel}.userAdded`, "expected a boolean.");
     }
     harness.userAdded = record.userAdded;
+  }
+  if (record.inheritLocalCredentials !== undefined) {
+    if (typeof record.inheritLocalCredentials !== "boolean") {
+      schemaError(
+        `${pathLabel}.inheritLocalCredentials`,
+        "expected a boolean.",
+      );
+    }
+    harness.inheritLocalCredentials = record.inheritLocalCredentials;
+  }
+  if (record.inheritDesktopProviders !== undefined) {
+    if (typeof record.inheritDesktopProviders !== "boolean") {
+      schemaError(
+        `${pathLabel}.inheritDesktopProviders`,
+        "expected a boolean.",
+      );
+    }
+    harness.inheritDesktopProviders = record.inheritDesktopProviders;
   }
 
   return harness;
@@ -997,6 +1037,8 @@ export function validateUserConfig(value: unknown): UserConfig {
       "fallbackAdvisorProfile",
       "defaultReviewProfile",
       "persistHistory",
+      "persistThinking",
+      "defaultSandbox",
       "policy",
       "harnesses",
       "models",
@@ -1065,6 +1107,28 @@ export function validateUserConfig(value: unknown): UserConfig {
   }
   if (typeof root.persistHistory !== "boolean") {
     schemaError("persistHistory", "expected a boolean.");
+  }
+  let persistThinking = false;
+  if (root.persistThinking !== undefined) {
+    if (typeof root.persistThinking !== "boolean") {
+      schemaError("persistThinking", "expected a boolean.");
+    }
+    persistThinking = root.persistThinking;
+  }
+  let defaultSandbox: SandboxMode = "workspace-write";
+  if (root.defaultSandbox !== undefined) {
+    const rawSandbox = requireString(root, "defaultSandbox", "$");
+    if (
+      rawSandbox !== "read-only" &&
+      rawSandbox !== "workspace-write" &&
+      rawSandbox !== "danger-full-access"
+    ) {
+      schemaError(
+        "defaultSandbox",
+        "expected one of: read-only, workspace-write, danger-full-access.",
+      );
+    }
+    defaultSandbox = rawSandbox;
   }
   const policy = validateDispatchPolicy(root.policy, "policy");
 
@@ -1142,6 +1206,8 @@ export function validateUserConfig(value: unknown): UserConfig {
     defaultExecutionProfile,
     defaultAdvisorProfile,
     persistHistory: root.persistHistory,
+    persistThinking,
+    defaultSandbox,
     policy,
     harnesses,
     models,
@@ -1184,7 +1250,13 @@ export function loadUserConfig(
   return parseUserConfigJson(text);
 }
 
-export function collectHarnessEnvSecrets(config: UserConfig): string[] {
+const SENSITIVE_ENV_KEY_PATTERN =
+  /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|PRIVATE|BEARER|CSRF)/i;
+
+export function collectHarnessEnvSecrets(
+  config: UserConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
   const secrets = new Set<string>();
   for (const harness of Object.values(config.harnesses)) {
     if (!harness.env) continue;
@@ -1194,7 +1266,56 @@ export function collectHarnessEnvSecrets(config: UserConfig): string[] {
       }
     }
   }
+  const collectEnvSecrets = (source: NodeJS.ProcessEnv): void => {
+    for (const [key, value] of Object.entries(source)) {
+      if (typeof value !== "string" || value.length < 8) continue;
+      if (/^PUBLIC_/i.test(key)) continue;
+      if (SENSITIVE_ENV_KEY_PATTERN.test(key)) {
+        secrets.add(value);
+      }
+    }
+  };
+  collectEnvSecrets(process.env);
+  if (env !== process.env) collectEnvSecrets(env);
   return [...secrets].sort((a, b) => b.length - a.length);
+}
+
+export function maskConfigEnvSecrets(config: UserConfig): UserConfig {
+  const copy = cloneUserConfig(config);
+  for (const harness of Object.values(copy.harnesses)) {
+    if (!harness.env) continue;
+    for (const key of Object.keys(harness.env)) {
+      const value = harness.env[key];
+      if (typeof value === "string" && value.length > 0) {
+        harness.env[key] = MASKED_ENV_VALUE;
+      }
+    }
+  }
+  return copy;
+}
+
+export function restoreMaskedEnvSecrets(
+  rawConfig: unknown,
+  existingConfig: UserConfig,
+): unknown {
+  if (!isPlainObject(rawConfig)) return rawConfig;
+  const copy = structuredClone(rawConfig) as Record<string, unknown>;
+  const harnesses = copy.harnesses;
+  if (!isPlainObject(harnesses)) return copy;
+  for (const [harnessId, rawHarness] of Object.entries(harnesses)) {
+    if (!isPlainObject(rawHarness)) continue;
+    const env = rawHarness.env;
+    if (!isPlainObject(env)) continue;
+    const existingEnv = existingConfig.harnesses[harnessId]?.env;
+    for (const [key, value] of Object.entries(env)) {
+      if (value !== MASKED_ENV_VALUE) continue;
+      const existingValue = existingEnv?.[key];
+      if (typeof existingValue === "string") {
+        env[key] = existingValue;
+      }
+    }
+  }
+  return copy;
 }
 
 /**

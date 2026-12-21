@@ -682,13 +682,13 @@ test("UserConfig validates idle timeout and fallback profiles, and ListHarnesses
   const configured = {
     ...base,
     defaultIdleTimeoutSeconds: 45,
-    fallbackExecutionProfile: "codex-sol",
-    fallbackAdvisorProfile: "codex-astra",
+    fallbackExecutionProfile: "claude-sonnet",
+    fallbackAdvisorProfile: "claude-opus",
   };
   const normalized = validateUserConfig(configured);
   assert.equal(normalized.defaultIdleTimeoutSeconds, 45);
-  assert.equal(normalized.fallbackExecutionProfile, "codex-sol");
-  assert.equal(normalized.fallbackAdvisorProfile, "codex-astra");
+  assert.equal(normalized.fallbackExecutionProfile, "claude-sonnet");
+  assert.equal(normalized.fallbackAdvisorProfile, "claude-opus");
 
   // Empty/omitted fallback profiles are accepted and omitted.
   const withEmptyFallbacks = validateUserConfig({
@@ -756,8 +756,8 @@ test("UserConfig validates idle timeout and fallback profiles, and ListHarnesses
     const result = await callTool(server, 1, "ListHarnesses");
     const structured = result.structuredContent as Record<string, any>;
     assert.equal(structured.defaultIdleTimeoutSeconds, 45);
-    assert.equal(structured.fallbackExecutionProfile, "codex-sol");
-    assert.equal(structured.fallbackAdvisorProfile, "codex-astra");
+    assert.equal(structured.fallbackExecutionProfile, "claude-sonnet");
+    assert.equal(structured.fallbackAdvisorProfile, "claude-opus");
   } finally {
     server.shutdown();
     cleanupPaths(dir);
@@ -844,11 +844,17 @@ test("prepareExec resolves idle_timeout_seconds and config default; prepareResum
     const env = { ...process.env, PI_CLI_JS: cli };
     const config = defaultUserConfig({});
     config.defaultIdleTimeoutSeconds = 12;
-    config.fallbackExecutionProfile = "codex-sol";
+    config.fallbackExecutionProfile = "claude-sonnet";
     const validated = validateUserConfig(config);
 
     const fromConfig = prepareExec(
-      { prompt: "work", model: "magpie/deepseek-flash", workdir: dir },
+      {
+        prompt: "work",
+        harness: "pi",
+        model: "pi-default",
+        sandbox: "read-only",
+        workdir: dir,
+      },
       env,
       validated,
     );
@@ -857,7 +863,9 @@ test("prepareExec resolves idle_timeout_seconds and config default; prepareResum
     const overrideDisabled = prepareExec(
       {
         prompt: "work",
-        model: "magpie/deepseek-flash",
+        harness: "pi",
+        model: "pi-default",
+        sandbox: "read-only",
         workdir: dir,
         idle_timeout_seconds: 0,
       },
@@ -869,7 +877,9 @@ test("prepareExec resolves idle_timeout_seconds and config default; prepareResum
     const overrideValue = prepareExec(
       {
         prompt: "work",
-        model: "magpie/deepseek-flash",
+        harness: "pi",
+        model: "pi-default",
+        sandbox: "read-only",
         workdir: dir,
         idle_timeout_seconds: 3,
       },
@@ -884,7 +894,8 @@ test("prepareExec resolves idle_timeout_seconds and config default; prepareResum
         session_id: "sess-1",
         workdir: dir,
         harness: "pi",
-        model: "magpie/deepseek-flash",
+        model: "pi-default",
+        sandbox: "read-only",
       },
       env,
       undefined,
@@ -1626,7 +1637,9 @@ process.stdin.on("end", () => {
   try {
     const result = await callTool(server, 1, "RunTask", {
       prompt: "inspect attached files",
-      model: "magpie/deepseek-flash",
+      harness: "pi",
+      model: "default",
+      sandbox: "danger-full-access",
       workdir: dir,
       context_files: ["src/foo.ts"],
     });

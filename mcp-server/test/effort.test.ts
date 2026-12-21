@@ -1,79 +1,75 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  MODEL_DEFAULT_EFFORT,
+  MODEL_SUPPORTED_EFFORTS,
   VALID_REASONING_EFFORTS,
   backendForModel,
   canonicalPiModel,
+  compareEffort,
+  effortRank,
   getDefaultModel,
   isPiModel,
   resolveReasoningEffort,
 } from "../src/effort.ts";
 
-test("magpie/deepseek-flash supports only low, high, max", () => {
-  for (const effort of ["low", "high", "max"]) {
-    const result = resolveReasoningEffort("magpie/deepseek-flash", effort);
-    assert.equal(result.error, undefined, `expected ${effort} to be valid`);
-    assert.equal(result.effort, effort);
-  }
-  for (const effort of ["medium", "xhigh", "ultra", "persistent"]) {
-    const result = resolveReasoningEffort("magpie/deepseek-flash", effort);
-    assert.ok(result.error, `expected ${effort} to be rejected`);
-    assert.match(result.error ?? "", /not supported/);
-  }
-  assert.equal(resolveReasoningEffort("magpie/deepseek-flash", null).effort, "high");
-  assert.equal(resolveReasoningEffort("magpie/deepseek-flash", undefined).effort, "high");
+test("VALID_REASONING_EFFORTS is ordered and generic effort helpers work", () => {
+  assert.deepEqual(VALID_REASONING_EFFORTS, [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+  ]);
+  assert.equal(effortRank("low"), 0);
+  assert.equal(effortRank("unknown"), -1);
+  assert.ok(compareEffort("high", "low") > 0);
+  assert.ok(compareEffort("low", "high") < 0);
+  assert.equal(compareEffort("unknown", "high"), 0);
 });
 
-test("gpt-6.3-astra supports low through persistent", () => {
+test("hardcoded private model maps are removed and efforts validate generically", () => {
+  assert.deepEqual(MODEL_SUPPORTED_EFFORTS, {});
+  assert.deepEqual(MODEL_DEFAULT_EFFORT, {});
+
   for (const effort of VALID_REASONING_EFFORTS) {
-    const result = resolveReasoningEffort("gpt-6.3-astra", effort);
+    const result = resolveReasoningEffort("some-custom-model", effort);
     assert.equal(result.error, undefined, `expected ${effort} to be valid`);
     assert.equal(result.effort, effort);
   }
-  assert.equal(resolveReasoningEffort("gpt-6.3-astra", null).effort, "medium");
-  const invalid = resolveReasoningEffort("gpt-6.3-astra", "turbo");
+  const invalid = resolveReasoningEffort("some-custom-model", "turbo");
   assert.ok(invalid.error);
+  assert.match(invalid.error ?? "", /invalid reasoning_effort/);
 });
 
-test("gpt-6.2-sol supports up to ultra but not persistent", () => {
-  for (const effort of ["low", "medium", "high", "xhigh", "max", "ultra"]) {
-    const result = resolveReasoningEffort("gpt-6.2-sol", effort);
-    assert.equal(result.error, undefined, `expected ${effort} to be valid`);
-    assert.equal(result.effort, effort);
-  }
-  const persistent = resolveReasoningEffort("gpt-6.2-sol", "persistent");
-  assert.ok(persistent.error);
-  assert.match(persistent.error ?? "", /not supported/);
+test("getDefaultModel returns configured env model or empty string", () => {
+  assert.equal(getDefaultModel({}), "");
+  assert.equal(getDefaultModel({ HARNESSES_DEFAULT_MODEL: "  " }), "");
+  assert.equal(
+    getDefaultModel({ HARNESSES_DEFAULT_MODEL: "codex-default" }),
+    "codex-default",
+  );
+  assert.equal(
+    getDefaultModel({ CODEX_DEFAULT_MODEL: "gpt-5.4" }),
+    "gpt-5.4",
+  );
+  assert.equal(
+    getDefaultModel({
+      HARNESSES_DEFAULT_MODEL: "env-model",
+      CODEX_DEFAULT_MODEL: "codex-model",
+    }),
+    "env-model",
+  );
 });
 
-test("model defaults, aliases, and backend routing", () => {
-  assert.equal(getDefaultModel({}), "magpie/deepseek-flash");
-  assert.equal(
-    getDefaultModel({ HARNESSES_DEFAULT_MODEL: "gpt-6.3-astra" }),
-    "gpt-6.3-astra",
-  );
-  assert.equal(
-    getDefaultModel({ CODEX_DEFAULT_MODEL: "gpt-6.2-sol" }),
-    "gpt-6.2-sol",
-  );
-  assert.equal(getDefaultModel({ HARNESSES_DEFAULT_MODEL: "  " }), "magpie/deepseek-flash");
-
-  assert.equal(isPiModel("deepseek-flash"), true);
-  assert.equal(isPiModel("magpie/deepseek-flash"), true);
+test("pi prefix routing and canonicalization", () => {
   assert.equal(isPiModel("pi:custom/model"), true);
-  assert.equal(isPiModel("gpt-6.3-astra"), false);
-
-  assert.equal(canonicalPiModel("deepseek-flash"), "magpie/deepseek-flash");
+  assert.equal(isPiModel("pi-default"), false);
+  assert.equal(isPiModel("codex-default"), false);
   assert.equal(canonicalPiModel("pi:custom/model"), "custom/model");
-  assert.equal(canonicalPiModel("gpt-6.3-astra"), "gpt-6.3-astra");
-
-  assert.equal(backendForModel("deepseek-flash"), "pi");
+  assert.equal(canonicalPiModel("plain-model"), "plain-model");
   assert.equal(backendForModel("pi:anything"), "pi");
-  assert.equal(backendForModel("gpt-6.3-astra"), "codex");
-  assert.equal(backendForModel("gpt-6.2-sol"), "codex");
-});
-
-test("deepseek-flash alias also validates effort range", () => {
-  assert.equal(resolveReasoningEffort("deepseek-flash", "max").effort, "max");
-  assert.ok(resolveReasoningEffort("deepseek-flash", "medium").error);
+  assert.equal(backendForModel("codex-default"), "codex");
 });

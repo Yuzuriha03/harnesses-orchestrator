@@ -99,9 +99,9 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
     sandbox: {
       type: "string",
       enum: SANDBOX_ENUM,
-      default: "danger-full-access",
+      default: "workspace-write",
       description:
-        "Sandbox policy. Codex, DeepSeek Harness (dsh), Claude, Gemini, OpenCode, Cursor, Qwen, Droid, and universal ACP harnesses support read-only, workspace-write, and danger-full-access (ACP enforces permissions per tool request). Pi CLI supports only 'read-only' (tools restricted to read,grep,find,ls) and 'danger-full-access'; requesting 'workspace-write' for Pi is rejected. Copilot, Kimi, Amp, and Goose headless modes require 'danger-full-access' and reject stricter sandbox modes. Defaults to danger-full-access.",
+        "Sandbox policy. Codex, DeepSeek Harness (dsh), Claude, Gemini, OpenCode, Cursor, Qwen, Droid, and universal ACP harnesses support read-only, workspace-write, and danger-full-access (ACP enforces permissions per tool request). Pi CLI supports only 'read-only' (tools restricted to read,grep,find,ls) and 'danger-full-access'; requesting 'workspace-write' for Pi is rejected. Copilot, Kimi, Amp, and Goose headless modes require 'danger-full-access' and reject stricter sandbox modes. Defaults to workspace-write for execution tasks; Advisor role defaults to 'read-only'. 'danger-full-access' is explicit opt-in or configured via a per-profile defaultSandbox (or top-level defaultSandbox).",
     },
     worktree: {
       type: "boolean",
@@ -118,7 +118,7 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
       minimum: 0,
       maximum: MAX_TIMEOUT_SECONDS,
       description:
-        "Execution timeout in seconds (0-86400; 0 disables the wall-clock timeout and relies on idle_timeout_seconds or cancellation). Defaults to 600 (automatically extends while the worker is actively streaming output, up to 3600s), or 3600 when reasoning_effort is 'persistent'.",
+        "Optional execution timeout in seconds (0-86400; 0 = unlimited, no wall-clock kill). Defaults to 0 (unlimited) unless configured otherwise in config.json.",
     },
     idle_timeout_seconds: {
       type: "integer",
@@ -182,7 +182,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "RunTask",
     title: "Run task",
-    annotations: { title: "Run task", openWorldHint: true },
+    annotations: {
+      title: "Run task",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     description:
       "Run a coding, debugging, or analysis task synchronously via a configured CLI harness (native CLI, ACP, or custom template) and stream live progress in Workers Monitor.",
     inputSchema: WORKER_EXEC_SCHEMA,
@@ -191,7 +197,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "StartTask",
     title: "Start background task",
-    annotations: { title: "Start background task", openWorldHint: true },
+    annotations: {
+      title: "Start background task",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     description:
       "Start a configured CLI harness task asynchronously in the bounded background worker pool and immediately return a job summary. Use with WaitTasks for parallel execution.",
     inputSchema: WORKER_EXEC_SCHEMA,
@@ -200,7 +212,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "CheckTasks",
     title: "Check task status",
-    annotations: { title: "Check task status", readOnlyHint: true },
+    annotations: {
+      title: "Check task status",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     description:
       "Return JSON summaries for specified tracked jobs, or all tracked jobs when job_ids is omitted.",
     inputSchema: {
@@ -225,7 +243,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "WaitTasks",
     title: "Wait for tasks",
-    annotations: { title: "Wait for tasks", readOnlyHint: true },
+    annotations: {
+      title: "Wait for tasks",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     description:
       "Wait up to timeout_seconds for the specified jobs to finish, then return formatted output blocks including [session_id: ...] and [worktree: ...] when present.",
     inputSchema: {
@@ -257,7 +281,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "CancelTask",
     title: "Cancel task",
-    annotations: { title: "Cancel task", destructiveHint: true },
+    annotations: {
+      title: "Cancel task",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     description:
       "Cancel one or more queued or running worker jobs (terminating child process trees, clearing queued follow-ups, and releasing worker pool slots once child processes settle).",
     inputSchema: {
@@ -284,7 +314,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "ResumeTask",
     title: "Resume task",
-    annotations: { title: "Resume task", openWorldHint: true },
+    annotations: {
+      title: "Resume task",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     description:
       "Resume a previous worker session with a follow-up prompt across the 13 native CLI harnesses (Pi, Codex, Claude, Gemini, OpenCode, DeepSeek Harness, Copilot, Cursor, Qwen, Kimi, Droid, Amp, Goose — using each CLI's native resume flag/continue mode), the universal 'acp' harness (session/load with an explicit session_id), or custom harnesses (resumeArgsTemplate). DeepSeek Harness and Droid require an explicit session_id. Routes to the originally recorded backend/model when model is omitted.",
     inputSchema: {
@@ -338,7 +374,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           minimum: 0,
           maximum: MAX_TIMEOUT_SECONDS,
           description:
-            "Execution timeout in seconds (0-86400; 0 disables wall-clock timeout). Defaults to 600 (extends while actively streaming, up to 3600s), or 3600 for persistent.",
+            "Optional execution timeout in seconds (0-86400; 0 = unlimited, no wall-clock kill). Defaults to 0 (unlimited) unless configured otherwise in config.json.",
         },
         idle_timeout_seconds: {
           type: "integer",
@@ -371,7 +407,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "SteerTask",
     title: "Steer task",
-    annotations: { title: "Steer task", openWorldHint: true },
+    annotations: {
+      title: "Steer task",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     description:
       "Steer a running, queued, or finished worker session. Use mode='followup' (default) to queue a follow-up instruction that automatically resumes the same session once the current turn finishes without interrupting active edits, or mode='interrupt' to immediately stop the current turn and resume the session with the new instruction (requires an already-emitted session_id for running jobs). The Orchestrator decides which mode fits best.",
     inputSchema: WORKER_STEER_SCHEMA,
@@ -380,7 +422,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "ListHarnesses",
     title: "List harnesses & policy",
-    annotations: { title: "List harnesses & policy", readOnlyHint: true },
+    annotations: {
+      title: "List harnesses & policy",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     description:
       "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supported/default/user-gated efforts), active default/fallback profiles, maxWorkers, and dispatch policy (runtime-enforced enableParallel & advisor effort limits, plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
     inputSchema: {
@@ -391,7 +439,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "OpenMonitor",
     title: "Open Workers Monitor",
-    annotations: { title: "Open Workers Monitor", readOnlyHint: true },
+    annotations: {
+      title: "Open Workers Monitor",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     description:
       "Open the real-time Workers Monitor side pane showing all running and finished worker jobs.",
     inputSchema: {
@@ -402,6 +456,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: "app_list_jobs",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     description:
       "App-only tool: list all tracked worker jobs newest-first for the Workers Monitor UI.",
     inputSchema: {
@@ -412,6 +472,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: "app_get_job",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     description:
       "App-only tool: fetch a job summary, prompt, final output, error, and incremental events since since_seq.",
     inputSchema: {
@@ -433,6 +499,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: "app_cancel_job",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     description:
       "App-only tool: cancel a queued or running worker job and terminate its child process.",
     inputSchema: {
@@ -449,6 +521,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: "app_steer_job",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     description:
       "App-only tool: steer a running, queued, or finished worker job with followup or interrupt mode.",
     inputSchema: WORKER_STEER_SCHEMA,
@@ -456,6 +534,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: "app_clear_finished",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     description:
       "App-only tool: remove all finished (done/error/cancelled) jobs from the tracked job list.",
     inputSchema: {
@@ -466,6 +550,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: "app_get_config",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     description:
       "App-only tool: return the active user config, config.json path, and data directory.",
     inputSchema: {
@@ -481,6 +571,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: "app_save_config",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     description:
       "App-only tool: validate and atomically save a full user config object, applying live reload and maxWorkers changes.",
     inputSchema: {
@@ -497,6 +593,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: "app_reset_config",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     description:
       "App-only tool: reset config.json to the built-in defaults and apply them live.",
     inputSchema: {
@@ -507,15 +609,27 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: "app_probe_harnesses",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
     description:
-      "App-only tool: probe configured harness binaries in parallel (resolved path plus --version with a 5s timeout).",
+      "App-only tool: probe configured harness binaries in parallel (resolved path plus --version with a 5s timeout). Defaults to enabled harnesses only unless include_disabled is true or harness_ids are explicitly provided.",
     inputSchema: {
       type: "object",
       properties: {
         harness_ids: {
           type: "array",
           items: { type: "string" },
-          description: "Optional list of harness ids to probe. Defaults to all configured harnesses.",
+          description: "Optional list of harness ids to probe. Defaults to enabled configured harnesses.",
+        },
+        include_disabled: {
+          type: "boolean",
+          default: false,
+          description:
+            "When true, also probe configured disabled harnesses. Defaults to false (enabled harnesses only) unless explicit harness_ids are provided.",
         },
         force: {
           type: "boolean",
@@ -527,15 +641,27 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: "app_discover_models",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
     description:
-      "App-only tool: discover locally available models from harness config files and read-only CLI listing commands. Never returns credentials.",
+      "App-only tool: discover locally available models from harness config files and read-only CLI listing commands. Never returns credentials. Defaults to enabled harnesses only unless include_disabled is true or harness_ids are explicitly provided.",
     inputSchema: {
       type: "object",
       properties: {
         harness_ids: {
           type: "array",
           items: { type: "string" },
-          description: "Optional list of harness ids to discover. Defaults to all configured harnesses.",
+          description: "Optional list of harness ids to discover. Defaults to enabled configured harnesses.",
+        },
+        include_disabled: {
+          type: "boolean",
+          default: false,
+          description:
+            "When true, also discover models for configured disabled harnesses. Defaults to false (enabled harnesses only) unless explicit harness_ids are provided.",
         },
         force: {
           type: "boolean",
@@ -547,6 +673,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: "app_worktree_action",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     description:
       "App-only tool: inspect a tracked job worktree diff, safely apply its changes to the main workspace, or remove it (only paths inside <tmpdir>/harnesses-worktrees/).",
     inputSchema: {
@@ -568,6 +700,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: "app_usage_analytics",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     description:
       "App-only tool: aggregate per-job TTFT, TPS, cache-hit, token usage, and elapsed-time analytics by model and conversation.",
     inputSchema: {
@@ -588,6 +726,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   },
   {
     name: "app_select_job",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     description:
       "App-only tool: focus a specific worker job_id in the Workers Monitor side pane.",
     inputSchema: {

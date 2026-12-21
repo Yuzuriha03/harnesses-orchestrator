@@ -3,7 +3,7 @@
   "name": "harnesses-orchestrator",
   "displayName": "Harnesses Orchestrator",
   "version": "0.8.0",
-  "description": "Orchestrate external coding CLIs (Pi, Codex, Claude, Gemini, OpenCode, ACP, or custom) in parallel with live Workers Monitor, Usage, and Settings panes.",
+  "description": "Orchestrate 13 native coding CLIs, ACP agents, and custom templates in parallel with live Workers Monitor, Usage analytics, and Settings panes.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open the Workers Monitor side pane",

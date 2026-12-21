@@ -23,6 +23,7 @@ interface JobData {
   harness_id?: string;
   model?: string;
   reasoning_effort?: string | null;
+  sandbox?: string | null;
   status: JobStatus;
   started_at_ms?: number;
   finished_at_ms?: number | null;
@@ -159,14 +160,6 @@ function shortModelLabel(model?: string, backend?: string): string {
   const raw = (model || '').trim();
   if (!raw) return backend ? backend.toUpperCase() : '';
   const tail = raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw;
-  const known: Record<string, string> = {
-    'deepseek-flash': 'DeepSeek Flash',
-    'gpt-6.3-astra': 'GPT-6.3 Astra',
-    'gpt-6.2-sol': 'GPT-6.2 Sol',
-    'gpt-6.2-astra': 'GPT-6.2 Astra',
-  };
-  const key = tail.toLowerCase();
-  if (known[key]) return known[key];
   return tail.length > 22 ? `${tail.slice(0, 21)}…` : tail;
 }
 
@@ -603,7 +596,10 @@ function renderCard(): void {
   titleEl.textContent = title;
   titleEl.title = title;
 
-  const modelText = shortModelLabel(job?.model || inputHint.model, job?.backend || job?.harness_id);
+  const baseModel = shortModelLabel(job?.model || inputHint.model, job?.backend || job?.harness_id);
+  const sbRaw = job?.sandbox || '';
+  const sbLabel = sbRaw === 'danger-full-access' ? 'full-access' : sbRaw;
+  const modelText = [baseModel, sbLabel].filter(Boolean).join(' · ');
   modelEl.textContent = modelText;
   modelEl.hidden = !modelText;
 

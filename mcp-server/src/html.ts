@@ -89,34 +89,40 @@ export function resolveMonitorHtml(options: MonitorHtmlOptions = {}): string {
   return FALLBACK_MONITOR_HTML;
 }
 
-export function monitorResourceDescriptor(): Record<string, unknown> {
-  return {
-    uri: MONITOR_URI,
-    name: MONITOR_NAME,
-    description: MONITOR_DESCRIPTION,
-    mimeType: MONITOR_MIME,
-    _meta: {
-      ui: {
-        prefersBorder: false,
-      },
-    },
-  };
-}
-
 export const MONITOR_RESOURCE_META = {
   ui: {
     prefersBorder: false,
+    csp: {
+      connectDomains: [],
+      resourceDomains: [],
+      frameDomains: [],
+    },
   },
 } as const;
 
 export const CARD_RESOURCE_META = {
   ui: {
     prefersBorder: false,
+    csp: {
+      connectDomains: [],
+      resourceDomains: [],
+      frameDomains: [],
+    },
   },
   "com.google.antigravity/ui": {
     scrollable: false,
   },
 } as const;
+
+export function monitorResourceDescriptor(): Record<string, unknown> {
+  return {
+    uri: MONITOR_URI,
+    name: MONITOR_NAME,
+    description: MONITOR_DESCRIPTION,
+    mimeType: MONITOR_MIME,
+    _meta: MONITOR_RESOURCE_META,
+  };
+}
 
 export const FALLBACK_WORKER_CARD_HTML = `<!doctype html>
 <html lang="en">

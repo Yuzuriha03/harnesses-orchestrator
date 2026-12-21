@@ -349,6 +349,8 @@ export interface DshOverlayOptions {
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   dshHome?: string;
+  inheritLocalCredentials?: boolean;
+  inheritDesktopProviders?: boolean;
 }
 
 export function buildDshOverlayYaml(
@@ -357,11 +359,17 @@ export function buildDshOverlayYaml(
   const env = options.env ?? process.env;
   const entries: string[] = [];
 
-  if (env.DSH_HEADLESS_LOCAL_CREDENTIALS !== "0") {
+  if (
+    options.inheritLocalCredentials === true ||
+    env.DSH_HEADLESS_LOCAL_CREDENTIALS === "1"
+  ) {
     entries.push("- id: credentials\n  disabled: false");
   }
 
-  if (env.DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS !== "0") {
+  if (
+    options.inheritDesktopProviders === true ||
+    env.DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS === "1"
+  ) {
     const home = options.homeDir?.trim() || homeDirFromEnv(env);
     const dshHome =
       options.dshHome?.trim() ||

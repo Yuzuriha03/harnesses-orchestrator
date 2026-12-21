@@ -85,6 +85,7 @@ export interface JobSummary {
   conversation_title?: string | null;
   role?: "execution" | "advisor" | null;
   agent_name?: string | null;
+  sandbox?: SandboxMode | null;
   run_started_at_ms?: number | null;
   first_token_at_ms?: number | null;
   generation_ms?: number | null;
@@ -155,6 +156,8 @@ export interface PreparedRun {
   promptMode?: PromptMode;
   outputMode?: OutputMode;
   envOverrides?: Record<string, string>;
+  inheritLocalCredentials?: boolean;
+  inheritDesktopProviders?: boolean;
   useWorktree?: boolean;
   idleTimeoutSeconds?: number;
   maxRetries?: number;

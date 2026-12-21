@@ -183,7 +183,10 @@ test("tools/list exposes CancelTask, WaitTasks.mode, CheckTasks.tail_events, tit
     assert.equal(cancelTool.title, "Cancel task");
     assert.deepEqual(cancelTool.annotations, {
       title: "Cancel task",
+      readOnlyHint: false,
       destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
     });
     assert.match(
       cancelTool.description,
@@ -201,6 +204,9 @@ test("tools/list exposes CancelTask, WaitTasks.mode, CheckTasks.tail_events, tit
     assert.deepEqual(waitTool.annotations, {
       title: "Wait for tasks",
       readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
     });
     const waitProps = waitTool.inputSchema.properties as Record<string, any>;
     assert.equal(waitProps.mode.type, "string");
@@ -213,6 +219,9 @@ test("tools/list exposes CancelTask, WaitTasks.mode, CheckTasks.tail_events, tit
     assert.deepEqual(statusTool.annotations, {
       title: "Check task status",
       readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
     });
     const statusProps = statusTool.inputSchema.properties as Record<string, any>;
     assert.equal(statusProps.tail_events.type, "integer");
@@ -263,7 +272,8 @@ test("CancelTask cancels a single job_id with default reason and handles finishe
     const started = await callTool(server, 3, "StartTask", {
       prompt: "quick task",
       harness: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
+      sandbox: "read-only",
       workdir: mock.dir,
     });
     const doneId = started.structuredContent.job_id as string;
@@ -292,7 +302,8 @@ test("CancelTask cancels a single job_id with default reason and handles finishe
     const slowStart = await callTool(server, 5, "StartTask", {
       prompt: "[SLOW] single cancel",
       harness: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
+      sandbox: "read-only",
       workdir: mock.dir,
     });
     const slowId = slowStart.structuredContent.job_id as string;
@@ -361,7 +372,8 @@ test("CancelTask accepts multiple job_ids, dedupes them, trims/clips reason, cle
     const runningStart = await callTool(server, 1, "StartTask", {
       prompt: "[SLOW] running job",
       harness: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
+      sandbox: "read-only",
       workdir: mock.dir,
     });
     const runningId = runningStart.structuredContent.job_id as string;
@@ -383,7 +395,8 @@ test("CancelTask accepts multiple job_ids, dedupes them, trims/clips reason, cle
     const queuedStart = await callTool(server, 3, "StartTask", {
       prompt: "queued behind the only slot",
       harness: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
+      sandbox: "read-only",
       workdir: mock.dir,
     });
     const queuedId = queuedStart.structuredContent.job_id as string;
@@ -440,7 +453,8 @@ test("CancelTask accepts multiple job_ids, dedupes them, trims/clips reason, cle
     const nextStart = await callTool(server, 5, "StartTask", {
       prompt: "after cancel",
       harness: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
+      sandbox: "read-only",
       workdir: mock.dir,
     });
     const nextJob = server.manager.get(nextStart.structuredContent.job_id);
@@ -483,13 +497,15 @@ test("WaitTasks(mode='any') returns when the fast job finishes while the slow jo
     const slowStart = await callTool(server, 1, "StartTask", {
       prompt: "[SLOW] background task",
       harness: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
+      sandbox: "read-only",
       workdir: mock.dir,
     });
     const fastStart = await callTool(server, 2, "StartTask", {
       prompt: "[FAST_DELAY] quick task",
       harness: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
+      sandbox: "read-only",
       workdir: mock.dir,
     });
     const slowId = slowStart.structuredContent.job_id as string;
@@ -625,7 +641,7 @@ test("CheckTasks(tail_events) returns bounded redacted recent events while omitt
       prompt: "inspect my progress",
       label: "status-job",
       backend: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
       reasoning_effort: null,
       workdir: dir,
       worktree: null,
@@ -718,7 +734,7 @@ test("CheckTasks(tail_events) returns bounded redacted recent events while omitt
       prompt: "many events",
       label: "noisy",
       backend: "pi",
-      model: "magpie/deepseek-flash",
+      model: "pi-default",
       reasoning_effort: null,
       workdir: dir,
       worktree: null,

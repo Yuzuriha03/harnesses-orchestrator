@@ -24,8 +24,8 @@
   - **Tier 3 · Enhanced Custom Templates** (`type: "custom"`): plug in any other coding CLI (with built-in Settings presets for **Aider**, **Continue CLI**, **Kiro CLI**, **Mistral Vibe**, or blank) via `command` + `argsTemplate` (`{{prompt}}`, `{{model}}`, `{{effort}}`, `{{workdir}}`, `{{session_id}}`, `{{sandbox}}`), `stdin`/`arg` prompt delivery, `jsonl`/`text` output mode, shell-free execution (`shell: false`), and automatic JSONL → plain-text degradation.
 - **Execution / Advisor Role Split & Customizable Dispatch Policy**:
   - **Orchestrator** = Antigravity Main Agent (always frames goals, verifies diffs/tests, and routes dynamically).
-  - **Execution Model (`role: "execution"`)**: User-selected worker for coding, debugging, tests, scripts, and parallel fan-out (defaults to Pi CLI `magpie/deepseek-flash`).
-  - **Advisor Model (`role: "advisor"`)**: User-selected senior model for independent code reviews, architecture consultation, and escalations (defaults to Codex CLI `gpt-6.3-astra`).
+  - **Execution Model (`role: "execution"`)**: User-selected worker for coding, debugging, tests, scripts, and parallel fan-out (defaults to `sandbox: "workspace-write"`).
+  - **Advisor Model (`role: "advisor"`)**: User-selected senior model for independent code reviews, architecture consultation, and escalations (defaults to `sandbox: "read-only"`).
   - **Configurable Dispatch Policy**: Tune Advisor review frequency (`off` / `selective` / `always`), Advisor default & max proactive effort, user-gated efforts (`max`/`ultra`/`persistent`), max failure retries, parallel fan-out, local-only exceptions (`skipFrontend` / `skipPureText` / `skipTrivial`), and freeform `customNotes`—all editable in **Workers Monitor → Settings** or `config.json` with instant hot reload.
 - **Real-Time Side Pane — Workers Monitor (MCP App)**:
   - Watch up to **10+ concurrent workers** stream live inside Antigravity's side pane (`aux_pane`) or sidebar (`global`).
@@ -99,7 +99,7 @@ npm run setup
 After installation:
 1. Open **Plugins / Customizations** in Antigravity and verify **Harnesses Orchestrator** is enabled.
 2. Open **Workers Monitor** from the side pane `+` menu (or ask the agent to call `OpenMonitor`).
-3. Switch to the **Settings** tab — detected CLIs and local models are probed automatically (undetected built-in CLIs stay hidden until you add them via **+ Add**), and you can click **Discover** to selectively import additional models from your local CLI catalogs.
+3. Switch to the **Settings** tab — enabled CLIs are probed automatically; click **Probe CLIs** or **Discover** when you want to scan additional local CLIs and selectively import models from local CLI catalogs.
 
 ---
 
@@ -148,7 +148,7 @@ Settings are persisted to `config.json` (resolution order: `HARNESSES_CONFIG_PAT
 | --- | --- | --- |
 | `HARNESSES_DATA_DIR` | `${PLUGIN_DATA}` | Persistent directory storing `config.json` and `history.json`. |
 | `HARNESSES_CONFIG_PATH` | `<data_dir>/config.json` | Optional explicit path override for `config.json`. |
-| `HARNESSES_DEFAULT_MODEL` | `magpie/deepseek-flash` | Initial fallback model when no `config.json` exists yet. |
+| `HARNESSES_DEFAULT_MODEL` | *(from `config.json`)* | Optional initial fallback model override when no `config.json` exists yet. |
 | `HARNESSES_MAX_WORKERS` | `10` | Initial concurrency limit when no `config.json` exists yet. |
 | `PI_CLI_JS` / `PI_NODE_EXE` | Auto-detected | Optional override for Pi CLI bundle entrypoint and Node binary. |
 | `CODEX_CLI_PATH` | Auto-detected | Optional override for Codex CLI binary path. |
@@ -157,10 +157,8 @@ Settings are persisted to `config.json` (resolution order: `HARNESSES_CONFIG_PAT
 
 ### Default Built-in Profiles
 
-- **`pi-deepseek-flash`** (Pi CLI · `magpie/deepseek-flash`, default execution): `low`, `high` *(default)*, `max`
-- **`codex-astra`** (Codex CLI · `gpt-6.3-astra`, default review): `low`, `medium` *(default)*, `high`, `xhigh`, `max`, `ultra`, `persistent` *(3600s timeout; `max`/`ultra`/`persistent` user-gated in `rules/AGENTS.md`)*
-- **`codex-sol`** (Codex CLI · `gpt-6.2-sol`): `low`, `medium` *(default)*, `high`, `xhigh`, `max`, `ultra`
-- Starter templates included for **DeepSeek Harness (`dsh`)** (use `<provider>/<model>` slugs, e.g. `deepseek-official/deepseek-flash` or `magpie/group/deepseek-v4.1-flash-1214`; automatically enables local `~/.dsh/.credentials.yaml` and inherits desktop `llm-pi-ai` providers via a temporary `--patch` overlay), **Claude Code**, **Gemini CLI**, and **OpenCode** (enable in Settings with one click once installed).
+- Starter profiles are provided for **Codex CLI**, **Claude Code** (`sonnet` / `opus`), **Pi CLI**, **Gemini CLI** (`gemini-2.5-pro`), **OpenCode**, **DeepSeek Harness (`dsh`)** (local `~/.dsh` credential and desktop `llm-pi-ai` provider inheritance are opt-in in Settings), **GitHub Copilot CLI**, **Cursor CLI**, **Qwen Code**, **Kimi CLI**, **Factory Droid**, **Amp CLI**, and **Goose CLI** — plus **ACP** and **Custom** templates.
+- Execution defaults to **`sandbox: "workspace-write"`** and Advisor defaults to **`sandbox: "read-only"`**; `danger-full-access` is explicit opt-in per task or per model profile.
 
 ---
 
@@ -170,7 +168,7 @@ Settings are persisted to `config.json` (resolution order: `HARNESSES_CONFIG_PAT
 
 Because both systems coordinate planning and execution, combining them creates a **two-layer orchestration stack**:
 
-- **Where they complement each other**: By default, Harnesses Orchestrator keeps frontend/UI edits, pure text/docs, trivial changes, diff inspection, and test verification local (`skipFrontend` / `skipPureText` / `skipTrivial`). When paired with Antigravity's built-in Orchestrator, the built-in fast executor (e.g., Hydrogen) handles those local tasks and verification loops cheaply, while heavy backend implementation, isolated Git `worktree` parallelism, and cross-model Advisor reviews (e.g., Codex `gpt-6.3-astra`) continue to route through your external CLI harnesses.
+- **Where they complement each other**: By default, Harnesses Orchestrator keeps frontend/UI edits, pure text/docs, trivial changes, diff inspection, and test verification local (`skipFrontend` / `skipPureText` / `skipTrivial`). When paired with Antigravity's built-in Orchestrator, the built-in fast executor handles those local tasks and verification loops cheaply, while heavy backend implementation, isolated Git `worktree` parallelism, and cross-model Advisor reviews continue to route through your external CLI harnesses.
 - **Trade-offs to keep in mind**:
   - **Double handoff**: Antigravity's planner may hand off to its built-in executor, which then delegates again to an external CLI via `StartTask`.
   - **Rule-adherence variance**: Lightweight built-in executor models occasionally adhere less strictly to complex multi-worker dispatch rules (such as emitting parallel `StartTask` calls in one turn) than running a single frontier model (Neon / Carbon) directly as the main agent.

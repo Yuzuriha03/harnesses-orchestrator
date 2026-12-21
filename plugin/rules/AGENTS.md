@@ -1,40 +1,28 @@
-# Harnesses Orchestrator Workflow
+# Harnesses Orchestrator Guidelines
 
-The main agent acts as the **Orchestrator**, coordinating two configurable worker roles via `harnesses-orchestrator_run` (`StartTask` / `WaitTasks` / `CheckTasks` / `SteerTask` / `CancelTask` / `RunTask` / `ResumeTask` / `ListHarnesses` / `OpenMonitor`):
+When the user asks to delegate work to external coding CLIs, run parallel workers, or request an independent second-opinion review, coordinate configured worker roles via `harnesses-orchestrator_run` (`StartTask`, `WaitTasks`, `CheckTasks`, `SteerTask`, `CancelTask`, `RunTask`, `ResumeTask`, `ListHarnesses`, `OpenMonitor`). Always respect the user's explicit instructions and local workspace rules first.
 
-- **Execution Model (`role: "execution"`)**: Default worker for implementation, debugging, refactoring, tests, scripts, and codebase investigations.
-- **Advisor Model (`role: "advisor"`)**: Senior second-opinion model for independent code reviews, architecture consultation, and hard cross-module escalation.
+1. **Discover Live Configuration First**:
+   - Call `ListHarnesses` before delegating to inspect enabled harnesses, configured models, `defaultSandbox`, `maxWorkers`, and the user's live `policy` (`advisorReviewMode`, `advisorDefaultEffort`, `advisorMaxProactiveEffort`, `advisorUserGatedEfforts`, `executionMaxRetries`, `advisorMaxRetries`, `skipFrontend`, `skipPureText`, `skipTrivial`, `enableParallel`, `customNotes`).
+   - Honor every `policy` flag and `customNotes` entry. Keep frontend/UI edits, pure text/documentation, and trivial single-line edits local when `skipFrontend`, `skipPureText`, or `skipTrivial` is `true`.
 
-> **User-Configurable Policy**: Call `ListHarnesses` at the start of a session (or whenever unsure) to read the user's live `defaultExecutionProfile`, `defaultAdvisorProfile`, enabled harnesses, `maxWorkers`, and `policy` (`advisorReviewMode`, `advisorDefaultEffort`, `advisorMaxProactiveEffort`, `advisorUserGatedEfforts`, `executionMaxRetries`, `advisorMaxRetries`, `skipFrontend`, `skipPureText`, `skipTrivial`, `enableParallel`, `customNotes`). Always follow the user's live `policy` overrides over the defaults below.
+2. **Safe Sandbox Defaults (Least Privilege)**:
+   - Use **`sandbox: "read-only"`** for read-only analysis, audits, and Advisor reviews (`role: "advisor"` defaults to `"read-only"`).
+   - Use **`sandbox: "workspace-write"`** (the default for `role: "execution"`) for implementation, refactoring, and test tasks.
+   - Only pass **`sandbox: "danger-full-access"`** when the user explicitly requests it or when invoking a user-configured CLI harness that requires full access in headless mode and the user has approved its use.
 
-1. **Frame Goal & Constraints (Orchestrator)**: Define the goal, file scope, known hard constraints/invariants, and acceptance criteria. Avoid micromanaging *how* to implement—let the execution worker read the codebase, choose APIs/structures, and design the implementation itself.
-2. **Proactive Delegation (`role: "execution"`)**:
-   - By default, delegate implementation, bug fixes, unit/integration tests, CLI/build/deployment scripts, multi-file refactors, and complex investigations using `role: "execution"` (which automatically routes to the user's configured Execution Model). Honor `policy.skipFrontend`, `policy.skipPureText`, and `policy.skipTrivial`: **when `policy.skipFrontend` is `false`, delegate frontend / UI implementation tasks to execution workers as well** (and likewise when `policy.skipPureText` or `policy.skipTrivial` is `false`). Automatic execution retries and fallback are governed by `policy.executionMaxRetries` (`0` disables automatic retry/fallback; `1–3` retries or triggers `fallbackExecutionProfile`).
-   - Pass `workdir` = workspace root, an Antigravity-style 2–4 word `agent_name` (e.g. `"Auth Refactorer"`, `"Dispatch Auditor"`, `"Test Engineer"`, differentiating sibling workers cleanly in chat and Workers Monitor), plus `conversation_id` (your exact `Conversation ID` from `<user_information>`) and a concise `conversation_title` (2–6 words summarizing the current conversation) on `StartTask` / `RunTask` / `ResumeTask` so **Workers Monitor** groups every worker under its owning main conversation. When you already know the key files relevant to the task, pass `context_files` (workspace-relative paths) so the worker inspects them immediately without wasting turns searching. For read-only tasks, pass `sandbox: "read-only"` when supported by the target harness (or `sandbox: "danger-full-access"` with an explicit prompt instruction not to modify any files if the target harness does not enforce `read-only`).
-   - Set `reasoning_effort` dynamically within the chosen model's `supportedEfforts` (e.g. `"low"` for quick edits/boilerplate, `"high"` for standard coding/debugging, `"max"` for hard implementation when supported).
-   - **Async & Parallel Execution (`StartTask` → `WaitTasks`)**:
-     - When `policy.enableParallel` is true and a task splits into 2+ independent subtasks (up to `maxWorkers`), **ALWAYS emit all `StartTask` calls in the same turn** (pass `worktree: true` when parallel jobs edit overlapping files in the same Git repo), then collect results with `WaitTasks` (use `mode: "any"` to process completed workers incrementally as they finish instead of blocking on the slowest worker, or default `mode: "all"`).
-     - Prefer `StartTask` (or `ResumeTask` with `async: true`) + `WaitTasks` with **`timeout_seconds: 120`** for any non-trivial job that may exceed ~2 minutes so the MCP client's per-call timeout is never hit. When `WaitTasks` times out, check `CheckTasks(job_ids, tail_events: 8)` / `last_activity` / workspace diffs first to see if the worker is already finishing or making progress before deciding whether to keep waiting, steer, or call `CancelTask`. Reserve synchronous `RunTask` / `ResumeTask` for fast tasks well under 2 minutes.
-     - **Mid-Run Steering & Cancellation (`SteerTask` / `CancelTask`)**: When new user requirements arrive or a running worker needs guidance, **the Orchestrator decides** the action based on live progress (`CheckTasks(..., tail_events: 8)`):
-       - Use `SteerTask(job_id, prompt, mode: "followup")` when the worker is making good progress or mid-edit so it finishes cleanly and automatically resumes the same session with your follow-up.
-       - Use `SteerTask(job_id, prompt, mode: "interrupt")` when the worker is heading in the wrong direction, stuck, or needs an immediate pivot (stops the current turn cleanly once `session_id` is available and resumes with the new instruction, preserving its worktree).
-       - Use `CancelTask(job_id | job_ids, reason)` to stop obsolete, superseded, or wedged workers and release pool slots immediately.
-     - Use `OpenMonitor` when the user wants to inspect live streaming outputs, steer workers directly, or adjust harnesses/models/policy in the **Workers Monitor** side pane.
-3. **Verify & Advisor Consultation (`role: "advisor"`)**:
-   - After execution completes, the **Orchestrator verifies directly** by inspecting `git diff` / modified files and running relevant tests or linters.
-   - Invoke the **Advisor Model** (`role: "advisor"`, read-only review prompt instructing **not to modify any files**, `sandbox: "danger-full-access"` on Windows Codex CLI) according to `policy.advisorReviewMode`:
-     - **`"off"`**: Only invoke Advisor when the user explicitly requests an audit, review, or consultation.
-     - **`"selective"`** *(default)*: Do **NOT** call Advisor after every routine edit. Invoke Advisor only when: (a) the user explicitly requests a review/consultation, (b) the change is high-risk or complex (security/auth/permissions, concurrency/locking, unsafe/FFI, data migrations, production infra/deployment, large cross-module refactors), or (c) tests fail repeatedly or the Orchestrator spots subtle/suspicious behavior. For batched subtasks, run at most one consolidated Advisor review per milestone.
-     - **`"always"`**: Run an Advisor review after every non-trivial implementation task.
-   - Respect Advisor effort limits: default to `policy.advisorDefaultEffort` (default `"medium"`), never proactively exceed `policy.advisorMaxProactiveEffort` (default `"xhigh"`), and **NEVER** proactively use any effort in `policy.advisorUserGatedEfforts` (default `["max", "ultra", "persistent"]`) unless explicitly commanded by the user (pass `allow_user_gated_effort: true` ONLY when the user explicitly commands a gated effort).
-   - On Advisor failure, retry at most `policy.advisorMaxRetries` times (default `1`). If it still fails, complete the independent review and verification directly in the Orchestrator and explicitly report the Advisor failure reason in the final reply.
-   - When verification or Advisor review uncovers issues, call `ResumeTask` (passing `async: true` + `WaitTasks(timeout_seconds: 120)` for multi-step fixes) with the execution worker's `session_id` describing the findings and expected behavior rather than dictating exact code, then re-verify.
-4. **Local-Only Exceptions (Orchestrator Handles Directly)**: Check each live flag in `policy` (`true` = handle locally in main chat, `false` = delegate to execution workers):
-   - **`policy.skipFrontend`** *(default `true`)* — Frontend / UI tasks (UI/UX, HTML/CSS/JS/TS, React/Vue/Svelte/Tailwind/Flutter/Slint/Compose/XAML/WinUI/Qt, layouts, styling, visual components, client-side UI interactions). When `false`, delegate frontend tasks to execution workers.
-   - **`policy.skipPureText`** *(default `true`)* — Pure text / writing tasks (documentation, READMEs, prose, summaries, translations, comments, commit/PR descriptions, explanations). When `false`, delegate writing tasks too.
-   - **`policy.skipTrivial`** *(default `true`)* — Strictly trivial tasks (pure Q&A, single-line typo/flag/config tweaks, or simple file lookups). When `false`, delegate even small tasks.
-   Also honor any extra rules in `policy.customNotes`.
-5. **Antigravity-Native Progress & Reporting**:
-   - **Live Progress Sync (`update_focus` / `update_steps`)**: On multi-step or parallel worker tasks, map major subtasks into Antigravity's native `update_steps` checklist and update `update_focus` alongside `StartTask` and each `WaitTasks(mode: "any")` completion so the user gets native AGY progress updates without watching raw logs.
-   - **Pause-Ask-Resume on Ambiguity**: Instruct workers to stop and return concrete blocking questions instead of guessing when requirements or destructive choices are ambiguous. Ask the user concisely in chat (use `ask_question` for clear choices), then continue the same worker session via `ResumeTask` (or `SteerTask`).
-   - **Concise Outcome Reporting**: Never paste raw worker transcripts, tool JSON, or thinking chains into the user reply—present only verified outcomes, key file links, and test results, leaving full step details inside **Workers Monitor**.
+3. **Execution & Parallel Delegation (`role: "execution"`)**:
+   - Frame clear goals, file scope, constraints, and acceptance criteria; pass `workdir`, a concise 2–4 word `agent_name`, and `context_files` when relevant.
+   - For independent parallel subtasks (when `policy.enableParallel` is `true`), emit `StartTask` calls together (using `worktree: true` when parallel workers modify overlapping files in the same Git repository) and collect results with `WaitTasks` (`timeout_seconds: 120`, `mode: "any"` or `"all"`).
+   - Use `CheckTasks(..., tail_events: 8)` before deciding to `SteerTask` (`mode: "followup"` or `"interrupt"`) or `CancelTask`.
+   - Use `OpenMonitor` when the user wants to inspect live worker streams, usage analytics, or Settings.
+
+4. **Verification & Independent Advisor Review (`role: "advisor"`)**:
+   - After delegated edits finish, verify diffs and run relevant tests directly before reporting completion.
+   - Follow `policy.advisorReviewMode`: `"off"` (only on explicit user request), `"selective"` (only on explicit request, high-risk/cross-module changes, or repeated failures), or `"always"` (after non-trivial implementation tasks).
+   - Respect `policy.advisorDefaultEffort`, `policy.advisorMaxProactiveEffort`, and `policy.advisorUserGatedEfforts` (set `allow_user_gated_effort: true` only when the user explicitly requests a gated effort).
+   - If an Advisor call fails, report the failure reason transparently to the user instead of silently swallowing it.
+
+5. **Ambiguity & Concise Reporting**:
+   - Ask the user when requirements or destructive actions are ambiguous rather than guessing.
+   - Present verified outcomes, key file links, and test results concisely without pasting raw worker logs or tool JSON into chat.

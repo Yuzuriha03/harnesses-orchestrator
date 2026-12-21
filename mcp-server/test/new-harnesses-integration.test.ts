@@ -684,6 +684,7 @@ test("prepareExec and prepareResume wire all 8 new harness types", () => {
     prompt: "resume prompt",
     workdir,
     session_id: "sess-456",
+    sandbox: "danger-full-access",
   } as const;
 
   const copilotResume = prepareResume(

@@ -218,7 +218,7 @@ test("Pi discovery parses models.json (null thinkingLevelMap entries filtered) a
     assert.deepEqual(flash.supportedEfforts, ["low", "high", "max"]);
     assert.equal(flash.defaultEffort, "high");
     assert.equal(flash.source, "~/.pi/agent/models.json");
-    assert.equal(flash.alreadyConfigured, true);
+    assert.equal(flash.alreadyConfigured, false);
 
     const reasoner = bySlug.get("magpie/reasoner");
     assert.ok(reasoner);
@@ -393,7 +393,7 @@ test("Codex discovery parses config.toml, catalog JSON, hidden entries, active m
     ]);
     assert.equal(astra.defaultEffort, "medium");
     assert.equal(astra.source, "~/.codex/combined-model-catalog.json");
-    assert.equal(astra.alreadyConfigured, true);
+    assert.equal(astra.alreadyConfigured, false);
 
     const cache = bySlug.get("cache-model");
     assert.ok(cache);
@@ -636,7 +636,7 @@ test("DSH discovery falls back to deepseek-official/deepseek-flash when patch fi
     assert.equal(fallback.source, "dsh default");
     assert.deepEqual(fallback.supportedEfforts, ["low", "high", "max"]);
     assert.equal(fallback.defaultEffort, "high");
-    assert.equal(fallback.alreadyConfigured, true);
+    assert.equal(fallback.alreadyConfigured, false);
     assert.equal(result.harnesses[0]?.count, 1);
     assert.equal(result.harnesses[0]?.enabled, false);
     assert.deepEqual(result.harnesses[0]?.sources, ["dsh default"]);
@@ -1292,6 +1292,10 @@ test("app_discover_models caches full scans and refreshes on force: true", async
     );
 
     const config = defaultUserConfig(env);
+    config.harnesses.dsh = {
+      ...config.harnesses.dsh!,
+      enabled: true,
+    };
     saveUserConfig(config, {
       configPath: path.join(env.HARNESSES_DATA_DIR ?? home, "config.json"),
       env,

@@ -117,15 +117,96 @@ test("tools/list exposes action tool names, titles/annotations, OpenMonitor entr
     }
 
     const expectedMeta: Record<string, { title: string; annotations: Record<string, unknown> }> = {
-      RunTask: { title: "Run task", annotations: { title: "Run task", openWorldHint: true } },
-      StartTask: { title: "Start background task", annotations: { title: "Start background task", openWorldHint: true } },
-      WaitTasks: { title: "Wait for tasks", annotations: { title: "Wait for tasks", readOnlyHint: true } },
-      CheckTasks: { title: "Check task status", annotations: { title: "Check task status", readOnlyHint: true } },
-      ResumeTask: { title: "Resume task", annotations: { title: "Resume task", openWorldHint: true } },
-      SteerTask: { title: "Steer task", annotations: { title: "Steer task", openWorldHint: true } },
-      CancelTask: { title: "Cancel task", annotations: { title: "Cancel task", destructiveHint: true } },
-      ListHarnesses: { title: "List harnesses & policy", annotations: { title: "List harnesses & policy", readOnlyHint: true } },
-      OpenMonitor: { title: "Open Workers Monitor", annotations: { title: "Open Workers Monitor", readOnlyHint: true } },
+      RunTask: {
+        title: "Run task",
+        annotations: {
+          title: "Run task",
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: false,
+          openWorldHint: true,
+        },
+      },
+      StartTask: {
+        title: "Start background task",
+        annotations: {
+          title: "Start background task",
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: false,
+          openWorldHint: true,
+        },
+      },
+      WaitTasks: {
+        title: "Wait for tasks",
+        annotations: {
+          title: "Wait for tasks",
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
+      CheckTasks: {
+        title: "Check task status",
+        annotations: {
+          title: "Check task status",
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
+      ResumeTask: {
+        title: "Resume task",
+        annotations: {
+          title: "Resume task",
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: false,
+          openWorldHint: true,
+        },
+      },
+      SteerTask: {
+        title: "Steer task",
+        annotations: {
+          title: "Steer task",
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: false,
+          openWorldHint: true,
+        },
+      },
+      CancelTask: {
+        title: "Cancel task",
+        annotations: {
+          title: "Cancel task",
+          readOnlyHint: false,
+          destructiveHint: true,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
+      ListHarnesses: {
+        title: "List harnesses & policy",
+        annotations: {
+          title: "List harnesses & policy",
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
+      OpenMonitor: {
+        title: "Open Workers Monitor",
+        annotations: {
+          title: "Open Workers Monitor",
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
     };
     for (const [name, meta] of Object.entries(expectedMeta)) {
       const tool = tools.find((entry) => entry.name === name);
@@ -211,7 +292,12 @@ test("resources/list and resources/read return monitor and inline worker card re
     const content = readResult.contents[0];
     assert.equal(content.uri, MONITOR_URI);
     assert.equal(content.mimeType, "text/html;profile=mcp-app");
-    assert.deepEqual(content._meta, { ui: { prefersBorder: false } });
+    assert.deepEqual(content._meta, {
+      ui: {
+        prefersBorder: false,
+        csp: { connectDomains: [], resourceDomains: [], frameDomains: [] },
+      },
+    });
     assert.equal(content.text, html);
 
     const readCard = await rpc(server, 20, "resources/read", { uri: WORKER_CARD_URI });
@@ -221,7 +307,10 @@ test("resources/list and resources/read return monitor and inline worker card re
     assert.equal(cardContent.uri, WORKER_CARD_URI);
     assert.equal(cardContent.mimeType, MONITOR_MIME);
     assert.deepEqual(cardContent._meta, {
-      ui: { prefersBorder: false },
+      ui: {
+        prefersBorder: false,
+        csp: { connectDomains: [], resourceDomains: [], frameDomains: [] },
+      },
       "com.google.antigravity/ui": { scrollable: false },
     });
     assert.equal(cardContent.text, cardHtml);

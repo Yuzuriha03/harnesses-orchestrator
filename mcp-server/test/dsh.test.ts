@@ -125,15 +125,15 @@ test("dsh defaults and model profile are registered", () => {
   assert.equal(DEFAULT_HARNESSES.dsh?.enabled, false);
 
   const profile = DEFAULT_MODELS.find(
-    (entry) => entry.id === "dsh-deepseek-flash",
+    (entry) => entry.id === "dsh-default",
   );
   assert.ok(profile);
-  assert.equal(profile?.label, "DSH · DeepSeek Flash");
+  assert.equal(profile?.label, "DSH · DeepSeek Chat");
   assert.equal(profile?.harness, "dsh");
-  assert.equal(profile?.model, "deepseek-official/deepseek-flash");
-  assert.deepEqual(profile?.aliases, ["dsh-flash"]);
+  assert.equal(profile?.model, "deepseek-official/deepseek-chat");
+  assert.deepEqual(profile?.aliases, ["dsh-default", "dsh-chat"]);
   assert.equal(profile?.role, "both");
-  assert.deepEqual(profile?.supportedEfforts, ["low", "high", "max"]);
+  assert.deepEqual(profile?.supportedEfforts, ["low", "medium", "high", "max"]);
   assert.equal(profile?.defaultEffort, "high");
 
   const config = defaultUserConfig({});
@@ -279,7 +279,7 @@ test("findDshCommand resolves explicit app binaries, scripts, and PATH/install l
   }
 });
 
-test("buildDshOverlayYaml enables credentials, safely copies only llm-pi-ai, and quotes scalars", () => {
+test("buildDshOverlayYaml opt-in credentials/providers, safely copies only llm-pi-ai, and quotes scalars", () => {
   const dir = tmpDir("harnesses-dsh-overlay-");
   try {
     const dshHome = path.join(dir, "dsh-home");
@@ -303,7 +303,7 @@ test("buildDshOverlayYaml enables credentials, safely copies only llm-pi-ai, and
         "- id: llm-pi-ai",
         "  config:",
         "    providers:",
-        "      - id: magpie",
+        "      - id: public-provider",
         '        baseUrl: "https://example.test"',
         "        token: !!js/process.env.SECRET_TOKEN",
         "- id: trailing-entry",
@@ -314,10 +314,32 @@ test("buildDshOverlayYaml enables credentials, safely copies only llm-pi-ai, and
     );
 
     const env = { DSH_HOME: dshHome };
-    const yaml = buildDshOverlayYaml({
-      model: "magpie/group/deepseek-v4.1-flash-1214",
+    const defaults = buildDshOverlayYaml({
+      model: "public-provider/group/model-x",
       effort: "max",
       env,
+    });
+    assert.ok(!defaults.includes("- id: credentials"));
+    assert.ok(!defaults.includes("- id: llm-pi-ai"));
+    assert.ok(defaults.includes("- id: agent-default-model"));
+
+    const envOptIn = buildDshOverlayYaml({
+      model: "default",
+      env: {
+        ...env,
+        DSH_HEADLESS_LOCAL_CREDENTIALS: "1",
+        DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS: "1",
+      },
+    });
+    assert.ok(envOptIn.includes("- id: credentials\n  disabled: false"));
+    assert.ok(envOptIn.includes("- id: llm-pi-ai"));
+
+    const yaml = buildDshOverlayYaml({
+      model: "public-provider/group/model-x",
+      effort: "max",
+      env,
+      inheritLocalCredentials: true,
+      inheritDesktopProviders: true,
     });
     assert.ok(yaml.includes("- id: credentials\n  disabled: false"));
     assert.ok(yaml.includes("- id: llm-pi-ai"));
@@ -333,8 +355,8 @@ test("buildDshOverlayYaml enables credentials, safely copies only llm-pi-ai, and
         [
           "- id: agent-default-model",
           "  config:",
-          '    provider: "magpie"',
-          '    model: "group/deepseek-v4.1-flash-1214"',
+          '    provider: "public-provider"',
+          '    model: "group/model-x"',
           '    reasoningEffort: "max"',
         ].join("\n"),
       ),
@@ -347,7 +369,7 @@ test("buildDshOverlayYaml enables credentials, safely copies only llm-pi-ai, and
         '- id: "llm-pi-ai" # double quoted with comment',
         "  config:",
         "    providers:",
-        "      - id: magpie",
+        "      - id: public-provider",
         "        apiKey: !!js/function >",
         "          function () {",
         "            return process.env.DEEP_SECRET;",
@@ -362,6 +384,7 @@ test("buildDshOverlayYaml enables credentials, safely copies only llm-pi-ai, and
     const doubleQuoted = buildDshOverlayYaml({
       model: "default",
       env,
+      inheritDesktopProviders: true,
     });
     assert.ok(doubleQuoted.includes('- id: "llm-pi-ai"'));
     assert.ok(doubleQuoted.includes('baseUrl: "https://quoted.test"'));
@@ -386,43 +409,52 @@ test("buildDshOverlayYaml enables credentials, safely copies only llm-pi-ai, and
     const singleQuoted = buildDshOverlayYaml({
       model: "default",
       env,
+      inheritDesktopProviders: true,
     });
     assert.ok(singleQuoted.includes("- id: 'llm-pi-ai'"));
     assert.ok(singleQuoted.includes("deepseek-official"));
     assert.ok(!singleQuoted.includes("shouldNotAppear"));
 
     const bare = buildDshOverlayYaml({
-      model: "deepseek-flash",
+      model: "deepseek-chat",
       effort: "",
-      env: { DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS: "0" },
+      env,
     });
     assert.ok(bare.includes('provider: "deepseek-official"'));
-    assert.ok(bare.includes('model: "deepseek-flash"'));
+    assert.ok(bare.includes('model: "deepseek-chat"'));
     assert.ok(!bare.includes("reasoningEffort"));
 
     const defaultModel = buildDshOverlayYaml({
       model: "default",
       effort: "high",
       env,
+      inheritLocalCredentials: true,
+      inheritDesktopProviders: true,
     });
     assert.ok(!defaultModel.includes("agent-default-model"));
 
     const noCredentials = buildDshOverlayYaml({
       model: "default",
-      env: { ...env, DSH_HEADLESS_LOCAL_CREDENTIALS: "0" },
+      env,
+      inheritLocalCredentials: false,
+      inheritDesktopProviders: true,
     });
     assert.ok(!noCredentials.includes("- id: credentials"));
+    assert.ok(noCredentials.includes("llm-pi-ai"));
 
     const noProviders = buildDshOverlayYaml({
       model: "default",
-      env: { ...env, DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS: "0" },
+      env,
+      inheritLocalCredentials: true,
+      inheritDesktopProviders: false,
     });
+    assert.ok(noProviders.includes("- id: credentials"));
     assert.ok(!noProviders.includes("llm-pi-ai"));
 
     const injected = buildDshOverlayYaml({
       model: 'evil"\n- id: pwn/group/model',
       effort: 'max"\n- id: injected',
-      env: { DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS: "0" },
+      env,
     });
     const lines = injected.split("\n");
     assert.ok(!lines.includes("- id: pwn"));
@@ -817,7 +849,7 @@ test("prepareExec/prepareResume wire dsh args, resolved env, worktree add-dir, a
       {
         prompt: "hello dsh",
         harness: "dsh",
-        model: "dsh-flash",
+        model: "dsh-default",
         sandbox: "workspace-write",
       },
       {},
@@ -825,7 +857,7 @@ test("prepareExec/prepareResume wire dsh args, resolved env, worktree add-dir, a
     );
     assert.equal(prep.backend, "dsh");
     assert.equal(prep.harness_id, "dsh");
-    assert.equal(prep.model, "deepseek-official/deepseek-flash");
+    assert.equal(prep.model, "deepseek-official/deepseek-chat");
     assert.equal(prep.reasoning_effort, "high");
     assert.equal(prep.promptMode, "stdin");
     assert.equal(prep.outputMode, "jsonl");
@@ -915,7 +947,7 @@ test("prepareExec/prepareResume wire dsh args, resolved env, worktree add-dir, a
       patchFile,
       "--json",
       "--permission-mode",
-      "danger-full-access",
+      "workspace-write",
       "--approval-policy",
       "never",
       "--session-id",
@@ -1117,6 +1149,8 @@ test("runPreparedJob writes dsh overlay patch with private mode and always clean
       promptMode: "stdin",
       outputMode: "jsonl",
       envOverrides: { DSH_HOME: dshHome },
+      inheritLocalCredentials: true,
+      inheritDesktopProviders: true,
       createCommand: (outFile) => {
         assert.ok(outFile, "runner must pass the temp patch file path");
         patchFile = outFile;
