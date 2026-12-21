@@ -146,22 +146,34 @@ const WORKER_STEER_SCHEMA: Record<string, unknown> = {
     },
     mode: {
       type: "string",
-      enum: ["followup", "interrupt"],
+      enum: ["followup", "interrupt", "clear_queue"],
       default: "followup",
       description:
-        "'followup' (default) queues the instruction until the current turn finishes; 'interrupt' stops the current turn and resumes immediately with the new instruction.",
+        "'followup' (default) queues the instruction until the current turn finishes; 'interrupt' stops the current turn and resumes immediately with the new instruction; 'clear_queue' clears any queued pending follow-ups without interrupting the current turn.",
+    },
+    preserve_queue: {
+      type: "boolean",
+      default: false,
+      description:
+        "Only for mode='interrupt'. When false (default), clears any queued pending follow-ups when interrupting; set true to preserve them onto the new interrupted turn.",
     },
     reasoning_effort: {
       type: "string",
       enum: EFFORT_ENUM,
       description: "Optional reasoning depth override for the steered instruction.",
     },
+    allow_user_gated_effort: {
+      type: "boolean",
+      default: false,
+      description:
+        "Set to true ONLY when the user explicitly requested a user-gated advisor reasoning_effort.",
+    },
     label: {
       type: "string",
       description: "Optional short human-readable label for the steered job.",
     },
   },
-  required: ["job_id", "prompt"],
+  required: ["job_id"],
 };
 
 export const TOOL_DEFINITIONS: ToolDefinition[] = [
@@ -355,6 +367,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           type: "string",
           enum: EFFORT_ENUM,
           description: "Optional reasoning depth override.",
+        },
+        allow_user_gated_effort: {
+          type: "boolean",
+          default: false,
+          description:
+            "Set to true ONLY when the user explicitly requested a user-gated advisor reasoning_effort.",
         },
         async: {
           type: "boolean",

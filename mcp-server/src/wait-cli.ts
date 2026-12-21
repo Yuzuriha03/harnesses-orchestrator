@@ -15,6 +15,8 @@ interface SignalRecord {
   elapsed_seconds?: number;
   last_activity?: string;
   error?: string | null;
+  server_pid?: number;
+  updated_at_ms?: number;
 }
 
 const SAFE_JOB_ID_RE = /^[A-Za-z0-9_-]{4,64}$/;
@@ -25,7 +27,7 @@ function defaultLiveDir(): string {
   const override = process.env.HARNESSES_DATA_DIR?.trim();
   if (override) return path.join(path.resolve(override), "live");
   const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
-  return path.join(
+  const pluginDataLive = path.join(
     home,
     ".gemini",
     "antigravity",
@@ -33,6 +35,22 @@ function defaultLiveDir(): string {
     "harnesses-orchestrator",
     "live",
   );
+  try {
+    if (fs.statSync(pluginDataLive).isDirectory()) return pluginDataLive;
+  } catch {
+    // Directory does not exist; fall through to the default data dir.
+  }
+  return path.join(home, ".gemini", "harnesses-orchestrator", "live");
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return code !== "ESRCH";
+  }
 }
 
 function parseArgs(argv: string[]): {
@@ -161,6 +179,19 @@ function main(): void {
     let terminalCount = 0;
     for (const id of opts.jobIds) {
       const rec = readSignal(opts.dir, id);
+      if (
+        rec &&
+        !isTerminal(rec) &&
+        typeof rec.server_pid === "number" &&
+        Number.isInteger(rec.server_pid) &&
+        rec.server_pid > 0 &&
+        rec.server_pid !== process.pid &&
+        !isProcessAlive(rec.server_pid)
+      ) {
+        rec.status = "lost";
+        rec.error = "Owning MCP server process exited unexpectedly";
+        rec.terminal = true;
+      }
       records.set(id, rec);
       if (isTerminal(rec)) terminalCount += 1;
     }

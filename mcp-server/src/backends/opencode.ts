@@ -43,6 +43,12 @@ export function assertOpencodeSandbox(sandbox?: string): void {
 
 export function buildOpencodeArgs(options: OpencodeArgsOptions): string[] {
   assertOpencodeSandbox(options.sandbox);
+  const effort = options.effort?.trim() ?? "";
+  if (effort) {
+    throw new Error(
+      "OpenCode CLI does not support reasoning_effort/--effort; omit reasoning_effort or configure a model that handles effort internally.",
+    );
+  }
   const args = ["run", "--format", "json"];
   const model = options.model?.trim() ?? "";
   if (model && model.toLowerCase() !== "default") {
@@ -113,8 +119,11 @@ export class OpenCodeStreamParser {
       this.sink.updateActivity(`Session ${session}`);
     }
 
-    this.ingestUsage(event.usage ?? event.tokens);
-    this.ingestUsage(part.usage ?? part.tokens);
+    const isStepFinish = kind === "step_finish" || kind === "step-finish";
+    if (!isStepFinish) {
+      this.ingestUsage(event.usage ?? event.tokens);
+      this.ingestUsage(part.usage ?? part.tokens);
+    }
 
     if (kind === "text" || kind === "output") {
       this.handleText(event, part);
@@ -140,12 +149,14 @@ export class OpenCodeStreamParser {
       this.handleToolResultEvent(event, part);
       return;
     }
-    if (
-      kind === "step_finish" ||
-      kind === "step-finish" ||
-      kind === "finish" ||
-      kind === "usage"
-    ) {
+    if (kind === "step_finish" || kind === "step-finish") {
+      this.ingestStepUsage(
+        part.tokens ?? part.usage ?? event.tokens ?? event.usage ?? event,
+      );
+      this.sink.updateActivity("OpenCode step finished");
+      return;
+    }
+    if (kind === "finish" || kind === "usage") {
       this.ingestUsage(part.tokens ?? part.usage ?? event);
       this.sink.updateActivity("OpenCode step finished");
       return;
@@ -378,6 +389,27 @@ export class OpenCodeStreamParser {
     const normalized = normalizeUsage(raw);
     if (!normalized) return;
     this.usage = mergeUsage(this.usage, normalized);
+    if (this.usage) this.sink.setUsage?.(this.usage);
+  }
+
+  private ingestStepUsage(raw: unknown): void {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    const summed: TokenUsage = { ...(this.usage ?? {}) };
+    for (const key of [
+      "input_tokens",
+      "output_tokens",
+      "cache_read_tokens",
+      "cache_creation_tokens",
+      "reasoning_tokens",
+      "total_tokens",
+    ] as const) {
+      const value = normalized[key];
+      if (value !== undefined) {
+        summed[key] = (summed[key] ?? 0) + value;
+      }
+    }
+    this.usage = summed;
     if (this.usage) this.sink.setUsage?.(this.usage);
   }
 

@@ -30,6 +30,7 @@ export interface LiveJobSignal {
   updated_at_ms: number;
   last_activity: string;
   error: string | null;
+  server_pid?: number;
 }
 
 export interface LiveSignalJobLike {
@@ -107,6 +108,7 @@ export class LiveSignalStore {
         updated_at_ms: this.now(),
         last_activity: safeActivity,
         error: safeError,
+        server_pid: process.pid,
       };
       atomicWriteFileSync(filePath, `${JSON.stringify(payload)}\n`);
       this.writesSincePrune += 1;

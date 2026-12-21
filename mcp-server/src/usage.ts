@@ -26,6 +26,7 @@ function hasAny(usage: TokenUsage): boolean {
     usage.input_tokens !== undefined ||
     usage.output_tokens !== undefined ||
     usage.cache_read_tokens !== undefined ||
+    usage.cache_creation_tokens !== undefined ||
     usage.reasoning_tokens !== undefined ||
     usage.total_tokens !== undefined
   );
@@ -41,6 +42,7 @@ export function mergeUsage(
     "input_tokens",
     "output_tokens",
     "cache_read_tokens",
+    "cache_creation_tokens",
     "reasoning_tokens",
     "total_tokens",
   ] as const) {
@@ -99,6 +101,32 @@ export function normalizeUsage(value: unknown): TokenUsage | null {
   }
   if (cacheRead !== undefined) usage.cache_read_tokens = cacheRead;
 
+  let cacheCreation = readFirst(record, [
+    "cache_creation_input_tokens",
+    "cacheCreationInputTokens",
+    "cache_creation_tokens",
+    "cacheCreationTokens",
+    "cache_write_tokens",
+    "cacheWriteTokens",
+    "cache_write",
+    "cacheWrite",
+  ]);
+  if (
+    cacheCreation === undefined &&
+    record.cache &&
+    typeof record.cache === "object"
+  ) {
+    const cache = record.cache as Record<string, unknown>;
+    cacheCreation = readFirst(cache, [
+      "write",
+      "creation",
+      "write_tokens",
+      "creation_tokens",
+      "cache_write",
+    ]);
+  }
+  if (cacheCreation !== undefined) usage.cache_creation_tokens = cacheCreation;
+
   const reasoning = readFirst(record, [
     "reasoning_tokens",
     "reasoningTokens",
@@ -138,6 +166,12 @@ export function normalizeUsage(value: unknown): TokenUsage | null {
       usage.cache_read_tokens = normalized.cache_read_tokens;
     }
     if (
+      usage.cache_creation_tokens === undefined &&
+      normalized.cache_creation_tokens !== undefined
+    ) {
+      usage.cache_creation_tokens = normalized.cache_creation_tokens;
+    }
+    if (
       usage.reasoning_tokens === undefined &&
       normalized.reasoning_tokens !== undefined
     ) {
@@ -170,6 +204,11 @@ export function normalizeUsage(value: unknown): TokenUsage | null {
           summed.cache_read_tokens =
             (summed.cache_read_tokens ?? 0) + normalized.cache_read_tokens;
         }
+        if (normalized.cache_creation_tokens !== undefined) {
+          summed.cache_creation_tokens =
+            (summed.cache_creation_tokens ?? 0) +
+            normalized.cache_creation_tokens;
+        }
         if (normalized.reasoning_tokens !== undefined) {
           summed.reasoning_tokens =
             (summed.reasoning_tokens ?? 0) + normalized.reasoning_tokens;
@@ -194,6 +233,12 @@ export function normalizeUsage(value: unknown): TokenUsage | null {
           summed.cache_read_tokens !== undefined
         ) {
           usage.cache_read_tokens = summed.cache_read_tokens;
+        }
+        if (
+          usage.cache_creation_tokens === undefined &&
+          summed.cache_creation_tokens !== undefined
+        ) {
+          usage.cache_creation_tokens = summed.cache_creation_tokens;
         }
         if (
           usage.reasoning_tokens === undefined &&

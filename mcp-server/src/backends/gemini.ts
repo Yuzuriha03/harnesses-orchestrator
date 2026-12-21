@@ -49,6 +49,10 @@ export function assertGeminiSandbox(sandbox?: string): void {
 
 export function buildGeminiArgs(options: GeminiArgsOptions): string[] {
   assertGeminiSandbox(options.sandbox);
+  // Gemini CLI has no native reasoning-effort flag. Keep accepting `effort` for
+  // profile compatibility (e.g. Gemini Pro profiles carry a defaultEffort)
+  // without emitting an unsupported CLI flag.
+  void options.effort;
   const args = [
     "-p",
     options.prompt !== undefined ? options.prompt : "",
@@ -132,6 +136,7 @@ export class GeminiStreamParser {
               ? event.content
               : contentToText(event.content ?? event.message);
         if (text.trim()) {
+          this.sink.markFirstToken?.();
           this.sink.addEvent("thinking", "Thinking", text.trim());
           this.sink.updateActivity(`Thinking: ${text.trim().slice(0, 120)}`);
         }
@@ -178,11 +183,16 @@ export class GeminiStreamParser {
   }
 
   finalize(): void {
+    if (this.hasTerminalResult) {
+      this.streamText = "";
+      return;
+    }
     if (this.streamText.trim()) {
       const text = this.streamText.trim();
       this.streamText = "";
       this.finalMessage = text;
       this.emitMessage(text);
+      this.sink.markGenerationEnd?.();
     }
   }
 
@@ -205,6 +215,7 @@ export class GeminiStreamParser {
           ? contentToText(raw)
           : "";
     if (!text) return;
+    this.sink.markFirstToken?.();
 
     if (event.delta === true) {
       this.streamText += text;
@@ -241,6 +252,7 @@ export class GeminiStreamParser {
       event.arguments ??
       nested.args ??
       {};
+    this.sink.markGenerationEnd?.();
     this.sink.addEvent(
       "tool_call",
       `Tool call: ${name}`,
@@ -279,9 +291,11 @@ export class GeminiStreamParser {
     this.sink.updateActivity(
       isError ? `Tool failed: ${name}` : `Tool finished: ${name}`,
     );
+    this.sink.markGenerationStart?.();
   }
 
   private handleResult(event: Record<string, unknown>): void {
+    this.sink.markGenerationEnd?.();
     this.ingestUsage(event.usage ?? event.stats ?? event);
 
     let text = "";
@@ -292,8 +306,8 @@ export class GeminiStreamParser {
     else if (event.message !== undefined) text = contentToText(event.message).trim();
     if (!text && this.streamText.trim()) {
       text = this.streamText.trim();
-      this.streamText = "";
     }
+    this.streamText = "";
     if (text) {
       this.finalMessage = text;
       this.emitMessage(text);

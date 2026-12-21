@@ -1469,9 +1469,9 @@ async function discoverDsh(
   }
 
   if (modelsByKey.size === 0) {
-    modelsByKey.set("deepseek-official/deepseek-flash", {
-      model: "deepseek-official/deepseek-flash",
-      label: "DSH · DeepSeek Flash",
+    modelsByKey.set("deepseek-official/deepseek-chat", {
+      model: "deepseek-official/deepseek-chat",
+      label: "DSH · DeepSeek Chat",
       supportedEfforts: ["low", "high", "max"],
       defaultEffort: "high",
       source: "dsh default",
@@ -2707,7 +2707,6 @@ export async function discoverModels(
   options: DiscoverModelsOptions = {},
 ): Promise<ModelDiscoveryResult> {
   const env = options.env ?? process.env;
-  const home = getEffectiveHomeDir(env);
   const requested =
     options.harnessIds && options.harnessIds.length > 0
       ? options.harnessIds
@@ -2736,7 +2735,12 @@ export async function discoverModels(
           } as HarnessDiscoveryInternal,
         };
       }
-      const internal = await discoverHarness(entry.harness, env, home);
+      const harnessEnv: NodeJS.ProcessEnv = {
+        ...env,
+        ...(entry.harness.env ?? {}),
+      };
+      const harnessHome = getEffectiveHomeDir(harnessEnv);
+      const internal = await discoverHarness(entry.harness, harnessEnv, harnessHome);
       return { entry, internal };
     }),
   );

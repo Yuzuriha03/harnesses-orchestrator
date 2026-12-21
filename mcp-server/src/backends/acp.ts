@@ -117,13 +117,30 @@ function extractOptions(params: Record<string, unknown>): AcpPermissionOption[] 
 
 function pickAllow(
   options: readonly AcpPermissionOption[],
+  allowPersistent = false,
 ): AcpPermissionOption | null {
-  const exact = options.find((option) => {
-    const kind = option.kind?.toLowerCase();
-    return kind === "allow_always" || kind === "allow_once";
-  });
-  if (exact) return exact;
-  return options.find((option) => /allow/i.test(option.optionId)) ?? null;
+  if (allowPersistent) {
+    const exact = options.find((option) => {
+      const kind = option.kind?.toLowerCase();
+      return kind === "allow_always" || kind === "allow_once";
+    });
+    if (exact) return exact;
+    return options.find((option) => /allow/i.test(option.optionId)) ?? null;
+  }
+  // Restricted sandboxes (read-only / workspace-write) MUST NEVER grant
+  // persistent allow_always permissions that bypass future per-request path checks (Opus H3).
+  const once = options.find(
+    (option) => option.kind?.toLowerCase() === "allow_once",
+  );
+  if (once) return once;
+  return (
+    options.find(
+      (option) =>
+        option.kind?.toLowerCase() !== "allow_always" &&
+        /allow/i.test(option.optionId) &&
+        !/always/i.test(option.optionId),
+    ) ?? null
+  );
 }
 
 function pickReject(
@@ -141,8 +158,9 @@ function pickReject(
 
 function allowDecision(
   options: readonly AcpPermissionOption[],
+  allowPersistent = false,
 ): AcpPermissionDecision {
-  const option = pickAllow(options);
+  const option = pickAllow(options, allowPersistent);
   return option
     ? { outcome: "selected", optionId: option.optionId }
     : { outcome: "cancelled" };
@@ -202,8 +220,39 @@ function isPathInsideRealCwd(realCwd: string, resolvedTarget: string): boolean {
   return true;
 }
 
-function extractLocationPaths(toolCall: AcpToolCallInfo): string[] {
+const KNOWN_ACP_PATH_KEYS = new Set([
+  "path",
+  "file_path",
+  "filePath",
+  "Path",
+  "file",
+  "files",
+  "paths",
+  "destination",
+  "dest",
+  "dst",
+  "target",
+  "target_path",
+  "targetPath",
+  "new_path",
+  "newPath",
+  "old_path",
+  "oldPath",
+  "source",
+  "src",
+  "source_path",
+  "sourcePath",
+  "from",
+  "to",
+]);
+
+const PATH_LIKE_KEY_RE = /(?:path|dest|dst|target|dir|file|src|source|from|to)/i;
+
+function extractLocationPaths(
+  toolCall: AcpToolCallInfo,
+): { paths: string[]; hasUnvalidatedPathKey: boolean } {
   const paths: string[] = [];
+  let hasUnvalidatedPathKey = false;
   if (Array.isArray(toolCall.locations)) {
     for (const location of toolCall.locations) {
       if (typeof location === "string") {
@@ -218,12 +267,32 @@ function extractLocationPaths(toolCall: AcpToolCallInfo): string[] {
     }
   }
   if (isPlainObject(toolCall.rawInput)) {
-    for (const key of ["path", "file_path", "filePath", "Path"]) {
-      const value = toolCall.rawInput[key];
-      if (typeof value === "string" && value.trim()) paths.push(value);
+    for (const [key, value] of Object.entries(toolCall.rawInput)) {
+      if (KNOWN_ACP_PATH_KEYS.has(key)) {
+        if (typeof value === "string" && value.trim()) {
+          paths.push(value);
+        } else if (Array.isArray(value)) {
+          for (const item of value) {
+            if (typeof item === "string" && item.trim()) {
+              paths.push(item);
+            } else if (item !== undefined && item !== null) {
+              hasUnvalidatedPathKey = true;
+            }
+          }
+        } else if (value !== undefined && value !== null) {
+          hasUnvalidatedPathKey = true;
+        }
+      } else if (
+        PATH_LIKE_KEY_RE.test(key) &&
+        value !== undefined &&
+        value !== null &&
+        value !== ""
+      ) {
+        hasUnvalidatedPathKey = true;
+      }
     }
   }
-  return paths;
+  return { paths, hasUnvalidatedPathKey };
 }
 
 export function chooseAcpPermissionOption(
@@ -246,13 +315,13 @@ export function chooseAcpPermissionOption(
   const kind = toolCall.kind?.toLowerCase() ?? "";
 
   if (sandbox === "danger-full-access") {
-    return allowDecision(options);
+    return allowDecision(options, true);
   }
 
   const readKinds = new Set(["read", "search", "think"]);
   if (sandbox === "read-only") {
     if (readKinds.has(kind)) {
-      const allow = pickAllow(options);
+      const allow = pickAllow(options, false);
       if (allow) return { outcome: "selected", optionId: allow.optionId };
       return rejectDecision(options);
     }
@@ -261,7 +330,7 @@ export function chooseAcpPermissionOption(
 
   // workspace-write
   if (readKinds.has(kind)) {
-    const allow = pickAllow(options);
+    const allow = pickAllow(options, false);
     if (allow) return { outcome: "selected", optionId: allow.optionId };
     return rejectDecision(options);
   }
@@ -274,8 +343,12 @@ export function chooseAcpPermissionOption(
 
   const writeKinds = new Set(["edit", "delete", "move"]);
   if (writeKinds.has(kind)) {
-    const locationPaths = extractLocationPaths(toolCall);
+    const { paths: locationPaths, hasUnvalidatedPathKey } =
+      extractLocationPaths(toolCall);
     if (locationPaths.length === 0) {
+      return rejectDecision(options);
+    }
+    if ((kind === "move" || kind === "delete") && hasUnvalidatedPathKey) {
       return rejectDecision(options);
     }
     const realCwd = realpathOrResolve(cwd);
@@ -288,7 +361,7 @@ export function chooseAcpPermissionOption(
         return rejectDecision(options);
       }
     }
-    const allow = pickAllow(options);
+    const allow = pickAllow(options, false);
     if (allow) return { outcome: "selected", optionId: allow.optionId };
     return rejectDecision(options);
   }
@@ -359,6 +432,8 @@ export class AcpSessionDriver {
   private readonly promptId = 4;
 
   private done = false;
+  private replayingHistory = false;
+  private promptSent = false;
   private thoughtBuffer = "";
   private streamText = "";
   private fullText = "";
@@ -481,6 +556,7 @@ export class AcpSessionDriver {
         this.fail("ACP agent does not advertise session/load capability.");
         return;
       }
+      this.replayingHistory = true;
       this.sendMessage({
         jsonrpc: "2.0",
         id: this.sessionIdReqId,
@@ -521,6 +597,7 @@ export class AcpSessionDriver {
       this.fail("ACP session did not return a sessionId.");
       return;
     }
+    this.replayingHistory = false;
     this.sessionId = candidate;
     this.sink.setSessionId(candidate);
     this.sink.updateActivity(`Session ${candidate}`);
@@ -565,6 +642,7 @@ export class AcpSessionDriver {
 
   private sendPrompt(): void {
     if (!this.sessionId || this.done) return;
+    this.promptSent = true;
     this.sendMessage({
       jsonrpc: "2.0",
       id: this.promptId,
@@ -577,6 +655,7 @@ export class AcpSessionDriver {
   }
 
   private handlePromptResponse(msg: Record<string, unknown>): void {
+    this.sink.markGenerationEnd?.();
     const result = isPlainObject(msg.result) ? msg.result : {};
     if (result.usage !== undefined) {
       this.ingestUsage(result.usage);
@@ -596,10 +675,21 @@ export class AcpSessionDriver {
 
     const stopReason =
       typeof result.stopReason === "string" ? result.stopReason : undefined;
-    if (stopReason === "refusal") {
+    const normalizedStop = stopReason?.trim().toLowerCase() ?? "";
+    if (normalizedStop === "refusal") {
       this.setError("ACP agent refused the request.");
-    } else if (stopReason === "cancelled") {
+    } else if (normalizedStop === "cancelled" || normalizedStop === "canceled") {
       this.setError("ACP prompt cancelled.");
+    } else if (
+      normalizedStop &&
+      normalizedStop !== "end_turn" &&
+      normalizedStop !== "stop_sequence" &&
+      normalizedStop !== "completed" &&
+      normalizedStop !== "stop"
+    ) {
+      this.setError(
+        `ACP prompt ended with non-success stopReason '${stopReason}'.`,
+      );
     }
     this.finish(stopReason);
   }
@@ -633,6 +723,8 @@ export class AcpSessionDriver {
   }
 
   private handleSessionUpdate(rawParams: unknown): void {
+    // Ignore replayed history chunks/tool calls during session/load before session/prompt (Opus M1).
+    if (this.replayingHistory || !this.promptSent) return;
     const params = isPlainObject(rawParams) ? rawParams : {};
     const update = isPlainObject(params.update) ? params.update : params;
     const kindRaw = update.sessionUpdate ?? update.type ?? "";
@@ -645,6 +737,7 @@ export class AcpSessionDriver {
     if (kind === "agent_thought_chunk" || kind === "thought") {
       const text = chunkText(update.content ?? update.text);
       if (text) {
+        this.sink.markFirstToken?.();
         const appended = appendBoundedText(
           this.thoughtBuffer,
           text,
@@ -660,6 +753,7 @@ export class AcpSessionDriver {
     if (kind === "agent_message_chunk" || kind === "textDelta") {
       const text = chunkText(update.content ?? update.text);
       if (!text) return;
+      this.sink.markFirstToken?.();
       this.flushThought();
       const streamAppended = appendBoundedText(
         this.streamText,
@@ -725,6 +819,7 @@ export class AcpSessionDriver {
       payload = { ...payload, input: rawInput };
     }
 
+    this.sink.markGenerationEnd?.();
     this.sink.addEvent(
       "tool_call",
       `Tool call: ${name}`,
@@ -783,6 +878,7 @@ export class AcpSessionDriver {
         ? `Tool failed: ${resolvedName}`
         : `Tool finished: ${resolvedName}`,
     );
+    this.sink.markGenerationStart?.();
   }
 
   private notifyBufferTruncation(): void {

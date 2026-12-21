@@ -570,6 +570,7 @@ test("Codex retry errors are cleared on a clean terminal turn but kept in event 
   const script = `
 process.stdout.write(JSON.stringify({ type: "error", message: "retry warning" }) + "\\n");
 process.stdout.write(JSON.stringify({ type: "item.completed", item: { id: "m2", type: "agent_message", text: "clean final" } }) + "\\n");
+process.stdout.write(JSON.stringify({ type: "turn.completed" }) + "\\n");
 process.exit(0);
 `;
   const manager = new JobManager({ env: {}, maxWorkers: 1 });

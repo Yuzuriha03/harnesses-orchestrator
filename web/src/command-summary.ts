@@ -203,9 +203,9 @@ export function unwrapShellCommand(raw: string): string {
   for (let i = 0; i < 4; i += 1) {
     const prev = s;
 
-    // PowerShell wrapper
+    // PowerShell wrapper (supports flags and value-taking options like -ExecutionPolicy Bypass before -Command)
     const psMatch = s.match(
-      /^(?:"[^"]*(?:pwsh|powershell)(?:\.exe)?"|'[^']*(?:pwsh|powershell)(?:\.exe)?'|(?:pwsh|powershell)(?:\.exe)?)\s+(?:-[A-Za-z]+\s+)*-(?:Command|c)\s+([\s\S]+)$/i,
+      /^(?:"[^"]*(?:pwsh|powershell)(?:\.exe)?"|'[^']*(?:pwsh|powershell)(?:\.exe)?'|(?:pwsh|powershell)(?:\.exe)?)\s+(?:(?:-(?:ExecutionPolicy|ep|WindowStyle|InputFormat|OutputFormat|WorkingDirectory|ConfigurationName|CustomPipeName|SettingsFile)\s+(?:"[^"]*"|'[^']*'|\S+)|-[A-Za-z]+)\s+)*-(?:Command|c)\s+([\s\S]+)$/i,
     );
     if (psMatch?.[1]) {
       s = peelQuotes(psMatch[1]).trim();
@@ -221,9 +221,9 @@ export function unwrapShellCommand(raw: string): string {
       continue;
     }
 
-    // cmd.exe /c wrapper
+    // cmd.exe /c wrapper (supports leading flags such as /d /s /q /u /a /e:on /v:on before /c or /k)
     const cmdMatch = s.match(
-      /^(?:"[^"]*cmd(?:\.exe)?"|cmd(?:\.exe)?)\s+\/[cCkK]\s+([\s\S]+)$/,
+      /^(?:"[^"]*cmd(?:\.exe)?"|cmd(?:\.exe)?)\s+(?:\/(?:[dDsSqQaAuU]|[eEvV]:(?:on|off))\s+)*\/[cCkK]\s+([\s\S]+)$/,
     );
     if (cmdMatch?.[1]) {
       s = peelQuotes(cmdMatch[1]).trim();
@@ -791,7 +791,12 @@ function classifySearchClause(tokens: string[], startIndex: number): ClauseResul
     }
     if (/^-[A-Za-z0-9]+$/.test(tok)) {
       // Handle attached numeric value flags like -A2, -B3, -C1, -m10
-      if (/^-[ABCm]\d+$/.test(tok)) continue;
+      if (/^-[A-Za-z]*[ABCm]\d+$/.test(tok)) continue;
+      // Handle clustered short flags whose trailing option takes a separate value (e.g. -nC 3, -inA 2, -g '*.ts')
+      const lastFlag = `-${tok[tok.length - 1]}`;
+      if (SEARCH_VALUE_FLAGS.has(lastFlag)) {
+        i += 1;
+      }
       continue;
     }
     if (!pattern) pattern = tok;

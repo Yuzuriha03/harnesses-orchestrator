@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import type {
   Backend,
   JobStatus,
@@ -16,6 +17,13 @@ export const MAX_HISTORY_OUTPUT_CHARS = 8000;
 export const MAX_HISTORY_ERROR_CHARS = 4000;
 export const MAX_HISTORY_EVENTS = 50;
 export const MAX_HISTORY_EVENT_TEXT_CHARS = 1000;
+
+export interface AttemptUsageRecord {
+  backend: Backend;
+  harness_id: string;
+  model: string;
+  usage: TokenUsage;
+}
 
 export interface JobSnapshot {
   job_id: string;
@@ -35,6 +43,8 @@ export interface JobSnapshot {
   event_count: number;
   last_activity: string;
   usage: TokenUsage | null;
+  final_attempt_usage?: TokenUsage | null;
+  prior_attempts?: AttemptUsageRecord[];
   prompt: string;
   final_output: string | null;
   error: string | null;
@@ -51,9 +61,11 @@ export interface JobSnapshot {
   role?: "execution" | "advisor" | null;
   agent_name?: string | null;
   origin_sandbox?: SandboxMode;
+  origin_worktree?: boolean;
   run_started_at_ms?: number | null;
   first_token_at_ms?: number | null;
   generation_ms?: number | null;
+  checkpoint?: boolean;
 }
 
 export function truncateHistoryText(
@@ -99,13 +111,26 @@ function isSnapshotLike(value: unknown): value is JobSnapshot {
 const REDACTED_SECRET = "[REDACTED]";
 
 const SECRET_PATTERNS: readonly RegExp[] = [
-  /sk-ant-[A-Za-z0-9_-]{16,}/g,
-  /sk-[A-Za-z0-9_-]{16,}/g,
-  /github_pat_[A-Za-z0-9_]{20,}/g,
-  /gh[pou]_[A-Za-z0-9]{20,}/g,
-  /AIza[0-9A-Za-z_-]{20,}/g,
-  /Bearer [A-Za-z0-9._-]{16,}/g,
+  /(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}/g,
+  /(?<![A-Za-z0-9_-])sk-(?:proj|live|test|svcacct)-[A-Za-z0-9_-]{16,}/g,
+  /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}/g,
+  /(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}/g,
+  /(?<![A-Za-z0-9_])gh[pou]_[A-Za-z0-9]{20,}/g,
+  /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}/g,
+  /(?<![A-Za-z0-9])Bearer [A-Za-z0-9._-]{16,}/g,
 ];
+
+const UNREDACTED_ID_KEYS = new Set<string>([
+  "job_id",
+  "session_id",
+  "worktree",
+  "harness_id",
+  "parent_job_id",
+  "interrupted_job_id",
+  "steered_to_job_id",
+  "steered_from_job_id",
+  "conversation_id",
+]);
 
 function redactPatterns(text: string): string {
   if (!text) return text;
@@ -125,6 +150,12 @@ function redactString(text: string, secrets: readonly string[]): string {
     if (result.includes(secret)) {
       result = result.split(secret).join(REDACTED_SECRET);
     }
+    if (/[\n\r"\\]/.test(secret)) {
+      const escaped = JSON.stringify(secret).slice(1, -1);
+      if (escaped && escaped !== secret && result.includes(escaped)) {
+        result = result.split(escaped).join(REDACTED_SECRET);
+      }
+    }
   }
   return result;
 }
@@ -137,8 +168,11 @@ function redactValue(value: unknown, secrets: readonly string[]): unknown {
   if (value && typeof value === "object") {
     const result: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(value)) {
-      // Keep keys intact but redact any string values (including nested maps).
-      result[key] = redactValue(entry, secrets);
+      if (UNREDACTED_ID_KEYS.has(key) && typeof entry === "string") {
+        result[key] = entry;
+      } else {
+        result[key] = redactValue(entry, secrets);
+      }
     }
     return result;
   }
@@ -174,6 +208,21 @@ export function redactSnapshotSecrets(
   return redactValue(snapshot, ordered) as JobSnapshot;
 }
 
+function sanitizeSnapshot(
+  snapshot: JobSnapshot,
+  secrets: readonly string[],
+  persistThinking: boolean,
+): JobSnapshot {
+  const sanitized = truncateSnapshot(redactSnapshotSecrets(snapshot, secrets));
+  if (!persistThinking && Array.isArray(sanitized.events)) {
+    return {
+      ...sanitized,
+      events: sanitized.events.filter((event) => event.kind !== "thinking"),
+    };
+  }
+  return sanitized;
+}
+
 function snapshotRecency(snapshot: JobSnapshot): number {
   return snapshot.finished_at_ms ?? snapshot.started_at_ms;
 }
@@ -184,6 +233,58 @@ export interface HistoryStoreOptions {
   debounceMs?: number;
   isEnabled?: () => boolean;
   redactSecrets?: () => string[];
+  persistThinking?: () => boolean;
+}
+
+const HISTORY_LOCK_STALE_MS = 5000;
+
+function acquireHistoryLock(lockPath: string): boolean {
+  const dir = path.dirname(lockPath);
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  } catch {
+    // ignore
+  }
+  const deadline = Date.now() + 250;
+  for (;;) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, `${process.pid}:${Date.now()}\n`, "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+      return true;
+    } catch (error) {
+      const code =
+        error && typeof error === "object" && "code" in error
+          ? String((error as { code?: unknown }).code)
+          : "";
+      if (code !== "EEXIST") return false;
+      try {
+        const stat = fs.statSync(lockPath);
+        if (Date.now() - stat.mtimeMs > HISTORY_LOCK_STALE_MS) {
+          fs.rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) return false;
+      const pauseUntil = Date.now() + 10;
+      while (Date.now() < pauseUntil) {
+        // brief spin wait for concurrent history writer
+      }
+    }
+  }
+}
+
+function releaseHistoryLock(lockPath: string): void {
+  try {
+    fs.rmSync(lockPath, { force: true });
+  } catch {
+    // ignore lock cleanup failures
+  }
 }
 
 export class HistoryStore {
@@ -195,6 +296,7 @@ export class HistoryStore {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private isEnabled: (() => boolean) | undefined;
   private redactSecrets: (() => string[]) | undefined;
+  private persistThinking: (() => boolean) | undefined;
 
   constructor(options: HistoryStoreOptions) {
     this.path = options.path;
@@ -202,6 +304,7 @@ export class HistoryStore {
     this.debounceMs = Math.max(0, options.debounceMs ?? 75);
     this.isEnabled = options.isEnabled;
     this.redactSecrets = options.redactSecrets;
+    this.persistThinking = options.persistThinking;
   }
 
   setEnabledPredicate(fn: (() => boolean) | undefined): void {
@@ -212,11 +315,23 @@ export class HistoryStore {
     this.redactSecrets = fn;
   }
 
+  setPersistThinkingProvider(fn: (() => boolean) | undefined): void {
+    this.persistThinking = fn;
+  }
+
   private secrets(): string[] {
     try {
       return this.redactSecrets?.() ?? [];
     } catch {
       return [];
+    }
+  }
+
+  private shouldPersistThinking(): boolean {
+    try {
+      return this.persistThinking?.() === true;
+    } catch {
+      return false;
     }
   }
 
@@ -238,22 +353,46 @@ export class HistoryStore {
     }
   }
 
+  private rewriteSanitizedHistory(snapshots: JobSnapshot[]): void {
+    const payload = {
+      version: 1,
+      updated_at_ms: Date.now(),
+      jobs: snapshots,
+    };
+    const lockPath = `${this.path}.lock`;
+    const acquiredLock = acquireHistoryLock(lockPath);
+    try {
+      atomicWriteFileSync(this.path, `${JSON.stringify(payload)}\n`);
+    } catch {
+      // History persistence must never crash startup/loading.
+    } finally {
+      if (acquiredLock) releaseHistoryLock(lockPath);
+    }
+  }
+
   load(): JobSnapshot[] {
     const secrets = this.secrets();
-    return this.readExisting()
+    const persistThinking = this.shouldPersistThinking();
+    const rawSnapshots = this.readExisting();
+    let changed = false;
+    const sanitized = rawSnapshots.map((snapshot) => {
+      const next = sanitizeSnapshot(snapshot, secrets, persistThinking);
+      if (JSON.stringify(next) !== JSON.stringify(snapshot)) changed = true;
+      return next;
+    });
+    const loaded = sanitized
       .sort((a, b) => snapshotRecency(b) - snapshotRecency(a))
-      .slice(0, this.maxEntries)
-      .map((snapshot) =>
-        truncateSnapshot(redactSnapshotSecrets(snapshot, secrets)),
-      );
+      .slice(0, this.maxEntries);
+    if (rawSnapshots.length > this.maxEntries) changed = true;
+    if (changed) this.rewriteSanitizedHistory(loaded);
+    return loaded;
   }
 
   schedule(snapshots: JobSnapshot[], removedJobIds: string[] = []): void {
     const secrets = this.secrets();
+    const persistThinking = this.shouldPersistThinking();
     this.pending = snapshots
-      .map((snapshot) =>
-        truncateSnapshot(redactSnapshotSecrets(snapshot, secrets)),
-      )
+      .map((snapshot) => sanitizeSnapshot(snapshot, secrets, persistThinking))
       .sort((a, b) => snapshotRecency(b) - snapshotRecency(a))
       .slice(0, this.maxEntries);
     for (const id of removedJobIds) {
@@ -283,31 +422,36 @@ export class HistoryStore {
     // Recheck inside flush so disabling persistence drops already-queued writes.
     if (this.isEnabled && !this.isEnabled()) return;
     const secrets = this.secrets();
-    const byId = new Map<string, JobSnapshot>();
-    for (const existing of this.readExisting()) {
-      byId.set(existing.job_id, existing);
-    }
-    for (const id of removed) {
-      byId.delete(id);
-    }
-    for (const snapshot of pending) {
-      byId.set(snapshot.job_id, snapshot);
-    }
-    const jobs = [...byId.values()]
-      .map((snapshot) =>
-        truncateSnapshot(redactSnapshotSecrets(snapshot, secrets)),
-      )
-      .sort((a, b) => snapshotRecency(b) - snapshotRecency(a))
-      .slice(0, this.maxEntries);
-    const payload = {
-      version: 1,
-      updated_at_ms: Date.now(),
-      jobs,
-    };
+    const persistThinking = this.shouldPersistThinking();
+    const lockPath = `${this.path}.lock`;
+    const acquiredLock = acquireHistoryLock(lockPath);
     try {
-      atomicWriteFileSync(this.path, `${JSON.stringify(payload)}\n`);
-    } catch {
-      // History persistence must never crash the worker pool.
+      const byId = new Map<string, JobSnapshot>();
+      for (const existing of this.readExisting()) {
+        byId.set(existing.job_id, existing);
+      }
+      for (const id of removed) {
+        byId.delete(id);
+      }
+      for (const snapshot of pending) {
+        byId.set(snapshot.job_id, snapshot);
+      }
+      const jobs = [...byId.values()]
+        .map((snapshot) => sanitizeSnapshot(snapshot, secrets, persistThinking))
+        .sort((a, b) => snapshotRecency(b) - snapshotRecency(a))
+        .slice(0, this.maxEntries);
+      const payload = {
+        version: 1,
+        updated_at_ms: Date.now(),
+        jobs,
+      };
+      try {
+        atomicWriteFileSync(this.path, `${JSON.stringify(payload)}\n`);
+      } catch {
+        // History persistence must never crash the worker pool.
+      }
+    } finally {
+      if (acquiredLock) releaseHistoryLock(lockPath);
     }
   }
 

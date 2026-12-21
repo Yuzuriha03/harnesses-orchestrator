@@ -24,12 +24,24 @@ import {
   type AcpDriverResult,
 } from "./backends/acp.ts";
 import { CustomStreamParser, TextStreamParser } from "./backends/custom.ts";
-import { spawnProcess, terminateChild } from "./process-utils.ts";
+import {
+  spawnProcess,
+  terminateChild,
+  terminateProcessGroup,
+} from "./process-utils.ts";
 import { MAX_STDERR_TAIL_CHARS } from "./config.ts";
 import { errorMessage } from "./util.ts";
 
 const PIPE_CLOSE_GRACE_MS = 500;
 const ACP_DONE_GRACE_MS = 250;
+const MAX_LINE_BYTES = 4 * 1024 * 1024;
+const STRICT_TERMINAL_BACKENDS = new Set<string>([
+  "claude",
+  "codex",
+  "pi",
+  "dsh",
+  "gemini",
+]);
 
 interface ParserLike {
   finalMessage: string;
@@ -40,8 +52,30 @@ interface ParserLike {
   finalize(): void;
 }
 
+const activeTempDirs = new Set<string>();
+let tempCleanupRegistered = false;
+
+function registerTempDir(dir: string | null): void {
+  if (!dir) return;
+  activeTempDirs.add(dir);
+  if (!tempCleanupRegistered) {
+    tempCleanupRegistered = true;
+    process.once("exit", () => {
+      for (const entry of activeTempDirs) {
+        try {
+          fs.rmSync(entry, { recursive: true, force: true });
+        } catch {
+          // best-effort exit cleanup (Opus L6)
+        }
+      }
+      activeTempDirs.clear();
+    });
+  }
+}
+
 function cleanupTempDir(dir: string | null): void {
   if (!dir) return;
+  activeTempDirs.delete(dir);
   try {
     fs.rmSync(dir, { recursive: true, force: true });
   } catch {
@@ -54,16 +88,27 @@ interface LineReader {
   stop(): void;
 }
 
+interface LineReaderOptions {
+  maxLineBytes?: number;
+  onOverflow?: () => void;
+  onEnd?: () => void;
+}
+
 /**
- * LF-only incremental UTF-8 line framing. Node's readline also treats U+2028
- * and U+2029 as line separators, which can corrupt valid JSON strings.
+ * LF-only incremental UTF-8 line framing with a bounded single-line buffer.
+ * Node's readline also treats U+2028 and U+2029 as line separators, which can
+ * corrupt valid JSON strings.
  */
 function attachLineReader(
   stream: Readable,
   onLine: (line: string) => void,
+  options: LineReaderOptions = {},
 ): LineReader {
   const decoder = new StringDecoder("utf8");
+  const maxBytes = options.maxLineBytes ?? MAX_LINE_BYTES;
   let buffer = "";
+  let droppingOversized = false;
+  let overflowNotified = false;
   let ended = false;
 
   const emit = (raw: string): void => {
@@ -71,12 +116,28 @@ function attachLineReader(
   };
 
   const drainLines = (): void => {
-    let index = buffer.indexOf("\n");
-    while (index !== -1) {
+    for (;;) {
+      const index = buffer.indexOf("\n");
+      if (index === -1) {
+        if (!droppingOversized && buffer.length > maxBytes) {
+          droppingOversized = true;
+          buffer = "";
+          if (!overflowNotified) {
+            overflowNotified = true;
+            options.onOverflow?.();
+          }
+        } else if (droppingOversized) {
+          buffer = "";
+        }
+        return;
+      }
       const line = buffer.slice(0, index);
       buffer = buffer.slice(index + 1);
+      if (droppingOversized) {
+        droppingOversized = false;
+        continue;
+      }
       emit(line);
-      index = buffer.indexOf("\n");
     }
   };
 
@@ -85,10 +146,13 @@ function attachLineReader(
     ended = true;
     buffer += decoder.end();
     drainLines();
-    if (buffer.length > 0) {
+    if (!droppingOversized && buffer.length > 0) {
       const rest = buffer;
       buffer = "";
       emit(rest);
+    } else {
+      buffer = "";
+      droppingOversized = false;
     }
   };
 
@@ -99,6 +163,7 @@ function attachLineReader(
 
   const onEnd = (): void => {
     flush();
+    options.onEnd?.();
   };
 
   stream.on("data", onData);
@@ -391,9 +456,12 @@ function runAcpJob(
         errorDetail =
           stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) ||
           `${label} exited with code ${code ?? "unknown"}.`;
-      } else if (!finalMessage) {
+      } else {
+        // ACP process exited without returning a session/prompt response:
+        // never promote partial streamed text as a successful completion (Opus M2 / Codex H7).
         errorDetail =
-          stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || "No final message.";
+          stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) ||
+          `${label} exited before completing session/prompt.`;
       }
       const failed = Boolean(errorDetail);
       if (failed && job.status === "running" && !driverError) {
@@ -429,12 +497,31 @@ function runAcpJob(
       graceTimer = setTimeout(() => {
         graceTimer = null;
         if (settled) return;
-        if (child) terminateChild(child);
-        // Wait briefly for the terminated server to exit before resolving.
+        if (!child) {
+          finishFromDone(null);
+          return;
+        }
+        terminateChild(child);
+        // Wait up to 2500ms (longer than POSIX SIGKILL escalation) for the
+        // terminated server to exit before resolving.
+        let exitObserved = false;
+        const onTerminatedExit = (): void => {
+          if (exitObserved) return;
+          exitObserved = true;
+          if (graceTimer) {
+            clearTimeout(graceTimer);
+            graceTimer = null;
+          }
+          if (!settled) finishFromDone(child?.exitCode ?? null);
+        };
+        child.once("exit", onTerminatedExit);
         graceTimer = setTimeout(() => {
           graceTimer = null;
-          finishFromDone(child?.exitCode ?? null);
-        }, PIPE_CLOSE_GRACE_MS);
+          if (exitObserved) return;
+          exitObserved = true;
+          child?.off?.("exit", onTerminatedExit);
+          if (!settled) finishFromDone(child?.exitCode ?? null);
+        }, 2500);
         graceTimer.unref?.();
       }, ACP_DONE_GRACE_MS);
       graceTimer.unref?.();
@@ -465,9 +552,38 @@ function runAcpJob(
       return;
     }
 
+    const failAcpTransport = (reason: string): void => {
+      if (settled || doneResult || cancelling) return;
+      if (job.status === "cancelled" || job.cancelled) {
+        finishCancelled(child?.exitCode ?? null);
+        return;
+      }
+      if (child) terminateChild(child);
+      driver?.finalize();
+      const finalMessage = (driver?.finalMessage ?? "").trim();
+      const driverError = (driver?.error ?? "").trim();
+      const detail =
+        driverError || stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || reason;
+      if (job.status === "running" && !driverError) {
+        job.addEvent("error", `${label} transport error`, detail);
+      }
+      finish({
+        finalOutput: finalMessage || null,
+        error: detail,
+        isError: true,
+        exitCode: child?.exitCode ?? null,
+      });
+    };
+
     job.setChild(child);
-    child.stdin?.on("error", () => {
-      // Ignore EPIPE when the ACP server exits before reading all stdin.
+    child.stdin?.on("error", (err) => {
+      // If stdin breaks before the ACP server returns a prompt result, fail cleanly
+      // instead of hanging forever.
+      if (!settled && !doneResult && !cancelling && !stdinClosed) {
+        failAcpTransport(
+          `${label} stdin closed unexpectedly: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     });
 
     driver = new AcpSessionDriver({
@@ -482,18 +598,39 @@ function runAcpJob(
     });
 
     if (child.stdout) {
-      outReader = attachLineReader(child.stdout, (line) => {
-        if (settled) return;
-        if (job.status === "cancelled" || job.cancelled) {
-          finishCancelled(child?.exitCode ?? null);
-          return;
-        }
-        try {
-          driver?.feedLine(line);
-        } catch (error) {
-          job.addEvent("error", "Parse error", errorMessage(error));
-        }
-      });
+      outReader = attachLineReader(
+        child.stdout,
+        (line) => {
+          if (settled) return;
+          if (job.status === "cancelled" || job.cancelled) {
+            finishCancelled(child?.exitCode ?? null);
+            return;
+          }
+          try {
+            driver?.feedLine(line);
+          } catch (error) {
+            job.addEvent("error", "Parse error", errorMessage(error));
+          }
+        },
+        {
+          onOverflow: () => {
+            if (job.status === "running") {
+              job.addEvent(
+                "status",
+                "Oversized line dropped",
+                `${label} emitted a stdout line exceeding ${Math.round(MAX_LINE_BYTES / (1024 * 1024))}MB; dropped to protect memory.`,
+              );
+            }
+          },
+          onEnd: () => {
+            if (!settled && !doneResult && !cancelling) {
+              failAcpTransport(
+                `${label} closed stdout before completing session/prompt.`,
+              );
+            }
+          },
+        },
+      );
     }
 
     if (child.stderr) {
@@ -594,6 +731,7 @@ export function runPreparedJob(
   if (prep.backend === "codex") {
     try {
       outDir = fs.mkdtempSync(path.join(os.tmpdir(), "harnesses-codex-"));
+      registerTempDir(outDir);
       outFile = path.join(outDir, "last-message.txt");
     } catch (error) {
       return Promise.resolve({
@@ -606,6 +744,7 @@ export function runPreparedJob(
   } else if (prep.backend === "dsh") {
     try {
       outDir = fs.mkdtempSync(path.join(os.tmpdir(), "harnesses-dsh-"));
+      registerTempDir(outDir);
       outFile = path.join(outDir, "cordis.patch.yml");
       const overlay = buildDshOverlayYaml({
         model: prep.model,
@@ -699,6 +838,9 @@ export function runPreparedJob(
         // ignore stream teardown failures
       }
       cleanupTempDir(outDir);
+      if (child?.pid) {
+        terminateProcessGroup(child.pid);
+      }
     };
 
     const finish = (outcome: RunOutcome): void => {
@@ -753,6 +895,16 @@ export function runPreparedJob(
         parser.clearError();
       }
 
+      const requiresTerminalEvent =
+        STRICT_TERMINAL_BACKENDS.has(prep.backend) &&
+        !(prep.backend === "codex" && Boolean(fileMessage));
+      const incompleteStream =
+        code === 0 &&
+        !parser.error &&
+        Boolean(finalMessage) &&
+        requiresTerminalEvent &&
+        parser.hasTerminalResult === false;
+
       let errorDetail = "";
       if (parser.error) {
         errorDetail = parser.error;
@@ -760,6 +912,10 @@ export function runPreparedJob(
         errorDetail =
           stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) ||
           `${label} exited with code ${code ?? "unknown"}.`;
+      } else if (incompleteStream) {
+        errorDetail =
+          stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) ||
+          `${label} exited cleanly before emitting a terminal completion result (incomplete stream).`;
       } else if (!finalMessage) {
         errorDetail =
           stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || "No final message.";
@@ -768,6 +924,7 @@ export function runPreparedJob(
       const failed =
         code !== 0 ||
         Boolean(parser.error) ||
+        incompleteStream ||
         !finalMessage;
 
       if (failed && job.status === "running") {
@@ -848,14 +1005,28 @@ export function runPreparedJob(
     }
 
     if (child.stdout) {
-      outReader = attachLineReader(child.stdout, (line) => {
-        if (job.status !== "running") return;
-        try {
-          parser.feedLine(line);
-        } catch (error) {
-          job.addEvent("error", "Parse error", errorMessage(error));
-        }
-      });
+      outReader = attachLineReader(
+        child.stdout,
+        (line) => {
+          if (job.status !== "running") return;
+          try {
+            parser.feedLine(line);
+          } catch (error) {
+            job.addEvent("error", "Parse error", errorMessage(error));
+          }
+        },
+        {
+          onOverflow: () => {
+            if (job.status === "running") {
+              job.addEvent(
+                "status",
+                "Oversized line dropped",
+                `${label} emitted a stdout line exceeding ${Math.round(MAX_LINE_BYTES / (1024 * 1024))}MB; dropped to protect memory.`,
+              );
+            }
+          },
+        },
+      );
     }
 
     if (child.stderr) {

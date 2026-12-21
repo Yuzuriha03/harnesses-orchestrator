@@ -211,6 +211,7 @@ function buildFallbackPrep(params: {
   env: NodeJS.ProcessEnv;
   args: Record<string, unknown>;
   role: "execution" | "advisor" | undefined;
+  resolvedSandbox: SandboxMode;
   currentHarness: HarnessConfig;
   currentModel: string;
   workdir: string;
@@ -222,6 +223,7 @@ function buildFallbackPrep(params: {
     env,
     args,
     role,
+    resolvedSandbox,
     currentHarness,
     currentModel,
     workdir,
@@ -264,7 +266,9 @@ function buildFallbackPrep(params: {
         ...args,
         harness: fbProfile.harness,
         model: fbProfile.id,
-        role: undefined,
+        role,
+        sandbox: resolvedSandbox,
+        allow_user_gated_effort: args.allow_user_gated_effort,
         reasoning_effort: undefined,
         worktree: false,
         workdir,
@@ -389,7 +393,9 @@ function resolveDefaultProfileTarget(
     role === "advisor"
       ? config.defaultAdvisorProfile
       : config.defaultExecutionProfile;
-  let profile = config.models.find((entry) => entry.id === defaultId);
+  let profile = config.models.find(
+    (entry) => entry.id === defaultId && isHarnessEnabled(entry),
+  );
   if (!profile && role === "advisor") {
     profile =
       config.models.find(
@@ -470,7 +476,11 @@ export function resolveHarnessTarget(
     }
     const model =
       harness.type === "pi" ? canonicalPiModel(rawModel) : rawModel;
-    return { harness, model, profile };
+    return {
+      harness,
+      model,
+      profile: profile && profile.harness === harness.id ? profile : undefined,
+    };
   }
 
   if (!rawModel) {
@@ -510,7 +520,11 @@ export function resolveHarnessTarget(
         return { harness, model: profile.model, profile };
       }
       const model = harness.type === "pi" ? canonicalPiModel(rest) : rest;
-      return { harness, model, profile };
+      return {
+        harness,
+        model,
+        profile: profile && profile.harness === harness.id ? profile : undefined,
+      };
     }
   }
 
@@ -532,8 +546,14 @@ export function resolveHarnessTarget(
   }
 
   // Otherwise fall back to the configured default execution profile.
+  const isHarnessEnabled = (entry: ModelProfile): boolean =>
+    Boolean(config.harnesses[entry.harness]?.enabled);
   const fallback =
-    config.models.find((entry) => entry.id === config.defaultExecutionProfile) ??
+    config.models.find(
+      (entry) =>
+        entry.id === config.defaultExecutionProfile && isHarnessEnabled(entry),
+    ) ??
+    config.models.find(isHarnessEnabled) ??
     config.models[0];
   if (!fallback) {
     throw new Error(
@@ -589,12 +609,17 @@ function resolveSandbox(
   profile: ModelProfile | undefined,
   config: UserConfig,
   role: "execution" | "advisor" | undefined,
+  harnessType?: HarnessConfig["type"],
 ): SandboxMode {
   const fromArgs = optionString(args, "sandbox");
   if (fromArgs) return fromArgs as SandboxMode;
   if (profile?.defaultSandbox) return profile.defaultSandbox;
   if (role === "advisor") return "read-only";
-  return config.defaultSandbox ?? "workspace-write";
+  const inherited = config.defaultSandbox ?? "workspace-write";
+  if (harnessType === "pi" && inherited === "workspace-write") {
+    return "read-only";
+  }
+  return inherited;
 }
 
 function makePreparedRun(
@@ -675,6 +700,10 @@ export function prepareExec(
     role,
   });
   const { harness, profile } = target;
+  const resolveEnv: NodeJS.ProcessEnv = {
+    ...env,
+    ...(harness.env ?? {}),
+  };
   const model =
     harness.type === "pi" ? canonicalPiModel(target.model) : target.model;
 
@@ -700,7 +729,11 @@ export function prepareExec(
 
   // Enforce Advisor proactive effort ceiling & user-gated efforts (H7).
   const allowUserGatedEffort = args.allow_user_gated_effort === true;
-  if (role === "advisor" && effort && !allowUserGatedEffort) {
+  if (
+    (role === "advisor" || profile?.role === "advisor") &&
+    effort &&
+    !allowUserGatedEffort
+  ) {
     const policy = config.policy;
     const gatedSet = new Set<string>([
       ...(policy?.advisorUserGatedEfforts ?? []),
@@ -720,7 +753,7 @@ export function prepareExec(
   }
 
   const { workdir, explicit: explicitWorkdir } = resolveWorkdir(args);
-  const sandbox = resolveSandbox(args, profile, config, role);
+  const sandbox = resolveSandbox(args, profile, config, role, harness.type);
   const useWorktree = args.worktree === true;
   const skipGitRepoCheck =
     args.skip_git_repo_check === undefined
@@ -759,6 +792,7 @@ export function prepareExec(
         env,
         args,
         role,
+        resolvedSandbox: sandbox,
         currentHarness: harness,
         currentModel: model,
         workdir,
@@ -800,7 +834,7 @@ export function prepareExec(
       if (sandbox === "workspace-write") {
         throw new Error(PI_WORKSPACE_WRITE_ERROR);
       }
-      const piCommand = findPiCommand(env, harness.command);
+      const piCommand = findPiCommand(resolveEnv, harness.command);
       const piArgs = buildPiArgs({
         model,
         effort,
@@ -810,7 +844,7 @@ export function prepareExec(
       return makePreparedRun(base, () => [...piCommand, ...piArgs]);
     }
     case "codex": {
-      const codexCommand = findCodexCommand(env, harness.command);
+      const codexCommand = findCodexCommand(resolveEnv, harness.command);
       return makePreparedRun(base, (self, outFile) => {
         if (!outFile) {
           throw new Error("Codex execution requires a temporary output file.");
@@ -836,7 +870,7 @@ export function prepareExec(
         sandbox,
         harness.allowFullAccess === true,
       );
-      const claudeCommand = findClaudeCommand(env, harness);
+      const claudeCommand = findClaudeCommand(resolveEnv, harness);
       const claudeArgs = buildClaudeArgs({
         model,
         effort,
@@ -850,7 +884,7 @@ export function prepareExec(
     }
     case "gemini": {
       assertGeminiSandbox(sandbox);
-      const geminiCommand = findGeminiCommand(env, harness);
+      const geminiCommand = findGeminiCommand(resolveEnv, harness);
       const geminiArgs = buildGeminiArgs({
         model,
         effort,
@@ -862,7 +896,7 @@ export function prepareExec(
     }
     case "opencode": {
       assertOpencodeSandbox(sandbox);
-      const opencodeCommand = findOpencodeCommand(env, harness);
+      const opencodeCommand = findOpencodeCommand(resolveEnv, harness);
       const opencodeArgs = buildOpencodeArgs({
         model,
         effort,
@@ -875,7 +909,7 @@ export function prepareExec(
       ]);
     }
     case "dsh": {
-      const resolved = findDshCommand(env, harness.command);
+      const resolved = findDshCommand(resolveEnv, harness.command);
       const dshBase = {
         ...base,
         envOverrides: mergeResolvedEnv(resolved.env, harness.env),
@@ -904,7 +938,7 @@ export function prepareExec(
     }
     case "copilot": {
       assertCopilotSandbox(sandbox);
-      const copilotCommand = findCopilotCommand(env, harness.command);
+      const copilotCommand = findCopilotCommand(resolveEnv, harness.command);
       const copilotArgs = buildCopilotArgs({
         model,
         effort,
@@ -918,7 +952,7 @@ export function prepareExec(
       );
     }
     case "cursor": {
-      const cursorCommand = findCursorCommand(env, harness.command);
+      const cursorCommand = findCursorCommand(resolveEnv, harness.command);
       const cursorArgs = buildCursorArgs({
         model,
         effort,
@@ -928,7 +962,7 @@ export function prepareExec(
       return makePreparedRun(base, () => [...cursorCommand, ...cursorArgs]);
     }
     case "qwen": {
-      const qwenCommand = findQwenCommand(env, harness.command);
+      const qwenCommand = findQwenCommand(resolveEnv, harness.command);
       const qwenArgs = buildQwenArgs({
         model,
         effort,
@@ -940,7 +974,7 @@ export function prepareExec(
     }
     case "kimi": {
       assertKimiSandbox(sandbox);
-      const kimiCommand = findKimiCommand(env, harness.command);
+      const kimiCommand = findKimiCommand(resolveEnv, harness.command);
       const kimiArgs = buildKimiArgs({
         model,
         effort,
@@ -954,7 +988,7 @@ export function prepareExec(
       );
     }
     case "droid": {
-      const droidCommand = findDroidCommand(env, harness.command);
+      const droidCommand = findDroidCommand(resolveEnv, harness.command);
       const droidArgs = buildDroidArgs({
         model,
         effort,
@@ -965,7 +999,7 @@ export function prepareExec(
     }
     case "amp": {
       assertAmpSandbox(sandbox);
-      const ampCommand = findAmpCommand(env, harness.command);
+      const ampCommand = findAmpCommand(resolveEnv, harness.command);
       const ampArgs = buildAmpArgs({
         model,
         effort,
@@ -976,7 +1010,7 @@ export function prepareExec(
     }
     case "goose": {
       assertGooseSandbox(sandbox);
-      const gooseCommand = findGooseCommand(env, harness.command);
+      const gooseCommand = findGooseCommand(resolveEnv, harness.command);
       const gooseArgs = buildGooseArgs({
         model,
         effort,
@@ -993,14 +1027,14 @@ export function prepareExec(
       ]);
     }
     case "acp": {
-      const acpCommand = findAcpCommand(harness, env);
+      const acpCommand = findAcpCommand(harness, resolveEnv);
       return makePreparedRun(base, () => [
         ...acpCommand,
         ...(extraArgs ?? []),
       ]);
     }
     case "custom": {
-      const customCommand = findCustomCommand(harness, env);
+      const customCommand = findCustomCommand(harness, resolveEnv);
       return makePreparedRun(base, (self) => {
         const values = resolveCustomTemplateValues({
           prompt: self.prompt,
@@ -1053,18 +1087,32 @@ export function prepareResume(
     if (recorded) {
       const harnessId = recorded.harness_id ?? recorded.backend;
       const harness = requireHarness(config, harnessId);
-      const profile = findProfile(config, recorded.model);
-      target = {
-        harness,
-        model: recorded.model,
-        profile: profile && profile.harness === harness.id ? profile : profile,
-      };
+      if (!recorded.model) {
+        const profile = defaultProfileForHarness(config, harness.id);
+        target = {
+          harness,
+          model: profile?.model ?? "",
+          profile,
+        };
+      } else {
+        const profile = findProfile(config, recorded.model);
+        target = {
+          harness,
+          model: recorded.model,
+          profile:
+            profile && profile.harness === harness.id ? profile : undefined,
+        };
+      }
     } else {
       target = resolveHarnessTarget(config, "", "", { env, hasFile });
     }
   }
 
   const { harness, profile } = target;
+  const resolveEnv: NodeJS.ProcessEnv = {
+    ...env,
+    ...(harness.env ?? {}),
+  };
   const model =
     harness.type === "pi" ? canonicalPiModel(target.model) : target.model;
   const recorded = sessionId ? sessions?.get(sessionId) : undefined;
@@ -1077,11 +1125,18 @@ export function prepareResume(
   if (effortResult.error) throw new Error(effortResult.error);
   const effort = effortResult.effort;
 
-  const { workdir } = resolveWorkdir(args);
+  const { workdir, explicit: explicitWorkdir } = resolveWorkdir(args);
+  const recordedWorktree = recorded?.worktree ?? null;
+  const worktree =
+    explicitWorkdir &&
+    recordedWorktree &&
+    normalizeForPathCompare(path.resolve(workdir)) !==
+      normalizeForPathCompare(path.resolve(recordedWorktree))
+      ? null
+      : recordedWorktree;
   const allowUserGatedEffort = args.allow_user_gated_effort === true;
   if (
-    recorded?.role === "advisor" &&
-    requestedEffort &&
+    (recorded?.role === "advisor" || profile?.role === "advisor") &&
     effort &&
     !allowUserGatedEffort
   ) {
@@ -1103,13 +1158,21 @@ export function prepareResume(
     }
   }
   const requestedSandbox = optionString(args, "sandbox");
-  const sandbox: SandboxMode = (
+  let sandbox: SandboxMode = (
     requestedSandbox ||
     recorded?.sandbox ||
     profile?.defaultSandbox ||
     config.defaultSandbox ||
-    "workspace-write"
+    (recorded?.role === "advisor" ? "read-only" : "workspace-write")
   ) as SandboxMode;
+  if (
+    harness.type === "pi" &&
+    !requestedSandbox &&
+    !profile?.defaultSandbox &&
+    sandbox === "workspace-write"
+  ) {
+    sandbox = "read-only";
+  }
   const { promptMode, outputMode } = harnessModes(harness);
   const extraArgs = harness.extraArgs;
   const envOverrides = envOverridesFor(harness);
@@ -1123,7 +1186,7 @@ export function prepareResume(
     label: resolveLabel(args),
     agent_name: resolveRequestedAgentName(args) ?? recorded?.agent_name ?? null,
     workdir,
-    worktree: recorded?.worktree ?? null,
+    worktree,
     cwd: workdir,
     sandbox,
     resumeSessionId: sessionId,
@@ -1139,7 +1202,7 @@ export function prepareResume(
       if (sandbox === "workspace-write") {
         throw new Error(PI_WORKSPACE_WRITE_ERROR);
       }
-      const piCommand = findPiCommand(env, harness.command);
+      const piCommand = findPiCommand(resolveEnv, harness.command);
       const piArgs = buildPiArgs({
         model,
         effort,
@@ -1151,7 +1214,7 @@ export function prepareResume(
       return makePreparedRun(base, () => [...piCommand, ...piArgs]);
     }
     case "codex": {
-      const codexCommand = findCodexCommand(env, harness.command);
+      const codexCommand = findCodexCommand(resolveEnv, harness.command);
       return makePreparedRun(base, (_self, outFile) => {
         if (!outFile) {
           throw new Error("Codex resume requires a temporary output file.");
@@ -1161,6 +1224,7 @@ export function prepareResume(
           ...buildCodexResumeArgs({
             model,
             effort,
+            sandbox,
             sessionId,
             skipGitRepoCheck: true,
             outFile,
@@ -1174,7 +1238,7 @@ export function prepareResume(
         sandbox,
         harness.allowFullAccess === true,
       );
-      const claudeCommand = findClaudeCommand(env, harness);
+      const claudeCommand = findClaudeCommand(resolveEnv, harness);
       const claudeArgs = buildClaudeArgs({
         model,
         effort,
@@ -1190,7 +1254,7 @@ export function prepareResume(
     }
     case "gemini": {
       assertGeminiSandbox(sandbox);
-      const geminiCommand = findGeminiCommand(env, harness);
+      const geminiCommand = findGeminiCommand(resolveEnv, harness);
       const geminiArgs = buildGeminiArgs({
         model,
         effort,
@@ -1204,7 +1268,7 @@ export function prepareResume(
     }
     case "opencode": {
       assertOpencodeSandbox(sandbox);
-      const opencodeCommand = findOpencodeCommand(env, harness);
+      const opencodeCommand = findOpencodeCommand(resolveEnv, harness);
       const opencodeArgs = buildOpencodeArgs({
         model,
         effort,
@@ -1222,7 +1286,7 @@ export function prepareResume(
       if (!sessionId) {
         throw new Error(DSH_RESUME_SESSION_REQUIRED_ERROR);
       }
-      const resolved = findDshCommand(env, harness.command);
+      const resolved = findDshCommand(resolveEnv, harness.command);
       const dshBase = {
         ...base,
         envOverrides: mergeResolvedEnv(resolved.env, harness.env),
@@ -1253,7 +1317,7 @@ export function prepareResume(
     }
     case "copilot": {
       assertCopilotSandbox(sandbox);
-      const copilotCommand = findCopilotCommand(env, harness.command);
+      const copilotCommand = findCopilotCommand(resolveEnv, harness.command);
       const copilotArgs = buildCopilotArgs({
         model,
         effort,
@@ -1269,7 +1333,7 @@ export function prepareResume(
       );
     }
     case "cursor": {
-      const cursorCommand = findCursorCommand(env, harness.command);
+      const cursorCommand = findCursorCommand(resolveEnv, harness.command);
       const cursorArgs = buildCursorArgs({
         model,
         effort,
@@ -1281,7 +1345,7 @@ export function prepareResume(
       return makePreparedRun(base, () => [...cursorCommand, ...cursorArgs]);
     }
     case "qwen": {
-      const qwenCommand = findQwenCommand(env, harness.command);
+      const qwenCommand = findQwenCommand(resolveEnv, harness.command);
       const qwenArgs = buildQwenArgs({
         model,
         effort,
@@ -1295,7 +1359,7 @@ export function prepareResume(
     }
     case "kimi": {
       assertKimiSandbox(sandbox);
-      const kimiCommand = findKimiCommand(env, harness.command);
+      const kimiCommand = findKimiCommand(resolveEnv, harness.command);
       const kimiArgs = buildKimiArgs({
         model,
         effort,
@@ -1314,7 +1378,7 @@ export function prepareResume(
       if (!sessionId) {
         throw new Error(DROID_RESUME_SESSION_REQUIRED_ERROR);
       }
-      const droidCommand = findDroidCommand(env, harness.command);
+      const droidCommand = findDroidCommand(resolveEnv, harness.command);
       const droidArgs = buildDroidArgs({
         model,
         effort,
@@ -1327,7 +1391,7 @@ export function prepareResume(
     }
     case "amp": {
       assertAmpSandbox(sandbox);
-      const ampCommand = findAmpCommand(env, harness.command);
+      const ampCommand = findAmpCommand(resolveEnv, harness.command);
       const ampArgs = buildAmpArgs({
         model,
         effort,
@@ -1340,7 +1404,7 @@ export function prepareResume(
     }
     case "goose": {
       assertGooseSandbox(sandbox);
-      const gooseCommand = findGooseCommand(env, harness.command);
+      const gooseCommand = findGooseCommand(resolveEnv, harness.command);
       const gooseArgs = buildGooseArgs({
         model,
         effort,
@@ -1359,14 +1423,19 @@ export function prepareResume(
       ]);
     }
     case "acp": {
-      const acpCommand = findAcpCommand(harness, env);
+      if (!sessionId) {
+        throw new Error(
+          "ACP resume requires an explicit non-empty session_id.",
+        );
+      }
+      const acpCommand = findAcpCommand(harness, resolveEnv);
       return makePreparedRun(base, () => [
         ...acpCommand,
         ...(extraArgs ?? []),
       ]);
     }
     case "custom": {
-      const customCommand = findCustomCommand(harness, env);
+      const customCommand = findCustomCommand(harness, resolveEnv);
       return makePreparedRun(base, (self) => {
         const values = resolveCustomTemplateValues({
           prompt: self.prompt,

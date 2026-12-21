@@ -610,7 +610,7 @@ test("DSH discovery parses llm-pi-ai providers/models, filters invalid efforts, 
   }
 });
 
-test("DSH discovery falls back to deepseek-official/deepseek-flash when patch files have no models", async () => {
+test("DSH discovery falls back to deepseek-official/deepseek-chat when patch files have no models", async () => {
   const home = tmpDir("harnesses-disc-dsh-fallback-");
   try {
     const env = isolatedEnv(home);
@@ -631,12 +631,12 @@ test("DSH discovery falls back to deepseek-official/deepseek-flash when patch fi
     assert.equal(result.models.length, 1);
     const fallback = result.models[0];
     assert.ok(fallback);
-    assert.equal(fallback.model, "deepseek-official/deepseek-flash");
-    assert.equal(fallback.label, "DSH · DeepSeek Flash");
+    assert.equal(fallback.model, "deepseek-official/deepseek-chat");
+    assert.equal(fallback.label, "DSH · DeepSeek Chat");
     assert.equal(fallback.source, "dsh default");
     assert.deepEqual(fallback.supportedEfforts, ["low", "high", "max"]);
     assert.equal(fallback.defaultEffort, "high");
-    assert.equal(fallback.alreadyConfigured, false);
+    assert.equal(fallback.alreadyConfigured, true);
     assert.equal(result.harnesses[0]?.count, 1);
     assert.equal(result.harnesses[0]?.enabled, false);
     assert.deepEqual(result.harnesses[0]?.sources, ["dsh default"]);

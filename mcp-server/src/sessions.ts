@@ -10,6 +10,9 @@ export interface SessionRecord {
   role?: "execution" | "advisor" | null;
   worktree?: string | null;
   agent_name?: string | null;
+  origin_worktree?: boolean;
+  conversation_id?: string | null;
+  conversation_title?: string | null;
 }
 
 /**
@@ -48,6 +51,15 @@ export class SessionStore {
     }
     if (record.agent_name?.trim()) {
       stored.agent_name = record.agent_name.trim();
+    }
+    if (record.origin_worktree !== undefined) {
+      stored.origin_worktree = record.origin_worktree;
+    }
+    if (record.conversation_id !== undefined) {
+      stored.conversation_id = record.conversation_id?.trim() || null;
+    }
+    if (record.conversation_title !== undefined) {
+      stored.conversation_title = record.conversation_title?.trim() || null;
     }
     this.records.set(id, stored);
     while (this.records.size > this.maxSessions) {

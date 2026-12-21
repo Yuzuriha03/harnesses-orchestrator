@@ -97,5 +97,7 @@ if (zipped && fs.existsSync(zipPath)) {
   const stat = fs.statSync(zipPath);
   console.log(`Packaged Marketplace archive: ${zipPath} (${stat.size} bytes)`);
 } else {
-  console.log('Skipped .zip creation (zip utility unavailable); staged directory is ready.');
+  throw new Error(
+    `Failed to create Marketplace .zip archive at ${zipPath}. Ensure 'zip' on POSIX or PowerShell Compress-Archive on Windows is available.`,
+  );
 }

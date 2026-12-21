@@ -158,6 +158,7 @@ export function buildCodexExecArgs(options: CodexExecArgsOptions): string[] {
 export interface CodexResumeArgsOptions {
   model: string;
   effort: string | null;
+  sandbox?: string;
   sessionId?: string | null;
   skipGitRepoCheck?: boolean;
   outFile: string;
@@ -168,6 +169,9 @@ export function buildCodexResumeArgs(
   options: CodexResumeArgsOptions,
 ): string[] {
   const args = ["exec", "resume", "-m", options.model];
+  if (options.sandbox) {
+    args.push("-c", `sandbox_mode="${options.sandbox}"`);
+  }
   if (options.effort) {
     args.push("-c", `model_reasoning_effort="${options.effort}"`);
   }
@@ -453,6 +457,42 @@ export class CodexStreamParser {
     if (type === "file_change") {
       const changes = item.changes ?? item.files ?? item;
       const text = formatChanges(changes);
+      const entries = Array.isArray(changes) ? changes : [changes];
+      let emittedStructuredCall = false;
+      for (const entry of entries) {
+        let filePath = "";
+        let kind = "";
+        if (typeof entry === "string") {
+          filePath = entry;
+        } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+          const record = entry as Record<string, unknown>;
+          filePath =
+            (typeof record.path === "string" && record.path) ||
+            (typeof record.file === "string" && record.file) ||
+            (typeof record.file_path === "string" && record.file_path) ||
+            "";
+          kind = typeof record.kind === "string" ? record.kind : "";
+        }
+        if (!filePath) continue;
+        const payload: Record<string, unknown> = {
+          path: filePath,
+          file_path: filePath,
+        };
+        if (kind) payload.kind = kind;
+        this.sink.addEvent(
+          "tool_call",
+          "Tool call: apply_patch",
+          formatJsonText(payload),
+        );
+        emittedStructuredCall = true;
+      }
+      if (!emittedStructuredCall) {
+        this.sink.addEvent(
+          "tool_call",
+          "Tool call: apply_patch",
+          formatJsonText({ changes }),
+        );
+      }
       this.sink.addEvent("tool_result", "File changes", text);
       this.sink.updateActivity("File changes applied");
       return;

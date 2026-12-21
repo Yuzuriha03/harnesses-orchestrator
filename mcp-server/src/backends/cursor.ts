@@ -59,6 +59,26 @@ function assertCursorExtraArgsAllowed(
   }
 }
 
+function extractPayloadText(raw: unknown): string {
+  if (raw === undefined || raw === null) return "";
+  if (typeof raw === "string") return raw.trim();
+  if (Array.isArray(raw)) return contentToText(raw).trim();
+  if (typeof raw === "object") {
+    const record = raw as Record<string, unknown>;
+    const hasExtractableText =
+      typeof record.text === "string" ||
+      typeof record.content === "string" ||
+      typeof record.output === "string" ||
+      (record.content !== undefined &&
+        contentToText(record.content).trim() !== "") ||
+      (record.output !== undefined &&
+        contentToText(record.output).trim() !== "");
+    if (!hasExtractableText) return "";
+    return contentToText(raw).trim();
+  }
+  return contentToText(raw).trim();
+}
+
 export function findCursorCommand(
   env: NodeJS.ProcessEnv = process.env,
   source?: CommandSource,
@@ -413,15 +433,7 @@ export class CursorStreamParser {
     this.ingestUsage(event.usage ?? event.stats ?? event);
     const raw =
       event.result ?? event.text ?? event.content ?? event.message;
-    let text = "";
-    if (typeof raw === "string") text = raw.trim();
-    else if (raw !== undefined && typeof raw !== "object") {
-      text = contentToText(raw).trim();
-    } else if (raw !== undefined) {
-      const maybe = contentToText(raw).trim();
-      // Do not turn an object result envelope into a message unless it carries text.
-      if (maybe && !maybe.startsWith("{")) text = maybe;
-    }
+    const text = extractPayloadText(raw);
     if (text) {
       this.finalMessage = text;
       this.emitMessage(text);

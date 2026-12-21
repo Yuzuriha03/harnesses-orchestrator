@@ -64,6 +64,12 @@ export interface CopilotArgsOptions {
 
 export function buildCopilotArgs(options: CopilotArgsOptions): string[] {
   assertCopilotSandbox(options.sandbox);
+  const effort = options.effort?.trim() ?? "";
+  if (effort) {
+    throw new Error(
+      "Copilot CLI does not support reasoning_effort/--effort; omit reasoning_effort or configure a model that handles effort internally.",
+    );
+  }
   const args = [
     "-p",
     options.prompt ?? "",
@@ -213,6 +219,7 @@ export class CopilotStreamParser {
       this.streamText = "";
       this.finalMessage = text;
       this.emitMessage(text);
+      this.sink.markGenerationEnd?.();
     }
   }
 
@@ -247,6 +254,7 @@ export class CopilotStreamParser {
           ? contentToText(raw)
           : "";
     if (!text) return;
+    this.sink.markFirstToken?.();
     this.streamText += text;
     this.sink.updateActivity(
       `Writing: ${this.streamText.trim().slice(0, 120)}`,
@@ -287,6 +295,7 @@ export class CopilotStreamParser {
     }
 
     if (reasoning) {
+      this.sink.markFirstToken?.();
       this.sink.addEvent("thinking", "Thinking", reasoning);
       this.sink.updateActivity("Thinking...");
     }
@@ -297,6 +306,7 @@ export class CopilotStreamParser {
     }
     this.streamText = "";
     if (text) {
+      this.sink.markFirstToken?.();
       this.finalMessage = text;
       this.emitMessage(text);
     }
@@ -402,6 +412,7 @@ export class CopilotStreamParser {
     event: Record<string, unknown>,
     data: Record<string, unknown>,
   ): void {
+    this.sink.markGenerationEnd?.();
     this.ingestUsage(
       event.usage ??
         data.usage ??
@@ -474,11 +485,13 @@ export class CopilotStreamParser {
       if (part.type === "thinking" || part.type === "redacted_thinking") {
         const text = firstString(part.thinking, part.text);
         if (text) {
+          this.sink.markFirstToken?.();
           this.sink.addEvent("thinking", "Thinking", text);
           this.sink.updateActivity("Thinking...");
         }
       } else if (part.type === "text") {
         if (typeof part.text === "string" && part.text.trim()) {
+          this.sink.markFirstToken?.();
           textParts.push(part.text);
         }
       } else if (part.type === "tool_use") {
@@ -598,6 +611,7 @@ export class CopilotStreamParser {
     this.seenToolCalls.add(key);
     const formatted =
       typeof rawArgs === "string" ? rawArgs : formatToolArgs(rawArgs);
+    this.sink.markGenerationEnd?.();
     this.sink.addEvent("tool_call", `Tool call: ${name}`, formatted);
     this.sink.updateActivity(`Calling tool: ${name}`);
   }
@@ -619,6 +633,7 @@ export class CopilotStreamParser {
     this.sink.updateActivity(
       isError ? `Tool failed: ${name}` : `Tool finished: ${name}`,
     );
+    this.sink.markGenerationStart?.();
   }
 
   private emitMessage(text: string): void {

@@ -75,9 +75,10 @@ export function resolveClaudeSandbox(
     }
     return "danger-full-access";
   }
-  // workspace-write: stay on acceptEdits by default; upgrade to full-access
-  // only when the user explicitly enabled Claude's opt-in full-access switch.
-  return allowFullAccess ? "danger-full-access" : "workspace-write";
+  // Respect workspace-write (--permission-mode acceptEdits) even when
+  // allowFullAccess is enabled; --dangerously-skip-permissions requires
+  // explicit sandbox: "danger-full-access" (Opus L8).
+  return "workspace-write";
 }
 
 export interface ClaudeArgsOptions {
@@ -151,6 +152,9 @@ export class ClaudeStreamParser {
   private readonly sink: StreamSink;
   private readonly seenAssistant = new Set<string>();
   private readonly toolNames = new Map<string, string>();
+  private readonly messageUsages = new Map<string, TokenUsage>();
+  private anonymousUsageSeq = 0;
+  private hasFinalResultUsage = false;
   private lastEmittedMessage = "";
   private permissionHintEmitted = false;
 
@@ -186,8 +190,11 @@ export class ClaudeStreamParser {
 
     switch (kind) {
       case "system": {
-        this.sink.markGenerationStart?.();
-        this.sink.updateActivity("Claude session initialized");
+        const subtype =
+          typeof event.subtype === "string" ? event.subtype.toLowerCase() : "";
+        if (!subtype || subtype === "init") {
+          this.sink.updateActivity("Claude session initialized");
+        }
         break;
       }
       case "assistant": {
@@ -240,8 +247,11 @@ export class ClaudeStreamParser {
       messageRaw && typeof messageRaw === "object" && !Array.isArray(messageRaw)
         ? (messageRaw as Record<string, unknown>)
         : event;
-    this.ingestUsage(message.usage);
-    this.ingestUsage(event.usage);
+    const msgId =
+      typeof message.id === "string" && message.id.trim()
+        ? message.id.trim()
+        : null;
+    this.ingestMessageUsage(msgId, message.usage ?? event.usage);
 
     const content = message.content ?? event.content;
     const parts: ClaudeContentPart[] = Array.isArray(content)
@@ -249,6 +259,10 @@ export class ClaudeStreamParser {
       : typeof content === "string"
         ? [{ type: "text", text: content }]
         : [];
+
+    if (parts.length > 0) {
+      this.sink.markFirstToken?.();
+    }
 
     const fingerprint = this.fingerprint(message, parts);
     if (this.seenAssistant.has(fingerprint)) return;
@@ -360,8 +374,8 @@ export class ClaudeStreamParser {
 
   private handleResult(event: Record<string, unknown>): void {
     this.sink.markGenerationEnd?.();
-    this.ingestUsage(event.usage);
-    this.ingestUsage(event);
+    this.ingestFinalResultUsage(event.usage);
+    this.ingestFinalResultUsage(event);
 
     let text = "";
     if (typeof event.result === "string") text = event.result.trim();
@@ -398,7 +412,59 @@ export class ClaudeStreamParser {
     this.sink.updateActivity(`Message: ${text.slice(0, 120)}`);
   }
 
+  private ingestMessageUsage(messageId: string | null, raw: unknown): void {
+    if (this.hasFinalResultUsage) return;
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    const key = messageId || `anon-${++this.anonymousUsageSeq}`;
+    const prev = this.messageUsages.get(key);
+    const merged: TokenUsage = { ...(prev ?? {}) };
+    for (const field of [
+      "input_tokens",
+      "output_tokens",
+      "cache_read_tokens",
+      "cache_creation_tokens",
+      "reasoning_tokens",
+      "total_tokens",
+    ] as const) {
+      const nextVal = normalized[field];
+      if (nextVal !== undefined) {
+        const prevVal = merged[field];
+        merged[field] =
+          prevVal !== undefined ? Math.max(prevVal, nextVal) : nextVal;
+      }
+    }
+    this.messageUsages.set(key, merged);
+    const total: TokenUsage = {};
+    for (const entry of this.messageUsages.values()) {
+      for (const field of [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+        "reasoning_tokens",
+        "total_tokens",
+      ] as const) {
+        const val = entry[field];
+        if (val !== undefined) {
+          total[field] = (total[field] ?? 0) + val;
+        }
+      }
+    }
+    this.usage = total;
+    this.sink.setUsage?.(this.usage);
+  }
+
+  private ingestFinalResultUsage(raw: unknown): void {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    this.hasFinalResultUsage = true;
+    this.usage = mergeUsage(null, normalized);
+    if (this.usage) this.sink.setUsage?.(this.usage);
+  }
+
   private ingestUsage(raw: unknown): void {
+    if (this.hasFinalResultUsage) return;
     const normalized = normalizeUsage(raw);
     if (!normalized) return;
     this.usage = mergeUsage(this.usage, normalized);

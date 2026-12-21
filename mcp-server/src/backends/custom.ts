@@ -160,7 +160,10 @@ export class TextStreamParser {
   feedLine(line: string): void {
     this.lines.push(line);
     const preview = line.trim().slice(0, 120);
-    if (preview) this.sink.updateActivity(preview);
+    if (preview) {
+      this.sink.markFirstToken?.();
+      this.sink.updateActivity(preview);
+    }
   }
 
   finalize(): void {
@@ -168,6 +171,7 @@ export class TextStreamParser {
     if (!text) return;
     this.finalMessage = text;
     this.sink.addEvent("message", "Output", text);
+    this.sink.markGenerationEnd?.();
   }
 }
 
@@ -255,9 +259,14 @@ export class CustomStreamParser {
       if (messageRecord.usage !== undefined) {
         this.ingestUsage(messageRecord.usage);
       }
+      const role =
+        typeof messageRecord.role === "string" && messageRecord.role.trim()
+          ? messageRecord.role.trim().toLowerCase()
+          : this.eventRole(event);
       this.handleMessageContent(
         messageRecord.content as unknown[],
         event.delta === true,
+        !this.isIgnoredRole(role),
       );
       return;
     }
@@ -283,6 +292,7 @@ export class CustomStreamParser {
     if (kind.includes("think") || kind.includes("reason")) {
       const text = this.extractText(event);
       if (text.trim()) {
+        this.sink.markFirstToken?.();
         this.sink.addEvent("thinking", "Thinking", text.trim());
         this.sink.updateActivity(`Thinking: ${text.trim().slice(0, 120)}`);
       }
@@ -302,6 +312,7 @@ export class CustomStreamParser {
       kind.includes("complete") ||
       kind.includes("done")
     ) {
+      this.sink.markGenerationEnd?.();
       const explicitError = event.error;
       const hasExplicitError =
         explicitError !== undefined &&
@@ -372,12 +383,14 @@ export class CustomStreamParser {
       this.streamText = "";
       this.finalMessage = text;
       this.emitMessage(text);
+      this.sink.markGenerationEnd?.();
     }
     if (!this.finalMessage && !this.error && this.fallbackTextLines.length > 0) {
       const fallback = this.fallbackTextLines.join("\n").trim();
       if (fallback) {
         this.finalMessage = fallback;
         this.emitMessage(fallback);
+        this.sink.markGenerationEnd?.();
       }
     }
   }
@@ -403,7 +416,11 @@ export class CustomStreamParser {
     this.fallbackTextBytes += Buffer.byteLength(text, "utf8");
   }
 
-  private handleMessageContent(content: unknown[], delta: boolean): void {
+  private handleMessageContent(
+    content: unknown[],
+    delta: boolean,
+    allowAssistant = true,
+  ): void {
     let pendingText = "";
     const flushText = (): void => {
       if (!pendingText) return;
@@ -413,7 +430,7 @@ export class CustomStreamParser {
     };
     for (const partRaw of content) {
       if (typeof partRaw === "string") {
-        pendingText += partRaw;
+        if (allowAssistant) pendingText += partRaw;
         continue;
       }
       if (!partRaw || typeof partRaw !== "object" || Array.isArray(partRaw)) {
@@ -422,17 +439,20 @@ export class CustomStreamParser {
       const part = partRaw as Record<string, unknown>;
       const type = typeof part.type === "string" ? part.type.toLowerCase() : "";
       if (type === "thinking" || type === "reasoning") {
+        if (!allowAssistant) continue;
         flushText();
         const text = contentToText(
           part.thinking ?? part.text ?? part.content ?? "",
         );
         if (text.trim()) {
+          this.sink.markFirstToken?.();
           this.sink.addEvent("thinking", "Thinking", text.trim());
           this.sink.updateActivity(`Thinking: ${text.trim().slice(0, 120)}`);
         }
         continue;
       }
       if (type === "tool_use" || type === "tool_call") {
+        if (!allowAssistant) continue;
         flushText();
         this.handleToolCall({
           id: part.id,
@@ -457,13 +477,14 @@ export class CustomStreamParser {
           : typeof part.content === "string"
             ? part.content
             : "";
-      if (text) pendingText += text;
+      if (text && allowAssistant) pendingText += text;
     }
     flushText();
   }
 
   private emitAssistantText(text: string, delta: boolean): void {
     if (!text) return;
+    this.sink.markFirstToken?.();
     if (delta) {
       this.streamText += text;
       this.sink.updateActivity(
@@ -503,7 +524,30 @@ export class CustomStreamParser {
     return null;
   }
 
+  private eventRole(event: Record<string, unknown>): string {
+    const message = event.message;
+    if (
+      message &&
+      typeof message === "object" &&
+      !Array.isArray(message)
+    ) {
+      const role = (message as Record<string, unknown>).role;
+      if (typeof role === "string" && role.trim()) {
+        return role.trim().toLowerCase();
+      }
+    }
+    if (typeof event.role === "string" && event.role.trim()) {
+      return event.role.trim().toLowerCase();
+    }
+    return "";
+  }
+
+  private isIgnoredRole(role: string): boolean {
+    return role === "user" || role === "system";
+  }
+
   private extractText(event: Record<string, unknown>): string {
+    if (this.isIgnoredRole(this.eventRole(event))) return "";
     const delta = event.delta;
     if (typeof delta === "string" && delta) return delta;
     const raw =
@@ -533,6 +577,7 @@ export class CustomStreamParser {
     this.toolNames.set(id, name);
     const args =
       event.args ?? event.input ?? event.arguments ?? event.parameters ?? {};
+    this.sink.markGenerationEnd?.();
     this.sink.addEvent(
       "tool_call",
       `Tool call: ${name}`,
@@ -572,6 +617,7 @@ export class CustomStreamParser {
     this.sink.updateActivity(
       isError ? `Tool failed: ${name}` : `Tool finished: ${name}`,
     );
+    this.sink.markGenerationStart?.();
   }
 
   private emitMessage(text: string): void {

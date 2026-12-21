@@ -320,8 +320,11 @@ let settingsMetaLoaded = false;
 let settingsLoadSeq = 0;
 let usageRange: UsageRange = 'all';
 let usageLoadSeq = 0;
+let usageLoadInFlight = false;
 let lastUsageAnalytics: UsageAnalyticsResponse | null = null;
 const openUsageConvKeys = new Set<string>();
+let usageConvDefaultOpened = false;
+const copyResetTimers = new WeakMap<HTMLButtonElement, number>();
 let discoveredModels: DiscoveredModel[] = [];
 let discoveredHarnesses: HarnessDiscoverySummary[] = [];
 let discoverHarnessFilter = 'all';
@@ -414,6 +417,7 @@ const el = {
   steerBar: document.getElementById('steer-bar') as HTMLDivElement,
   steerLinksRow: document.getElementById('steer-links-row') as HTMLDivElement,
   steerQueuedPill: document.getElementById('steer-queued-pill') as HTMLSpanElement,
+  steerClearQueueBtn: document.getElementById('steer-clear-queue-btn') as HTMLButtonElement,
   steerFromBtn: document.getElementById('steer-from-btn') as HTMLButtonElement,
   steerToBtn: document.getElementById('steer-to-btn') as HTMLButtonElement,
   steerFeedback: document.getElementById('steer-feedback') as HTMLSpanElement,
@@ -865,7 +869,9 @@ function prettyJsonIfPossible(raw: string): string {
 
 function countLines(text: string): number {
   if (!text) return 0;
-  return text.replace(/\r\n/g, '\n').split('\n').length;
+  const normalized = text.replace(/\r\n/g, '\n').replace(/\n$/, '');
+  if (!normalized) return 0;
+  return normalized.split('\n').length;
 }
 
 function extractJsonString(text: string, keys: string[]): string {
@@ -893,13 +899,13 @@ function classifyToolName(toolName: string): 'read' | 'edit' | 'command' | 'sear
   return 'unknown';
 }
 
-function parseStepFromToolCall(ev: StreamEvent): AgyStep {
+function parseStepFromToolCall(ev: StreamEvent, jobIdPrefix = ''): AgyStep {
   const rawTitle = (ev.title || '').trim();
   const cleanTitle = rawTitle.replace(/^Tool call:\s*/i, '').trim();
   const toolName = cleanTitle.toLowerCase();
   const toolKind = classifyToolName(toolName);
   const text = (ev.text || '').trim();
-  const key = `s-${ev.seq}`;
+  const key = jobIdPrefix ? `${jobIdPrefix}:s-${ev.seq}` : `s-${ev.seq}`;
 
   let parsed: Record<string, unknown> | null = null;
   if (text.startsWith('{')) {
@@ -1095,7 +1101,9 @@ function parseStepFromToolCall(ev: StreamEvent): AgyStep {
 function attachResultToStep(step: AgyStep, ev: StreamEvent): void {
   const title = (ev.title || '').trim();
   const out = (ev.text || '').trim();
-  const isErr = /^tool error/i.test(title) || /\berror\b/i.test(title);
+  const exitMatch = title.match(/\(exit\s+(-?\d+)\)/i);
+  const nonZeroExit = exitMatch ? Number(exitMatch[1]) !== 0 : false;
+  const isErr = /^tool error/i.test(title) || /\berror\b/i.test(title) || nonZeroExit;
   step.outputText = out;
   if (isErr) step.isError = true;
 
@@ -1422,11 +1430,11 @@ function buildThreadBlocks(events: StreamEvent[], job: JobDetail): ThreadBlock[]
 
     if (ev.kind === 'tool_call') {
       if (!currentKey) {
-        currentKey = `w-${ev.seq}`;
+        currentKey = `${job.job_id}:w-${ev.seq}`;
         startMs = ev.ts_ms;
       }
       endMs = Math.max(endMs, ev.ts_ms);
-      const step = parseStepFromToolCall(ev);
+      const step = parseStepFromToolCall(ev, job.job_id);
       currentSteps.push(step);
       const tName = step.toolName || '';
       const q = pendingByTool.get(tName);
@@ -1453,21 +1461,49 @@ function buildThreadBlocks(events: StreamEvent[], job: JobDetail): ThreadBlock[]
         removeFromPending(matched);
       } else {
         if (!currentKey) {
-          currentKey = `w-${ev.seq}`;
+          currentKey = `${job.job_id}:w-${ev.seq}`;
           startMs = ev.ts_ms;
         }
         const out = (ev.text || '').trim();
-        const labelTool = resToolMatch ? resToolMatch[1].trim() : (ev.title || 'step');
-        currentSteps.push({
-          key: `s-${ev.seq}`,
-          category: 'other',
-          verb: 'Completed',
-          summaryText: labelTool,
-          livePhrase: 'Working…',
-          outputText: out || undefined,
-          isError: /^tool error/i.test(ev.title || ''),
-          tsMs: ev.ts_ms,
-        });
+        const titleTrim = (ev.title || '').trim();
+        // Recognize Codex file_change results as edit steps so changed-files card populates (Codex M26).
+        if (/^file changes?$/i.test(titleTrim) && out) {
+          const lines = out
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+          lines.forEach((line, idx) => {
+            const m = line.match(/^(?:add|create|update|modify|edit|delete|remove|change)\s*[:\s]\s*(.+)$/i);
+            const fp = (m ? m[1] : line).trim();
+            if (!fp) return;
+            currentSteps.push({
+              key: `${job.job_id}:s-${ev.seq}-${idx}`,
+              category: 'edit',
+              verb: 'Edited',
+              toolName: 'file_change',
+              fileName: baseName(fp),
+              filePath: fp,
+              livePhrase: 'Editing files…',
+              outputText: out,
+              isError: false,
+              tsMs: ev.ts_ms,
+            });
+          });
+        } else {
+          const labelTool = resToolMatch ? resToolMatch[1].trim() : (titleTrim || 'step');
+          const exitMatch = titleTrim.match(/\(exit\s+(-?\d+)\)/i);
+          const nonZeroExit = exitMatch ? Number(exitMatch[1]) !== 0 : false;
+          currentSteps.push({
+            key: `${job.job_id}:s-${ev.seq}`,
+            category: 'other',
+            verb: 'Completed',
+            summaryText: labelTool,
+            livePhrase: 'Working…',
+            outputText: out || undefined,
+            isError: /^tool error/i.test(titleTrim) || nonZeroExit,
+            tsMs: ev.ts_ms,
+          });
+        }
       }
       continue;
     }
@@ -2433,10 +2469,11 @@ function syncScrollButtons(direction?: 'up' | 'down'): void {
 }
 
 function scrollToTop(smooth = false): void {
-  smoothScrollLockUntil = 0;
   if (smooth && typeof el.timelinePane.scrollTo === 'function') {
+    smoothScrollLockUntil = Date.now() + 700;
     el.timelinePane.scrollTo({ top: 0, behavior: 'smooth' });
   } else {
+    smoothScrollLockUntil = 0;
     el.timelinePane.scrollTop = 0;
   }
   lastTimelineScrollTop = 0;
@@ -2481,6 +2518,11 @@ async function callAppTool<T>(name: string, args: Record<string, unknown> = {}):
       const errText = result.content?.find((b) => b.type === 'text');
       const msg = errText && 'text' in errText ? String(errText.text) : `${name} failed`;
       if (activeTab === 'settings') showBanner(msg, 'error');
+      else if (activeTab === 'workers' && name !== 'app_list_jobs' && name !== 'app_get_job') {
+        showSteerFeedback(msg, 'error');
+      } else {
+        announce(msg);
+      }
       return null;
     }
     if (result?.structuredContent && typeof result.structuredContent === 'object') {
@@ -2492,7 +2534,13 @@ async function callAppTool<T>(name: string, args: Record<string, unknown> = {}):
     }
     return null;
   } catch (err) {
-    if (activeTab === 'settings') showBanner(String(err), 'error');
+    const msg = err instanceof Error ? err.message : String(err);
+    if (activeTab === 'settings') showBanner(msg, 'error');
+    else if (activeTab === 'workers' && name !== 'app_list_jobs' && name !== 'app_get_job') {
+      showSteerFeedback(msg, 'error');
+    } else {
+      announce(msg);
+    }
     return null;
   } finally {
     if (timer !== null) window.clearTimeout(timer);
@@ -3169,6 +3217,7 @@ async function selectJob(jobId: string): Promise<void> {
   const targetId = chain.length > 0 ? chainRepresentative(chain).job_id : jobId;
   if (selectedJobId !== targetId) {
     selectedJobId = targetId;
+    selectedDetail = null;
     loadedEvents = [];
     nextSeq = 0;
     autoFollow = true;
@@ -3184,10 +3233,19 @@ async function selectJob(jobId: string): Promise<void> {
     lastTimelineScrollTop = 0;
     el.jumpTopBtn.hidden = true;
     el.jumpBottomBtn.hidden = true;
+    el.worktreeBar.hidden = true;
     el.wtDiffDetails.hidden = true;
     el.changesCardFiles.hidden = true;
     el.worktreeBar.dataset.open = 'false';
     el.changesCardHeader.setAttribute('aria-expanded', 'false');
+    el.cancelBtn.disabled = true;
+    el.composerStopBtn.disabled = true;
+    el.wtDiffBtn.disabled = true;
+    el.wtApplyBtn.disabled = true;
+    el.wtRemoveBtn.disabled = true;
+    el.steerFollowupBtn.disabled = true;
+    el.steerInterruptBtn.disabled = true;
+    el.steerClearQueueBtn.disabled = true;
     el.steerFeedback.hidden = true;
     el.steerFeedback.textContent = '';
     el.moreActionsMenu.open = false;
@@ -3383,7 +3441,7 @@ const STOCK_NATIVE_HARNESS_IDS = new Set<string>([
 
 const STOCK_MODEL_KEYS = new Set<string>([
   'pi-default\0pi\0default',
-  'codex-default\0codex\0default',
+  'codex-default\0codex\0gpt-5.4',
   'claude-sonnet\0claude\0sonnet',
   'claude-opus\0claude\0opus',
   'gemini-pro\0gemini\0gemini-2.5-pro',
@@ -3520,7 +3578,7 @@ const NATIVE_HARNESS_PRESETS: readonly HarnessPreset[] = [
     label: 'Codex CLI',
     idBase: 'codex',
     harness: { type: 'codex', displayName: 'Codex CLI', enabled: true },
-    model: { id: 'codex-default', label: 'Codex · Default', model: 'default', aliases: ['codex-default'], role: 'both', supportedEfforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium' },
+    model: { id: 'codex-default', label: 'Codex · GPT-5.4', model: 'gpt-5.4', aliases: ['codex-default'], role: 'both', supportedEfforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium' },
   },
   {
     key: 'native:claude',
@@ -3552,7 +3610,7 @@ const NATIVE_HARNESS_PRESETS: readonly HarnessPreset[] = [
     label: 'DeepSeek Harness',
     idBase: 'dsh',
     harness: { type: 'dsh', displayName: 'DeepSeek Harness', enabled: true },
-    model: { id: 'dsh-deepseek-flash', label: 'DSH · DeepSeek Flash', model: 'deepseek-official/deepseek-flash', aliases: ['dsh-flash'], role: 'both', supportedEfforts: ['low', 'high', 'max'], defaultEffort: 'high' },
+    model: { id: 'dsh-default', label: 'DSH · DeepSeek Chat', model: 'deepseek-official/deepseek-chat', aliases: ['dsh-default'], role: 'both', supportedEfforts: ['low', 'high', 'max'], defaultEffort: 'high' },
   },
   {
     key: 'native:copilot',
@@ -4325,7 +4383,7 @@ async function loadSettings(options: { force?: boolean } = {}): Promise<void> {
   }
 
   const cfgP = needConfig
-    ? callAppTool<{ config?: UserConfig; config_path?: string }>('app_get_config', {})
+    ? callAppTool<{ config?: UserConfig; config_path?: string; config_error?: string | null }>('app_get_config', { prewarm: true })
     : Promise.resolve(null);
   const probeP = needProbes
     ? callAppTool<{ probes?: ProbeResult[] }>('app_probe_harnesses', force ? { force: true } : {})
@@ -4336,6 +4394,12 @@ async function loadSettings(options: { force?: boolean } = {}): Promise<void> {
     currentConfig = structuredClone(cfg.config);
     currentConfigPath = cfg.config_path || '';
     renderSettings(currentConfig);
+    if (cfg.config_error) {
+      showBanner(
+        `Warning: config.json failed to parse (${cfg.config_error}). Showing defaults — saving will back up your old file to config.json.bak.`,
+        'error',
+      );
+    }
   });
   const applyDetectionUpdate = async () => {
     await Promise.allSettled([cfgDone]);
@@ -4861,7 +4925,11 @@ function renderUsageAnalytics(data: UsageAnalyticsResponse): void {
   data.by_conversation.forEach((conv, idx) => {
     const details = document.createElement('details');
     details.className = 'usage-conv-details';
-    details.open = openUsageConvKeys.has(conv.group_key) || (openUsageConvKeys.size === 0 && idx === 0);
+    if (!usageConvDefaultOpened && idx === 0) {
+      usageConvDefaultOpened = true;
+      openUsageConvKeys.add(conv.group_key);
+    }
+    details.open = openUsageConvKeys.has(conv.group_key);
     details.addEventListener('toggle', () => {
       if (details.open) openUsageConvKeys.add(conv.group_key);
       else openUsageConvKeys.delete(conv.group_key);
@@ -4945,27 +5013,33 @@ function renderUsageAnalytics(data: UsageAnalyticsResponse): void {
   }
 }
 
-async function loadUsageAnalytics(): Promise<void> {
+async function loadUsageAnalytics(force = false): Promise<void> {
+  if (usageLoadInFlight && !force) return;
+  usageLoadInFlight = true;
   const seq = ++usageLoadSeq;
-  const data = await callAppTool<UsageAnalyticsResponse>('app_usage_analytics', {
-    range: usageRange,
-  });
-  if (seq !== usageLoadSeq) return;
-  if (!data || !data.totals) {
-    lastUsageAnalytics = null;
-    el.usageKpiTokens.textContent = '—';
-    el.usageKpiTokensSub.textContent = 'Failed to load usage analytics';
-    el.usageKpiCache.textContent = '—';
-    el.usageKpiCacheSub.textContent = '—';
-    el.usageKpiTps.textContent = '—';
-    el.usageKpiTpsSub.textContent = '—';
-    el.usageKpiTtft.textContent = '—';
-    el.usageKpiTtftSub.textContent = '—';
-    el.usageContent.hidden = true;
-    el.usageEmpty.hidden = false;
-    return;
+  try {
+    const data = await callAppTool<UsageAnalyticsResponse>('app_usage_analytics', {
+      range: usageRange,
+    });
+    if (seq !== usageLoadSeq) return;
+    if (!data || !data.totals) {
+      lastUsageAnalytics = null;
+      el.usageKpiTokens.textContent = '—';
+      el.usageKpiTokensSub.textContent = 'Failed to load usage analytics';
+      el.usageKpiCache.textContent = '—';
+      el.usageKpiCacheSub.textContent = '—';
+      el.usageKpiTps.textContent = '—';
+      el.usageKpiTpsSub.textContent = '—';
+      el.usageKpiTtft.textContent = '—';
+      el.usageKpiTtftSub.textContent = '—';
+      el.usageContent.hidden = true;
+      el.usageEmpty.hidden = false;
+      return;
+    }
+    renderUsageAnalytics(data);
+  } finally {
+    if (seq === usageLoadSeq) usageLoadInFlight = false;
   }
-  renderUsageAnalytics(data);
 }
 
 /* ==================== Event Wiring ==================== */
@@ -5086,7 +5160,8 @@ el.refreshBtn.addEventListener('click', () => {
 });
 
 el.clearBtn.addEventListener('click', async () => {
-  await callAppTool('app_clear_finished', {});
+  const res = await callAppTool<{ removed?: number }>('app_clear_finished', {});
+  if (!res) return;
   chainTurnCache.clear();
   lastRailRenderKey = '';
   announce('Cleared finished sessions');
@@ -5094,10 +5169,18 @@ el.clearBtn.addEventListener('click', async () => {
 });
 
 async function cancelSelectedJob(): Promise<void> {
-  if (!selectedJobId) return;
+  if (!selectedJobId || !selectedDetail || selectedDetail.job_id !== selectedJobId) return;
+  const targetJobId = selectedJobId;
   el.cancelBtn.disabled = true;
   el.composerStopBtn.disabled = true;
-  await callAppTool('app_cancel_job', { job_id: selectedJobId });
+  const res = await callAppTool('app_cancel_job', { job_id: targetJobId });
+  if (!res) {
+    if (selectedJobId === targetJobId) {
+      el.cancelBtn.disabled = false;
+      el.composerStopBtn.disabled = false;
+    }
+    return;
+  }
   announce('Cancellation requested');
   await refreshAll();
 }
@@ -5142,31 +5225,49 @@ async function copyText(text: string, btn: HTMLButtonElement, label: string): Pr
     const copied = await writeClipboardText(text);
     if (!copied) throw new Error('clipboard unavailable');
     announce(`${label} copied`);
+    const existingTimer = copyResetTimers.get(btn);
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer);
+    }
     if (btn.classList.contains('icon-action-btn')) {
-      const prevTitle = btn.title;
-      const prevAria = btn.getAttribute('aria-label');
-      const prevIcon = btn.querySelector('svg');
-      const checkIcon = createCheckIcon();
-      if (prevIcon) {
-        prevIcon.replaceWith(checkIcon);
+      if (btn.dataset.origTitle === undefined) {
+        btn.dataset.origTitle = btn.title;
+      }
+      if (btn.dataset.origAria === undefined) {
+        btn.dataset.origAria = btn.getAttribute('aria-label') ?? '';
+      }
+      const existingIcon = btn.querySelector('svg');
+      if (existingIcon && !existingIcon.dataset.checkIcon) {
+        (btn as HTMLButtonElement & { _origIcon?: SVGElement })._origIcon = existingIcon;
+        const checkIcon = createCheckIcon();
+        checkIcon.dataset.checkIcon = '1';
+        existingIcon.replaceWith(checkIcon);
       }
       btn.title = 'Copied';
       btn.setAttribute('aria-label', 'Copied');
-      window.setTimeout(() => {
-        if (prevIcon && checkIcon.parentElement === btn) {
-          checkIcon.replaceWith(prevIcon);
+      const timer = window.setTimeout(() => {
+        copyResetTimers.delete(btn);
+        const origIcon = (btn as HTMLButtonElement & { _origIcon?: SVGElement })._origIcon;
+        const curIcon = btn.querySelector('svg');
+        if (origIcon && curIcon && curIcon.dataset.checkIcon) {
+          curIcon.replaceWith(origIcon);
         }
-        btn.title = prevTitle;
-        if (prevAria !== null) btn.setAttribute('aria-label', prevAria);
+        btn.title = btn.dataset.origTitle ?? '';
+        if (btn.dataset.origAria) btn.setAttribute('aria-label', btn.dataset.origAria);
         else btn.removeAttribute('aria-label');
       }, 1200);
+      copyResetTimers.set(btn, timer);
       return;
     }
-    const prev = btn.textContent;
+    if (btn.dataset.origLabel === undefined) {
+      btn.dataset.origLabel = btn.textContent ?? '';
+    }
     btn.textContent = 'Copied';
-    window.setTimeout(() => {
-      btn.textContent = prev;
+    const timer = window.setTimeout(() => {
+      copyResetTimers.delete(btn);
+      btn.textContent = btn.dataset.origLabel ?? '';
     }, 1200);
+    copyResetTimers.set(btn, timer);
   } catch {
     announce(`Could not copy ${label}`);
   }
@@ -5255,33 +5356,37 @@ el.changesCardHeader.addEventListener('keydown', (e) => {
 
 el.wtDiffBtn.addEventListener('click', async (e) => {
   e.stopPropagation();
-  if (!selectedJobId) return;
+  if (!selectedJobId || !selectedDetail || selectedDetail.job_id !== selectedJobId) return;
+  const targetJobId = selectedJobId;
   el.wtDiffBtn.disabled = true;
   try {
     const res = await callAppTool<{ status?: string; diff_stat?: string; diff?: string }>('app_worktree_action', {
-      job_id: selectedJobId,
+      job_id: targetJobId,
       action: 'diff',
     });
+    if (selectedJobId !== targetJobId) return;
     if (res) {
       el.wtDiffPre.textContent = [res.status, res.diff_stat, res.diff].filter(Boolean).join('\n\n') || '(Working tree clean)';
       el.wtDiffDetails.hidden = false;
       el.wtDiffDetails.open = true;
     }
   } finally {
-    el.wtDiffBtn.disabled = false;
+    if (selectedJobId === targetJobId) el.wtDiffBtn.disabled = false;
   }
 });
 
 el.wtApplyBtn.addEventListener('click', async (e) => {
   e.stopPropagation();
-  if (!selectedJobId) return;
+  if (!selectedJobId || !selectedDetail || selectedDetail.job_id !== selectedJobId) return;
+  const targetJobId = selectedJobId;
   el.wtApplyBtn.disabled = true;
   el.wtApplyBtn.textContent = 'Applying...';
   try {
     const raw = await app.callServerTool({
       name: 'app_worktree_action',
-      arguments: { job_id: selectedJobId, action: 'apply' },
+      arguments: { job_id: targetJobId, action: 'apply' },
     });
+    if (selectedJobId !== targetJobId) return;
     if (raw?.isError) {
       const errBlock = raw.content?.find((b) => b.type === 'text');
       const msg = errBlock && 'text' in errBlock ? String(errBlock.text) : 'Apply failed (conflict detected).';
@@ -5316,21 +5421,33 @@ el.wtApplyBtn.addEventListener('click', async (e) => {
     await refreshAll();
   } finally {
     el.wtApplyBtn.textContent = 'Apply';
-    el.wtApplyBtn.disabled = Boolean(selectedDetail && (selectedDetail.status === 'running' || selectedDetail.status === 'queued'));
+    el.wtApplyBtn.disabled = Boolean(
+      !selectedDetail ||
+      selectedDetail.job_id !== selectedJobId ||
+      selectedDetail.status === 'running' ||
+      selectedDetail.status === 'queued',
+    );
   }
 });
 
 el.wtRemoveBtn.addEventListener('click', async (e) => {
   e.stopPropagation();
-  if (!selectedJobId) return;
+  if (!selectedJobId || !selectedDetail || selectedDetail.job_id !== selectedJobId) return;
+  const targetJobId = selectedJobId;
   el.wtRemoveBtn.disabled = true;
   try {
-    await callAppTool('app_worktree_action', { job_id: selectedJobId, action: 'remove' });
-    el.wtDiffDetails.hidden = true;
+    const res = await callAppTool<{ removed?: boolean }>('app_worktree_action', {
+      job_id: targetJobId,
+      action: 'remove',
+    });
+    if (!res) return;
+    if (selectedJobId === targetJobId) {
+      el.wtDiffDetails.hidden = true;
+    }
     announce('Worktree discarded');
     await refreshAll();
   } finally {
-    el.wtRemoveBtn.disabled = false;
+    if (selectedJobId === targetJobId) el.wtRemoveBtn.disabled = false;
   }
 });
 
@@ -5353,6 +5470,7 @@ function renderSteerBar(job: JobDetail): void {
   el.steerForm.hidden = !showComposer;
 
   el.steerQueuedPill.hidden = queued <= 0;
+  el.steerClearQueueBtn.hidden = queued <= 0;
   if (queued > 0) {
     el.steerQueuedPill.textContent = `${queued} queued`;
   }
@@ -5398,8 +5516,46 @@ function renderSteerBar(job: JobDetail): void {
   }
 }
 
+el.steerClearQueueBtn.addEventListener('click', async () => {
+  const targetJobId = selectedJobId;
+  if (!targetJobId) return;
+  el.steerClearQueueBtn.disabled = true;
+  try {
+    const raw = await app.callServerTool({
+      name: 'app_steer_job',
+      arguments: {
+        job_id: targetJobId,
+        mode: 'clear_queue',
+      },
+    });
+    if (selectedJobId !== targetJobId) return;
+    if (raw?.isError) {
+      const errBlock = raw.content?.find((b) => b.type === 'text');
+      const msg = errBlock && 'text' in errBlock ? String(errBlock.text) : 'Failed to clear queued follow-ups.';
+      showSteerFeedback(msg, 'error');
+      return;
+    }
+    const sc = raw?.structuredContent as { cleared_count?: number } | undefined;
+    const count = typeof sc?.cleared_count === 'number' ? sc.cleared_count : 0;
+    showSteerFeedback(
+      count > 0
+        ? `Cleared ${count} queued follow-up${count === 1 ? '' : 's'}.`
+        : 'Follow-up queue is already empty.',
+      'success',
+    );
+    await refreshAll();
+  } catch (err) {
+    if (selectedJobId === targetJobId) {
+      showSteerFeedback(err instanceof Error ? err.message : 'Failed to clear queue.', 'error');
+    }
+  } finally {
+    el.steerClearQueueBtn.disabled = false;
+  }
+});
+
 async function submitSteer(mode: 'followup' | 'interrupt'): Promise<void> {
-  if (!selectedJobId || !selectedDetail) return;
+  if (!selectedJobId || !selectedDetail || selectedDetail.job_id !== selectedJobId) return;
+  const targetJobId = selectedJobId;
   const prompt = el.steerInput.value.trim();
   if (!prompt) {
     showSteerFeedback('Enter a message first.', 'error');
@@ -5412,11 +5568,12 @@ async function submitSteer(mode: 'followup' | 'interrupt'): Promise<void> {
     const raw = await app.callServerTool({
       name: 'app_steer_job',
       arguments: {
-        job_id: selectedJobId,
+        job_id: targetJobId,
         prompt,
         mode,
       },
     });
+    if (selectedJobId !== targetJobId) return;
     if (raw?.isError) {
       const errBlock = raw.content?.find((b) => b.type === 'text');
       const msg = errBlock && 'text' in errBlock ? String(errBlock.text) : 'Steer failed.';
@@ -5427,19 +5584,27 @@ async function submitSteer(mode: 'followup' | 'interrupt'): Promise<void> {
     el.steerInput.value = '';
     if (data.status === 'queued_followup') {
       await refreshAll();
-      showSteerFeedback(`Queued (#${data.queued_count ?? 1}).`, 'success');
+      if (selectedJobId === targetJobId) {
+        showSteerFeedback(`Queued (#${data.queued_count ?? 1}).`, 'success');
+      }
     } else if (data.status === 'started' && data.job_id) {
       await refreshAll();
-      await selectJob(data.job_id);
-      showSteerFeedback(`Continued in ${data.job_id}.`, 'success');
+      if (selectedJobId === targetJobId) {
+        await selectJob(data.job_id);
+        showSteerFeedback(`Continued in ${data.job_id}.`, 'success');
+      }
     } else {
       await refreshAll();
     }
   } catch (err) {
-    showSteerFeedback(String(err), 'error');
+    if (selectedJobId === targetJobId) {
+      showSteerFeedback(String(err), 'error');
+    }
   } finally {
     el.steerFollowupBtn.disabled = false;
-    if (selectedDetail) renderSteerBar(selectedDetail);
+    if (selectedDetail && selectedDetail.job_id === selectedJobId) {
+      renderSteerBar(selectedDetail);
+    }
   }
 }
 

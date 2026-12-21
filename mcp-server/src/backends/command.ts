@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { isFile } from "../discovery.ts";
 import { resolveWindowsShim } from "../process-utils.ts";
@@ -19,6 +20,18 @@ function pathDirs(env: NodeJS.ProcessEnv): string[] {
   return pathValue.split(path.delimiter).filter(Boolean);
 }
 
+function isExecutableFile(filePath: string, allowJsScript = false): boolean {
+  if (!isFile(filePath)) return false;
+  if (process.platform === "win32") return true;
+  if (allowJsScript && /\.(?:mjs|cjs|js)$/i.test(filePath)) return true;
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function findExecutablePath(
   nameOrPath: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -26,23 +39,17 @@ export function findExecutablePath(
   const raw = nameOrPath.trim();
   if (!raw) return null;
   const looksLikePath =
-    path.isAbsolute(raw) ||
-    raw.includes("/") ||
-    raw.includes("\\") ||
-    raw.startsWith(".");
+    path.isAbsolute(raw) || /[\\/]/.test(raw);
 
   if (looksLikePath) {
     const resolved = path.resolve(raw);
-    return isFile(resolved) ? resolved : null;
+    return isExecutableFile(resolved, true) ? resolved : null;
   }
-
-  // An explicit relative file in the current working directory.
-  if (isFile(path.resolve(raw))) return path.resolve(raw);
 
   for (const dir of pathDirs(env)) {
     for (const name of candidateNames(raw)) {
       const found = path.join(dir, name);
-      if (isFile(found)) return found;
+      if (isExecutableFile(found)) return found;
     }
   }
   return null;

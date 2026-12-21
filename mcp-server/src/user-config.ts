@@ -1213,12 +1213,22 @@ export function collectHarnessEnvSecrets(
   env: NodeJS.ProcessEnv = process.env,
 ): string[] {
   const secrets = new Set<string>();
+  const maybeAdd = (key: string, value: unknown): void => {
+    if (typeof value !== "string") return;
+    const trimmed = value;
+    if (trimmed.length < 8) return;
+    if (/^PUBLIC_/i.test(key)) return;
+    if (
+      SENSITIVE_ENV_KEY_PATTERN.test(key) ||
+      /^(?:sk-|gh[pou]_|github_pat_|AIza|Bearer )/i.test(trimmed)
+    ) {
+      secrets.add(trimmed);
+    }
+  };
   for (const harness of Object.values(config.harnesses)) {
     if (!harness.env) continue;
-    for (const value of Object.values(harness.env)) {
-      if (typeof value === "string" && value.length > 0) {
-        secrets.add(value);
-      }
+    for (const [key, value] of Object.entries(harness.env)) {
+      maybeAdd(key, value);
     }
   }
   const collectEnvSecrets = (source: NodeJS.ProcessEnv): void => {
@@ -1235,15 +1245,30 @@ export function collectHarnessEnvSecrets(
   return [...secrets].sort((a, b) => b.length - a.length);
 }
 
+const EXTRA_ARG_SECRET_PATTERN =
+  /(?:sk-|gh[pousr]_|github_pat_|AIza|Bearer )/i;
+
+function containsExtraArgSecret(value: string): boolean {
+  return EXTRA_ARG_SECRET_PATTERN.test(value);
+}
+
 export function maskConfigEnvSecrets(config: UserConfig): UserConfig {
   const copy = cloneUserConfig(config);
   for (const harness of Object.values(copy.harnesses)) {
-    if (!harness.env) continue;
-    for (const key of Object.keys(harness.env)) {
-      const value = harness.env[key];
-      if (typeof value === "string" && value.length > 0) {
-        harness.env[key] = MASKED_ENV_VALUE;
+    if (harness.env) {
+      for (const key of Object.keys(harness.env)) {
+        const value = harness.env[key];
+        if (typeof value === "string" && value.length > 0) {
+          harness.env[key] = MASKED_ENV_VALUE;
+        }
       }
+    }
+    if (Array.isArray(harness.extraArgs)) {
+      harness.extraArgs = harness.extraArgs.map((arg) =>
+        typeof arg === "string" && containsExtraArgSecret(arg)
+          ? MASKED_ENV_VALUE
+          : arg,
+      );
     }
   }
   return copy;
@@ -1259,14 +1284,34 @@ export function restoreMaskedEnvSecrets(
   if (!isPlainObject(harnesses)) return copy;
   for (const [harnessId, rawHarness] of Object.entries(harnesses)) {
     if (!isPlainObject(rawHarness)) continue;
+    const existingHarness = existingConfig.harnesses[harnessId];
     const env = rawHarness.env;
-    if (!isPlainObject(env)) continue;
-    const existingEnv = existingConfig.harnesses[harnessId]?.env;
-    for (const [key, value] of Object.entries(env)) {
-      if (value !== MASKED_ENV_VALUE) continue;
-      const existingValue = existingEnv?.[key];
-      if (typeof existingValue === "string") {
-        env[key] = existingValue;
+    if (isPlainObject(env)) {
+      const existingEnv = existingHarness?.env;
+      for (const [key, value] of Object.entries(env)) {
+        if (value !== MASKED_ENV_VALUE) continue;
+        const existingValue = existingEnv?.[key];
+        if (typeof existingValue === "string") {
+          env[key] = existingValue;
+        } else {
+          throw new Error(
+            `Cannot save unresolved masked placeholder for harnesses.${harnessId}.env.${key}. Re-enter the actual value or remove the key.`,
+          );
+        }
+      }
+    }
+    const extraArgs = rawHarness.extraArgs;
+    if (Array.isArray(extraArgs)) {
+      for (let i = 0; i < extraArgs.length; i += 1) {
+        if (extraArgs[i] !== MASKED_ENV_VALUE) continue;
+        const existingValue = existingHarness?.extraArgs?.[i];
+        if (typeof existingValue === "string") {
+          extraArgs[i] = existingValue;
+        } else {
+          throw new Error(
+            `Cannot save unresolved masked placeholder for harnesses.${harnessId}.extraArgs.${i}. Re-enter the actual value or remove the argument.`,
+          );
+        }
       }
     }
   }
@@ -1297,7 +1342,36 @@ export function atomicWriteFileSync(targetPath: string, content: string): void {
     } catch {
       // Best-effort on platforms without POSIX permission bits.
     }
-    fs.renameSync(tmpPath, targetPath);
+    // On Windows, concurrent readers or antivirus can transiently raise EPERM/EBUSY
+    // during rename; retry briefly before failing.
+    let renamed = false;
+    let lastRenameError: unknown = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, targetPath);
+        renamed = true;
+        break;
+      } catch (err) {
+        lastRenameError = err;
+        const code =
+          err && typeof err === "object" && "code" in err
+            ? String((err as { code?: unknown }).code)
+            : "";
+        if (
+          process.platform === "win32" &&
+          (code === "EPERM" || code === "EBUSY" || code === "EACCES") &&
+          attempt < 4
+        ) {
+          const waitUntil = Date.now() + 15 * (attempt + 1);
+          while (Date.now() < waitUntil) {
+            // brief synchronous backoff for atomic rename
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!renamed && lastRenameError) throw lastRenameError;
     try {
       fs.chmodSync(targetPath, 0o600);
     } catch {
@@ -1382,6 +1456,15 @@ export class ConfigStore {
 
   save(config: unknown): UserConfig {
     const validated = validateUserConfig(config);
+    // Preserve a backup if overwriting a file that previously failed to parse/validate (Opus M7).
+    if (this.lastError && fs.existsSync(this.configPath)) {
+      try {
+        const broken = fs.readFileSync(this.configPath, "utf8");
+        atomicWriteFileSync(`${this.configPath}.bak`, broken);
+      } catch {
+        // Best-effort backup; never block explicit save.
+      }
+    }
     atomicWriteFileSync(
       this.configPath,
       `${JSON.stringify(validated, null, 2)}\n`,
@@ -1389,11 +1472,12 @@ export class ConfigStore {
     // Re-read content and stat from the same opened file snapshot so the cached
     // config always matches the recorded mtime/size stamp even under races.
     const snapshot = this.readSnapshot();
-    if (!snapshot) {
+    if (snapshot.status !== "ok") {
       this.current = cloneUserConfig(validated);
       this.loadedFromFile = true;
-      this.lastError = null;
-      this.lastStamp = this.readStamp();
+      this.lastError = snapshot.status === "error" ? snapshot.error : null;
+      const stampResult = this.readStamp();
+      this.lastStamp = stampResult.status === "ok" ? stampResult.stamp : null;
       return cloneUserConfig(this.current);
     }
     const parsed = parseUserConfigJson(snapshot.text);
@@ -1409,9 +1493,22 @@ export class ConfigStore {
   }
 
   private reloadFromDisk(throwOnError: boolean): boolean {
-    const quickStamp = this.readStamp();
+    const stampResult = this.readStamp();
+    if (stampResult.status === "error") {
+      this.lastError = stampResult.error;
+      if (throwOnError) throw new Error(stampResult.error);
+      return false;
+    }
+    const quickStamp =
+      stampResult.status === "ok" ? stampResult.stamp : "missing";
     if (quickStamp === this.lastStamp) return false;
-    const snapshot = this.readSnapshot();
+    const snapshotResult = this.readSnapshot();
+    if (snapshotResult.status === "error") {
+      this.lastError = snapshotResult.error;
+      if (throwOnError) throw new Error(snapshotResult.error);
+      return false;
+    }
+    const snapshot = snapshotResult.status === "ok" ? snapshotResult : null;
     const stamp = snapshot ? snapshot.stamp : "missing";
     if (stamp === this.lastStamp) return false;
     this.lastStamp = stamp;
@@ -1441,16 +1538,33 @@ export class ConfigStore {
     }
   }
 
-  private readSnapshot(): { stamp: string; text: string } | null {
+  private static isMissingError(error: unknown): boolean {
+    return Boolean(
+      error &&
+        typeof error === "object" &&
+        "code" in error &&
+        (error as { code?: unknown }).code === "ENOENT",
+    );
+  }
+
+  private readSnapshot():
+    | { status: "ok"; stamp: string; text: string }
+    | { status: "missing" }
+    | { status: "error"; error: string } {
     let fd: number | null = null;
     try {
       fd = fs.openSync(this.configPath, "r");
       const stat = fs.fstatSync(fd);
-      if (!stat.isFile()) return null;
+      if (!stat.isFile()) return { status: "missing" };
       const text = fs.readFileSync(fd, "utf8");
-      return { stamp: `${stat.mtimeMs}:${stat.size}`, text };
-    } catch {
-      return null;
+      return { status: "ok", stamp: `${stat.mtimeMs}:${stat.size}`, text };
+    } catch (error) {
+      if (ConfigStore.isMissingError(error)) return { status: "missing" };
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        status: "error",
+        error: `Failed to read config at '${this.configPath}': ${message}`,
+      };
     } finally {
       if (fd !== null) {
         try {
@@ -1462,13 +1576,21 @@ export class ConfigStore {
     }
   }
 
-  private readStamp(): string {
+  private readStamp():
+    | { status: "ok"; stamp: string }
+    | { status: "missing" }
+    | { status: "error"; error: string } {
     try {
       const stat = fs.statSync(this.configPath);
-      if (!stat.isFile()) return "missing";
-      return `${stat.mtimeMs}:${stat.size}`;
-    } catch {
-      return "missing";
+      if (!stat.isFile()) return { status: "missing" };
+      return { status: "ok", stamp: `${stat.mtimeMs}:${stat.size}` };
+    } catch (error) {
+      if (ConfigStore.isMissingError(error)) return { status: "missing" };
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        status: "error",
+        error: `Failed to inspect config at '${this.configPath}': ${message}`,
+      };
     }
   }
 }

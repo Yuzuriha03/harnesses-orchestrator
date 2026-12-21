@@ -58,6 +58,12 @@ const AMP_MODES = new Set(["smart", "rush", "deep", "free", "large"]);
 
 export function buildAmpArgs(options: AmpArgsOptions): string[] {
   assertAmpSandbox(options.sandbox);
+  const effort = options.effort?.trim() ?? "";
+  if (effort) {
+    throw new Error(
+      "Amp CLI does not support reasoning_effort/--effort; select an Amp mode via model (smart, rush, deep, free, large) instead.",
+    );
+  }
   const args: string[] = [];
   if (options.resume) {
     args.push("threads", "continue");
@@ -67,6 +73,8 @@ export function buildAmpArgs(options: AmpArgsOptions): string[] {
     args.push("--execute", "--stream-json");
   }
   const model = options.model?.trim().toLowerCase() ?? "";
+  // Amp's --mode only accepts its built-in modes; unknown/custom model IDs are
+  // left to Amp's default mode (documented behavior preserved for callers).
   if (model && AMP_MODES.has(model)) {
     args.push("--mode", model);
   }

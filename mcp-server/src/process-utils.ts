@@ -353,6 +353,40 @@ export function terminateChild(child: ChildProcess): void {
   forceTimer.unref?.();
 }
 
+/**
+ * Clean up any lingering detached descendants after a child process exits (Opus M9).
+ */
+export function terminateProcessGroup(pid: number | undefined): void {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return;
+  if (process.platform === "win32") {
+    try {
+      const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.on("error", () => {
+        // Ignore if taskkill cannot run or PID is already gone.
+      });
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGTERM");
+  } catch {
+    return;
+  }
+  const forceTimer = setTimeout(() => {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // Group already exited cleanly.
+    }
+  }, 1500);
+  forceTimer.unref?.();
+}
+
 export function waitForChildExit(
   child: ChildProcess,
   timeoutMs: number,

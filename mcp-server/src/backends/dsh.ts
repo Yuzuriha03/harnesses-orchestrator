@@ -304,6 +304,9 @@ function leadingIndent(line: string): number {
   return count;
 }
 
+const EXECUTABLE_YAML_TAG_RE =
+  /(?:(?:!!|!<tag:yaml\.org,2002:|tag:yaml\.org,2002:)\s*(?:js|python|ruby|perl|php|exec)(?:\/|>|\b))/i;
+
 function extractLlmPiAiBlock(text: string): string | null {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   let start = -1;
@@ -330,8 +333,9 @@ function extractLlmPiAiBlock(text: string): string | null {
       }
       skipIndent = null;
     }
-    // Never copy executable JS YAML tags (or their indented continuations) from the desktop profile.
-    if (line.includes("!!js")) {
+    // Never copy shorthand (!!js/..., !!python/..., !!exec) or expanded
+    // (!<tag:yaml.org,2002:js/...>) executable YAML tags from the desktop profile.
+    if (EXECUTABLE_YAML_TAG_RE.test(line)) {
       skipIndent = leadingIndent(line);
       continue;
     }
@@ -591,6 +595,7 @@ export class DshStreamParser {
       case "thinking": {
         const text = typeof event.text === "string" ? event.text.trim() : "";
         if (text) {
+          this.sink.markFirstToken?.();
           this.sink.addEvent("thinking", "Thinking", text);
           this.sink.updateActivity("Thinking...");
         }
@@ -599,6 +604,7 @@ export class DshStreamParser {
       case "text": {
         const text = typeof event.text === "string" ? event.text : "";
         if (text.trim()) {
+          this.sink.markFirstToken?.();
           this.finalMessage = text;
           this.emitMessage(text);
           this.sink.updateActivity(`Message: ${text.trim().slice(0, 120)}`);
@@ -738,6 +744,7 @@ export class DshStreamParser {
       "tool";
     if (callId) this.toolNames.set(callId, name);
     const input = event.input ?? event.args ?? {};
+    this.sink.markGenerationEnd?.();
     this.sink.addEvent(
       "tool_call",
       `Tool call: ${name}`,
@@ -785,9 +792,11 @@ export class DshStreamParser {
     this.sink.updateActivity(
       isError ? `Tool failed: ${name}` : `Tool finished: ${name}`,
     );
+    this.sink.markGenerationStart?.();
   }
 
   private handleFinal(event: Record<string, unknown>): void {
+    this.sink.markGenerationEnd?.();
     const sessionId =
       (typeof event.sessionId === "string" && event.sessionId.trim()) ||
       (typeof event.session_id === "string" && event.session_id.trim()) ||

@@ -33,7 +33,6 @@ if (fs.existsSync(path.join(pluginSrc, 'README.md'))) {
   fs.copyFileSync(path.join(pluginSrc, 'README.md'), path.join(targetRoot, 'README.md'));
 }
 if (fs.existsSync(path.join(repoRoot, 'LICENSE'))) {
-  fs.copyFileSync(path.join(repoRoot, 'LICENSE'), path.join(pluginSrc, 'LICENSE'));
   fs.copyFileSync(path.join(repoRoot, 'LICENSE'), path.join(targetRoot, 'LICENSE'));
 }
 fs.copyFileSync(

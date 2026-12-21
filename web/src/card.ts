@@ -866,10 +866,19 @@ app.ontoolinput = ({ arguments: args }) => {
 
   // Detect lifecycle action tools (WaitTasks / CheckTasks / SteerTask / CancelTask)
   // before the tool result arrives so live waiting already shows the subagent name!
-  const isSteerInput = hasJobId && hasPrompt;
+  const isClearQueueInput = hasJobId && rec.mode === 'clear_queue';
+  const isSteerInput = (hasJobId && hasPrompt) || isClearQueueInput;
   const isWaitInput = hasJobIds && !hasPrompt && ('mode' in rec || 'timeout_seconds' in rec);
-  const isCancelInput = !hasPrompt && 'reason' in rec && (hasJobId || hasJobIds);
-  const isCheckInput = !hasPrompt && !isWaitInput && !isCancelInput && (hasJobIds || 'tail_events' in rec || Object.keys(rec).length === 0);
+  const isCancelInput =
+    !hasPrompt &&
+    !isClearQueueInput &&
+    (('reason' in rec && (hasJobId || hasJobIds)) || (hasJobId && !hasJobIds && !('mode' in rec)));
+  const isCheckInput =
+    !hasPrompt &&
+    !isSteerInput &&
+    !isWaitInput &&
+    !isCancelInput &&
+    (hasJobIds || 'tail_events' in rec || Object.keys(rec).length === 0);
 
   if (isSteerInput || isWaitInput || isCancelInput || isCheckInput) {
     const kind: ActionKind = isSteerInput
@@ -903,6 +912,43 @@ app.ontoolinput = ({ arguments: args }) => {
     if (ids.length > 0) {
       void resolveActionNamesFromServer(ids, gen);
     }
+    return;
+  }
+
+  // Handle text-only error results (e.g. validation or steering failures) so
+  // pending action rows or cards never stay stuck spinning forever (Opus L9).
+  if (result?.isError === true && !sc?.job_id && !sc?.job?.job_id) {
+    stopPolling();
+    const errBlock = Array.isArray(result?.content)
+      ? result.content.find((c) => c && typeof c === 'object' && 'text' in c)
+      : null;
+    const errText = errBlock && typeof errBlock.text === 'string' ? errBlock.text.trim() : 'Tool call failed.';
+    if (viewMode === 'action' && actionState) {
+      actionState = {
+        ...actionState,
+        pending: false,
+        isError: true,
+        meta: errText.slice(0, 80),
+      };
+      renderActionRow();
+      return;
+    }
+    viewMode = 'card';
+    currentJob = {
+      job_id: currentJobId || 'error',
+      label: inputHint.label || 'Worker error',
+      agent_name: inputHint.agent_name || null,
+      backend: 'worker',
+      model: inputHint.model || '',
+      status: 'error',
+      started_at_ms: Date.now(),
+      finished_at_ms: Date.now(),
+      elapsed_seconds: 0,
+      event_count: 0,
+      last_activity: errText,
+      error: errText,
+    };
+    renderCard();
     return;
   }
 
@@ -976,6 +1022,43 @@ app.ontoolresult = (result) => {
     return;
   }
 
+  // Handle text-only error results (e.g. validation or steering failures) so
+  // pending action rows or cards never stay stuck spinning forever (Opus L9).
+  if (result?.isError === true && !sc?.job_id && !sc?.job?.job_id) {
+    stopPolling();
+    const errBlock = Array.isArray(result?.content)
+      ? result.content.find((c) => c && typeof c === 'object' && 'text' in c)
+      : null;
+    const errText = errBlock && typeof errBlock.text === 'string' ? errBlock.text.trim() : 'Tool call failed.';
+    if (viewMode === 'action' && actionState) {
+      actionState = {
+        ...actionState,
+        pending: false,
+        isError: true,
+        meta: errText.slice(0, 80),
+      };
+      renderActionRow();
+      return;
+    }
+    viewMode = 'card';
+    currentJob = {
+      job_id: currentJobId || 'error',
+      label: inputHint.label || 'Worker error',
+      agent_name: inputHint.agent_name || null,
+      backend: 'worker',
+      model: inputHint.model || '',
+      status: 'error',
+      started_at_ms: Date.now(),
+      finished_at_ms: Date.now(),
+      elapsed_seconds: 0,
+      event_count: 0,
+      last_activity: errText,
+      error: errText,
+    };
+    renderCard();
+    return;
+  }
+
   viewMode = 'card';
   const jobId = sc?.job_id || sc?.job?.job_id;
   if (typeof jobId === 'string' && jobId) {
@@ -994,16 +1077,20 @@ app.ontoolresult = (result) => {
 };
 
 app.ontoolcancelled = () => {
-  stopPolling();
   if (viewMode === 'action' && actionState) {
+    stopPolling();
     actionState = { ...actionState, pending: false };
     renderActionRow();
     return;
   }
-  if (currentJob && isActive(currentJob.status)) {
-    currentJob = { ...currentJob, status: 'cancelled' };
-    renderCard();
+  // When the host cancels a synchronous tool call due to client timeout, the
+  // server detaches the worker rather than killing it. Re-fetch live status
+  // instead of prematurely marking the card cancelled (Opus M6).
+  if (currentJobId && (!currentJob || isActive(currentJob.status))) {
+    void pollOnce();
+    return;
   }
+  stopPolling();
 };
 
 app.onhostcontextchanged = (ctx) => {

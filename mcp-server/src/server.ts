@@ -36,6 +36,7 @@ import {
   collectHarnessEnvSecrets,
   maskConfigEnvSecrets,
   restoreMaskedEnvSecrets,
+  type UserConfig,
 } from "./user-config.ts";
 import {
   HistoryStore,
@@ -45,6 +46,7 @@ import {
 } from "./history.ts";
 import { LIVE_SIGNALS_DIRNAME, LiveSignalStore } from "./live-signals.ts";
 import { probeHarnesses } from "./probe.ts";
+import { SAFE_GIT_CONFIG_ARGS } from "./worktree.ts";
 import { computeUsageAnalytics } from "./usage-analytics.ts";
 import { discoverModels, type ModelDiscoveryResult } from "./model-discovery.ts";
 import type {
@@ -136,8 +138,10 @@ function capabilitiesSupportUi(capabilities: unknown): boolean {
     });
   }
   if (typeof extensions === "object") {
-    return Object.keys(extensions as Record<string, unknown>).some((key) =>
-      (UI_EXTENSION_IDS as readonly string[]).includes(key),
+    return Object.entries(extensions as Record<string, unknown>).some(
+      ([key, value]) =>
+        (UI_EXTENSION_IDS as readonly string[]).includes(key) &&
+        Boolean(value),
     );
   }
   return false;
@@ -366,7 +370,7 @@ function runGit(
   args: string[],
   options: { cwd?: string; timeoutMs?: number } = {},
 ): { status: number | null; stdout: string; stderr: string; error?: string } {
-  const result = spawnSync("git", args, {
+  const result = spawnSync("git", [...SAFE_GIT_CONFIG_ARGS, ...args], {
     cwd: options.cwd,
     encoding: "utf8",
     timeout: options.timeoutMs ?? 15000,
@@ -392,7 +396,7 @@ function runGitBuffer(
   args: string[],
   options: { cwd?: string; timeoutMs?: number } = {},
 ): { status: number | null; stdout: Buffer; stderr: string; error?: string } {
-  const result = spawnSync("git", args, {
+  const result = spawnSync("git", [...SAFE_GIT_CONFIG_ARGS, ...args], {
     cwd: options.cwd,
     timeout: options.timeoutMs ?? 15000,
     windowsHide: true,
@@ -450,6 +454,119 @@ function findMainWorktree(worktreePath: string): string | null {
   return null;
 }
 
+function resolveWorktreeDiffBase(
+  worktreePath: string,
+  mainWorktree: string,
+): string {
+  let diffBase = "HEAD";
+  const mainHeadRes = runGit(["-C", mainWorktree, "rev-parse", "HEAD"]);
+  const worktreeHeadRes = runGit(["-C", worktreePath, "rev-parse", "HEAD"]);
+  const mainHead =
+    !mainHeadRes.error && mainHeadRes.status === 0
+      ? mainHeadRes.stdout.trim()
+      : "";
+  const worktreeHead =
+    !worktreeHeadRes.error && worktreeHeadRes.status === 0
+      ? worktreeHeadRes.stdout.trim()
+      : "";
+  if (mainHead && worktreeHead && worktreeHead !== mainHead) {
+    const ancestor = runGit([
+      "-C",
+      worktreePath,
+      "merge-base",
+      "--is-ancestor",
+      mainHead,
+      "HEAD",
+    ]);
+    if (!ancestor.error && ancestor.status === 0) {
+      diffBase = mainHead;
+    } else {
+      const mergeBase = runGit([
+        "-C",
+        worktreePath,
+        "merge-base",
+        mainHead,
+        "HEAD",
+      ]);
+      if (!mergeBase.error && mergeBase.status === 0) {
+        const base = mergeBase.stdout.trim();
+        if (base) diffBase = base;
+      }
+    }
+  }
+  return diffBase;
+}
+
+export function verifyWorktreeGitPointer(
+  worktreePath: string,
+  mainWorktree: string,
+): boolean {
+  try {
+    const pointerPath = path.join(worktreePath, ".git");
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(pointerPath);
+    } catch {
+      return false;
+    }
+    // The .git pointer must be a regular file, never a symlink or directory.
+    if (stat.isSymbolicLink() || !stat.isFile()) return false;
+    const content = fs.readFileSync(pointerPath, "utf8");
+    let target: string | null = null;
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line.toLowerCase().startsWith("gitdir:")) {
+        const value = line.slice("gitdir:".length).trim();
+        if (value) target = value;
+        break;
+      }
+    }
+    if (!target) return false;
+    let realTarget: string;
+    try {
+      realTarget = fs.realpathSync(path.resolve(worktreePath, target));
+    } catch {
+      return false;
+    }
+    const candidateRoots: string[] = [];
+    const common = runGit([
+      "-C",
+      mainWorktree,
+      "rev-parse",
+      "--git-common-dir",
+    ]);
+    if (!common.error && common.status === 0) {
+      const rawCommon = common.stdout.trim();
+      if (rawCommon) {
+        const commonDir = path.resolve(mainWorktree, rawCommon);
+        candidateRoots.push(path.join(commonDir, "worktrees"));
+      }
+    }
+    candidateRoots.push(path.join(mainWorktree, ".git", "worktrees"));
+    for (const root of candidateRoots) {
+      let realRoot: string;
+      try {
+        realRoot = fs.realpathSync(root);
+      } catch {
+        continue;
+      }
+      if (isContainedPath(realRoot, realTarget, false)) return true;
+    }
+    return false;
+  } catch {
+    // Fail closed on any pointer/realpath inspection error.
+    return false;
+  }
+}
+
+function realpathNormalized(value: string): string | null {
+  try {
+    return normalizeContainmentPath(fs.realpathSync(path.resolve(value)));
+  } catch {
+    return null;
+  }
+}
+
 export class OrchestratorServer {
   readonly manager: JobManager;
   readonly env: NodeJS.ProcessEnv;
@@ -466,6 +583,7 @@ export class OrchestratorServer {
   private focusSeq = 0;
   private readonly conversationTitles = new Map<string, string>();
   private readonly resolvingConversationTitles = new Set<string>();
+  private readonly seenSecrets = new Set<string>();
   private pinnedMaxWorkers: boolean;
   private initialized = false;
   private clientSupportsUi = false;
@@ -481,8 +599,7 @@ export class OrchestratorServer {
     const isHistoryEnabled = () => this.configStore.getConfig().persistHistory;
     const persistThinking = () =>
       this.configStore.getConfig().persistThinking === true;
-    const historySecrets = () =>
-      collectHarnessEnvSecrets(this.configStore.getConfig(), this.env);
+    const historySecrets = () => this.collectActiveSecrets();
     const suppressDefaultFiles = shouldSuppressDefaultTestHistory(
       this.env,
       this.configStore.dataDir,
@@ -497,11 +614,13 @@ export class OrchestratorServer {
             path: path.join(this.configStore.dataDir, HISTORY_FILENAME),
             isEnabled: isHistoryEnabled,
             redactSecrets: historySecrets,
+            persistThinking,
           }));
     this.historyStore = historyStore;
     if (historyStore) {
       historyStore.setEnabledPredicate(isHistoryEnabled);
       historyStore.setRedactionSecretsProvider(historySecrets);
+      historyStore.setPersistThinkingProvider(persistThinking);
     }
 
     const suppressLive =
@@ -548,12 +667,25 @@ export class OrchestratorServer {
     if (!this.pinnedMaxWorkers) {
       this.syncSemaphore(config.maxWorkers);
     }
+    // Capture initial secrets so they remain redacted for the server lifetime.
+    this.collectActiveSecrets();
   }
 
   setNotificationSink(
     sink: ((notification: Record<string, unknown>) => void) | null,
   ): void {
     this.notificationSink = sink;
+  }
+
+  private collectActiveSecrets(): string[] {
+    const active = collectHarnessEnvSecrets(
+      this.configStore.getConfig(),
+      this.env,
+    );
+    for (const secret of active) {
+      if (secret) this.seenSecrets.add(secret);
+    }
+    return [...this.seenSecrets].sort((a, b) => b.length - a.length);
   }
 
   private emitProgressNotification(
@@ -564,10 +696,7 @@ export class OrchestratorServer {
   ): void {
     const sink = this.notificationSink;
     if (!sink) return;
-    const secrets = collectHarnessEnvSecrets(
-      this.configStore.getConfig(),
-      this.env,
-    );
+    const secrets = this.collectActiveSecrets();
     const safeMessage = redactTextSecrets(message, secrets);
     const params: Record<string, unknown> = {
       progressToken,
@@ -624,7 +753,7 @@ export class OrchestratorServer {
           typeof reason === "string" && reason.trim() ? reason.trim() : undefined;
         const isTimeoutReason =
           normalizedReason !== undefined &&
-          /timeout|deadline/i.test(normalizedReason);
+          /timeout|timed\s*out|deadline/i.test(normalizedReason);
         if (isTimeoutReason) entry.detached = true;
         controller.abort();
         for (const job of [...jobs]) {
@@ -929,7 +1058,12 @@ export class OrchestratorServer {
     if (!trimmed) return undefined;
     for (const job of this.manager.jobs.values()) {
       if (excludeJobId && job.job_id === excludeJobId) continue;
-      if (job.session_id !== trimmed) continue;
+      if (
+        job.session_id !== trimmed &&
+        job.intendedResumeSessionId !== trimmed
+      ) {
+        continue;
+      }
       if (!isTerminalStatus(job.status) || this.manager.isJobActive(job.job_id)) {
         return job;
       }
@@ -1159,7 +1293,8 @@ export class OrchestratorServer {
         workdir: prep.workdir,
         worktree: prep.worktree,
         originSandbox: prep.sandbox,
-        originWorktreeFlag: prep.useWorktree === true,
+        originWorktreeFlag: prep.useWorktree === true || Boolean(prep.worktree),
+        intendedResumeSessionId: prep.resumeSessionId ?? null,
         context_files: prep.contextFiles,
         conversation_id: meta.conversation_id ?? null,
         conversation_title: meta.conversation_title ?? null,
@@ -1171,6 +1306,9 @@ export class OrchestratorServer {
   }
 
   private fallbackSandboxForJob(job: Job): SandboxMode {
+    if (job.role === "advisor" && !job.originSandbox) {
+      return "read-only";
+    }
     const config = this.currentConfig();
     const profile = config.models.find(
       (candidate) =>
@@ -1191,8 +1329,14 @@ export class OrchestratorServer {
       prompt: string;
       reasoning_effort?: string | null;
       label?: string | null;
+      allow_user_gated_effort?: boolean;
     },
   ): { job: Job; prep: PreparedRun } {
+    if (parent.originWorktreeFlag && !parent.worktree) {
+      throw new Error(
+        `Refusing to resume job ${parent.job_id}: its isolated worktree was removed. Pass an explicit workdir to resume instead of running directly in the main repository.`,
+      );
+    }
     const sessionId = parent.session_id;
     if (!sessionId) {
       throw new Error(`Job ${parent.job_id} has no session_id to resume.`);
@@ -1216,6 +1360,7 @@ export class OrchestratorServer {
         workdir: parent.worktree ?? parent.workdir ?? undefined,
         reasoning_effort: args.reasoning_effort ?? undefined,
         label: args.label ?? undefined,
+        allow_user_gated_effort: args.allow_user_gated_effort === true,
       },
       this.env,
       this.manager.sessions,
@@ -1268,6 +1413,7 @@ export class OrchestratorServer {
         prompt: first.prompt,
         reasoning_effort: first.reasoning_effort,
         label: first.label,
+        allow_user_gated_effort: first.allow_user_gated_effort === true,
       });
       nextJob.pendingFollowups = remaining;
       job.addEvent(
@@ -1296,9 +1442,16 @@ export class OrchestratorServer {
     }
     const job = this.manager.get(jobId);
     if (!job) return errorResult(`Job not found: ${jobId}`);
+    const mode =
+      args.mode === "clear_queue"
+        ? "clear_queue"
+        : args.mode === "interrupt"
+          ? "interrupt"
+          : "followup";
     const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
-    if (!prompt) return errorResult("'prompt' is required.");
-    const mode = args.mode === "interrupt" ? "interrupt" : "followup";
+    if (mode !== "clear_queue" && !prompt) {
+      return errorResult("'prompt' is required.");
+    }
     const reasoningEffort =
       typeof args.reasoning_effort === "string" && args.reasoning_effort.trim()
         ? args.reasoning_effort.trim()
@@ -1307,6 +1460,23 @@ export class OrchestratorServer {
       typeof args.label === "string" && args.label.trim()
         ? args.label.trim()
         : null;
+    const allowUserGatedEffort = args.allow_user_gated_effort === true;
+
+    if (mode === "clear_queue") {
+      const clearedCount = this.manager.clearPendingFollowups(job);
+      const structured: Record<string, unknown> = {
+        action: "steer",
+        status: "queue_cleared",
+        mode: "clear_queue",
+        job_id: job.job_id,
+        cleared_count: clearedCount,
+        queued_count: 0,
+        agent_names: [displayJobTitle(job)],
+        target_jobs: [summarizeTargetJob(job)],
+        job: job.summary() as unknown as Record<string, unknown>,
+      };
+      return textResult(formatJsonText(structured), structured);
+    }
 
     if (this.steeringJobs.has(jobId)) {
       return errorResult(
@@ -1329,6 +1499,7 @@ export class OrchestratorServer {
               prompt,
               reasoning_effort: reasoningEffort,
               label,
+              allow_user_gated_effort: allowUserGatedEffort,
               requested_at_ms: Date.now(),
             });
           } catch (error) {
@@ -1357,29 +1528,64 @@ export class OrchestratorServer {
           prompt,
           reasoning_effort: reasoningEffort,
           label,
+          allow_user_gated_effort: allowUserGatedEffort,
         });
       }
 
       if (job.status === "queued") {
-        const existing = [...job.pendingFollowups];
+        const preserveQueue = args.preserve_queue === true;
+        const existing = preserveQueue ? [...job.pendingFollowups] : [];
         this.manager.cancelJob(job, "Interrupted for steering.");
         try {
-          const prep = prepareExec(
-            {
-              prompt: `${job.prompt}\n\n[Updated Steering Instruction]\n${prompt}`,
-              harness: job.harness_id,
-              model: job.model,
-              workdir: job.worktree ?? job.workdir ?? undefined,
-              reasoning_effort:
-                reasoningEffort ?? job.reasoning_effort ?? undefined,
-              sandbox: this.fallbackSandboxForJob(job),
-              ...(job.originWorktreeFlag ? { worktree: true } : {}),
-              label: label ?? job.label ?? undefined,
-              agent_name: job.agent_name ?? undefined,
-            },
-            this.env,
-            this.configStore,
-          );
+          const combinedPrompt = `${job.prompt}\n\n[Updated Steering Instruction]\n${prompt}`;
+          let prep: PreparedRun;
+          if (job.intendedResumeSessionId) {
+            prep = prepareResume(
+              {
+                prompt: combinedPrompt,
+                session_id: job.intendedResumeSessionId,
+                harness: job.harness_id,
+                model: job.model,
+                role: job.role ?? undefined,
+                workdir: job.worktree ?? job.workdir ?? undefined,
+                reasoning_effort:
+                  reasoningEffort ?? job.reasoning_effort ?? undefined,
+                sandbox: this.fallbackSandboxForJob(job),
+                label: label ?? job.label ?? undefined,
+                agent_name: job.agent_name ?? undefined,
+                allow_user_gated_effort: allowUserGatedEffort,
+              },
+              this.env,
+              this.manager.sessions,
+              this.configStore,
+            );
+            if (job.worktree) {
+              prep.worktree = job.worktree;
+              prep.cwd = job.worktree;
+            } else {
+              prep.worktree = null;
+              prep.cwd = prep.workdir;
+            }
+          } else {
+            prep = prepareExec(
+              {
+                prompt: combinedPrompt,
+                harness: job.harness_id,
+                model: job.model,
+                role: job.role ?? undefined,
+                workdir: job.worktree ?? job.workdir ?? undefined,
+                reasoning_effort:
+                  reasoningEffort ?? job.reasoning_effort ?? undefined,
+                sandbox: this.fallbackSandboxForJob(job),
+                ...(job.originWorktreeFlag ? { worktree: true } : {}),
+                label: label ?? job.label ?? undefined,
+                agent_name: job.agent_name ?? undefined,
+                allow_user_gated_effort: allowUserGatedEffort,
+              },
+              this.env,
+              this.configStore,
+            );
+          }
           const nextJob = this.createJobFromPrep(
             prep,
             {
@@ -1418,7 +1624,8 @@ export class OrchestratorServer {
             `Job ${job.job_id} has not reported a session_id yet; wait briefly for session initialization or use mode='followup' to queue your instruction.`,
           );
         }
-        const existing = [...job.pendingFollowups];
+        const preserveQueue = args.preserve_queue === true;
+        const existing = preserveQueue ? [...job.pendingFollowups] : [];
         this.manager.cancelJob(job, "Interrupted for steering.");
         const settled = await this.manager.awaitJobSettled(job.job_id);
         if (this.manager.isShuttingDown()) {
@@ -1438,6 +1645,7 @@ export class OrchestratorServer {
           reasoning_effort: reasoningEffort,
           label,
           pendingFollowups: existing,
+          allow_user_gated_effort: allowUserGatedEffort,
         });
       }
 
@@ -1451,6 +1659,7 @@ export class OrchestratorServer {
         prompt,
         reasoning_effort: reasoningEffort,
         label,
+        allow_user_gated_effort: allowUserGatedEffort,
       });
     } finally {
       this.steeringJobs.delete(jobId);
@@ -1469,6 +1678,7 @@ export class OrchestratorServer {
       reasoning_effort?: string | null;
       label?: string | null;
       pendingFollowups?: PendingFollowup[];
+      allow_user_gated_effort?: boolean;
     },
   ): ToolResult {
     let nextJob: Job;
@@ -1478,6 +1688,7 @@ export class OrchestratorServer {
         prompt: options.prompt,
         reasoning_effort: options.reasoning_effort,
         label: options.label,
+        allow_user_gated_effort: options.allow_user_gated_effort === true,
       });
       nextJob = resumed.job;
       prep = resumed.prep;
@@ -1697,6 +1908,15 @@ export class OrchestratorServer {
       }
     }
     const prior = this.findLatestJobForSession(rawSessionId);
+    if (
+      prior?.originWorktreeFlag &&
+      !prior.worktree &&
+      !(typeof args.workdir === "string" && args.workdir.trim())
+    ) {
+      throw new Error(
+        `Refusing to resume job ${prior.job_id}: its isolated worktree was removed. Pass an explicit workdir to resume instead of running directly in the main repository.`,
+      );
+    }
     const enrichedArgs: Record<string, unknown> = { ...args };
     if (prior) {
       if (
@@ -1725,8 +1945,35 @@ export class OrchestratorServer {
       this.manager.sessions,
       this.configStore,
     );
-    if (prior?.worktree && !args.workdir) {
-      prep.worktree = prior.worktree;
+    if (!rawSessionId) {
+      const activeHarnessJob = [...this.manager.jobs.values()].find(
+        (job) =>
+          (job.status === "queued" || job.status === "running") &&
+          job.harness_id === prep.harness_id,
+      );
+      if (activeHarnessJob) {
+        throw new Error(
+          `Harness '${prep.harness_id}' already has an active job (${activeHarnessJob.job_id}); wait for it to finish or pass an explicit session_id.`,
+        );
+      }
+    }
+    const explicitWorkdir =
+      typeof args.workdir === "string" && args.workdir.trim()
+        ? args.workdir.trim()
+        : null;
+    if (prior?.worktree) {
+      if (!explicitWorkdir) {
+        prep.worktree = prior.worktree;
+      } else if (
+        normalizeContainmentPath(path.resolve(explicitWorkdir)) !==
+        normalizeContainmentPath(path.resolve(prior.worktree))
+      ) {
+        prep.worktree = null;
+      } else {
+        prep.worktree = prior.worktree;
+      }
+    } else if (prior && !prior.worktree) {
+      prep.worktree = null;
     }
     const meta = this.resolveJobConversationAndRole(args, inflight, prior);
     return { prep, meta, prior };
@@ -1971,7 +2218,8 @@ export class OrchestratorServer {
         ? args.tail_events
         : 0;
     const tailEvents = rawTail > 0 ? Math.min(50, Math.max(1, rawTail)) : 0;
-    const secrets = collectHarnessEnvSecrets(this.currentConfig(), this.env);
+    this.currentConfig();
+    const secrets = this.collectActiveSecrets();
     const withRecentEvents = (
       job: Job,
       summary: JobSummary,
@@ -2245,11 +2493,33 @@ export class OrchestratorServer {
       if (!profile || !enabledHarnessIds.has(profile.harness)) return null;
       return id;
     };
+    const activeDefaultProfile = (
+      profileId: string | undefined,
+      role: "execution" | "advisor",
+    ): string | null => {
+      const id = profileId?.trim();
+      if (id) {
+        const profile = config.models.find((entry) => entry.id === id);
+        if (profile && enabledHarnessIds.has(profile.harness)) return profile.id;
+      }
+      const fallback = config.models.find(
+        (entry) =>
+          enabledHarnessIds.has(entry.harness) &&
+          (entry.role === role || entry.role === "both"),
+      );
+      return fallback?.id ?? null;
+    };
     const structured: Record<string, unknown> = {
       harnesses,
       models,
-      defaultExecutionProfile: config.defaultExecutionProfile,
-      defaultAdvisorProfile: config.defaultAdvisorProfile,
+      defaultExecutionProfile: activeDefaultProfile(
+        config.defaultExecutionProfile,
+        "execution",
+      ),
+      defaultAdvisorProfile: activeDefaultProfile(
+        config.defaultAdvisorProfile,
+        "advisor",
+      ),
       defaultSandbox: config.defaultSandbox ?? "workspace-write",
       fallbackExecutionProfile: activeFallback(config.fallbackExecutionProfile),
       fallbackAdvisorProfile: activeFallback(config.fallbackAdvisorProfile),
@@ -2263,8 +2533,24 @@ export class OrchestratorServer {
     return textResult(formatJsonText(structured), structured);
   }
 
+  private maskConfigForResponse(config: UserConfig): UserConfig {
+    const masked = maskConfigEnvSecrets(config);
+    const secrets = this.collectActiveSecrets();
+    if (secrets.length === 0) return masked;
+    for (const harness of Object.values(masked.harnesses)) {
+      if (!Array.isArray(harness.extraArgs)) continue;
+      harness.extraArgs = harness.extraArgs.map((arg) =>
+        typeof arg === "string" &&
+        secrets.some((secret) => secret.length > 0 && arg.includes(secret))
+          ? MASKED_ENV_VALUE
+          : arg,
+      );
+    }
+    return masked;
+  }
+
   private appGetConfig(args: Record<string, unknown> = {}): ToolResult {
-    const config = maskConfigEnvSecrets(this.currentConfig());
+    const config = this.maskConfigForResponse(this.currentConfig());
     // Only prewarm probe/discovery caches when explicitly requested by the UI
     // (avoid spawning stray background CLI processes in unit tests).
     if (args.prewarm === true) {
@@ -2274,35 +2560,40 @@ export class OrchestratorServer {
       config,
       config_path: this.configStore.configPath,
       data_dir: this.configStore.dataDir,
+      config_error: this.configStore.getLastError(),
     };
     return textResult(formatJsonText(structured), structured);
   }
 
   private appSaveConfig(args: Record<string, unknown>): ToolResult {
+    this.collectActiveSecrets();
     const existing = this.configStore.getConfig();
     const restored = restoreMaskedEnvSecrets(args.config, existing);
     const config = this.configStore.save(restored);
+    this.collectActiveSecrets();
     this.pinnedMaxWorkers = false;
     this.syncSemaphore(config.maxWorkers);
     this.probeCache = null;
     this.discoveryCache = null;
     const structured: Record<string, unknown> = {
       ok: true,
-      config: maskConfigEnvSecrets(config),
+      config: this.maskConfigForResponse(config),
       config_path: this.configStore.configPath,
     };
     return textResult(formatJsonText(structured), structured);
   }
 
   private appResetConfig(): ToolResult {
+    this.collectActiveSecrets();
     const config = this.configStore.reset();
+    this.collectActiveSecrets();
     this.pinnedMaxWorkers = false;
     this.syncSemaphore(config.maxWorkers);
     this.probeCache = null;
     this.discoveryCache = null;
     const structured: Record<string, unknown> = {
       ok: true,
-      config: maskConfigEnvSecrets(config),
+      config: this.maskConfigForResponse(config),
       config_path: this.configStore.configPath,
     };
     return textResult(formatJsonText(structured), structured);
@@ -2450,16 +2741,92 @@ export class OrchestratorServer {
     const harnessIds =
       rawHarnessIds && rawHarnessIds.length > 0 ? rawHarnessIds : undefined;
     const includeDisabled = args.include_disabled === true;
+    const enabledIds = Object.values(config.harnesses)
+      .filter((harness) => harness.enabled)
+      .map((harness) => harness.id);
+    const matchesEnabledSet =
+      harnessIds !== undefined &&
+      harnessIds.length === enabledIds.length &&
+      new Set(harnessIds).size === harnessIds.length &&
+      harnessIds.every((id) => enabledIds.includes(id));
     const result = harnessIds
-      ? await discoverModels(config, {
-          harnessIds,
-          env: this.env,
-        })
+      ? matchesEnabledSet && args.force !== true
+        ? await this.cachedDiscovery(false, false)
+        : await discoverModels(config, {
+            harnessIds,
+            env: this.env,
+          })
       : await this.cachedDiscovery(args.force === true, includeDisabled);
     return textResult(
       formatJsonText(result),
       result as unknown as Record<string, unknown>,
     );
+  }
+
+  private resolveVerifiedWorktreeMain(
+    job: Job,
+    worktreePath: string,
+  ): { mainWorktree: string | null; error: string | null } {
+    const rawMain = findMainWorktree(worktreePath);
+    if (!rawMain) {
+      return {
+        mainWorktree: null,
+        error: `Refusing worktree action: cannot resolve main worktree for ${worktreePath}.`,
+      };
+    }
+    const mainWorktree = path.resolve(rawMain);
+    if (!fs.existsSync(mainWorktree)) {
+      return {
+        mainWorktree: null,
+        error: `Refusing worktree action: main worktree does not exist (${mainWorktree}).`,
+      };
+    }
+    if (
+      normalizeContainmentPath(mainWorktree) ===
+      normalizeContainmentPath(worktreePath)
+    ) {
+      return {
+        mainWorktree: null,
+        error: `Refusing worktree action: main worktree equals tracked worktree (${worktreePath}).`,
+      };
+    }
+    if (job.workdir && fs.existsSync(job.workdir)) {
+      const top = runGit([
+        "-C",
+        job.workdir,
+        "rev-parse",
+        "--show-toplevel",
+      ]);
+      if (top.error || top.status !== 0) {
+        return {
+          mainWorktree: null,
+          error: `Refusing worktree action: cannot resolve main repository for job workdir ${job.workdir}.`,
+        };
+      }
+      const rawExpected = top.stdout.trim();
+      if (!rawExpected) {
+        return {
+          mainWorktree: null,
+          error: `Refusing worktree action: empty repository root for job workdir ${job.workdir}.`,
+        };
+      }
+      const expectedMain = path.resolve(job.workdir, rawExpected);
+      const expectedReal = realpathNormalized(expectedMain);
+      const actualReal = realpathNormalized(mainWorktree);
+      if (!expectedReal || !actualReal || expectedReal !== actualReal) {
+        return {
+          mainWorktree: null,
+          error: `Refusing worktree action: worktree ${worktreePath} belongs to ${mainWorktree}, which does not match expected repository ${expectedMain}.`,
+        };
+      }
+    }
+    if (!verifyWorktreeGitPointer(worktreePath, mainWorktree)) {
+      return {
+        mainWorktree: null,
+        error: `Refusing worktree action: invalid .git pointer in worktree ${worktreePath}.`,
+      };
+    }
+    return { mainWorktree, error: null };
   }
 
   private appWorktreeAction(args: Record<string, unknown>): ToolResult {
@@ -2485,6 +2852,18 @@ export class OrchestratorServer {
       return errorResult(`Tracked worktree no longer exists: ${worktreePath}`);
     }
 
+    let verifiedMainWorktree: string | null = null;
+    if (action === "apply" || action === "diff") {
+      const verified = this.resolveVerifiedWorktreeMain(job, worktreePath);
+      if (verified.error || !verified.mainWorktree) {
+        return errorResult(
+          verified.error ??
+            `Refusing worktree action: cannot resolve main worktree for ${worktreePath}.`,
+        );
+      }
+      verifiedMainWorktree = verified.mainWorktree;
+    }
+
     if (action === "apply") {
       return this.applyWorktreeAction(job, jobId, worktreePath);
     }
@@ -2500,9 +2879,27 @@ export class OrchestratorServer {
     }
 
     if (action === "diff") {
+      const mainWorktree =
+        verifiedMainWorktree ??
+        findMainWorktree(worktreePath) ??
+        worktreePath;
+      const diffBase = resolveWorktreeDiffBase(worktreePath, mainWorktree);
       const status = runGit(["-C", worktreePath, "status", "--short"]);
-      const diffStat = runGit(["-C", worktreePath, "diff", "--stat"]);
-      const diff = runGit(["-C", worktreePath, "diff"]);
+      const diffStat = runGit([
+        "-C",
+        worktreePath,
+        "diff",
+        "--no-ext-diff",
+        "--stat",
+        diffBase,
+      ]);
+      const diff = runGit([
+        "-C",
+        worktreePath,
+        "diff",
+        "--no-ext-diff",
+        diffBase,
+      ]);
       for (const result of [status, diffStat, diff]) {
         if (result.error) {
           return errorResult(`Failed to inspect worktree: ${result.error}`);
@@ -2606,41 +3003,19 @@ export class OrchestratorServer {
         `Refusing worktree apply: main worktree equals tracked worktree (${worktreePath}).`,
       );
     }
-
-    let diffBase = "HEAD";
-    const mainHeadRes = runGit(["-C", mainWorktree, "rev-parse", "HEAD"]);
-    const worktreeHeadRes = runGit([
-      "-C",
-      worktreePath,
-      "rev-parse",
-      "HEAD",
-    ]);
-    const mainHead =
-      !mainHeadRes.error && mainHeadRes.status === 0
-        ? mainHeadRes.stdout.trim()
-        : "";
-    const worktreeHead =
-      !worktreeHeadRes.error && worktreeHeadRes.status === 0
-        ? worktreeHeadRes.stdout.trim()
-        : "";
-    if (mainHead && worktreeHead && worktreeHead !== mainHead) {
-      const ancestor = runGit([
-        "-C",
-        worktreePath,
-        "merge-base",
-        "--is-ancestor",
-        mainHead,
-        "HEAD",
-      ]);
-      if (!ancestor.error && ancestor.status === 0) {
-        diffBase = mainHead;
-      }
+    if (!verifyWorktreeGitPointer(worktreePath, mainWorktree)) {
+      return errorResult(
+        `Refusing worktree apply: invalid .git pointer in worktree ${worktreePath}.`,
+      );
     }
+
+    const diffBase = resolveWorktreeDiffBase(worktreePath, mainWorktree);
 
     const trackedDiff = runGitBuffer([
       "-C",
       worktreePath,
       "diff",
+      "--no-ext-diff",
       "--binary",
       diffBase,
     ]);
@@ -2659,6 +3034,7 @@ export class OrchestratorServer {
       "-C",
       worktreePath,
       "diff",
+      "--no-ext-diff",
       "--name-only",
       diffBase,
     ];
@@ -2720,7 +3096,14 @@ export class OrchestratorServer {
         }
         const check = spawnSync(
           "git",
-          ["-C", mainWorktree, "apply", "--check", patchFile],
+          [
+            ...SAFE_GIT_CONFIG_ARGS,
+            "-C",
+            mainWorktree,
+            "apply",
+            "--check",
+            patchFile,
+          ],
           {
             encoding: "utf8",
             timeout: 15000,
@@ -2880,7 +3263,7 @@ export class OrchestratorServer {
       if (trackedPatch.length > 0 && patchFile) {
         const applied = spawnSync(
           "git",
-          ["-C", mainWorktree, "apply", patchFile],
+          [...SAFE_GIT_CONFIG_ARGS, "-C", mainWorktree, "apply", patchFile],
           {
             encoding: "utf8",
             timeout: 15000,
@@ -2948,10 +3331,7 @@ export class OrchestratorServer {
   }
 
   private redactToolResult(result: ToolResult): ToolResult {
-    const secrets = collectHarnessEnvSecrets(
-      this.configStore.getConfig(),
-      this.env,
-    );
+    const secrets = this.collectActiveSecrets();
     return redactValueSecrets(result, secrets);
   }
 
@@ -2980,9 +3360,18 @@ export class OrchestratorServer {
       typeof rawArgs === "object" &&
       !Array.isArray(rawArgs)
     ) {
-      const rawPrompt = (rawArgs as Record<string, unknown>).prompt;
-      if (typeof rawPrompt === "string" && !rawPrompt.trim()) {
-        return this.redactToolResult(errorResult("'prompt' is required."));
+      const rawArgsRecord = rawArgs as Record<string, unknown>;
+      const rawMode =
+        rawArgsRecord.mode === "clear_queue"
+          ? "clear_queue"
+          : rawArgsRecord.mode === "interrupt"
+            ? "interrupt"
+            : "followup";
+      if (rawMode !== "clear_queue") {
+        const rawPrompt = rawArgsRecord.prompt;
+        if (typeof rawPrompt !== "string" || !rawPrompt.trim()) {
+          return this.redactToolResult(errorResult("'prompt' is required."));
+        }
       }
     }
 
@@ -3198,7 +3587,10 @@ export function attachStdio(
     await writeChain;
   };
 
+  let ended = false;
   const onEnd = (): void => {
+    if (ended) return;
+    ended = true;
     if (buffer.length > 0) {
       processLine(buffer);
       buffer = "";
@@ -3220,12 +3612,8 @@ export function attachStdio(
   }
   input.on("data", onData);
   input.on("end", onEnd);
-  input.on("error", () => {
-    // Ignore stdin stream errors.
-  });
+  input.on("error", onEnd);
   if (typeof (output as { on?: unknown }).on === "function") {
-    output.on("error", () => {
-      // Ignore broken pipe errors.
-    });
+    output.on("error", onEnd);
   }
 }

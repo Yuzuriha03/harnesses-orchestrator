@@ -1029,11 +1029,13 @@ test("prepareExec/prepareResume wire universal harnesses with shell-free argv an
       {},
       config,
     );
-    assert.equal(claudeWritePromoted.sandbox, "danger-full-access");
-    assert.ok(
-      claudeWritePromoted
-        .createCommand(null)
-        .includes("--dangerously-skip-permissions"),
+    assert.equal(claudeWritePromoted.sandbox, "workspace-write");
+    const claudeWritePromotedCmd = claudeWritePromoted.createCommand(null);
+    assert.ok(claudeWritePromotedCmd.includes("--permission-mode"));
+    assert.ok(claudeWritePromotedCmd.includes("acceptEdits"));
+    assert.equal(
+      claudeWritePromotedCmd.includes("--dangerously-skip-permissions"),
+      false,
     );
 
     const claudeDangerPrep = prepareExec(

@@ -29,6 +29,7 @@ function runVersionCommand(
   version: string | null;
   error: string | null;
   stubShim: boolean;
+  spawnError: boolean;
 }> {
   return new Promise((resolve) => {
     let settled = false;
@@ -41,6 +42,7 @@ function runVersionCommand(
       version: string | null;
       error: string | null;
       stubShim?: boolean;
+      spawnError?: boolean;
     }): void => {
       if (settled) return;
       settled = true;
@@ -58,6 +60,7 @@ function runVersionCommand(
         version: result.version,
         error: result.error,
         stubShim: result.stubShim === true,
+        spawnError: result.spawnError === true,
       });
     };
 
@@ -68,7 +71,7 @@ function runVersionCommand(
         windowsHide: true,
       });
     } catch (error) {
-      finish({ version: null, error: errorMessage(error) });
+      finish({ version: null, error: errorMessage(error), spawnError: true });
       return;
     }
 
@@ -81,7 +84,7 @@ function runVersionCommand(
       if (stderr.length < 65536) stderr += chunk.slice(0, 65536 - stderr.length);
     });
     child.once("error", (error) => {
-      finish({ version: null, error: errorMessage(error) });
+      finish({ version: null, error: errorMessage(error), spawnError: true });
     });
     child.once("close", (code) => {
       const combined = `${stdout}\n${stderr}`.trim();
@@ -126,13 +129,17 @@ export async function probeHarness(
     displayName: harness.displayName,
     enabled: harness.enabled,
   };
+  const mergedEnv: NodeJS.ProcessEnv = {
+    ...env,
+    ...(harness.env ?? {}),
+  };
   let resolved: {
     command: string[];
     resolvedPath: string;
     env?: Record<string, string>;
   };
   try {
-    resolved = resolveHarnessCommand(harness, env);
+    resolved = resolveHarnessCommand(harness, mergedEnv);
   } catch (error) {
     return {
       ...base,
@@ -144,14 +151,14 @@ export async function probeHarness(
   }
 
   const spawnEnv = {
-    ...env,
+    ...mergedEnv,
     ...(resolved.env ?? {}),
     ...(harness.env ?? {}),
   };
   const versionResult = await runVersionCommand(resolved.command, spawnEnv);
   return {
     ...base,
-    installed: !versionResult.stubShim,
+    installed: !versionResult.stubShim && !versionResult.spawnError,
     resolvedPath: resolved.resolvedPath,
     version: versionResult.version,
     error: versionResult.error,

@@ -25,11 +25,12 @@ import { Semaphore, type ReleaseFn } from "./semaphore.ts";
 import { SessionStore } from "./sessions.ts";
 import { terminateChild, waitForChildExit } from "./process-utils.ts";
 import { runPreparedJob } from "./runner.ts";
-import { removeTempWorktree } from "./worktree.ts";
+import { isWorktreeDirty, removeTempWorktree } from "./worktree.ts";
 import { clipText, errorMessage, singleLine } from "./util.ts";
 import {
   MAX_HISTORY_JOBS,
   redactSnapshotSecrets,
+  type AttemptUsageRecord,
   type HistoryStore,
   type JobSnapshot,
 } from "./history.ts";
@@ -44,6 +45,7 @@ export interface PendingFollowup {
   prompt: string;
   reasoning_effort?: string | null;
   label?: string | null;
+  allow_user_gated_effort?: boolean;
   requested_at_ms: number;
 }
 
@@ -120,12 +122,14 @@ export interface JobParams {
   from_history?: boolean;
   originSandbox?: SandboxMode;
   originWorktreeFlag?: boolean;
+  intendedResumeSessionId?: string | null;
   context_files?: string[];
   conversation_id?: string | null;
   conversation_title?: string | null;
   role?: "execution" | "advisor" | null;
   agent_name?: string | null;
   onSession?: (sessionId: string) => void;
+  onActivity?: () => void;
 }
 
 export class Job implements StreamSink {
@@ -154,6 +158,7 @@ export class Job implements StreamSink {
   usage: TokenUsage | null = null;
   committedUsage: TokenUsage | null = null;
   private currentAttemptUsage: TokenUsage | null = null;
+  priorAttempts: AttemptUsageRecord[] = [];
   from_history = false;
   events: StreamEvent[] = [];
   lastSeq = 0;
@@ -172,12 +177,14 @@ export class Job implements StreamSink {
   steered_to_job_id: string | null = null;
   steered_from_job_id: string | null = null;
   originSandbox?: SandboxMode;
-  originWorktreeFlag?: boolean;
+  originWorktreeFlag: boolean;
+  intendedResumeSessionId: string | null = null;
 
   readonly done: Promise<void>;
   private resolveDoneFn: () => void;
   private readonly now: () => number;
   private readonly onSession: ((sessionId: string) => void) | undefined;
+  private readonly onActivity: (() => void) | undefined;
   private readonly cancelController = new AbortController();
 
   constructor(params: JobParams) {
@@ -193,6 +200,7 @@ export class Job implements StreamSink {
     this.order = params.order;
     this.now = params.now;
     this.onSession = params.onSession;
+    this.onActivity = params.onActivity;
     this.started_at_ms = params.started_at_ms ?? params.now();
     this.last_event_at_ms = this.started_at_ms;
     if (params.context_files !== undefined) {
@@ -204,7 +212,9 @@ export class Job implements StreamSink {
     this.agent_name = params.agent_name?.trim() || null;
     this.from_history = params.from_history === true;
     this.originSandbox = params.originSandbox;
-    this.originWorktreeFlag = params.originWorktreeFlag;
+    this.originWorktreeFlag = params.originWorktreeFlag === true;
+    this.intendedResumeSessionId =
+      params.intendedResumeSessionId?.trim() || null;
     this.done = new Promise<void>((resolve) => {
       this.resolveDoneFn = resolve;
     });
@@ -267,6 +277,7 @@ export class Job implements StreamSink {
     }
     this.last_activity = makeActivity(safeTitle, clipped);
     this.last_event_at_ms = now;
+    this.notifyActivity();
   }
 
   updateActivity(text: string): void {
@@ -277,6 +288,15 @@ export class Job implements StreamSink {
       clean.length <= MAX_ACTIVITY_CHARS
         ? clean
         : `${clean.slice(0, MAX_ACTIVITY_CHARS - 1)}…`;
+    this.notifyActivity();
+  }
+
+  private notifyActivity(): void {
+    try {
+      this.onActivity?.();
+    } catch {
+      // Activity observers must never disrupt job execution.
+    }
   }
 
   setSessionId(sessionId: string): void {
@@ -292,8 +312,41 @@ export class Job implements StreamSink {
     this.usage = addUsageTotals(this.committedUsage, this.currentAttemptUsage);
   }
 
+  get final_attempt_usage(): TokenUsage | null {
+    return this.currentAttemptUsage ? { ...this.currentAttemptUsage } : null;
+  }
+
+  get prior_attempts(): AttemptUsageRecord[] {
+    return this.priorAttempts;
+  }
+
+  hydrateAttemptUsage(
+    finalAttemptUsage: TokenUsage | null | undefined,
+    priorAttempts: ReadonlyArray<AttemptUsageRecord> | undefined,
+  ): void {
+    if (finalAttemptUsage) {
+      this.currentAttemptUsage = { ...finalAttemptUsage };
+    }
+    if (Array.isArray(priorAttempts)) {
+      this.priorAttempts = priorAttempts.map((attempt) => ({
+        backend: attempt.backend,
+        harness_id: attempt.harness_id,
+        model: attempt.model,
+        usage: { ...attempt.usage },
+      }));
+    }
+  }
+
   beginNewAttempt(now: number): void {
     this.markGenerationEnd();
+    if (this.currentAttemptUsage) {
+      this.priorAttempts.push({
+        backend: this.backend,
+        harness_id: this.harness_id,
+        model: this.model,
+        usage: { ...this.currentAttemptUsage },
+      });
+    }
     if (this.usage) {
       this.committedUsage = { ...this.usage };
     }
@@ -369,6 +422,9 @@ export class Job implements StreamSink {
         event_count: Math.max(this.lastSeq, this.events.length),
         events: this.events,
         usage: this.usage,
+        tps_output_tokens:
+          this.currentAttemptUsage?.output_tokens ??
+          this.usage?.output_tokens,
       },
       now,
     );
@@ -464,6 +520,17 @@ export class Job implements StreamSink {
       last_event_at_ms: this.last_event_at_ms,
       fallback_used: this.fallback_used,
       fallback_from: this.fallback_from,
+      final_attempt_usage: this.currentAttemptUsage
+        ? { ...this.currentAttemptUsage }
+        : null,
+      prior_attempts:
+        this.priorAttempts.length > 0
+          ? this.priorAttempts.map((attempt) => ({
+              ...attempt,
+              usage: { ...attempt.usage },
+            }))
+          : undefined,
+      origin_worktree: this.originWorktreeFlag,
       ...(this.context_files !== undefined
         ? { context_files: [...this.context_files] }
         : {}),
@@ -478,6 +545,7 @@ export class Job implements StreamSink {
       ...(this.originSandbox !== undefined
         ? { origin_sandbox: this.originSandbox }
         : {}),
+      checkpoint: !isTerminalStatus(this._status) ? true : undefined,
       run_started_at_ms: this.run_started_at_ms,
       first_token_at_ms: this.first_token_at_ms,
       ...(this.effectiveGenerationMs() !== null
@@ -487,7 +555,12 @@ export class Job implements StreamSink {
   }
 }
 
-export function hydrateHistoryJob(job: Job, snapshot: JobSnapshot): void {
+export function hydrateHistoryJob(
+  job: Job,
+  snapshot: JobSnapshot,
+  options: { persistThinking?: boolean } = {},
+): void {
+  const persistThinking = options.persistThinking === true;
   job.status = snapshot.status;
   job.finished_at_ms = snapshot.finished_at_ms ?? null;
   job.final_output = snapshot.final_output ?? null;
@@ -516,8 +589,17 @@ export function hydrateHistoryJob(job: Job, snapshot: JobSnapshot): void {
     typeof snapshot.generation_ms === "number" && snapshot.generation_ms > 0
       ? snapshot.generation_ms
       : null;
+  job.originWorktreeFlag =
+    snapshot.origin_worktree === true || Boolean(snapshot.worktree);
+  job.hydrateAttemptUsage(
+    snapshot.final_attempt_usage,
+    snapshot.prior_attempts,
+  );
   if (Array.isArray(snapshot.events)) {
-    job.events = snapshot.events.map((event) => ({ ...event }));
+    const events = persistThinking
+      ? snapshot.events
+      : snapshot.events.filter((event) => event.kind !== "thinking");
+    job.events = events.map((event) => ({ ...event }));
     job.lastSeq = job.events.reduce(
       (max, event) => Math.max(max, event.seq ?? 0),
       0,
@@ -551,12 +633,15 @@ export interface CreateJobParams {
   worktree?: string | null;
   originSandbox?: SandboxMode;
   originWorktreeFlag?: boolean;
+  intendedResumeSessionId?: string | null;
   context_files?: string[];
   conversation_id?: string | null;
   conversation_title?: string | null;
   role?: "execution" | "advisor" | null;
   agent_name?: string | null;
 }
+
+export type CreateJobInput = CreateJobParams;
 
 export class JobManager {
   readonly jobs = new Map<string, Job>();
@@ -577,6 +662,9 @@ export class JobManager {
   private onJobTerminal: ((job: Job) => void) | undefined;
   private onJobStateChange: ((job: Job) => void) | undefined;
   private shuttingDown = false;
+  private lastActiveHistoryPersistAt = Number.NEGATIVE_INFINITY;
+
+  private static readonly ACTIVE_HISTORY_PERSIST_INTERVAL_MS = 15000;
 
   constructor(options: JobManagerOptions = {}) {
     this.env = options.env ?? process.env;
@@ -619,6 +707,33 @@ export class JobManager {
 
   queueFollowup(job: Job, followup: PendingFollowup): void {
     job.queueFollowup(followup);
+  }
+
+  clearPendingFollowups(job: Job): number {
+    const cleared = job.pendingFollowups.length;
+    if (cleared === 0) return 0;
+    job.pendingFollowups = [];
+    job.addEvent(
+      "status",
+      "Follow-up queue cleared",
+      `Cleared ${cleared} queued follow-up(s).`,
+    );
+    this.emitJobStateChange(job);
+    this.persistHistorySoon();
+    return cleared;
+  }
+
+  private maybePersistActiveHistory(job: Job): void {
+    if (job.status !== "running") return;
+    const now = this.now();
+    if (
+      now - this.lastActiveHistoryPersistAt <
+      JobManager.ACTIVE_HISTORY_PERSIST_INTERVAL_MS
+    ) {
+      return;
+    }
+    this.lastActiveHistoryPersistAt = now;
+    this.persistHistorySoon();
   }
 
   attachHistory(
@@ -686,6 +801,7 @@ export class JobManager {
       now: this.now,
       originSandbox: params.originSandbox,
       originWorktreeFlag: params.originWorktreeFlag,
+      intendedResumeSessionId: params.intendedResumeSessionId ?? null,
       context_files: params.context_files,
       conversation_id: params.conversation_id ?? null,
       conversation_title: params.conversation_title ?? null,
@@ -702,6 +818,10 @@ export class JobManager {
           worktree: job.worktree,
           agent_name: job.agent_name,
         });
+        this.persistHistorySoon();
+      },
+      onActivity: () => {
+        this.maybePersistActiveHistory(job);
       },
     });
     const effortNote = job.reasoning_effort ? ` · ${job.reasoning_effort}` : "";
@@ -717,6 +837,12 @@ export class JobManager {
 
   loadHistory(snapshots: JobSnapshot[]): number {
     if (snapshots.length === 0) return 0;
+    let persistThinking = false;
+    try {
+      persistThinking = this.persistThinkingProvider?.() === true;
+    } catch {
+      persistThinking = false;
+    }
     const ordered = [...snapshots].sort((a, b) => {
       const aTime = a.finished_at_ms ?? a.started_at_ms;
       const bTime = b.finished_at_ms ?? b.started_at_ms;
@@ -726,6 +852,18 @@ export class JobManager {
     for (const snapshot of ordered) {
       if (this.jobs.has(snapshot.job_id)) continue;
       if (this.jobs.size >= this.maxStoredJobs) break;
+      const crashRecovered =
+        snapshot.status === "running" || snapshot.status === "queued";
+      const effectiveSnapshot: JobSnapshot = crashRecovered
+        ? {
+            ...snapshot,
+            status: "error",
+            finished_at_ms:
+              snapshot.last_event_at_ms ?? snapshot.started_at_ms,
+            error:
+              "Interrupted by unexpected server crash or restart. Resume the session to continue.",
+          }
+        : snapshot;
       const job = new Job({
         job_id: snapshot.job_id,
         prompt: snapshot.prompt ?? "",
@@ -762,8 +900,19 @@ export class JobManager {
             ? snapshot.agent_name
             : null,
         originSandbox: snapshot.origin_sandbox,
+        originWorktreeFlag: Boolean(
+          snapshot.origin_worktree || snapshot.worktree,
+        ),
       });
-      hydrateHistoryJob(job, snapshot);
+      hydrateHistoryJob(job, effectiveSnapshot, { persistThinking });
+      if (crashRecovered) {
+        job.addEvent(
+          "status",
+          "Crash recovered",
+          job.error ??
+            "Interrupted by unexpected server crash or restart. Resume the session to continue.",
+        );
+      }
       job.resolveDone();
       this.jobs.set(job.job_id, job);
       if (job.session_id) {
@@ -775,7 +924,10 @@ export class JobManager {
           sandbox: job.originSandbox,
           role: job.role,
           worktree: job.worktree,
+          origin_worktree: job.originWorktreeFlag,
           agent_name: job.agent_name,
+          conversation_id: job.conversation_id,
+          conversation_title: job.conversation_title,
         });
       }
       loaded += 1;
@@ -792,7 +944,12 @@ export class JobManager {
       persistThinking = false;
     }
     return [...this.jobs.values()]
-      .filter((job) => isTerminalStatus(job.status))
+      .filter(
+        (job) =>
+          isTerminalStatus(job.status) ||
+          ((job.status === "running" || job.status === "queued") &&
+            (job.run_started_at_ms !== null || job.session_id !== null)),
+      )
       .sort((a, b) => {
         const aFinished = a.finished_at_ms ?? a.started_at_ms;
         const bFinished = b.finished_at_ms ?? b.started_at_ms;
@@ -893,17 +1050,20 @@ export class JobManager {
               const fallbackFrom = `${job.harness_id} · ${job.model}`;
               job.fallback_used = true;
               job.fallback_from = fallbackFrom;
-              job.backend = nextPrep.backend;
-              job.harness_id = nextPrep.harness_id;
-              job.model = nextPrep.model;
-              job.reasoning_effort = nextPrep.reasoning_effort;
               job.session_id = null;
               job.addEvent(
                 "status",
                 "Fallback triggered",
                 `Primary worker (${fallbackFrom}) failed: ${outcome.error ?? "Worker failed."}. Falling back to ${nextPrep.harness_id} · ${nextPrep.model}.`,
               );
+              // Record the primary attempt's usage/backend before switching
+              // the job to the fallback harness/model (Opus M3).
               job.beginNewAttempt(this.now());
+              job.backend = nextPrep.backend;
+              job.harness_id = nextPrep.harness_id;
+              job.model = nextPrep.model;
+              job.reasoning_effort = nextPrep.reasoning_effort;
+              job.originSandbox = nextPrep.sandbox;
               activePrep = nextPrep;
               outcome = await runPreparedJob(job, activePrep, this.env);
               if (job.status === "cancelled") return;
@@ -1003,19 +1163,30 @@ export class JobManager {
   clearFinished(): number {
     let removed = 0;
     const removedIds: string[] = [];
-    const candidateWorktrees: string[] = [];
+    const candidateWorktrees: Array<{
+      worktree: string;
+      workdir: string | null;
+    }> = [];
     for (const [jobId, job] of this.jobs) {
       if (isTerminalStatus(job.status) && !this.activeRuns.has(jobId)) {
-        if (job.worktree) candidateWorktrees.push(job.worktree);
+        if (job.worktree) {
+          candidateWorktrees.push({
+            worktree: job.worktree,
+            workdir: job.workdir,
+          });
+        }
         this.jobs.delete(jobId);
         removedIds.push(jobId);
         removed += 1;
       }
     }
-    for (const wt of candidateWorktrees) {
-      if (!this.isWorktreeReferencedByAnyJob(wt)) {
-        removeTempWorktree(wt);
-      }
+    for (const candidate of candidateWorktrees) {
+      const wt = candidate.worktree;
+      if (this.isWorktreeReferencedByAnyJob(wt)) continue;
+      // Never delete a worktree that still contains uncommitted changes or
+      // commits not present in the main repository (Opus H7).
+      if (isWorktreeDirty(wt, candidate.workdir)) continue;
+      removeTempWorktree(wt);
     }
     if (removed > 0) this.persistHistorySoon(removedIds);
     return removed;
@@ -1070,6 +1241,7 @@ export class JobManager {
     this.emitJobStateChange(job);
     job.resolveDone();
     if (job.child) terminateChild(job.child);
+    this.persistHistorySoon();
   }
 
   shutdown(): void {
@@ -1185,16 +1357,25 @@ export class JobManager {
         const bFinished = b.finished_at_ms ?? b.started_at_ms;
         return aFinished - bFinished;
       });
-    const prunedWorktrees: string[] = [];
+    const prunedWorktrees: Array<{
+      worktree: string;
+      workdir: string | null;
+    }> = [];
     for (const job of finished) {
       if (this.jobs.size < this.maxStoredJobs) break;
-      if (job.worktree) prunedWorktrees.push(job.worktree);
+      if (job.worktree) {
+        prunedWorktrees.push({
+          worktree: job.worktree,
+          workdir: job.workdir,
+        });
+      }
       this.jobs.delete(job.job_id);
     }
-    for (const wt of prunedWorktrees) {
-      if (!this.isWorktreeReferencedByAnyJob(wt)) {
-        removeTempWorktree(wt);
-      }
+    for (const candidate of prunedWorktrees) {
+      const wt = candidate.worktree;
+      if (this.isWorktreeReferencedByAnyJob(wt)) continue;
+      if (isWorktreeDirty(wt, candidate.workdir)) continue;
+      removeTempWorktree(wt);
     }
     if (this.jobs.size >= this.maxStoredJobs) {
       throw new Error(

@@ -616,8 +616,12 @@ test("app_steer_job is app-only, works via RPC, and preserves worktree paths acr
   const appMeta = appSteer._meta as Record<string, any>;
   assert.deepEqual(appMeta.ui.visibility, ["app"]);
   const steerSchema = appSteer.inputSchema as Record<string, any>;
-  assert.deepEqual(steerSchema.required, ["job_id", "prompt"]);
-  assert.deepEqual(steerSchema.properties.mode.enum, ["followup", "interrupt"]);
+  assert.deepEqual(steerSchema.required, ["job_id"]);
+  assert.deepEqual(steerSchema.properties.mode.enum, [
+    "followup",
+    "interrupt",
+    "clear_queue",
+  ]);
   assert.equal(steerSchema.properties.mode.default, "followup");
 
   const mock = makeMockEnv({

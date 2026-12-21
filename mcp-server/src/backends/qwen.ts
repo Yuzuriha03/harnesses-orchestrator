@@ -238,6 +238,7 @@ export class QwenStreamParser {
       this.streamText = "";
       this.finalMessage = text;
       this.emitMessage(text);
+      this.sink.markGenerationEnd?.();
     }
   }
 
@@ -257,6 +258,7 @@ export class QwenStreamParser {
       contentToText(event.content ?? event.message ?? "");
     const trimmed = text.trim();
     if (!trimmed) return;
+    this.sink.markFirstToken?.();
     this.sink.addEvent("thinking", "Thinking", trimmed);
     this.sink.updateActivity(`Thinking: ${trimmed.slice(0, 120)}`);
   }
@@ -268,6 +270,7 @@ export class QwenStreamParser {
     const text =
       typeof raw === "string" ? raw : raw !== undefined ? contentToText(raw) : "";
     if (!text) return;
+    this.sink.markFirstToken?.();
 
     if (event.delta === true) {
       this.streamText += text;
@@ -314,11 +317,13 @@ export class QwenStreamParser {
       if (part.type === "thinking" || part.type === "redacted_thinking") {
         const text = firstString(part.thinking, part.text);
         if (text) {
+          this.sink.markFirstToken?.();
           this.sink.addEvent("thinking", "Thinking", text);
           this.sink.updateActivity("Thinking...");
         }
       } else if (part.type === "text") {
         if (typeof part.text === "string" && part.text.trim()) {
+          this.sink.markFirstToken?.();
           textParts.push(part.text);
         }
       } else if (part.type === "tool_use" || part.type === "tool_call") {
@@ -415,6 +420,7 @@ export class QwenStreamParser {
   }
 
   private handleResult(event: Record<string, unknown>): void {
+    this.sink.markGenerationEnd?.();
     this.ingestUsage(event.usage ?? event.stats ?? event);
 
     let text = "";
@@ -465,6 +471,7 @@ export class QwenStreamParser {
     this.seenToolCalls.add(key);
     const formatted =
       typeof rawArgs === "string" ? rawArgs : formatToolArgs(rawArgs);
+    this.sink.markGenerationEnd?.();
     this.sink.addEvent("tool_call", `Tool call: ${name}`, formatted);
     this.sink.updateActivity(`Calling tool: ${name}`);
   }
@@ -486,6 +493,7 @@ export class QwenStreamParser {
     this.sink.updateActivity(
       isError ? `Tool failed: ${name}` : `Tool finished: ${name}`,
     );
+    this.sink.markGenerationStart?.();
   }
 
   private emitMessage(text: string): void {

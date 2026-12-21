@@ -64,16 +64,24 @@ export function computePromptTokens(
 ): number | null {
   if (!usage) return null;
   const inputRaw = finiteNumber(usage.input_tokens);
-  const cacheRaw = finiteNumber(usage.cache_read_tokens);
-  if (inputRaw === undefined && cacheRaw === undefined) return null;
+  const cacheReadRaw = finiteNumber(usage.cache_read_tokens);
+  const cacheCreationRaw = finiteNumber(usage.cache_creation_tokens);
+  if (
+    inputRaw === undefined &&
+    cacheReadRaw === undefined &&
+    cacheCreationRaw === undefined
+  ) {
+    return null;
+  }
   const input = inputRaw ?? 0;
-  const cache = cacheRaw ?? 0;
+  const cacheRead = cacheReadRaw ?? 0;
+  const cacheCreation = cacheCreationRaw ?? 0;
   const inclusive =
     typeof backend === "string" &&
     INCLUSIVE_CACHE_BACKENDS.has(backend.toLowerCase());
-  if (cache > input) return input + cache;
-  if (inclusive) return Math.max(input, cache);
-  return input + cache;
+  if (cacheRead > input) return input + cacheRead + cacheCreation;
+  if (inclusive) return Math.max(input, cacheRead) + cacheCreation;
+  return input + cacheRead + cacheCreation;
 }
 
 export function computeJobTotalTokens(
@@ -114,6 +122,8 @@ export interface JobTelemetryInput {
   event_count?: number;
   events?: readonly StreamEvent[] | null;
   usage?: TokenUsage | null;
+  /** Output tokens from the final attempt only, so retry/fallback TPS never divides cumulative tokens by final-attempt timing. */
+  tps_output_tokens?: number | null;
   now_ms?: number;
   now?: number;
 }
@@ -197,7 +207,9 @@ export function computeJobTelemetry(
     finiteNumber(input.now);
   const endMs = finishedAt ?? resolvedNow ?? startedAt;
 
-  const outputTokens = finiteNumber(input.usage?.output_tokens);
+  const outputTokens =
+    finiteNumber(input.tps_output_tokens) ??
+    finiteNumber(input.usage?.output_tokens);
   const rawGenMs = finiteNumber(input.generation_ms);
   const effectiveEventCount = Math.max(
     finiteNumber(input.event_count) ?? 0,
@@ -209,22 +221,25 @@ export function computeJobTelemetry(
   const isLegacyMultiTurnPi =
     typeof input.backend === "string" &&
     input.backend.toLowerCase() === "pi" &&
-    runStarted === undefined &&
     rawGenMs === undefined &&
     effectiveEventCount > 6;
 
   let outputTps: number | null = null;
   let outputWindowSeconds: number | null = null;
   if (!isLegacyMultiTurnPi && outputTokens !== undefined && outputTokens > 0) {
-    let windowSeconds: number;
-    if (rawGenMs !== undefined && rawGenMs >= MIN_TPS_WINDOW_SECONDS * 1000) {
-      windowSeconds = rawGenMs / 1000;
+    let windowSeconds: number | null = null;
+    if (rawGenMs !== undefined) {
+      // Never substitute wall-clock duration when measured generation_ms is
+      // present but too short to produce a meaningful TPS sample.
+      if (rawGenMs >= MIN_TPS_WINDOW_SECONDS * 1000) {
+        windowSeconds = rawGenMs / 1000;
+      }
     } else {
       const generationStart =
         effectiveFirstToken ?? runStarted ?? startedAt;
       windowSeconds = (endMs - generationStart) / 1000;
     }
-    if (windowSeconds >= MIN_TPS_WINDOW_SECONDS) {
+    if (windowSeconds !== null && windowSeconds >= MIN_TPS_WINDOW_SECONDS) {
       outputTps = round1(outputTokens / windowSeconds);
       outputWindowSeconds = windowSeconds;
     }
@@ -257,6 +272,13 @@ export interface UsageAnalyticsJob {
   lastSeq?: number;
   events?: readonly StreamEvent[] | null;
   usage?: TokenUsage | null;
+  final_attempt_usage?: TokenUsage | null;
+  prior_attempts?: ReadonlyArray<{
+    backend: Backend | string;
+    harness_id: string;
+    model: string;
+    usage: TokenUsage;
+  }> | null;
   elapsed_seconds?: number;
   workdir?: string | null;
   conversation_id?: string | null;
@@ -358,6 +380,7 @@ interface JobRollup {
   inputTokens: number;
   uncachedInputTokens: number;
   outputTokens: number;
+  tpsOutputTokens: number;
   cacheReadTokens: number;
   reasoningTokens: number;
   totalTokens: number;
@@ -406,6 +429,9 @@ function buildJobRollup(
     typeof (job as { effectiveGenerationMs?: (nowMs?: number) => number | null }).effectiveGenerationMs === "function"
       ? (job as { effectiveGenerationMs: (nowMs?: number) => number | null }).effectiveGenerationMs(now)
       : job.generation_ms;
+  const finalAttemptOutputTokens =
+    finiteNumber(job.final_attempt_usage?.output_tokens) ??
+    finiteNumber(usage?.output_tokens);
   const telemetry = computeJobTelemetry(
     {
       backend: job.backend,
@@ -418,6 +444,7 @@ function buildJobRollup(
       event_count: effectiveEventCount > 0 ? effectiveEventCount : undefined,
       events: job.events,
       usage,
+      tps_output_tokens: finalAttemptOutputTokens,
     },
     now,
   );
@@ -506,6 +533,7 @@ function buildJobRollup(
     inputTokens,
     uncachedInputTokens,
     outputTokens,
+    tpsOutputTokens: nonNegative(finalAttemptOutputTokens),
     cacheReadTokens,
     reasoningTokens,
     totalTokens,
@@ -535,9 +563,9 @@ function addToAggregate(agg: UsageAggregate, rollup: JobRollup): void {
     if (
       rollup.outputWindowSeconds !== null &&
       rollup.outputWindowSeconds >= MIN_TPS_WINDOW_SECONDS &&
-      rollup.outputTokens > 0
+      rollup.tpsOutputTokens > 0
     ) {
-      agg.tps_output_tokens_sum += rollup.outputTokens;
+      agg.tps_output_tokens_sum += rollup.tpsOutputTokens;
       agg.tps_window_seconds_sum += rollup.outputWindowSeconds;
     }
   }
@@ -647,20 +675,97 @@ export function computeUsageAnalytics(
     agg: UsageAggregate;
   }
   const modelBuckets = new Map<string, ModelBucket>();
-  for (const rollup of rollups) {
-    const key = `${rollup.harnessId}:${rollup.model}`;
+  const getOrCreateModelBucket = (
+    harnessId: string,
+    backend: string,
+    model: string,
+  ): ModelBucket => {
+    const key = `${harnessId}:${model}`;
     let bucket = modelBuckets.get(key);
     if (!bucket) {
       bucket = {
         key,
-        harness_id: rollup.harnessId,
-        backend: rollup.backend,
-        model: rollup.model,
+        harness_id: harnessId,
+        backend,
+        model,
         agg: createAggregate(),
       };
       modelBuckets.set(key, bucket);
     }
-    addToAggregate(bucket.agg, rollup);
+    return bucket;
+  };
+  for (const rollup of rollups) {
+    const priorAttempts = Array.isArray(rollup.job.prior_attempts)
+      ? rollup.job.prior_attempts
+      : [];
+    const hasDifferentPriorModel = priorAttempts.some(
+      (attempt) =>
+        attempt &&
+        (attempt.harness_id !== rollup.harnessId ||
+          attempt.model !== rollup.model),
+    );
+    if (priorAttempts.length > 0 && hasDifferentPriorModel) {
+      // Attribute failed primary attempts' tokens to their own model bucket,
+      // and attribute only the final attempt's tokens + timing to the final model (Opus M3).
+      for (const attempt of priorAttempts) {
+        if (!attempt || !attempt.usage) continue;
+        const pBucket = getOrCreateModelBucket(
+          attempt.harness_id || String(attempt.backend),
+          String(attempt.backend),
+          attempt.model || "",
+        );
+        const pInput = nonNegative(attempt.usage.input_tokens);
+        const pOut = nonNegative(attempt.usage.output_tokens);
+        const pRawCache = nonNegative(attempt.usage.cache_read_tokens);
+        const pReason = nonNegative(attempt.usage.reasoning_tokens);
+        const pPrompt = computePromptTokens(String(attempt.backend), attempt.usage) ?? 0;
+        const pCache = Math.min(pPrompt, pRawCache);
+        const pUncached = Math.max(0, pPrompt - pCache);
+        const pTotal = computeJobTotalTokens(String(attempt.backend), attempt.usage);
+        pBucket.agg.input_tokens += pInput;
+        pBucket.agg.uncached_input_tokens += pUncached;
+        pBucket.agg.prompt_tokens += pPrompt;
+        pBucket.agg.output_tokens += pOut;
+        pBucket.agg.cache_read_tokens += pCache;
+        pBucket.agg.reasoning_tokens += pReason;
+        pBucket.agg.total_tokens += pTotal;
+        pBucket.agg.prompt_denominator += pPrompt;
+        pBucket.agg.cache_numerator += pCache;
+      }
+      const finalUsage = rollup.job.final_attempt_usage ?? null;
+      const fInput = nonNegative(finalUsage?.input_tokens);
+      const fOut = nonNegative(finalUsage?.output_tokens);
+      const fRawCache = nonNegative(finalUsage?.cache_read_tokens);
+      const fReason = nonNegative(finalUsage?.reasoning_tokens);
+      const fPrompt = computePromptTokens(rollup.backend, finalUsage) ?? 0;
+      const fCache = Math.min(fPrompt, fRawCache);
+      const fUncached = Math.max(0, fPrompt - fCache);
+      const fTotal = computeJobTotalTokens(rollup.backend, finalUsage);
+      const finalRollup: JobRollup = {
+        ...rollup,
+        inputTokens: fInput,
+        uncachedInputTokens: fUncached,
+        promptTokens: fPrompt,
+        outputTokens: fOut,
+        tpsOutputTokens: fOut,
+        cacheReadTokens: fCache,
+        reasoningTokens: fReason,
+        totalTokens: fTotal,
+      };
+      const bucket = getOrCreateModelBucket(
+        rollup.harnessId,
+        rollup.backend,
+        rollup.model,
+      );
+      addToAggregate(bucket.agg, finalRollup);
+    } else {
+      const bucket = getOrCreateModelBucket(
+        rollup.harnessId,
+        rollup.backend,
+        rollup.model,
+      );
+      addToAggregate(bucket.agg, rollup);
+    }
   }
   const by_model = [...modelBuckets.values()]
     .map((bucket) => ({
