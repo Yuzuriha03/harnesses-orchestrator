@@ -259,7 +259,43 @@ test("legacy history snapshots hydrate without first_token_at_ms and derive TTFT
   assert.equal(manager.loadHistory([truncated]), 1);
   const truncSummary = manager.get("legacy-truncated")!.summary();
   assert.equal(truncSummary.ttft_ms, null);
-  assert.equal(truncSummary.output_tps, 5);
+  assert.equal(truncSummary.output_tps, null);
+});
+
+test("generation_ms excludes tool execution pauses for accurate LLM TPS", () => {
+  let now = 10_000;
+  const manager = new JobManager({ now: () => now, env: {}, maxWorkers: 1 });
+  const job = manager.createJob({
+    prompt: "run tests",
+    label: "gen-tps",
+    backend: "pi",
+    harness_id: "pi",
+    model: "magpie/deepseek-flash",
+    reasoning_effort: "high",
+    workdir: null,
+    worktree: null,
+  });
+  job.status = "running";
+  // Turn 1: 1s TTFT, 2s LLM generation
+  now = 11_000;
+  job.markFirstToken();
+  now = 13_000;
+  job.markGenerationEnd();
+  // Tool execution (e.g. npm test) takes 30s — must NOT dilute TPS
+  now = 43_000;
+  // Turn 2: 3s LLM generation
+  job.markGenerationStart();
+  now = 46_000;
+  job.markGenerationEnd();
+  job.finished_at_ms = 46_000;
+  job.status = "done";
+  job.setUsage({ input_tokens: 1000, output_tokens: 500, cache_read_tokens: 4000 });
+
+  const summary = job.summary(46_000);
+  // Active generation = 2s + 3s = 5s -> 500 / 5 = 100 tok/s (not 500 / 35 = 14.3 tok/s)
+  assert.equal(summary.generation_ms, 5_000);
+  assert.equal(summary.ttft_ms, 1_000);
+  assert.equal(summary.output_tps, 100);
 });
 
 test("beginNewAttempt resets per-attempt timing and preserves failed-attempt usage", () => {

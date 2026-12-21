@@ -284,6 +284,7 @@ export class PiStreamParser {
       }
       case "message_end":
       case "turn_end": {
+        this.sink.markGenerationEnd?.();
         const message = event.message;
         if (message && typeof message === "object") {
           this.handleMessage(
@@ -297,6 +298,7 @@ export class PiStreamParser {
         break;
       }
       case "tool_execution_start": {
+        this.sink.markGenerationEnd?.();
         this.handleToolExecutionStart(event);
         break;
       }

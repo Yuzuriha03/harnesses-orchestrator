@@ -53,6 +53,7 @@ export interface JobSnapshot {
   origin_sandbox?: SandboxMode;
   run_started_at_ms?: number | null;
   first_token_at_ms?: number | null;
+  generation_ms?: number | null;
 }
 
 export function truncateHistoryText(

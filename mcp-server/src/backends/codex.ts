@@ -270,6 +270,7 @@ export class CodexStreamParser {
         break;
       }
       case "turn.completed": {
+        this.sink.markGenerationEnd?.();
         // A cleanly completed turn supersedes transient retry errors from earlier attempts.
         if (this.error) this.clearError();
         this.ingestUsage(event.usage ?? event);
@@ -277,8 +278,13 @@ export class CodexStreamParser {
         break;
       }
       case "item.started": {
-        this.sink.markFirstToken?.();
         const item = this.asItem(event.item);
+        const itemType = typeof item?.type === "string" ? item.type : "";
+        if (itemType === "reasoning" || itemType === "agent_message" || !itemType) {
+          this.sink.markFirstToken?.();
+        } else {
+          this.sink.markGenerationEnd?.();
+        }
         if (item) this.handleItemStarted(item);
         break;
       }
@@ -289,6 +295,10 @@ export class CodexStreamParser {
       }
       case "item.completed": {
         const item = this.asItem(event.item);
+        const itemType = typeof item?.type === "string" ? item.type : "";
+        if (itemType === "reasoning" || itemType === "agent_message") {
+          this.sink.markGenerationEnd?.();
+        }
         if (item) this.handleItemCompleted(item);
         break;
       }

@@ -4441,8 +4441,8 @@ function renderUsageAnalytics(data: UsageAnalyticsResponse): void {
     typeof t.avg_tps === 'number' ? `${t.avg_tps.toFixed(1)} tok/s` : '—';
   el.usageKpiTpsSub.textContent =
     t.tps_sample_count > 0
-      ? `${t.tps_sample_count} run${t.tps_sample_count === 1 ? '' : 's'} · incl. tools`
-      : 'No throughput samples';
+      ? `${t.tps_sample_count} run${t.tps_sample_count === 1 ? '' : 's'} measured`
+      : 'No speed samples';
 
   const avgTtftStr = formatTtft(t.avg_ttft_ms);
   const medTtftStr = formatTtft(t.median_ttft_ms);

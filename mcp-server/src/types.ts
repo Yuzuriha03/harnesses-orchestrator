@@ -87,6 +87,7 @@ export interface JobSummary {
   agent_name?: string | null;
   run_started_at_ms?: number | null;
   first_token_at_ms?: number | null;
+  generation_ms?: number | null;
   ttft_ms?: number | null;
   output_tps?: number | null;
   cache_hit_pct?: number | null;
@@ -105,6 +106,8 @@ export interface StreamSink {
   setSessionId(sessionId: string): void;
   setUsage?: (usage: TokenUsage) => void;
   markFirstToken?: () => void;
+  markGenerationStart?: () => void;
+  markGenerationEnd?: () => void;
 }
 
 export interface ToolTextContent {

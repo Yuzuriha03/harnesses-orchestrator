@@ -146,6 +146,8 @@ export class Job implements StreamSink {
   finished_at_ms: number | null = null;
   run_started_at_ms: number | null = null;
   first_token_at_ms: number | null = null;
+  generation_ms: number | null = null;
+  private genSpanStartMs: number | null = null;
   final_output: string | null = null;
   error: string | null = null;
   exit_code: number | null = null;
@@ -220,6 +222,9 @@ export class Job implements StreamSink {
     ) {
       this.run_started_at_ms = this.now();
     }
+    if (isTerminalStatus(value)) {
+      this.markGenerationEnd();
+    }
     this._status = value;
   }
 
@@ -288,18 +293,46 @@ export class Job implements StreamSink {
   }
 
   beginNewAttempt(now: number): void {
+    this.markGenerationEnd();
     if (this.usage) {
       this.committedUsage = { ...this.usage };
     }
     this.currentAttemptUsage = null;
     this.first_token_at_ms = null;
+    this.generation_ms = null;
+    this.genSpanStartMs = null;
     this.run_started_at_ms = now;
   }
 
   markFirstToken(): void {
-    if (this._status === "running" && this.first_token_at_ms === null) {
+    if (this._status !== "running") return;
+    if (this.first_token_at_ms === null) {
       this.first_token_at_ms = this.now();
     }
+    this.markGenerationStart();
+  }
+
+  markGenerationStart(): void {
+    if (this._status !== "running") return;
+    if (this.genSpanStartMs === null) {
+      this.genSpanStartMs = this.now();
+    }
+  }
+
+  markGenerationEnd(): void {
+    if (this.genSpanStartMs === null) return;
+    const elapsed = Math.max(0, this.now() - this.genSpanStartMs);
+    this.generation_ms = (this.generation_ms ?? 0) + elapsed;
+    this.genSpanStartMs = null;
+  }
+
+  effectiveGenerationMs(now: number = this.now()): number | null {
+    const active =
+      this.genSpanStartMs !== null && !isTerminalStatus(this._status)
+        ? Math.max(0, now - this.genSpanStartMs)
+        : 0;
+    const total = (this.generation_ms ?? 0) + active;
+    return total > 0 ? Math.round(total) : null;
   }
 
   setChild(child: ChildProcess): void {
@@ -324,12 +357,14 @@ export class Job implements StreamSink {
   summary(now: number = this.now()): JobSummary {
     const endMs = this.finished_at_ms ?? now;
     const elapsedSeconds = Math.max(0, (endMs - this.started_at_ms) / 1000);
+    const genMs = this.effectiveGenerationMs(now);
     const telemetry = computeJobTelemetry(
       {
         backend: this.backend,
         started_at_ms: this.started_at_ms,
         run_started_at_ms: this.run_started_at_ms,
         first_token_at_ms: this.first_token_at_ms,
+        generation_ms: genMs,
         finished_at_ms: this.finished_at_ms,
         event_count: Math.max(this.lastSeq, this.events.length),
         events: this.events,
@@ -371,6 +406,7 @@ export class Job implements StreamSink {
       agent_name: this.agent_name,
       run_started_at_ms: this.run_started_at_ms,
       first_token_at_ms: this.first_token_at_ms,
+      generation_ms: genMs,
       ttft_ms: telemetry.ttft_ms,
       output_tps: telemetry.output_tps,
       cache_hit_pct: telemetry.cache_hit_pct,
@@ -435,6 +471,9 @@ export class Job implements StreamSink {
         : {}),
       run_started_at_ms: this.run_started_at_ms,
       first_token_at_ms: this.first_token_at_ms,
+      ...(this.effectiveGenerationMs() !== null
+        ? { generation_ms: this.effectiveGenerationMs() }
+        : {}),
     };
   }
 }
@@ -463,6 +502,10 @@ export function hydrateHistoryJob(job: Job, snapshot: JobSnapshot): void {
   job.first_token_at_ms =
     typeof snapshot.first_token_at_ms === "number"
       ? snapshot.first_token_at_ms
+      : null;
+  job.generation_ms =
+    typeof snapshot.generation_ms === "number" && snapshot.generation_ms > 0
+      ? snapshot.generation_ms
       : null;
   if (Array.isArray(snapshot.events)) {
     job.events = snapshot.events.map((event) => ({ ...event }));

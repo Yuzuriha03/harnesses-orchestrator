@@ -108,6 +108,7 @@ export interface JobTelemetryInput {
   started_at_ms: number;
   run_started_at_ms?: number | null;
   first_token_at_ms?: number | null;
+  generation_ms?: number | null;
   finished_at_ms?: number | null;
   last_event_at_ms?: number | null;
   event_count?: number;
@@ -197,12 +198,32 @@ export function computeJobTelemetry(
   const endMs = finishedAt ?? resolvedNow ?? startedAt;
 
   const outputTokens = finiteNumber(input.usage?.output_tokens);
+  const rawGenMs = finiteNumber(input.generation_ms);
+  const effectiveEventCount = Math.max(
+    finiteNumber(input.event_count) ?? 0,
+    Array.isArray(input.events) ? input.events.length : 0,
+  );
+  // Pre-fix legacy multi-step Pi snapshots only recorded the final summary turn's
+  // output_tokens over the full multi-minute job duration; skip TPS so they do not
+  // poison model/global averages with bogus 0.5-4 tok/s samples.
+  const isLegacyMultiTurnPi =
+    typeof input.backend === "string" &&
+    input.backend.toLowerCase() === "pi" &&
+    runStarted === undefined &&
+    rawGenMs === undefined &&
+    effectiveEventCount > 6;
+
   let outputTps: number | null = null;
   let outputWindowSeconds: number | null = null;
-  if (outputTokens !== undefined && outputTokens > 0) {
-    const generationStart =
-      effectiveFirstToken ?? runStarted ?? startedAt;
-    const windowSeconds = (endMs - generationStart) / 1000;
+  if (!isLegacyMultiTurnPi && outputTokens !== undefined && outputTokens > 0) {
+    let windowSeconds: number;
+    if (rawGenMs !== undefined && rawGenMs >= MIN_TPS_WINDOW_SECONDS * 1000) {
+      windowSeconds = rawGenMs / 1000;
+    } else {
+      const generationStart =
+        effectiveFirstToken ?? runStarted ?? startedAt;
+      windowSeconds = (endMs - generationStart) / 1000;
+    }
     if (windowSeconds >= MIN_TPS_WINDOW_SECONDS) {
       outputTps = round1(outputTokens / windowSeconds);
       outputWindowSeconds = windowSeconds;
@@ -230,6 +251,7 @@ export interface UsageAnalyticsJob {
   finished_at_ms?: number | null;
   run_started_at_ms?: number | null;
   first_token_at_ms?: number | null;
+  generation_ms?: number | null;
   last_event_at_ms?: number | null;
   event_count?: number;
   lastSeq?: number;
@@ -380,12 +402,17 @@ function buildJobRollup(
     finiteNumber(job.lastSeq) ?? 0,
     Array.isArray(job.events) ? job.events.length : 0,
   );
+  const liveGenMs =
+    typeof (job as { effectiveGenerationMs?: (nowMs?: number) => number | null }).effectiveGenerationMs === "function"
+      ? (job as { effectiveGenerationMs: (nowMs?: number) => number | null }).effectiveGenerationMs(now)
+      : job.generation_ms;
   const telemetry = computeJobTelemetry(
     {
       backend: job.backend,
       started_at_ms: job.started_at_ms,
       run_started_at_ms: job.run_started_at_ms,
       first_token_at_ms: job.first_token_at_ms,
+      generation_ms: liveGenMs,
       finished_at_ms: job.finished_at_ms,
       last_event_at_ms: job.last_event_at_ms,
       event_count: effectiveEventCount > 0 ? effectiveEventCount : undefined,

@@ -117,6 +117,7 @@ export class ClaudeStreamParser {
 
     switch (kind) {
       case "system": {
+        this.sink.markGenerationStart?.();
         this.sink.updateActivity("Claude session initialized");
         break;
       }
@@ -232,6 +233,7 @@ export class ClaudeStreamParser {
   }
 
   private emitToolUse(part: ClaudeContentPart): void {
+    this.sink.markGenerationEnd?.();
     const id = typeof part.id === "string" ? part.id : "";
     const name = typeof part.name === "string" && part.name ? part.name : "tool";
     if (id) this.toolNames.set(id, name);
@@ -280,9 +282,11 @@ export class ClaudeStreamParser {
     this.sink.updateActivity(
       isError ? `Tool failed: ${name}` : `Tool finished: ${name}`,
     );
+    this.sink.markGenerationStart?.();
   }
 
   private handleResult(event: Record<string, unknown>): void {
+    this.sink.markGenerationEnd?.();
     this.ingestUsage(event.usage);
     this.ingestUsage(event);
 
