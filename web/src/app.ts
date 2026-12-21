@@ -1491,7 +1491,102 @@ function buildThreadBlocks(events: StreamEvent[], job: JobDetail): ThreadBlock[]
   return blocks;
 }
 
-function buildStepRowElement(step: AgyStep, isNew = false): HTMLElement {
+const SHELL_KEYWORDS = new Set([
+  'if', 'then', 'else', 'elif', 'fi', 'for', 'in', 'do', 'done',
+  'while', 'until', 'case', 'esac', 'try', 'catch', 'finally', 'function',
+]);
+
+function formatPromptPrefix(workdir?: string | null): string {
+  if (!workdir || !workdir.trim()) return '$';
+  const raw = workdir.trim().replace(/[\\/]+$/, '');
+  const sep = raw.includes('\\') ? '\\' : '/';
+  const base = raw.split(/[\\/]/).filter(Boolean).pop() || raw;
+  const clipped = base.length > 24 ? `${base.slice(0, 23)}…` : base;
+  return `…${sep}${clipped} $`;
+}
+
+function appendHighlightedShellCommand(container: HTMLElement, command: string): void {
+  const tokenRe = /('(?:\\.|[^'])*'|"(?:\\.|[^"])*"|#[^\n]*|&&|\|\||[;|{}()]|\$[A-Za-z_][A-Za-z0-9_:]*|\$\{[^}]+\}|(?:-[A-Za-z]+|\b\d+(?:\.\d+)?\b)|[^\s;|{}()'"]+|\s+)/g;
+  let expectCmd = true;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(command)) !== null) {
+    const tok = match[0];
+    if (/^\s+$/.test(tok)) {
+      container.append(document.createTextNode(tok));
+      if (tok.includes('\n')) expectCmd = true;
+      continue;
+    }
+    if (tok === ';' || tok === '&&' || tok === '||' || tok === '|' || tok === '{' || tok === '(') {
+      container.append(document.createTextNode(tok));
+      expectCmd = true;
+      continue;
+    }
+    if (tok === '}' || tok === ')') {
+      container.append(document.createTextNode(tok));
+      continue;
+    }
+    let cls = '';
+    if (tok.startsWith('#')) {
+      cls = 'sh-comment';
+    } else if (tok.startsWith("'") || tok.startsWith('"')) {
+      cls = 'sh-str';
+      expectCmd = false;
+    } else if (tok.startsWith('$')) {
+      cls = 'sh-var';
+      expectCmd = false;
+    } else if (SHELL_KEYWORDS.has(tok.toLowerCase())) {
+      cls = 'sh-kw';
+      expectCmd = tok.toLowerCase() === 'then' || tok.toLowerCase() === 'do' || tok.toLowerCase() === 'else';
+    } else if (/^\d+(?:\.\d+)?$/.test(tok)) {
+      cls = 'sh-num';
+      expectCmd = false;
+    } else if (expectCmd && /^[A-Za-z0-9_./\\:-]+$/.test(tok) && !tok.includes('=')) {
+      cls = 'sh-cmd';
+      expectCmd = false;
+    } else {
+      expectCmd = false;
+    }
+    if (cls) {
+      const span = document.createElement('span');
+      span.className = cls;
+      span.textContent = tok;
+      container.append(span);
+    } else {
+      container.append(document.createTextNode(tok));
+    }
+  }
+}
+
+function createCopyIconSvg(copied = false): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', '13');
+  svg.setAttribute('height', '13');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.5');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  if (copied) {
+    const p = document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', 'M3.5 8.5L6.5 11.5L12.5 4.5');
+    svg.append(p);
+  } else {
+    const r = document.createElementNS(SVG_NS, 'rect');
+    r.setAttribute('x', '5.5');
+    r.setAttribute('y', '5.5');
+    r.setAttribute('width', '7.5');
+    r.setAttribute('height', '7.5');
+    r.setAttribute('rx', '1.4');
+    const p = document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', 'M10.5 5.5V4a1.4 1.4 0 0 0-1.4-1.4H4A1.4 1.4 0 0 0 2.6 4v5.1A1.4 1.4 0 0 0 4 10.5h1.5');
+    svg.append(r, p);
+  }
+  return svg;
+}
+
+function buildStepRowElement(step: AgyStep, isNew = false, workdir?: string | null): HTMLElement {
   const isFileRow = step.category === 'read' || step.category === 'edit';
   const expandable =
     (Boolean(step.commandText) || !isFileRow) &&
@@ -1579,44 +1674,107 @@ function buildStepRowElement(step: AgyStep, isNew = false): HTMLElement {
 
   const inner = document.createElement('div');
   inner.className = 'agy-step-body-inner';
-  const term = document.createElement('pre');
-  term.className = 'step-terminal';
 
-  const firstPart = step.commandText
-    ? step.commandText
-    : step.inputText
-      ? prettyJsonIfPossible(step.inputText)
-      : '';
+  const card = document.createElement('div');
+  card.className = 'step-terminal-card';
+
   const secondPart = step.outputText !== undefined
     ? step.outputText
     : step.pending
       ? 'Running…'
       : '';
 
-  if (firstPart) {
-    const cmdSpan = document.createElement('span');
-    cmdSpan.className = 'step-terminal-cmd';
-    cmdSpan.textContent = firstPart;
-    term.append(cmdSpan);
-    if (secondPart) term.append(document.createTextNode('\n\n'));
-  }
-  if (secondPart) {
-    const outSpan = document.createElement('span');
-    outSpan.className = 'step-terminal-out';
-    outSpan.textContent = secondPart;
-    term.append(outSpan);
+  let outScroll: HTMLDivElement | null = null;
+
+  if (step.commandText) {
+    const cmdBar = document.createElement('div');
+    cmdBar.className = secondPart ? 'step-terminal-cmd-bar has-output' : 'step-terminal-cmd-bar';
+
+    const promptEl = document.createElement('span');
+    promptEl.className = 'step-terminal-prompt';
+    promptEl.textContent = formatPromptPrefix(workdir);
+
+    const cmdPre = document.createElement('pre');
+    cmdPre.className = 'step-terminal-cmd-code';
+    appendHighlightedShellCommand(cmdPre, step.commandText);
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'step-terminal-copy-btn';
+    copyBtn.title = 'Copy command';
+    copyBtn.setAttribute('aria-label', 'Copy command');
+    copyBtn.append(createCopyIconSvg(false));
+    copyBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const rawCmd = step.commandText || '';
+      if (!rawCmd) return;
+      void navigator.clipboard?.writeText(rawCmd).then(() => {
+        copyBtn.classList.add('is-copied');
+        copyBtn.replaceChildren(createCopyIconSvg(true));
+        window.setTimeout(() => {
+          copyBtn.classList.remove('is-copied');
+          copyBtn.replaceChildren(createCopyIconSvg(false));
+        }, 1200);
+      }).catch(() => undefined);
+    });
+
+    cmdBar.append(promptEl, cmdPre, copyBtn);
+    card.append(cmdBar);
+
+    if (secondPart) {
+      outScroll = document.createElement('div');
+      outScroll.className = 'step-terminal-out-scroll';
+      const term = document.createElement('pre');
+      term.className = 'step-terminal';
+      const outSpan = document.createElement('span');
+      outSpan.className = 'step-terminal-out';
+      outSpan.textContent = secondPart;
+      term.append(outSpan);
+      outScroll.append(term);
+      card.append(outScroll);
+    }
+  } else {
+    const firstPart = step.inputText ? prettyJsonIfPossible(step.inputText) : '';
+    outScroll = document.createElement('div');
+    outScroll.className = 'step-terminal-out-scroll';
+    const term = document.createElement('pre');
+    term.className = 'step-terminal';
+    if (firstPart) {
+      const cmdSpan = document.createElement('span');
+      cmdSpan.className = 'step-terminal-cmd';
+      cmdSpan.textContent = firstPart;
+      term.append(cmdSpan);
+      if (secondPart) term.append(document.createTextNode('\n\n'));
+    }
+    if (secondPart) {
+      const outSpan = document.createElement('span');
+      outSpan.className = 'step-terminal-out';
+      outSpan.textContent = secondPart;
+      term.append(outSpan);
+    }
+    outScroll.append(term);
+    card.append(outScroll);
   }
 
-  inner.append(term);
+  inner.append(card);
   body.append(inner);
 
-  body.addEventListener('scroll', () => {
-    updateFadeMasks(body);
-  });
+  if (outScroll) {
+    const scroller = outScroll;
+    scroller.addEventListener('scroll', () => {
+      updateFadeMasks(scroller);
+    });
+  }
 
   body.addEventListener('animationend', () => {
     body.classList.remove('is-opening');
   });
+
+  const syncOutScroll = () => {
+    if (!outScroll) return;
+    if (step.pending) outScroll.scrollTop = outScroll.scrollHeight;
+    updateFadeMasks(outScroll);
+  };
 
   const toggle = () => {
     isOpen = !isOpen;
@@ -1628,11 +1786,12 @@ function buildStepRowElement(step: AgyStep, isNew = false): HTMLElement {
     if (isOpen) {
       body.classList.add('is-opening');
       requestAnimationFrame(() => {
-        if (step.pending) body.scrollTop = body.scrollHeight;
-        updateFadeMasks(body);
+        syncOutScroll();
+        syncScrollButtons();
       });
     } else {
       body.classList.remove('is-opening');
+      requestAnimationFrame(() => syncScrollButtons());
     }
   };
 
@@ -1648,8 +1807,7 @@ function buildStepRowElement(step: AgyStep, isNew = false): HTMLElement {
 
   if (isOpen) {
     requestAnimationFrame(() => {
-      if (step.pending) body.scrollTop = body.scrollHeight;
-      updateFadeMasks(body);
+      syncOutScroll();
     });
   }
 
@@ -1687,7 +1845,7 @@ function buildToolGroupElement(
   for (const step of block.steps) {
     const isNew = animateNew && !renderedStepKeys.has(step.key);
     renderedStepKeys.add(step.key);
-    stepList.append(buildStepRowElement(step, isNew));
+    stepList.append(buildStepRowElement(step, isNew, job.workdir));
   }
 
   if (isLiveTail && !isPending) {

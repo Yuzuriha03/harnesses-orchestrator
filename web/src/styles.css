@@ -1514,21 +1514,21 @@
   }
 
   .agy-collapsible-content.has-top,
-  .agy-step-body.has-top {
-    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 10%, black 100%);
-    mask-image: linear-gradient(to bottom, transparent 0%, black 10%, black 100%);
+  .step-terminal-out-scroll.has-top {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 12%, black 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, black 12%, black 100%);
   }
 
   .agy-collapsible-content.has-bottom,
-  .agy-step-body.has-bottom {
-    -webkit-mask-image: linear-gradient(to bottom, black 0%, black 90%, transparent 100%);
-    mask-image: linear-gradient(to bottom, black 0%, black 90%, transparent 100%);
+  .step-terminal-out-scroll.has-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, black 0%, black 88%, transparent 100%);
+    mask-image: linear-gradient(to bottom, black 0%, black 88%, transparent 100%);
   }
 
   .agy-collapsible-content.has-top.has-bottom,
-  .agy-step-body.has-top.has-bottom {
-    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 10%, black 90%, transparent 100%);
-    mask-image: linear-gradient(to bottom, transparent 0%, black 10%, black 90%, transparent 100%);
+  .step-terminal-out-scroll.has-top.has-bottom {
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 12%, black 88%, transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, black 12%, black 88%, transparent 100%);
   }
 
   .agy-step-list {
@@ -1711,23 +1711,120 @@
 
   .agy-step-body {
     padding-inline-start: 12px;
-    max-block-size: 320px;
-    overflow-y: auto;
-    overflow-x: hidden;
-    overscroll-behavior: auto;
+    overflow: visible;
   }
 
   .agy-step-body-inner {
-    padding: 4px 0 4px 8px;
+    padding: 4px 0 6px 8px;
+  }
+
+  .step-terminal-card {
+    border: 1px solid var(--hairline);
+    border-radius: 10px;
+    background: color-mix(in srgb, #000 32%, var(--bg-primary));
+    overflow: hidden;
+    font: 12px/1.6 var(--font-mono);
+  }
+
+  :root[data-theme="light"] .step-terminal-card {
+    background: var(--bg-secondary);
+  }
+
+  .step-terminal-cmd-bar {
+    position: relative;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 10px 14px;
+  }
+
+  .step-terminal-cmd-bar.has-output {
+    border-block-end: 1px solid var(--hairline);
+  }
+
+  .step-terminal-prompt {
+    flex-shrink: 0;
+    color: var(--text-tertiary);
+    user-select: none;
+    white-space: nowrap;
+  }
+
+  .step-terminal-cmd-code {
+    margin: 0;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    color: var(--text-primary);
+    font: inherit;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-block-size: 140px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: auto;
+    padding-inline-end: 26px;
+  }
+
+  .step-terminal-copy-btn {
+    position: absolute;
+    inset-block-start: 7px;
+    inset-inline-end: 8px;
+    inline-size: 26px;
+    block-size: 26px;
+    padding: 0;
+    border: 1px solid var(--hairline);
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--bg-secondary) 88%, transparent);
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 120ms ease, color 120ms ease, background-color 120ms ease;
+  }
+
+  .step-terminal-cmd-bar:hover .step-terminal-copy-btn,
+  .step-terminal-cmd-bar:focus-within .step-terminal-copy-btn,
+  .step-terminal-copy-btn.is-copied {
+    opacity: 1;
+  }
+
+  .step-terminal-copy-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-tertiary);
+  }
+
+  .step-terminal-copy-btn.is-copied {
+    color: var(--tone-success);
+  }
+
+  /* Lightweight AGY-style shell syntax colors */
+  .sh-cmd { color: #e5c07b; }
+  .sh-kw { color: #56b6c2; }
+  .sh-num { color: #c678dd; }
+  .sh-str { color: #98c379; }
+  .sh-var { color: #e2e8f0; }
+  .sh-comment { color: var(--text-tertiary); }
+
+  :root[data-theme="light"] .sh-cmd { color: #9a6700; }
+  :root[data-theme="light"] .sh-kw { color: #0550ae; }
+  :root[data-theme="light"] .sh-num { color: #8250df; }
+  :root[data-theme="light"] .sh-str { color: #116329; }
+  :root[data-theme="light"] .sh-var { color: var(--text-primary); }
+
+  .step-terminal-out-scroll {
+    max-block-size: 260px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: auto;
+    touch-action: pan-y;
+    scrollbar-gutter: stable;
   }
 
   .step-terminal {
     margin: 0;
-    padding: 10px 14px;
-    border: 1px solid var(--hairline);
-    border-radius: var(--radius-sm);
-    background: color-mix(in srgb, #000 30%, var(--bg-primary));
-    font: 11.5px/1.55 var(--font-mono);
+    padding: 11px 14px;
+    font: inherit;
     white-space: pre-wrap;
     word-break: break-word;
     overflow-x: auto;
