@@ -2837,8 +2837,13 @@ function isModelDetectedLocally(m: ModelProfile): boolean {
 }
 
 function isModelVisible(cfg: UserConfig, m: ModelProfile): boolean {
-  if (isModelManual(m)) return true;
   const harness = cfg.harnesses[m.harness];
+  // Models whose harness is missing or hidden (e.g. an undetected built-in CLI
+  // that was added then hidden again) stay hidden even if flagged userAdded.
+  if (!harness || !isHarnessVisible(harness)) {
+    return isModelReferencedAsDefault(cfg, m.id);
+  }
+  if (isModelManual(m)) return true;
   if (!harness || !isHarnessVisible(harness) || !harness.enabled) {
     return isModelReferencedAsDefault(cfg, m.id);
   }
@@ -3341,6 +3346,13 @@ function renderHarnessesEditor(cfg: UserConfig): void {
           h.command = undefined;
           h.extraArgs = undefined;
           h.env = undefined;
+          // Revert models that were flagged userAdded when this built-in CLI
+          // was added via "+ Add", so they no longer count as manual entries.
+          for (const m of cfg.models) {
+            if (m.harness === h.id && STOCK_MODEL_KEYS.has(`${m.id}\0${m.harness}\0${m.model}`)) {
+              m.userAdded = undefined;
+            }
+          }
         } else {
           delete cfg.harnesses[h.id];
         }
