@@ -85,6 +85,11 @@ export interface JobSummary {
   conversation_title?: string | null;
   role?: "execution" | "advisor" | null;
   agent_name?: string | null;
+  run_started_at_ms?: number | null;
+  first_token_at_ms?: number | null;
+  ttft_ms?: number | null;
+  output_tps?: number | null;
+  cache_hit_pct?: number | null;
 }
 
 export interface JobDetail extends JobSummary {

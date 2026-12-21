@@ -36,6 +36,7 @@ import {
   redactTextSecrets,
 } from "./history.ts";
 import { probeHarnesses } from "./probe.ts";
+import { computeUsageAnalytics } from "./usage-analytics.ts";
 import { discoverModels, type ModelDiscoveryResult } from "./model-discovery.ts";
 import type {
   JobSummary,
@@ -2005,6 +2006,27 @@ export class OrchestratorServer {
     return textResult(formatJsonText(structured), structured);
   }
 
+  private appUsageAnalytics(args: Record<string, unknown>): ToolResult {
+    const range =
+      typeof args.range === "string" && args.range.trim()
+        ? args.range.trim()
+        : "all";
+    const conversationId =
+      typeof args.conversation_id === "string" &&
+      args.conversation_id.trim()
+        ? args.conversation_id.trim()
+        : undefined;
+    const analytics = computeUsageAnalytics(
+      [...this.manager.jobs.values()],
+      {
+        range,
+        conversation_id: conversationId,
+        now_ms: this.manager.nowMs(),
+      },
+    ) as unknown as Record<string, unknown>;
+    return textResult(formatJsonText(analytics), analytics);
+  }
+
   private appSelectJob(args: Record<string, unknown>): ToolResult {
     const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
     if (!jobId) {
@@ -2745,6 +2767,8 @@ export class OrchestratorServer {
           return this.openMonitor();
         case "app_list_jobs":
           return this.appListJobs();
+        case "app_usage_analytics":
+          return this.appUsageAnalytics(args);
         case "app_get_job":
           return this.appGetJob(args);
         case "app_cancel_job":

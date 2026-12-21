@@ -18,6 +18,9 @@
             <button type="button" id="tab-workers" class="main-tab" role="tab" aria-selected="true" tabindex="0">
               Workers
             </button>
+            <button type="button" id="tab-usage" class="main-tab" role="tab" aria-selected="false" tabindex="-1">
+              Usage
+            </button>
             <button type="button" id="tab-settings" class="main-tab" role="tab" aria-selected="false" tabindex="-1">
               Settings
             </button>
@@ -192,7 +195,30 @@
                       </div>
                     </div>
                   </div>
-                  <button type="button" id="jump-bottom-btn" class="jump-bottom" hidden>↓ Latest</button>
+                  <button
+                    type="button"
+                    id="jump-top-btn"
+                    class="jump-scroll-btn jump-top"
+                    title="Scroll to oldest"
+                    aria-label="Scroll to oldest"
+                    hidden
+                  >
+                    <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M8 12.75v-9.5M4.25 7L8 3.25 11.75 7"></path>
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    id="jump-bottom-btn"
+                    class="jump-scroll-btn jump-bottom"
+                    title="Scroll to latest"
+                    aria-label="Scroll to latest"
+                    hidden
+                  >
+                    <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M8 3.25v9.5M4.25 9L8 12.75 11.75 9"></path>
+                    </svg>
+                  </button>
                 </div>
 
                 <!-- AGY Two-Tier Rounded Composer Dock -->
@@ -238,6 +264,80 @@
                 </div>
               </div>
             </section>
+          </div>
+        </div>
+
+        <!-- Usage Analytics Tab Panel (External CLI workers only) -->
+        <div id="panel-usage" class="tabpanel" role="tabpanel" aria-labelledby="tab-usage" hidden>
+          <div class="usage-scroll">
+            <div class="usage-inner">
+              <div class="usage-top-bar">
+                <div class="usage-title-group">
+                  <h2 class="section-heading">Usage</h2>
+                  <span class="usage-scope-note">External CLI workers · separate from Antigravity quota</span>
+                </div>
+                <div class="usage-range-group" role="group" aria-label="Time range">
+                  <button type="button" class="usage-range-btn" data-range="24h" aria-pressed="false">24h</button>
+                  <button type="button" class="usage-range-btn" data-range="7d" aria-pressed="false">7d</button>
+                  <button type="button" class="usage-range-btn" data-range="30d" aria-pressed="false">30d</button>
+                  <button type="button" class="usage-range-btn" data-range="all" aria-pressed="true">All</button>
+                </div>
+              </div>
+
+              <div id="usage-kpi-grid" class="usage-kpi-grid" aria-label="Summary metrics">
+                <div class="usage-kpi-tile">
+                  <span class="usage-kpi-label">Total tokens</span>
+                  <span id="usage-kpi-tokens" class="usage-kpi-value mono">—</span>
+                  <span id="usage-kpi-tokens-sub" class="usage-kpi-sub">No runs recorded</span>
+                </div>
+                <div class="usage-kpi-tile">
+                  <span class="usage-kpi-label">Cache hit</span>
+                  <span id="usage-kpi-cache" class="usage-kpi-value mono">—</span>
+                  <span id="usage-kpi-cache-sub" class="usage-kpi-sub">—</span>
+                </div>
+                <div class="usage-kpi-tile">
+                  <span class="usage-kpi-label">Avg speed</span>
+                  <span id="usage-kpi-tps" class="usage-kpi-value mono">—</span>
+                  <span id="usage-kpi-tps-sub" class="usage-kpi-sub">—</span>
+                </div>
+                <div class="usage-kpi-tile">
+                  <span class="usage-kpi-label">Avg TTFT</span>
+                  <span id="usage-kpi-ttft" class="usage-kpi-value mono">—</span>
+                  <span id="usage-kpi-ttft-sub" class="usage-kpi-sub">—</span>
+                </div>
+              </div>
+
+              <div id="usage-empty" class="empty-state" hidden>
+                <p class="empty-title">No external worker runs in this range</p>
+                <p class="empty-hint">Token counts, cache hit rate, TTFT, and generation speed will appear here as external CLI workers run.</p>
+              </div>
+
+              <div id="usage-content" class="usage-sections">
+                <section class="pref-section" aria-label="Usage by model">
+                  <div class="pref-section-head">
+                    <h3 class="pref-heading">By Model</h3>
+                    <span id="usage-models-summary" class="usage-section-meta"></span>
+                  </div>
+                  <div id="usage-models-list" class="usage-flat-list"></div>
+                </section>
+
+                <section class="pref-section" aria-label="Usage by main conversation">
+                  <div class="pref-section-head">
+                    <h3 class="pref-heading">By Main Conversation</h3>
+                    <span id="usage-convs-summary" class="usage-section-meta"></span>
+                  </div>
+                  <div id="usage-convs-list" class="usage-flat-list"></div>
+                </section>
+
+                <section class="pref-section" aria-label="Recent worker runs">
+                  <div class="pref-section-head">
+                    <h3 class="pref-heading">Recent Runs</h3>
+                    <span id="usage-runs-summary" class="usage-section-meta"></span>
+                  </div>
+                  <div id="usage-runs-list" class="usage-flat-list"></div>
+                </section>
+              </div>
+            </div>
           </div>
         </div>
 

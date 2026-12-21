@@ -567,6 +567,26 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     _meta: APP_ONLY_META,
   },
   {
+    name: "app_usage_analytics",
+    description:
+      "App-only tool: aggregate per-job TTFT, TPS, cache-hit, token usage, and elapsed-time analytics by model and conversation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        range: {
+          type: "string",
+          enum: ["all", "24h", "7d", "30d"],
+          description: "Optional time window filter relative to now. Defaults to 'all'.",
+        },
+        conversation_id: {
+          type: "string",
+          description: "Optional conversation id filter.",
+        },
+      },
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
     name: "app_select_job",
     description:
       "App-only tool: focus a specific worker job_id in the Workers Monitor side pane.",

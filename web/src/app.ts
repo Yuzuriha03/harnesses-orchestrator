@@ -77,6 +77,11 @@ interface JobSummary {
   conversation_title?: string | null;
   role?: 'execution' | 'advisor' | null;
   agent_name?: string | null;
+  run_started_at_ms?: number | null;
+  first_token_at_ms?: number | null;
+  ttft_ms?: number | null;
+  output_tps?: number | null;
+  cache_hit_pct?: number | null;
 }
 
 interface JobDetail extends JobSummary {
@@ -177,8 +182,94 @@ interface ModelDiscoveryResult {
   harnesses: HarnessDiscoverySummary[];
 }
 
-type MainTab = 'workers' | 'settings';
+type MainTab = 'workers' | 'usage' | 'settings';
+type UsageRange = 'all' | '24h' | '7d' | '30d';
 type RailViewMode = 'tree' | 'list';
+
+interface UsageAnalyticsTotals {
+  job_count: number;
+  active_count: number;
+  done_count: number;
+  error_count: number;
+  cancelled_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cache_hit_pct: number | null;
+  avg_ttft_ms: number | null;
+  median_ttft_ms: number | null;
+  avg_tps: number | null;
+  tps_sample_count: number;
+  ttft_sample_count: number;
+  total_elapsed_seconds: number;
+}
+
+interface UsageModelRow {
+  key: string;
+  harness_id: string;
+  backend: string;
+  model: string;
+  job_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  cache_hit_pct: number | null;
+  avg_ttft_ms: number | null;
+  avg_tps: number | null;
+  total_elapsed_seconds: number;
+}
+
+interface UsageWorkerRun {
+  job_id: string;
+  agent_name: string | null;
+  label: string | null;
+  role: 'execution' | 'advisor' | null;
+  harness_id: string;
+  backend: string;
+  model: string;
+  status: string;
+  started_at_ms: number;
+  elapsed_seconds: number;
+  ttft_ms: number | null;
+  output_tps: number | null;
+  cache_hit_pct: number | null;
+  usage: JobUsage | null;
+  conversation_id?: string | null;
+  conversation_title?: string | null;
+}
+
+interface UsageConversationRow {
+  group_key: string;
+  conversation_id: string | null;
+  conversation_title: string | null;
+  workdir: string | null;
+  job_count: number;
+  exec_count: number;
+  advisor_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  total_tokens: number;
+  cache_hit_pct: number | null;
+  avg_ttft_ms: number | null;
+  avg_tps: number | null;
+  total_elapsed_seconds: number;
+  last_activity_ms: number;
+  workers: UsageWorkerRun[];
+}
+
+interface UsageAnalyticsResponse {
+  range: UsageRange;
+  generated_at_ms: number;
+  totals: UsageAnalyticsTotals;
+  by_model: UsageModelRow[];
+  by_conversation: UsageConversationRow[];
+  recent_runs: UsageWorkerRun[];
+}
 
 const ACTIVE_POLL_MS = 850;
 const IDLE_POLL_MS = 3000;
@@ -195,6 +286,7 @@ let loadedEvents: StreamEvent[] = [];
 let nextSeq = 0;
 let searchQuery = '';
 let autoFollow = true;
+let lastTimelineScrollTop = 0;
 let pollTimer: number | null = null;
 let pollingInFlight = false;
 let canSendChat = false;
@@ -212,6 +304,10 @@ let discoveryLoaded = false;
 let settingsRendered = false;
 let settingsMetaLoaded = false;
 let settingsLoadSeq = 0;
+let usageRange: UsageRange = 'all';
+let usageLoadSeq = 0;
+let lastUsageAnalytics: UsageAnalyticsResponse | null = null;
+const openUsageConvKeys = new Set<string>();
 let discoveredModels: DiscoveredModel[] = [];
 let discoveredHarnesses: HarnessDiscoverySummary[] = [];
 let discoverHarnessFilter = 'all';
@@ -227,9 +323,28 @@ let liveScroll = { key: '', pinned: true, top: 0 };
 
 const el = {
   tabWorkers: document.getElementById('tab-workers') as HTMLButtonElement,
+  tabUsage: document.getElementById('tab-usage') as HTMLButtonElement,
   tabSettings: document.getElementById('tab-settings') as HTMLButtonElement,
   panelWorkers: document.getElementById('panel-workers') as HTMLDivElement,
+  panelUsage: document.getElementById('panel-usage') as HTMLDivElement,
   panelSettings: document.getElementById('panel-settings') as HTMLDivElement,
+  usageRangeBtns: Array.from(document.querySelectorAll<HTMLButtonElement>('.usage-range-btn')),
+  usageKpiTokens: document.getElementById('usage-kpi-tokens') as HTMLSpanElement,
+  usageKpiTokensSub: document.getElementById('usage-kpi-tokens-sub') as HTMLSpanElement,
+  usageKpiCache: document.getElementById('usage-kpi-cache') as HTMLSpanElement,
+  usageKpiCacheSub: document.getElementById('usage-kpi-cache-sub') as HTMLSpanElement,
+  usageKpiTps: document.getElementById('usage-kpi-tps') as HTMLSpanElement,
+  usageKpiTpsSub: document.getElementById('usage-kpi-tps-sub') as HTMLSpanElement,
+  usageKpiTtft: document.getElementById('usage-kpi-ttft') as HTMLSpanElement,
+  usageKpiTtftSub: document.getElementById('usage-kpi-ttft-sub') as HTMLSpanElement,
+  usageEmpty: document.getElementById('usage-empty') as HTMLDivElement,
+  usageContent: document.getElementById('usage-content') as HTMLDivElement,
+  usageModelsSummary: document.getElementById('usage-models-summary') as HTMLSpanElement,
+  usageModelsList: document.getElementById('usage-models-list') as HTMLDivElement,
+  usageConvsSummary: document.getElementById('usage-convs-summary') as HTMLSpanElement,
+  usageConvsList: document.getElementById('usage-convs-list') as HTMLDivElement,
+  usageRunsSummary: document.getElementById('usage-runs-summary') as HTMLSpanElement,
+  usageRunsList: document.getElementById('usage-runs-list') as HTMLDivElement,
   topbarDivider: document.getElementById('topbar-divider') as HTMLSpanElement,
   topbarJobTitle: document.getElementById('topbar-job-title') as HTMLSpanElement,
   refreshBtn: document.getElementById('refresh-btn') as HTMLButtonElement,
@@ -279,6 +394,7 @@ const el = {
   responseMetaTail: document.getElementById('response-meta-tail') as HTMLSpanElement,
   timelinePane: document.getElementById('timeline-pane') as HTMLDivElement,
   eventStream: document.getElementById('event-stream') as HTMLDivElement,
+  jumpTopBtn: document.getElementById('jump-top-btn') as HTMLButtonElement,
   jumpBottomBtn: document.getElementById('jump-bottom-btn') as HTMLButtonElement,
   steerBar: document.getElementById('steer-bar') as HTMLDivElement,
   steerLinksRow: document.getElementById('steer-links-row') as HTMLDivElement,
@@ -403,12 +519,33 @@ function formatRelativeTime(tsMs: number): string {
   return `${d}d ago`;
 }
 
-function formatTokens(usage?: JobUsage | null): string {
+function formatCompactNumber(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+function formatTtft(ms?: number | null): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function formatTps(tps?: number | null): string {
+  if (typeof tps !== 'number' || !Number.isFinite(tps) || tps <= 0) return '';
+  return `${tps.toFixed(1)} tok/s`;
+}
+
+function formatTokens(usage?: JobUsage | null, cacheHitPct?: number | null): string {
   if (!usage) return '';
   const total = usage.total_tokens ?? ((usage.input_tokens ?? 0) + (usage.output_tokens ?? 0));
   if (!total) return '';
-  const fmt = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
-  return `${fmt(total)} tok`;
+  const base = `${formatCompactNumber(total)} tok`;
+  if (typeof cacheHitPct === 'number' && Number.isFinite(cacheHitPct) && cacheHitPct > 0) {
+    return `${base} (${cacheHitPct.toFixed(0)}% cache)`;
+  }
+  return base;
 }
 
 function backendLabel(backend: string): string {
@@ -1567,7 +1704,6 @@ function buildToolGroupElement(
   return buildCollapsible({
     key: `group:${block.key}`,
     defaultOpen,
-    maxHeight: 500,
     testId: isLiveTail ? 'tool-group-live' : 'tool-group',
     className: isLiveTail ? 'agy-tool-group is-live' : 'agy-tool-group',
     triggerContent: (open) => {
@@ -1589,30 +1725,12 @@ function buildToolGroupElement(
       return nodes;
     },
     body: stepList,
-    onContentEl: (contentEl) => {
-      if (!isLiveTail) return;
-      contentEl.addEventListener('scroll', () => {
-        liveScroll.pinned = contentEl.scrollHeight - contentEl.scrollTop - contentEl.clientHeight < 24;
-        liveScroll.top = contentEl.scrollTop;
-      });
-      requestAnimationFrame(() => {
-        if (liveScroll.key !== scrollKey) {
-          liveScroll.key = scrollKey;
-          liveScroll.pinned = true;
-          liveScroll.top = 0;
-        }
-        if (contentEl.hidden) return;
-        const hasOverflow = contentEl.scrollHeight > contentEl.clientHeight + 2;
-        if (hasOverflow) {
-          if (liveScroll.pinned) {
-            contentEl.scrollTop = contentEl.scrollHeight;
-            liveScroll.top = contentEl.scrollTop;
-          } else {
-            contentEl.scrollTop = liveScroll.top;
-          }
-        }
-        updateFadeMasks(contentEl);
-      });
+    onContentEl: () => {
+      if (isLiveTail && liveScroll.key !== scrollKey) {
+        liveScroll.key = scrollKey;
+        liveScroll.pinned = true;
+        liveScroll.top = 0;
+      }
     },
   });
 }
@@ -1753,10 +1871,14 @@ function updateLiveTimers(job: JobDetail): void {
   }
   if (!isActive) {
     const finishTs = job.finished_at_ms ?? job.started_at_ms + job.elapsed_seconds * 1000;
-    const tok = formatTokens(job.usage);
+    const tok = formatTokens(job.usage, job.cache_hit_pct);
+    const ttft = formatTtft(job.ttft_ms);
+    const tps = formatTps(job.output_tps);
     const metaTail = [
       job.model || null,
       tok || null,
+      ttft ? `TTFT ${ttft}` : null,
+      tps || null,
       formatRelativeTime(finishTs),
     ].filter(Boolean);
     const nextMeta = metaTail.join(' · ');
@@ -1884,20 +2006,6 @@ function renderThread(job: JobDetail, force = false): void {
   }
 
   el.eventStream.replaceChildren(frag);
-  // Synchronously restore live group scroll position & fade masks to prevent 1-frame jump/flicker
-  const liveContent = el.eventStream.querySelector<HTMLElement>('.agy-tool-group.is-live > .agy-collapsible-content');
-  if (liveContent && !liveContent.hidden) {
-    const hasOverflow = liveContent.scrollHeight > liveContent.clientHeight + 2;
-    if (hasOverflow) {
-      if (liveScroll.pinned) {
-        liveContent.scrollTop = liveContent.scrollHeight;
-        liveScroll.top = liveContent.scrollTop;
-      } else {
-        liveContent.scrollTop = liveScroll.top;
-      }
-    }
-    updateFadeMasks(liveContent);
-  }
   renderChangesBar(job, blocks);
 
   // Quiet AGY message action bar below finished response (hidden while still running)
@@ -1905,9 +2013,9 @@ function renderThread(job: JobDetail, force = false): void {
   updateLiveTimers(job);
 
   if (shouldStick) {
-    scrollToBottom();
+    scrollToBottom(false);
   } else {
-    el.jumpBottomBtn.hidden = false;
+    syncScrollButtons();
   }
 }
 
@@ -1939,10 +2047,41 @@ function isNearBottom(node: HTMLElement): boolean {
   return node.scrollHeight - node.scrollTop - node.clientHeight < 48;
 }
 
-function scrollToBottom(): void {
-  el.timelinePane.scrollTop = el.timelinePane.scrollHeight;
+function syncScrollButtons(direction?: 'up' | 'down'): void {
+  const pane = el.timelinePane;
+  const scrollable = pane.scrollHeight > pane.clientHeight + 24;
+  autoFollow = !scrollable || isNearBottom(pane);
+  el.jumpBottomBtn.hidden = autoFollow;
+  if (!scrollable || pane.scrollTop <= 48) {
+    el.jumpTopBtn.hidden = true;
+  } else if (direction === 'up') {
+    el.jumpTopBtn.hidden = false;
+  } else if (direction === 'down') {
+    el.jumpTopBtn.hidden = true;
+  }
+}
+
+function scrollToTop(smooth = false): void {
+  if (smooth && typeof el.timelinePane.scrollTo === 'function') {
+    el.timelinePane.scrollTo({ top: 0, behavior: 'smooth' });
+  } else {
+    el.timelinePane.scrollTop = 0;
+  }
+  lastTimelineScrollTop = 0;
+  el.jumpTopBtn.hidden = true;
+  syncScrollButtons();
+}
+
+function scrollToBottom(smooth = false): void {
+  if (smooth && typeof el.timelinePane.scrollTo === 'function') {
+    el.timelinePane.scrollTo({ top: el.timelinePane.scrollHeight, behavior: 'smooth' });
+  } else {
+    el.timelinePane.scrollTop = el.timelinePane.scrollHeight;
+  }
+  lastTimelineScrollTop = el.timelinePane.scrollTop;
   autoFollow = true;
   el.jumpBottomBtn.hidden = true;
+  el.jumpTopBtn.hidden = true;
 }
 
 async function callAppTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T | null> {
@@ -1971,12 +2110,17 @@ async function callAppTool<T>(name: string, args: Record<string, unknown> = {}):
 function switchTab(next: MainTab): void {
   activeTab = next;
   const isWorkers = next === 'workers';
+  const isUsage = next === 'usage';
+  const isSettings = next === 'settings';
   el.tabWorkers.setAttribute('aria-selected', String(isWorkers));
   el.tabWorkers.tabIndex = isWorkers ? 0 : -1;
-  el.tabSettings.setAttribute('aria-selected', String(!isWorkers));
-  el.tabSettings.tabIndex = !isWorkers ? 0 : -1;
+  el.tabUsage.setAttribute('aria-selected', String(isUsage));
+  el.tabUsage.tabIndex = isUsage ? 0 : -1;
+  el.tabSettings.setAttribute('aria-selected', String(isSettings));
+  el.tabSettings.tabIndex = isSettings ? 0 : -1;
   el.panelWorkers.hidden = !isWorkers;
-  el.panelSettings.hidden = isWorkers;
+  el.panelUsage.hidden = !isUsage;
+  el.panelSettings.hidden = !isSettings;
   el.topbarDivider.hidden = !isWorkers || !selectedDetail;
   el.topbarJobTitle.hidden = !isWorkers || !selectedDetail;
   el.moreActionsMenu.hidden = !isWorkers || !selectedDetail;
@@ -1985,7 +2129,9 @@ function switchTab(next: MainTab): void {
     renderSteerBar(selectedDetail);
   }
 
-  if (!isWorkers) {
+  if (isUsage) {
+    void loadUsageAnalytics();
+  } else if (isSettings) {
     if (currentConfig && !settingsRendered) {
       renderSettings(currentConfig);
     }
@@ -2633,6 +2779,8 @@ async function selectJob(jobId: string): Promise<void> {
     renderedStepKeys.clear();
     liveScroll = { key: '', pinned: true, top: 0 };
     el.eventStream.replaceChildren();
+    lastTimelineScrollTop = 0;
+    el.jumpTopBtn.hidden = true;
     el.jumpBottomBtn.hidden = true;
     el.wtDiffDetails.hidden = true;
     el.changesCardFiles.hidden = true;
@@ -2728,6 +2876,8 @@ async function refreshAll(): Promise<void> {
     }
     if (!switchedViaFocus && selectedJobId && activeTab === 'workers') {
       await refreshSelectedJob();
+    } else if (activeTab === 'usage') {
+      void loadUsageAnalytics();
     }
   } finally {
     pollingInFlight = false;
@@ -3970,6 +4120,307 @@ async function saveConfig(cfg: UserConfig): Promise<void> {
   }
 }
 
+/* ==================== Usage Analytics View ==================== */
+
+function openWorkerFromUsage(jobId: string): void {
+  if (!jobId) return;
+  switchTab('workers');
+  void selectJob(jobId);
+}
+
+function makeUsageRunRow(run: UsageWorkerRun, bordered: boolean): HTMLButtonElement {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = bordered ? 'usage-run-btn usage-run-btn-bordered' : 'usage-run-btn';
+  btn.addEventListener('click', () => openWorkerFromUsage(run.job_id));
+
+  const left = document.createElement('div');
+  left.className = 'usage-run-left';
+
+  const dot = document.createElement('span');
+  dot.className = 'usage-status-dot';
+  dot.dataset.status = run.status || 'done';
+  dot.setAttribute('aria-hidden', 'true');
+
+  const name = document.createElement('span');
+  name.className = 'usage-run-name';
+  name.textContent = run.agent_name || run.label || run.job_id.slice(0, 8);
+
+  left.append(dot, name);
+
+  if (run.role === 'advisor') {
+    const rolePill = document.createElement('span');
+    rolePill.className = 'usage-pill usage-pill-advisor';
+    rolePill.textContent = 'Advisor';
+    left.append(rolePill);
+  }
+
+  const modelSpan = document.createElement('span');
+  modelSpan.className = 'usage-run-model mono';
+  modelSpan.textContent = run.model || run.harness_id;
+  left.append(modelSpan);
+
+  const right = document.createElement('div');
+  right.className = 'usage-metrics-inline mono';
+
+  const totalTok = run.usage
+    ? run.usage.total_tokens ?? ((run.usage.input_tokens ?? 0) + (run.usage.output_tokens ?? 0))
+    : 0;
+  if (totalTok > 0) {
+    const tokEl = document.createElement('span');
+    tokEl.className = 'usage-metric-strong';
+    tokEl.textContent = `${formatCompactNumber(totalTok)} tok`;
+    right.append(tokEl);
+  }
+
+  if (typeof run.cache_hit_pct === 'number' && Number.isFinite(run.cache_hit_pct)) {
+    const cacheEl = document.createElement('span');
+    cacheEl.className = 'usage-pill usage-pill-cache';
+    cacheEl.textContent = `${run.cache_hit_pct.toFixed(0)}% cache`;
+    right.append(cacheEl);
+  }
+
+  const ttft = formatTtft(run.ttft_ms);
+  if (ttft) {
+    const ttftEl = document.createElement('span');
+    ttftEl.textContent = `TTFT ${ttft}`;
+    right.append(ttftEl);
+  }
+
+  const tps = formatTps(run.output_tps);
+  if (tps) {
+    const tpsEl = document.createElement('span');
+    tpsEl.textContent = tps;
+    right.append(tpsEl);
+  }
+
+  const durEl = document.createElement('span');
+  durEl.textContent = formatShortDuration(run.elapsed_seconds);
+  right.append(durEl);
+
+  if (bordered && run.started_at_ms) {
+    const relEl = document.createElement('span');
+    relEl.textContent = formatRelativeTime(run.started_at_ms);
+    right.append(relEl);
+  }
+
+  btn.append(left, right);
+  return btn;
+}
+
+function renderUsageAnalytics(data: UsageAnalyticsResponse): void {
+  lastUsageAnalytics = data;
+  for (const btn of el.usageRangeBtns) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.range === usageRange));
+  }
+
+  const t = data.totals;
+  const hasRuns = t.job_count > 0;
+
+  // KPI Strip
+  el.usageKpiTokens.textContent = hasRuns ? formatCompactNumber(t.total_tokens) : '—';
+  el.usageKpiTokensSub.textContent = hasRuns
+    ? `in ${formatCompactNumber(t.input_tokens)} · out ${formatCompactNumber(t.output_tokens)} · ${t.job_count} run${t.job_count === 1 ? '' : 's'}`
+    : 'No runs recorded';
+
+  el.usageKpiCache.textContent =
+    typeof t.cache_hit_pct === 'number' ? `${t.cache_hit_pct.toFixed(1)}%` : '—';
+  el.usageKpiCacheSub.textContent =
+    t.cache_read_tokens > 0
+      ? `${formatCompactNumber(t.cache_read_tokens)} cached tok`
+      : 'No cache telemetry';
+
+  el.usageKpiTps.textContent =
+    typeof t.avg_tps === 'number' ? `${t.avg_tps.toFixed(1)} tok/s` : '—';
+  el.usageKpiTpsSub.textContent =
+    t.tps_sample_count > 0
+      ? `${t.tps_sample_count} run${t.tps_sample_count === 1 ? '' : 's'} measured`
+      : 'No speed samples';
+
+  const avgTtftStr = formatTtft(t.avg_ttft_ms);
+  const medTtftStr = formatTtft(t.median_ttft_ms);
+  el.usageKpiTtft.textContent = avgTtftStr || '—';
+  el.usageKpiTtftSub.textContent = medTtftStr
+    ? `median ${medTtftStr} (${t.ttft_sample_count})`
+    : 'No TTFT samples';
+
+  el.usageEmpty.hidden = hasRuns;
+  el.usageContent.hidden = !hasRuns;
+  if (!hasRuns) return;
+
+  // By Model
+  el.usageModelsSummary.textContent = `${data.by_model.length} model${data.by_model.length === 1 ? '' : 's'} · ${formatShortDuration(t.total_elapsed_seconds)} total`;
+  el.usageModelsList.replaceChildren();
+  const maxModelTokens = Math.max(1, ...data.by_model.map((m) => m.total_tokens || 0));
+  for (const m of data.by_model) {
+    const row = document.createElement('div');
+    row.className = 'usage-model-row';
+
+    const top = document.createElement('div');
+    top.className = 'usage-row-main';
+
+    const title = document.createElement('div');
+    title.className = 'usage-row-title';
+    const titleText = document.createElement('span');
+    titleText.className = 'usage-row-title-text mono';
+    titleText.textContent = m.model || m.harness_id;
+    const harnessPill = document.createElement('span');
+    harnessPill.className = 'usage-pill';
+    harnessPill.textContent = m.harness_id || m.backend;
+    const runPill = document.createElement('span');
+    runPill.className = 'usage-pill';
+    runPill.textContent = `${m.job_count} run${m.job_count === 1 ? '' : 's'}`;
+    title.append(titleText, harnessPill, runPill);
+
+    const metrics = document.createElement('div');
+    metrics.className = 'usage-metrics-inline mono';
+    const tokStrong = document.createElement('span');
+    tokStrong.className = 'usage-metric-strong';
+    tokStrong.textContent = `${formatCompactNumber(m.total_tokens)} tok`;
+    metrics.append(tokStrong);
+    if (typeof m.cache_hit_pct === 'number') {
+      const cPill = document.createElement('span');
+      cPill.className = 'usage-pill usage-pill-cache';
+      cPill.textContent = `${m.cache_hit_pct.toFixed(1)}% cache`;
+      metrics.append(cPill);
+    }
+    const mTtft = formatTtft(m.avg_ttft_ms);
+    if (mTtft) {
+      const elTtft = document.createElement('span');
+      elTtft.textContent = `TTFT ${mTtft}`;
+      metrics.append(elTtft);
+    }
+    const mTps = formatTps(m.avg_tps);
+    if (mTps) {
+      const elTps = document.createElement('span');
+      elTps.textContent = mTps;
+      metrics.append(elTps);
+    }
+
+    top.append(title, metrics);
+
+    const barTrack = document.createElement('div');
+    barTrack.className = 'usage-bar-track';
+    const barFill = document.createElement('div');
+    barFill.className = 'usage-bar-fill';
+    const pct = m.total_tokens > 0 ? Math.max(3, Math.round((m.total_tokens / maxModelTokens) * 100)) : 0;
+    barFill.style.width = `${pct}%`;
+    barTrack.append(barFill);
+
+    const sub = document.createElement('div');
+    sub.className = 'usage-row-sub mono';
+    const subParts = [
+      `in ${formatCompactNumber(m.input_tokens)}`,
+      `out ${formatCompactNumber(m.output_tokens)}`,
+      m.cache_read_tokens > 0 ? `cache ${formatCompactNumber(m.cache_read_tokens)}` : null,
+      m.reasoning_tokens > 0 ? `reasoning ${formatCompactNumber(m.reasoning_tokens)}` : null,
+      formatShortDuration(m.total_elapsed_seconds),
+    ].filter(Boolean);
+    sub.textContent = subParts.join(' · ');
+
+    row.append(top, barTrack, sub);
+    el.usageModelsList.append(row);
+  }
+
+  // By Main Conversation
+  el.usageConvsSummary.textContent = `${data.by_conversation.length} conversation${data.by_conversation.length === 1 ? '' : 's'}`;
+  el.usageConvsList.replaceChildren();
+  data.by_conversation.forEach((conv, idx) => {
+    const details = document.createElement('details');
+    details.className = 'usage-conv-details';
+    details.open = openUsageConvKeys.has(conv.group_key) || (openUsageConvKeys.size === 0 && idx === 0);
+    details.addEventListener('toggle', () => {
+      if (details.open) openUsageConvKeys.add(conv.group_key);
+      else openUsageConvKeys.delete(conv.group_key);
+    });
+
+    const summary = document.createElement('summary');
+    summary.className = 'usage-conv-summary';
+
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'usage-row-title';
+    const chevron = document.createElement('span');
+    chevron.className = 'usage-conv-chevron';
+    chevron.setAttribute('aria-hidden', 'true');
+    chevron.textContent = '›';
+    const convName = document.createElement('span');
+    convName.className = 'usage-row-title-text';
+    if (conv.conversation_title) {
+      convName.textContent = conv.conversation_title;
+    } else if (conv.conversation_id) {
+      convName.textContent = `Conversation ${conv.conversation_id.slice(0, 8)}`;
+    } else if (conv.workdir) {
+      const base = conv.workdir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || conv.workdir;
+      convName.textContent = `${base} · unlinked`;
+    } else {
+      convName.textContent = 'Unlinked sessions';
+    }
+    titleWrap.append(chevron, convName);
+
+    if (conv.exec_count > 0) {
+      const ep = document.createElement('span');
+      ep.className = 'usage-pill';
+      ep.textContent = `${conv.exec_count} exec`;
+      titleWrap.append(ep);
+    }
+    if (conv.advisor_count > 0) {
+      const ap = document.createElement('span');
+      ap.className = 'usage-pill usage-pill-advisor';
+      ap.textContent = `${conv.advisor_count} advisor`;
+      titleWrap.append(ap);
+    }
+
+    const metrics = document.createElement('div');
+    metrics.className = 'usage-metrics-inline mono';
+    const tokEl = document.createElement('span');
+    tokEl.className = 'usage-metric-strong';
+    tokEl.textContent = `${formatCompactNumber(conv.total_tokens)} tok`;
+    metrics.append(tokEl);
+    if (typeof conv.cache_hit_pct === 'number') {
+      const cp = document.createElement('span');
+      cp.className = 'usage-pill usage-pill-cache';
+      cp.textContent = `${conv.cache_hit_pct.toFixed(0)}% cache`;
+      metrics.append(cp);
+    }
+    const cTps = formatTps(conv.avg_tps);
+    if (cTps) {
+      const tpsEl = document.createElement('span');
+      tpsEl.textContent = cTps;
+      metrics.append(tpsEl);
+    }
+    const durEl = document.createElement('span');
+    durEl.textContent = formatShortDuration(conv.total_elapsed_seconds);
+    metrics.append(durEl);
+
+    summary.append(titleWrap, metrics);
+
+    const workersWrap = document.createElement('div');
+    workersWrap.className = 'usage-conv-workers';
+    for (const w of conv.workers) {
+      workersWrap.append(makeUsageRunRow(w, false));
+    }
+
+    details.append(summary, workersWrap);
+    el.usageConvsList.append(details);
+  });
+
+  // Recent Runs
+  el.usageRunsSummary.textContent = `Latest ${data.recent_runs.length} run${data.recent_runs.length === 1 ? '' : 's'} · click to open`;
+  el.usageRunsList.replaceChildren();
+  for (const run of data.recent_runs) {
+    el.usageRunsList.append(makeUsageRunRow(run, true));
+  }
+}
+
+async function loadUsageAnalytics(): Promise<void> {
+  const seq = ++usageLoadSeq;
+  const data = await callAppTool<UsageAnalyticsResponse>('app_usage_analytics', {
+    range: usageRange,
+  });
+  if (seq !== usageLoadSeq || !data || !data.totals) return;
+  renderUsageAnalytics(data);
+}
+
 /* ==================== Event Wiring ==================== */
 
 document.addEventListener('click', (e) => {
@@ -3986,16 +4437,41 @@ document.addEventListener('keydown', (e) => {
 });
 
 el.tabWorkers.addEventListener('click', () => switchTab('workers'));
+el.tabUsage.addEventListener('click', () => switchTab('usage'));
 el.tabSettings.addEventListener('click', () => switchTab('settings'));
 
-for (const tab of [el.tabWorkers, el.tabSettings]) {
+const tabOrder: MainTab[] = ['workers', 'usage', 'settings'];
+const tabButtons: Record<MainTab, HTMLButtonElement> = {
+  workers: el.tabWorkers,
+  usage: el.tabUsage,
+  settings: el.tabSettings,
+};
+
+for (const tab of [el.tabWorkers, el.tabUsage, el.tabSettings]) {
   tab.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
       e.preventDefault();
-      const next = activeTab === 'workers' ? 'settings' : 'workers';
+      const idx = tabOrder.indexOf(activeTab);
+      const nextIdx =
+        e.key === 'ArrowRight'
+          ? (idx + 1) % tabOrder.length
+          : (idx - 1 + tabOrder.length) % tabOrder.length;
+      const next = tabOrder[nextIdx];
       switchTab(next);
-      (next === 'workers' ? el.tabWorkers : el.tabSettings).focus();
+      tabButtons[next].focus();
     }
+  });
+}
+
+for (const btn of el.usageRangeBtns) {
+  btn.addEventListener('click', () => {
+    const nextRange = btn.dataset.range as UsageRange | undefined;
+    if (!nextRange || nextRange === usageRange) return;
+    usageRange = nextRange;
+    for (const b of el.usageRangeBtns) {
+      b.setAttribute('aria-pressed', String(b.dataset.range === usageRange));
+    }
+    void loadUsageAnalytics();
   });
 }
 
@@ -4034,13 +4510,18 @@ el.copyPromptBtn.addEventListener('click', () => {
 });
 
 el.timelinePane.addEventListener('scroll', () => {
-  autoFollow = isNearBottom(el.timelinePane);
-  if (autoFollow) el.jumpBottomBtn.hidden = true;
+  const top = el.timelinePane.scrollTop;
+  const delta = top - lastTimelineScrollTop;
+  lastTimelineScrollTop = top;
+  const dir = delta < -2 ? 'up' : delta > 2 ? 'down' : undefined;
+  syncScrollButtons(dir);
 });
 
-el.jumpBottomBtn.addEventListener('click', scrollToBottom);
+el.jumpTopBtn.addEventListener('click', () => scrollToTop(true));
+el.jumpBottomBtn.addEventListener('click', () => scrollToBottom(true));
 el.refreshBtn.addEventListener('click', () => {
   if (activeTab === 'settings') void loadSettings({ force: true });
+  else if (activeTab === 'usage') void loadUsageAnalytics();
   else void refreshAll();
 });
 

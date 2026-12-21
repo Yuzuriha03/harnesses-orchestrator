@@ -51,6 +51,8 @@ export interface JobSnapshot {
   role?: "execution" | "advisor" | null;
   agent_name?: string | null;
   origin_sandbox?: SandboxMode;
+  run_started_at_ms?: number | null;
+  first_token_at_ms?: number | null;
 }
 
 export function truncateHistoryText(

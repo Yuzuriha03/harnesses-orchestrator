@@ -85,8 +85,41 @@
     --target-size: 26px;
 
     accent-color: var(--accent-solid);
-    scrollbar-width: thin;
-    scrollbar-color: var(--fallback-scroll-thumb) var(--fallback-scroll-track);
+  }
+
+  @supports not selector(::-webkit-scrollbar) {
+    :root {
+      scrollbar-width: thin;
+      scrollbar-color: var(--fallback-scroll-thumb) var(--fallback-scroll-track);
+    }
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--fallback-scroll-thumb);
+    border-radius: 999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in srgb, var(--text-secondary) 48%, transparent);
+  }
+
+  ::-webkit-scrollbar-button {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+
+  ::-webkit-scrollbar-corner {
+    background: transparent;
   }
 
   :root[data-theme="dark"] {
@@ -543,8 +576,10 @@
   .job-list-scroll {
     flex: 1 1 auto;
     min-block-size: 0;
-    overflow: auto;
-    overscroll-behavior: contain;
+    overflow-y: auto;
+    overflow-x: hidden;
+    touch-action: pan-y;
+    overscroll-behavior-y: contain;
     scrollbar-gutter: stable;
     padding: 4px 10px 16px;
     display: flex;
@@ -1144,8 +1179,10 @@
   .stream-pane {
     flex: 1 1 auto;
     min-block-size: 0;
-    overflow: auto;
-    overscroll-behavior: contain;
+    overflow-y: auto;
+    overflow-x: hidden;
+    touch-action: pan-y;
+    overscroll-behavior-y: contain;
     scrollbar-gutter: stable;
     padding: 22px 28px 24px;
   }
@@ -1195,7 +1232,9 @@
 
   .user-bubble-text.expanded {
     max-block-size: 50dvh;
-    overflow: auto;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: auto;
   }
 
   .user-bubble-meta {
@@ -1463,8 +1502,7 @@
 
   .agy-collapsible-content {
     padding: 2px 0 0 12px;
-    overflow-y: auto;
-    overscroll-behavior: contain;
+    overflow: visible;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -1673,9 +1711,10 @@
 
   .agy-step-body {
     padding-inline-start: 12px;
-    max-block-size: 300px;
+    max-block-size: 320px;
     overflow-y: auto;
-    overscroll-behavior: contain;
+    overflow-x: hidden;
+    overscroll-behavior: auto;
   }
 
   .agy-step-body-inner {
@@ -1692,6 +1731,7 @@
     white-space: pre-wrap;
     word-break: break-word;
     overflow-x: auto;
+    touch-action: pan-x pan-y;
   }
 
   .step-terminal-cmd {
@@ -1890,7 +1930,8 @@
     padding: 4px;
     max-block-size: 300px;
     overflow-y: auto;
-    overscroll-behavior: contain;
+    overflow-x: hidden;
+    overscroll-behavior: auto;
     display: flex;
     flex-direction: column;
     gap: 1px;
@@ -1998,20 +2039,38 @@
     word-break: break-word;
   }
 
-  .jump-bottom {
+  .jump-scroll-btn {
     position: absolute;
-    inset-block-end: 14px;
-    inset-inline-end: 20px;
+    inset-inline-start: 50%;
+    transform: translateX(-50%);
+    inline-size: 32px;
+    block-size: 32px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     border: 1px solid var(--border-primary);
     background: var(--bg-secondary);
-    color: var(--text-primary);
-    padding: 5px 12px;
-    min-block-size: 28px;
-    border-radius: var(--radius-pill);
-    font-size: 12px;
-    font-weight: 500;
+    color: var(--text-secondary);
+    border-radius: 50%;
     cursor: pointer;
-    box-shadow: 0 4px 16px color-mix(in srgb, black 26%, transparent);
+    box-shadow: 0 2px 10px color-mix(in srgb, black 28%, transparent);
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+    z-index: 4;
+  }
+
+  .jump-top {
+    inset-block-start: 12px;
+  }
+
+  .jump-bottom {
+    inset-block-end: 12px;
+  }
+
+  .jump-scroll-btn:hover {
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    border-color: color-mix(in srgb, var(--text-secondary) 35%, transparent);
   }
 
   /* ==================== AGY Two-Tier Rounded Bottom Composer ==================== */
@@ -2161,8 +2220,10 @@
   .settings-scroll {
     flex: 1 1 auto;
     min-block-size: 0;
-    overflow: auto;
-    overscroll-behavior: contain;
+    overflow-y: auto;
+    overflow-x: hidden;
+    touch-action: pan-y;
+    overscroll-behavior-y: contain;
     scrollbar-gutter: stable;
     padding: 24px 24px 48px;
   }
@@ -2734,8 +2795,9 @@
     margin: 0;
     padding: 4px;
     max-block-size: 260px;
-    overflow: auto;
-    overscroll-behavior: contain;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: auto;
     scrollbar-gutter: stable;
     display: flex;
     flex-direction: column;
@@ -2845,6 +2907,368 @@
     color: var(--text-tertiary);
     max-inline-size: 300px;
     margin-inline: auto;
+  }
+
+  /* ==================== Usage Analytics Tab ==================== */
+
+  .usage-scroll {
+    flex: 1;
+    min-block-size: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    touch-action: pan-y;
+    overscroll-behavior-y: contain;
+    scrollbar-gutter: stable;
+    padding: 20px 24px 40px;
+  }
+
+  .usage-inner {
+    max-inline-size: 840px;
+    margin-inline: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  .usage-top-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 16px;
+  }
+
+  .usage-title-group {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .usage-scope-note {
+    font-size: 12px;
+    color: var(--text-tertiary);
+  }
+
+  .usage-range-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-secondary);
+    border: 1px solid var(--hairline);
+  }
+
+  .usage-range-btn {
+    border: 0;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 4px 9px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .usage-range-btn:hover {
+    color: var(--text-primary);
+    background: var(--surface-hover);
+  }
+
+  .usage-range-btn[aria-pressed='true'] {
+    color: var(--text-primary);
+    background: var(--surface-active);
+    font-weight: 600;
+  }
+
+  .usage-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  @media (max-width: 640px) {
+    .usage-scroll {
+      padding: 16px 14px 32px;
+    }
+
+    .usage-kpi-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  .usage-kpi-tile {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 12px 14px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--hairline);
+    background: var(--bg-secondary);
+    min-inline-size: 0;
+  }
+
+  .usage-kpi-label {
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    color: var(--text-tertiary);
+    text-transform: uppercase;
+  }
+
+  .usage-kpi-value {
+    font-size: 20px;
+    font-weight: 600;
+    line-height: 1.2;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .usage-kpi-sub {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .usage-sections {
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+  }
+
+  .usage-section-meta {
+    font-size: 11.5px;
+    color: var(--text-tertiary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .usage-flat-list {
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--hairline);
+  }
+
+  .usage-model-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 4px;
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  .usage-row-main {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 6px 12px;
+  }
+
+  .usage-row-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-inline-size: 0;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-primary);
+  }
+
+  .usage-row-title-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .usage-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    background: var(--surface-active);
+    white-space: nowrap;
+  }
+
+  .usage-pill-cache {
+    color: var(--tone-success);
+    background: color-mix(in srgb, var(--tone-success) 12%, transparent);
+  }
+
+  .usage-pill-advisor {
+    color: var(--tone-info);
+    background: color-mix(in srgb, var(--tone-info) 12%, transparent);
+  }
+
+  .usage-metrics-inline {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 12px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .usage-metric-strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .usage-bar-track {
+    block-size: 4px;
+    inline-size: 100%;
+    border-radius: var(--radius-pill);
+    background: var(--surface-active);
+    overflow: hidden;
+  }
+
+  .usage-bar-fill {
+    block-size: 100%;
+    border-radius: var(--radius-pill);
+    background: var(--tone-info);
+    transition: width 160ms ease;
+  }
+
+  .usage-row-sub {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+    font-size: 11.5px;
+    color: var(--text-tertiary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .usage-conv-details {
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  .usage-conv-summary {
+    list-style: none;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 12px;
+    padding: 10px 4px;
+    cursor: pointer;
+    border-radius: var(--radius-xs);
+    transition: background-color 120ms ease;
+  }
+
+  .usage-conv-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .usage-conv-summary:hover {
+    background: var(--surface-hover);
+  }
+
+  .usage-conv-chevron {
+    display: inline-block;
+    font-size: 12px;
+    color: var(--text-tertiary);
+    transition: transform 140ms ease;
+  }
+
+  .usage-conv-details[open] .usage-conv-chevron {
+    transform: rotate(90deg);
+  }
+
+  .usage-conv-workers {
+    display: flex;
+    flex-direction: column;
+    padding: 0 0 8px 18px;
+    gap: 2px;
+  }
+
+  .usage-run-btn {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px 12px;
+    padding: 7px 8px;
+    border-radius: var(--radius-xs);
+    cursor: pointer;
+    transition: background-color 120ms ease;
+  }
+
+  .usage-run-btn:hover {
+    background: var(--surface-hover);
+  }
+
+  .usage-run-btn-bordered {
+    border-radius: 0;
+    padding: 9px 6px;
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  .usage-run-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-inline-size: 0;
+    flex: 1 1 220px;
+  }
+
+  .usage-run-name {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .usage-run-model {
+    font-size: 11.5px;
+    color: var(--text-tertiary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .usage-status-dot {
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--text-tertiary);
+  }
+
+  .usage-status-dot[data-status='done'] {
+    background: var(--tone-success);
+  }
+
+  .usage-status-dot[data-status='running'],
+  .usage-status-dot[data-status='queued'] {
+    background: var(--tone-info);
+  }
+
+  .usage-status-dot[data-status='error'] {
+    background: var(--tone-danger);
+  }
+
+  .usage-status-dot[data-status='cancelled'] {
+    background: var(--tone-warning);
   }
 }
 

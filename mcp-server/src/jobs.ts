@@ -34,6 +34,10 @@ import {
   type JobSnapshot,
 } from "./history.ts";
 import { mergeUsage } from "./usage.ts";
+import {
+  computeJobTelemetry,
+  isSubstantiveEventKind,
+} from "./usage-analytics.ts";
 
 export const MAX_PENDING_FOLLOWUPS = 10;
 
@@ -92,10 +96,12 @@ export class Job implements StreamSink {
   readonly order: number;
 
   worktree: string | null;
-  status: JobStatus = "queued";
+  private _status: JobStatus = "queued";
   session_id: string | null = null;
   started_at_ms: number;
   finished_at_ms: number | null = null;
+  run_started_at_ms: number | null = null;
+  first_token_at_ms: number | null = null;
   final_output: string | null = null;
   error: string | null = null;
   exit_code: number | null = null;
@@ -156,6 +162,21 @@ export class Job implements StreamSink {
     });
   }
 
+  get status(): JobStatus {
+    return this._status;
+  }
+
+  set status(value: JobStatus) {
+    if (
+      value === "running" &&
+      this.run_started_at_ms === null &&
+      !this.from_history
+    ) {
+      this.run_started_at_ms = this.now();
+    }
+    this._status = value;
+  }
+
   resolveDone(): void {
     this.resolveDoneFn();
   }
@@ -185,6 +206,13 @@ export class Job implements StreamSink {
     this.events.push(event);
     if (this.events.length > MAX_EVENTS_PER_JOB) {
       this.events.splice(0, this.events.length - MAX_EVENTS_PER_JOB);
+    }
+    if (
+      this.status === "running" &&
+      this.first_token_at_ms === null &&
+      isSubstantiveEventKind(kind)
+    ) {
+      this.first_token_at_ms = now;
     }
     this.last_activity = makeActivity(safeTitle, clipped);
     this.last_event_at_ms = now;
@@ -234,6 +262,18 @@ export class Job implements StreamSink {
   summary(now: number = this.now()): JobSummary {
     const endMs = this.finished_at_ms ?? now;
     const elapsedSeconds = Math.max(0, (endMs - this.started_at_ms) / 1000);
+    const telemetry = computeJobTelemetry(
+      {
+        backend: this.backend,
+        started_at_ms: this.started_at_ms,
+        run_started_at_ms: this.run_started_at_ms,
+        first_token_at_ms: this.first_token_at_ms,
+        finished_at_ms: this.finished_at_ms,
+        events: this.events,
+        usage: this.usage,
+      },
+      now,
+    );
     return {
       job_id: this.job_id,
       label: this.label,
@@ -266,6 +306,11 @@ export class Job implements StreamSink {
       conversation_title: this.conversation_title,
       role: this.role,
       agent_name: this.agent_name,
+      run_started_at_ms: this.run_started_at_ms,
+      first_token_at_ms: this.first_token_at_ms,
+      ttft_ms: telemetry.ttft_ms,
+      output_tps: telemetry.output_tps,
+      cache_hit_pct: telemetry.cache_hit_pct,
     };
   }
 
@@ -325,7 +370,43 @@ export class Job implements StreamSink {
       ...(this.originSandbox !== undefined
         ? { origin_sandbox: this.originSandbox }
         : {}),
+      run_started_at_ms: this.run_started_at_ms,
+      first_token_at_ms: this.first_token_at_ms,
     };
+  }
+}
+
+export function hydrateHistoryJob(job: Job, snapshot: JobSnapshot): void {
+  job.status = snapshot.status;
+  job.finished_at_ms = snapshot.finished_at_ms ?? null;
+  job.final_output = snapshot.final_output ?? null;
+  job.error = snapshot.error ?? null;
+  job.session_id = snapshot.session_id ?? null;
+  job.usage = snapshot.usage ? { ...snapshot.usage } : null;
+  job.steered_to_job_id = snapshot.steered_to_job_id ?? null;
+  job.steered_from_job_id = snapshot.steered_from_job_id ?? null;
+  job.last_activity = snapshot.last_activity ?? "Restored from history";
+  job.last_event_at_ms =
+    typeof snapshot.last_event_at_ms === "number"
+      ? snapshot.last_event_at_ms
+      : snapshot.finished_at_ms ?? snapshot.started_at_ms;
+  job.fallback_used = snapshot.fallback_used === true;
+  job.fallback_from =
+    typeof snapshot.fallback_from === "string" ? snapshot.fallback_from : null;
+  job.run_started_at_ms =
+    typeof snapshot.run_started_at_ms === "number"
+      ? snapshot.run_started_at_ms
+      : null;
+  job.first_token_at_ms =
+    typeof snapshot.first_token_at_ms === "number"
+      ? snapshot.first_token_at_ms
+      : null;
+  if (Array.isArray(snapshot.events)) {
+    job.events = snapshot.events.map((event) => ({ ...event }));
+    job.lastSeq = job.events.reduce(
+      (max, event) => Math.max(max, event.seq ?? 0),
+      0,
+    );
   }
 }
 
@@ -424,6 +505,10 @@ export class JobManager {
 
   get size(): number {
     return this.jobs.size;
+  }
+
+  nowMs(): number {
+    return this.now();
   }
 
   get(jobId: string): Job | undefined {
@@ -539,31 +624,7 @@ export class JobManager {
             : null,
         originSandbox: snapshot.origin_sandbox,
       });
-      job.status = snapshot.status;
-      job.finished_at_ms = snapshot.finished_at_ms ?? null;
-      job.final_output = snapshot.final_output ?? null;
-      job.error = snapshot.error ?? null;
-      job.session_id = snapshot.session_id ?? null;
-      job.usage = snapshot.usage ? { ...snapshot.usage } : null;
-      job.steered_to_job_id = snapshot.steered_to_job_id ?? null;
-      job.steered_from_job_id = snapshot.steered_from_job_id ?? null;
-      job.last_activity = snapshot.last_activity ?? "Restored from history";
-      job.last_event_at_ms =
-        typeof snapshot.last_event_at_ms === "number"
-          ? snapshot.last_event_at_ms
-          : snapshot.finished_at_ms ?? snapshot.started_at_ms;
-      job.fallback_used = snapshot.fallback_used === true;
-      job.fallback_from =
-        typeof snapshot.fallback_from === "string"
-          ? snapshot.fallback_from
-          : null;
-      if (Array.isArray(snapshot.events)) {
-        job.events = snapshot.events.map((event) => ({ ...event }));
-        job.lastSeq = job.events.reduce(
-          (max, event) => Math.max(max, event.seq ?? 0),
-          0,
-        );
-      }
+      hydrateHistoryJob(job, snapshot);
       job.resolveDone();
       this.jobs.set(job.job_id, job);
       if (job.session_id) {
