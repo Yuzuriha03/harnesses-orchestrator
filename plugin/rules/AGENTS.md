@@ -13,7 +13,7 @@ When the user asks to delegate work to external coding CLIs, run parallel worker
 
 3. **Execution & Parallel Delegation (`role: "execution"`)**:
    - Frame clear goals, file scope, constraints, and acceptance criteria; pass `workdir`, a concise 2–4 word `agent_name`, and `context_files` when relevant.
-   - For independent parallel subtasks (when `policy.enableParallel` is `true`), emit `StartTask` calls together (using `worktree: true` when parallel workers modify overlapping files in the same Git repository) and collect results with `WaitTasks` (`timeout_seconds: 120`, `mode: "any"` or `"all"`).
+   - For independent parallel subtasks (when `policy.enableParallel` is `true`), emit `StartTask` calls together (using `worktree: true` when parallel workers modify overlapping files in the same Git repository) and collect results with `WaitTasks` (`mode: "any"` or `"all"`).
    - Use `CheckTasks(..., tail_events: 8)` before deciding to `SteerTask` (`mode: "followup"` or `"interrupt"`) or `CancelTask`.
    - Use `OpenMonitor` when the user wants to inspect live worker streams, usage analytics, or Settings.
 
