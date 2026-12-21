@@ -3337,7 +3337,9 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       delBtn.type = 'button';
       delBtn.className = 'danger-btn';
       const isStockNative = STOCK_NATIVE_HARNESS_IDS.has(h.id) && h.type !== 'custom' && h.type !== 'acp';
-      delBtn.textContent = isStockNative && probesById.get(h.id)?.installed !== true ? 'Hide harness' : 'Remove harness';
+      // Built-in CLIs are reset to their stock (disabled, undetected) state
+      // instead of being deleted, so they reappear automatically once installed.
+      delBtn.textContent = 'Remove harness';
       delBtn.addEventListener('click', () => {
         openHarnessIds.delete(h.id);
         if (isStockNative && cfg.models.some((m) => m.harness === h.id)) {
