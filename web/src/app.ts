@@ -209,6 +209,9 @@ let currentConfigPath = '';
 let probesById = new Map<string, ProbeResult>();
 let probesLoaded = false;
 let discoveryLoaded = false;
+let settingsRendered = false;
+let settingsMetaLoaded = false;
+let settingsLoadSeq = 0;
 let discoveredModels: DiscoveredModel[] = [];
 let discoveredHarnesses: HarnessDiscoverySummary[] = [];
 let discoverHarnessFilter = 'all';
@@ -1982,8 +1985,13 @@ function switchTab(next: MainTab): void {
     renderSteerBar(selectedDetail);
   }
 
-  if (!isWorkers && !currentConfig) {
-    void loadSettings();
+  if (!isWorkers) {
+    if (currentConfig && !settingsRendered) {
+      renderSettings(currentConfig);
+    }
+    if (!currentConfig || !settingsMetaLoaded) {
+      void loadSettings({ force: false });
+    }
   }
 }
 
@@ -3560,6 +3568,7 @@ function syncRawJson(): void {
 }
 
 function renderSettings(cfg: UserConfig): void {
+  settingsRendered = true;
   el.copyConfigPathBtn.textContent = currentConfigPath || 'config.json';
   el.cfgMaxWorkers.value = String(cfg.maxWorkers);
   el.cfgTimeout.value = String(cfg.defaultTimeoutSeconds);
@@ -3598,25 +3607,76 @@ function renderSettings(cfg: UserConfig): void {
   syncRawJson();
 }
 
-async function loadSettings(): Promise<void> {
-  const [cfgRes, probeRes, discRes] = await Promise.allSettled([
-    callAppTool<{ config?: UserConfig; config_path?: string }>('app_get_config', {}),
-    callAppTool<{ probes?: ProbeResult[] }>('app_probe_harnesses', {}),
-    callAppTool<ModelDiscoveryResult>('app_discover_models', {}),
-  ]);
-  if (probeRes.status === 'fulfilled' && probeRes.value?.probes) {
-    probesById = new Map(probeRes.value.probes.map((p) => [p.id, p]));
-    probesLoaded = true;
-  }
-  if (discRes.status === 'fulfilled' && discRes.value && Array.isArray(discRes.value.models)) {
-    discoveredModels = discRes.value.models;
-    discoveredHarnesses = Array.isArray(discRes.value.harnesses) ? discRes.value.harnesses : [];
-    discoveryLoaded = true;
-  }
-  if (cfgRes.status === 'fulfilled' && cfgRes.value?.config) {
-    currentConfig = structuredClone(cfgRes.value.config);
-    currentConfigPath = cfgRes.value.config_path || '';
+function refreshSettingsDetectionViews(cfg: UserConfig): void {
+  const active = document.activeElement;
+  const editingHarnesses = Boolean(
+    active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT') &&
+    el.harnessesEditor.contains(active),
+  );
+  const editingModels = Boolean(
+    active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT') &&
+    el.modelsEditor.contains(active),
+  );
+  renderProfileSelects(cfg);
+  renderHarnessPresetSelect(cfg);
+  if (!editingHarnesses) renderHarnessesEditor(cfg);
+  if (!editingModels) renderModelsEditor(cfg);
+  syncRawJson();
+}
+
+async function loadSettings(options: { force?: boolean } = {}): Promise<void> {
+  // Render the saved config immediately; CLI probe and model discovery results
+  // progressively refine badges and visibility when they land (server-side cached).
+  const force = options.force === true;
+  const seq = ++settingsLoadSeq;
+  const needConfig = !currentConfig || force;
+  const needProbes = force || !probesLoaded;
+  const needDiscovery = force || !discoveryLoaded;
+
+  if (!needConfig && currentConfig && !settingsRendered) {
     renderSettings(currentConfig);
+  }
+
+  const cfgP = needConfig
+    ? callAppTool<{ config?: UserConfig; config_path?: string }>('app_get_config', {})
+    : Promise.resolve(null);
+  const probeP = needProbes
+    ? callAppTool<{ probes?: ProbeResult[] }>('app_probe_harnesses', force ? { force: true } : {})
+    : Promise.resolve(null);
+  const discP = needDiscovery
+    ? callAppTool<ModelDiscoveryResult>('app_discover_models', force ? { force: true } : {})
+    : Promise.resolve(null);
+
+  const cfgDone = cfgP.then((cfg) => {
+    if (seq !== settingsLoadSeq || !cfg?.config) return;
+    currentConfig = structuredClone(cfg.config);
+    currentConfigPath = cfg.config_path || '';
+    renderSettings(currentConfig);
+  });
+  const applyDetectionUpdate = async () => {
+    await Promise.allSettled([cfgDone]);
+    if (seq === settingsLoadSeq && currentConfig) {
+      if (!settingsRendered) renderSettings(currentConfig);
+      else refreshSettingsDetectionViews(currentConfig);
+    }
+  };
+  const probeDone = probeP.then(async (res) => {
+    if (seq !== settingsLoadSeq || !res?.probes) return;
+    probesById = new Map(res.probes.map((p) => [p.id, p]));
+    probesLoaded = true;
+    await applyDetectionUpdate();
+  });
+  const discDone = discP.then(async (res) => {
+    if (seq !== settingsLoadSeq || !res || !Array.isArray(res.models)) return;
+    discoveredModels = res.models;
+    discoveredHarnesses = Array.isArray(res.harnesses) ? res.harnesses : [];
+    discoveryLoaded = true;
+    await applyDetectionUpdate();
+  });
+
+  await Promise.allSettled([cfgDone, probeDone, discDone]);
+  if (seq === settingsLoadSeq && (probesLoaded || discoveryLoaded)) {
+    settingsMetaLoaded = true;
   }
 }
 
@@ -3624,7 +3684,7 @@ async function runProbes(): Promise<void> {
   el.probeAllBtn.disabled = true;
   el.probeAllBtn.textContent = 'Probing...';
   try {
-    const data = await callAppTool<{ probes?: ProbeResult[] }>('app_probe_harnesses', {});
+    const data = await callAppTool<{ probes?: ProbeResult[] }>('app_probe_harnesses', { force: true });
     if (data?.probes) {
       probesById = new Map(data.probes.map((p) => [p.id, p]));
       probesLoaded = true;
@@ -3980,7 +4040,7 @@ el.timelinePane.addEventListener('scroll', () => {
 
 el.jumpBottomBtn.addEventListener('click', scrollToBottom);
 el.refreshBtn.addEventListener('click', () => {
-  if (activeTab === 'settings') void loadSettings();
+  if (activeTab === 'settings') void loadSettings({ force: true });
   else void refreshAll();
 });
 
@@ -4557,11 +4617,14 @@ el.railViewList.addEventListener('click', () => {
 
 async function bootstrapLightConfig(): Promise<void> {
   if (currentConfig) return;
-  const data = await callAppTool<{ config?: UserConfig; config_path?: string }>('app_get_config', {});
+  const data = await callAppTool<{ config?: UserConfig; config_path?: string }>('app_get_config', { prewarm: true });
   if (data?.config && !currentConfig) {
     currentConfig = structuredClone(data.config);
     currentConfigPath = data.config_path || '';
     renderJobList();
+    if (activeTab === 'settings' && !settingsRendered) {
+      renderSettings(currentConfig);
+    }
   }
 }
 

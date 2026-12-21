@@ -1272,3 +1272,76 @@ test("discovery rejects secret-like CLI stdout lines and redacts external env pa
     fs.rmSync(externalDir, { recursive: true, force: true });
   }
 });
+
+test("app_discover_models caches full scans and refreshes on force: true", async () => {
+  const home = tmpDir("harnesses-disc-cache-");
+  try {
+    const env = isolatedEnv(home);
+    const dshDir = path.join(home, ".dsh", "profiles", "desktop");
+    fs.mkdirSync(dshDir, { recursive: true });
+    const patchPath = path.join(dshDir, "cordis.patch.yml");
+    fs.writeFileSync(
+      patchPath,
+      [
+        "- id: agent-default-model",
+        "  config:",
+        "    provider: custom",
+        "    model: cached-model-v1",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const config = defaultUserConfig(env);
+    saveUserConfig(config, {
+      configPath: path.join(env.HARNESSES_DATA_DIR ?? home, "config.json"),
+      env,
+    });
+
+    const server = new OrchestratorServer({ env, disableHistory: true });
+    try {
+      const cfgRes = await callTool(server, 1, "app_get_config", {
+        prewarm: true,
+      });
+      assert.notEqual(cfgRes.isError, true);
+
+      const first = await callTool(server, 2, "app_discover_models", {});
+      const firstModels = (first.structuredContent as ModelDiscoveryResult)
+        .models;
+      assert.ok(
+        firstModels.some((m) => m.model === "custom/cached-model-v1"),
+      );
+
+      // Modify the file on disk: cached call returns v1, force: true sees v2.
+      fs.writeFileSync(
+        patchPath,
+        [
+          "- id: agent-default-model",
+          "  config:",
+          "    provider: custom",
+          "    model: refreshed-model-v2",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const cached = await callTool(server, 3, "app_discover_models", {});
+      const cachedModels = (cached.structuredContent as ModelDiscoveryResult)
+        .models;
+      assert.ok(
+        cachedModels.some((m) => m.model === "custom/cached-model-v1"),
+      );
+
+      const forced = await callTool(server, 4, "app_discover_models", {
+        force: true,
+      });
+      const forcedModels = (forced.structuredContent as ModelDiscoveryResult)
+        .models;
+      assert.ok(
+        forcedModels.some((m) => m.model === "custom/refreshed-model-v2"),
+      );
+    } finally {
+      await server.shutdownAndWait();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

@@ -470,7 +470,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       "App-only tool: return the active user config, config.json path, and data directory.",
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        prewarm: {
+          type: "boolean",
+          description: "Optional: kick off background probe and model discovery cache warming.",
+        },
+      },
     },
     _meta: APP_ONLY_META,
   },
@@ -512,6 +517,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           items: { type: "string" },
           description: "Optional list of harness ids to probe. Defaults to all configured harnesses.",
         },
+        force: {
+          type: "boolean",
+          description: "Bypass the short-lived probe cache and re-run all probes.",
+        },
       },
     },
     _meta: APP_ONLY_META,
@@ -527,6 +536,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           type: "array",
           items: { type: "string" },
           description: "Optional list of harness ids to discover. Defaults to all configured harnesses.",
+        },
+        force: {
+          type: "boolean",
+          description: "Bypass the short-lived discovery cache and re-scan all harnesses.",
         },
       },
     },

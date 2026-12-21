@@ -36,7 +36,7 @@ import {
   redactTextSecrets,
 } from "./history.ts";
 import { probeHarnesses } from "./probe.ts";
-import { discoverModels } from "./model-discovery.ts";
+import { discoverModels, type ModelDiscoveryResult } from "./model-discovery.ts";
 import type {
   JobSummary,
   JsonRpcResponse,
@@ -2069,8 +2069,13 @@ export class OrchestratorServer {
     return textResult(formatJsonText(structured), structured);
   }
 
-  private appGetConfig(): ToolResult {
+  private appGetConfig(args: Record<string, unknown> = {}): ToolResult {
     const config = this.currentConfig();
+    // Only prewarm probe/discovery caches when explicitly requested by the UI
+    // (avoid spawning stray background CLI processes in unit tests).
+    if (args.prewarm === true) {
+      this.prewarmSettingsCaches();
+    }
     const structured: Record<string, unknown> = {
       config,
       config_path: this.configStore.configPath,
@@ -2103,6 +2108,65 @@ export class OrchestratorServer {
     return textResult(formatJsonText(structured), structured);
   }
 
+  private static readonly SETTINGS_CACHE_TTL_MS = 10 * 60 * 1000;
+  private probeCache:
+    | { key: string; at: number; promise: Promise<unknown[]> }
+    | null = null;
+  private discoveryCache:
+    | { key: string; at: number; promise: Promise<ModelDiscoveryResult> }
+    | null = null;
+
+  private prewarmSettingsCaches(): void {
+    void this.cachedProbes(false).catch(() => undefined);
+    void this.cachedDiscovery(false).catch(() => undefined);
+  }
+
+  private cachedProbes(force: boolean): Promise<unknown[]> {
+    const config = this.currentConfig();
+    const key = JSON.stringify(config.harnesses);
+    const now = Date.now();
+    const hit = this.probeCache;
+    if (
+      !force &&
+      hit &&
+      hit.key === key &&
+      now - hit.at < OrchestratorServer.SETTINGS_CACHE_TTL_MS
+    ) {
+      return hit.promise;
+    }
+    const promise = probeHarnesses(config, { env: this.env }).then(
+      (p) => p as unknown as unknown[],
+    );
+    const entry = { key, at: now, promise };
+    this.probeCache = entry;
+    promise.catch(() => {
+      if (this.probeCache === entry) this.probeCache = null;
+    });
+    return promise;
+  }
+
+  private cachedDiscovery(force: boolean): Promise<ModelDiscoveryResult> {
+    const config = this.configStore.getConfig();
+    const key = JSON.stringify({ h: config.harnesses, m: config.models });
+    const now = Date.now();
+    const hit = this.discoveryCache;
+    if (
+      !force &&
+      hit &&
+      hit.key === key &&
+      now - hit.at < OrchestratorServer.SETTINGS_CACHE_TTL_MS
+    ) {
+      return hit.promise;
+    }
+    const promise = discoverModels(config, { env: this.env });
+    const entry = { key, at: now, promise };
+    this.discoveryCache = entry;
+    promise.catch(() => {
+      if (this.discoveryCache === entry) this.discoveryCache = null;
+    });
+    return promise;
+  }
+
   private async appProbeHarnesses(
     args: Record<string, unknown>,
   ): Promise<ToolResult> {
@@ -2110,10 +2174,9 @@ export class OrchestratorServer {
     const harnessIds = Array.isArray(args.harness_ids)
       ? (args.harness_ids as string[])
       : undefined;
-    const probes = await probeHarnesses(config, {
-      harnessIds,
-      env: this.env,
-    });
+    const probes = harnessIds
+      ? await probeHarnesses(config, { harnessIds, env: this.env })
+      : await this.cachedProbes(args.force === true);
     const structured: Record<string, unknown> = {
       probes: probes as unknown as unknown[],
     };
@@ -2126,10 +2189,12 @@ export class OrchestratorServer {
     const harnessIds = Array.isArray(args.harness_ids)
       ? (args.harness_ids as string[])
       : undefined;
-    const result = await discoverModels(this.configStore.getConfig(), {
-      harnessIds,
-      env: this.env,
-    });
+    const result = harnessIds
+      ? await discoverModels(this.configStore.getConfig(), {
+          harnessIds,
+          env: this.env,
+        })
+      : await this.cachedDiscovery(args.force === true);
     return textResult(
       formatJsonText(result),
       result as unknown as Record<string, unknown>,
@@ -2687,7 +2752,7 @@ export class OrchestratorServer {
         case "app_clear_finished":
           return this.appClearFinished();
         case "app_get_config":
-          return this.appGetConfig();
+          return this.appGetConfig(args);
         case "app_save_config":
           return this.appSaveConfig(args);
         case "app_reset_config":
