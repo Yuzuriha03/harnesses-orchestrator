@@ -23,6 +23,44 @@ export function findClaudeCommand(
   ).command;
 }
 
+export const CLAUDE_READ_ONLY_ALLOWED_TOOLS: readonly string[] = [
+  "Read",
+  "Grep",
+  "Glob",
+  "Bash(git status)",
+  "Bash(git status *)",
+  "Bash(git diff)",
+  "Bash(git diff *)",
+  "Bash(git log)",
+  "Bash(git log *)",
+  "Bash(git show)",
+  "Bash(git show *)",
+  "Bash(git rev-parse *)",
+  "Bash(git ls-files)",
+  "Bash(git ls-files *)",
+  "Bash(git grep *)",
+  "Bash(git blame *)",
+  "Bash(git describe *)",
+  "Bash(git merge-base *)",
+  "Bash(git shortlog *)",
+  "Bash(git branch)",
+  "Bash(git branch --show-current)",
+  "Bash(git branch --list*)",
+  "Bash(git branch -a*)",
+  "Bash(git branch -v*)",
+  "Bash(git tag -l*)",
+  "Bash(git tag --list*)",
+  "Bash(ls)",
+  "Bash(ls *)",
+  "Bash(pwd)",
+  "Bash(wc *)",
+  "Bash(head *)",
+  "Bash(tail *)",
+  "Bash(rg *)",
+  "Bash(tree)",
+  "Bash(tree *)",
+];
+
 export const CLAUDE_FULL_ACCESS_DISABLED_ERROR =
   'Claude full-access mode (--dangerously-skip-permissions) is disabled by default. Enable "Allow full-access mode" under Settings -> CLI Harnesses -> Claude Code only if Claude Code\'s Auto Mode or Bash permission checks block headless execution.';
 
@@ -67,7 +105,12 @@ export function buildClaudeArgs(options: ClaudeArgsOptions): string[] {
     args.push("--effort", options.effort);
   }
   if (options.sandbox === "read-only") {
-    args.push("--permission-mode", "plan");
+    args.push(
+      "--permission-mode",
+      "plan",
+      "--allowedTools",
+      CLAUDE_READ_ONLY_ALLOWED_TOOLS.join(","),
+    );
   } else if (options.sandbox === "danger-full-access") {
     args.push("--dangerously-skip-permissions");
   } else if (options.sandbox === "workspace-write") {

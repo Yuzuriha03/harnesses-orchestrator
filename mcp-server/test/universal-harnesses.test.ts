@@ -34,6 +34,7 @@ import { createTempWorktree } from "../src/worktree.ts";
 import {
   ClaudeStreamParser,
   buildClaudeArgs,
+  CLAUDE_READ_ONLY_ALLOWED_TOOLS,
   findClaudeCommand,
 } from "../src/backends/claude.ts";
 import {
@@ -697,7 +698,16 @@ test("Claude, Gemini, and OpenCode argument builders handle sandboxes, resume, a
       "high",
       "--permission-mode",
       "plan",
+      "--allowedTools",
+      CLAUDE_READ_ONLY_ALLOWED_TOOLS.join(","),
     ],
+  );
+  assert.ok(CLAUDE_READ_ONLY_ALLOWED_TOOLS.includes("Bash(git diff *)"));
+  assert.ok(CLAUDE_READ_ONLY_ALLOWED_TOOLS.includes("Bash(git log *)"));
+  assert.equal(
+    CLAUDE_READ_ONLY_ALLOWED_TOOLS.includes("Bash(git branch *)"),
+    false,
+    "must not broadly allow mutating git branch flags like -D",
   );
   assert.deepEqual(
     buildClaudeArgs({
