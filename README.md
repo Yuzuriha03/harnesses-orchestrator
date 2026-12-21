@@ -39,7 +39,7 @@
 ```text
 Antigravity Main Model (Orchestrator)
   │
-  ├── Model-Visible MCP Tools (harnesses-orchestrator_workers)
+  ├── Model-Visible MCP Tools (harnesses-orchestrator_run)
   │     ├── StartTask / WaitTasks / CheckTasks          (Async parallel pool, mode=all|any, tail_events, live progress)
   │     ├── SteerTask / CancelTask                      (Mid-run followup/interrupt steering & pool cancellation)
   │     ├── RunTask / ResumeTask                        (Sync/async single-task & auto-routed session resume)
@@ -58,6 +58,7 @@ Antigravity Main Model (Orchestrator)
   └── MCP App UI (ui://harnesses-orchestrator/monitor.html)
         └── Single-file HTML (@modelcontextprotocol/ext-apps)
             ├── Workers Tab  (app_list_jobs / app_get_job / app_cancel_job / app_clear_finished / app_worktree_action)
+            ├── Usage Tab    (app_usage_analytics)
             └── Settings Tab (app_get_config / app_save_config / app_reset_config / app_probe_harnesses / app_discover_models)
 ```
 
@@ -65,13 +66,23 @@ Antigravity Main Model (Orchestrator)
 
 ## Prerequisites
 
-- **Node.js `>= 24`** (native ESM, `node:test`, and built-in TypeScript execution for tests)
+- **Runtime**: Antigravity's bundled Node.js (or system **Node.js `>= 20`**); running the source test suite (`npm test`) requires **Node.js `>= 24`**
 - At least one supported coding CLI installed and authenticated (**Pi CLI**, **Codex CLI**, **DeepSeek Harness**, **Claude Code**, **Gemini CLI**, **OpenCode**, or your own custom CLI)
 - **Git** (required only when using `worktree: true` for isolated parallel edits)
 
 ---
 
 ## Quick Start
+
+### Option A: Direct Install via Antigravity CLI (Recommended)
+
+The `plugin/` folder is self-contained and ready to install directly without building from source:
+
+```bash
+agy plugin install https://github.com/Yuzuriha03/harnesses-orchestrator/tree/main/plugin
+```
+
+### Option B: Build & Install from Source
 
 ```bash
 git clone https://github.com/Yuzuriha03/harnesses-orchestrator.git
@@ -123,6 +134,7 @@ After installation:
 | `app_probe_harnesses` | Cross-platform probe of configured CLI executables and versions. |
 | `app_discover_models` | Automatically scan local CLI configs/catalogs (`pi`, `codex`, `dsh`, `claude`, `gemini`, `opencode`) for non-secret model metadata & reasoning efforts for selective import in Settings. |
 | `app_worktree_action` | Safely view `git status`/`git diff`, conflict-check & apply changes cleanly back to the main workspace (`apply`), or remove a tracked detached temp worktree (`harnesses-worktrees/`). |
+| `app_usage_analytics` | Aggregate external CLI token usage, cache hit rate, TTFT, active generation TPS, and per-model / per-conversation breakdowns for the Usage tab. |
 
 ---
 
@@ -169,17 +181,33 @@ Because both systems coordinate planning and execution, combining them creates a
 
 ---
 
-## Development & Testing
+## Antigravity Remote Control
+
+**Harnesses Orchestrator works with [Antigravity Remote Control](https://antigravity.google/docs/remote-control)** when controlling your desktop Antigravity App or CLI instance from a remote browser (`antigravity.google.com`):
+
+- **Execution stays on your desktop host**: Because Remote Control connects your browser to your local Antigravity session, the local `stdio` MCP server (`harnesses-orchestrator_run`), all configured external CLIs, credentials, and Git worktrees run directly on your computer.
+- **UI & Mobile friendliness**: The **Workers Monitor** UI adapts automatically to narrow viewports via CSS container queries (`@container`), includes touch-friendly scrolling, and uses a clipboard fallback when browser iframes restrict `navigator.clipboard`.
+- **Host caveat**: Interactive MCP App side-pane views (`Workers Monitor`) are rendered when driving the **Antigravity App** (on **Antigravity CLI** Remote Control sessions, all orchestration tools still run cleanly in plain-text MCP mode without `ui://` iframes).
+
+---
+
+## Development, Packaging & Validation
 
 ```bash
 # Run all unit & regression tests (Node built-in node:test)
 npm test
 
-# Rebuild UI + MCP server bundles
+# Rebuild UI + MCP server bundles (also syncs self-contained plugin/)
 npm run build
 
 # Re-install built bundle into ~/.gemini/config/plugins/harnesses-orchestrator/
 npm run install:plugin
+
+# Build staged Marketplace directory + versioned .zip under dist/
+npm run package:plugin
+
+# Validate the plugin strictly against Antigravity's official validator
+npm run validate:plugin
 ```
 
 ---

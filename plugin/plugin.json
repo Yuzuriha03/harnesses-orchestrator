@@ -1,21 +1,32 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "harnesses-orchestrator",
   "displayName": "Harnesses Orchestrator",
-  "version": "0.7.0",
+  "version": "0.8.0",
+  "description": "Orchestrate external coding CLIs (Pi, Codex, Claude, Gemini, OpenCode, ACP, or custom) in parallel with live Workers Monitor, Usage, and Settings panes.",
   "logo": "assets/logo.svg",
-  "description": "Cross-platform Antigravity plugin & MCP App orchestrating configurable CLI harnesses (Pi, Codex, DeepSeek Harness, Claude Code, Gemini CLI, OpenCode, or custom CLIs) with a live Workers Monitor & Settings side pane.",
+  "suggestedPrompts": [
+    "Open the Workers Monitor side pane",
+    "Delegate a multi-module refactor across parallel workers in isolated worktrees",
+    "Run an independent advisor review on the current git diff"
+  ],
   "author": {
     "name": "Yuzuriha03",
     "url": "https://github.com/Yuzuriha03"
   },
   "homepage": "https://github.com/Yuzuriha03/harnesses-orchestrator",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/Yuzuriha03/harnesses-orchestrator"
-  },
-  "suggestedPrompts": [
-    "Open the Workers Monitor side pane",
-    "Delegate a multi-module backend refactor across parallel workers",
-    "Run an independent GPT-6.3 Astra review on the current git diff"
+  "repository": "https://github.com/Yuzuriha03/harnesses-orchestrator",
+  "license": "MIT",
+  "keywords": [
+    "orchestrator",
+    "multi-agent",
+    "cli",
+    "codex",
+    "claude-code",
+    "pi",
+    "acp",
+    "workers",
+    "worktree",
+    "usage"
   ]
 }

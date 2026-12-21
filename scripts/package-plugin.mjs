@@ -1,0 +1,98 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..');
+const pluginSrc = path.join(repoRoot, 'plugin');
+const serverBundle = path.join(repoRoot, 'mcp-server', 'dist', 'server.mjs');
+const uiBundle = path.join(repoRoot, 'web', 'dist', 'monitor.html');
+const cardBundle = path.join(repoRoot, 'web', 'dist', 'worker-card.html');
+const licenseSrc = path.join(repoRoot, 'LICENSE');
+
+for (const required of [serverBundle, uiBundle, cardBundle]) {
+  if (!fs.existsSync(required)) {
+    throw new Error(`Missing build artifact: ${required}. Run "npm run build" first.`);
+  }
+}
+
+const manifest = JSON.parse(fs.readFileSync(path.join(pluginSrc, 'plugin.json'), 'utf8'));
+const version = String(manifest.version || '0.0.0');
+
+// Ensure repo plugin/ directory itself is 100% self-contained for direct GitHub install & validation
+fs.mkdirSync(path.join(pluginSrc, 'bin'), { recursive: true });
+fs.mkdirSync(path.join(pluginSrc, 'ui'), { recursive: true });
+fs.copyFileSync(serverBundle, path.join(pluginSrc, 'bin', 'server.mjs'));
+fs.copyFileSync(uiBundle, path.join(pluginSrc, 'ui', 'monitor.html'));
+fs.copyFileSync(cardBundle, path.join(pluginSrc, 'ui', 'worker-card.html'));
+if (fs.existsSync(licenseSrc)) {
+  fs.copyFileSync(licenseSrc, path.join(pluginSrc, 'LICENSE'));
+}
+
+// Create clean Marketplace staging directory under dist/
+const distRoot = path.join(repoRoot, 'dist');
+const stageDir = path.join(distRoot, 'harnesses-orchestrator');
+fs.rmSync(stageDir, { recursive: true, force: true });
+fs.mkdirSync(path.join(stageDir, 'bin'), { recursive: true });
+fs.mkdirSync(path.join(stageDir, 'ui'), { recursive: true });
+fs.mkdirSync(path.join(stageDir, 'rules'), { recursive: true });
+fs.mkdirSync(path.join(stageDir, 'assets'), { recursive: true });
+
+const filesToCopy = [
+  ['plugin.json', 'plugin.json'],
+  ['mcp_config.json', 'mcp_config.json'],
+  ['README.md', 'README.md'],
+  ['LICENSE', 'LICENSE'],
+  ['rules/AGENTS.md', 'rules/AGENTS.md'],
+  ['assets/logo.svg', 'assets/logo.svg'],
+  ['assets/logo-color.svg', 'assets/logo-color.svg'],
+  ['bin/server.mjs', 'bin/server.mjs'],
+  ['ui/monitor.html', 'ui/monitor.html'],
+  ['ui/worker-card.html', 'ui/worker-card.html'],
+];
+
+for (const [srcRel, dstRel] of filesToCopy) {
+  const from = path.join(pluginSrc, srcRel);
+  const to = path.join(stageDir, dstRel);
+  if (!fs.existsSync(from)) {
+    throw new Error(`Missing required plugin file: ${from}`);
+  }
+  fs.copyFileSync(from, to);
+}
+
+// Create Marketplace-ready .zip archive
+const zipPath = path.join(distRoot, `harnesses-orchestrator-v${version}.zip`);
+fs.rmSync(zipPath, { force: true });
+
+let zipped = false;
+if (process.platform === 'win32') {
+  try {
+    const psScript = `Compress-Archive -Path '${stageDir.replace(/'/g, "''")}\\*' -DestinationPath '${zipPath.replace(/'/g, "''")}' -Force`;
+    execFileSync('pwsh', ['-NoProfile', '-Command', psScript], { stdio: 'inherit' });
+    zipped = true;
+  } catch {
+    try {
+      const psScript = `Compress-Archive -Path '${stageDir.replace(/'/g, "''")}\\*' -DestinationPath '${zipPath.replace(/'/g, "''")}' -Force`;
+      execFileSync('powershell', ['-NoProfile', '-Command', psScript], { stdio: 'inherit' });
+      zipped = true;
+    } catch {
+      zipped = false;
+    }
+  }
+} else {
+  try {
+    execFileSync('zip', ['-r', '-q', zipPath, '.'], { cwd: stageDir, stdio: 'inherit' });
+    zipped = true;
+  } catch {
+    zipped = false;
+  }
+}
+
+console.log(`Packaged self-contained plugin directory: ${stageDir}`);
+if (zipped && fs.existsSync(zipPath)) {
+  const stat = fs.statSync(zipPath);
+  console.log(`Packaged Marketplace archive: ${zipPath} (${stat.size} bytes)`);
+} else {
+  console.log('Skipped .zip creation (zip utility unavailable); staged directory is ready.');
+}

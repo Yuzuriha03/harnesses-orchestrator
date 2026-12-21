@@ -282,7 +282,7 @@ const ACTIVE_POLL_MS = 850;
 const IDLE_POLL_MS = 3000;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
-const app = new App({ name: 'Workers Monitor', version: '0.7.0' }, {});
+const app = new App({ name: 'Workers Monitor', version: '0.8.0' }, {});
 
 let activeTab: MainTab = 'workers';
 let railViewMode: RailViewMode = 'tree';
@@ -1737,14 +1737,15 @@ function buildStepRowElement(step: AgyStep, isNew = false, workdir?: string | nu
       e.stopPropagation();
       const rawCmd = step.commandText || '';
       if (!rawCmd) return;
-      void navigator.clipboard?.writeText(rawCmd).then(() => {
+      void writeClipboardText(rawCmd).then((ok) => {
+        if (!ok) return;
         copyBtn.classList.add('is-copied');
         copyBtn.replaceChildren(createCopyIconSvg(true));
         window.setTimeout(() => {
           copyBtn.classList.remove('is-copied');
           copyBtn.replaceChildren(createCopyIconSvg(false));
         }, 1200);
-      }).catch(() => undefined);
+      });
     });
 
     cmdBar.append(promptEl, cmdPre, copyBtn);
@@ -4783,9 +4784,37 @@ el.composerStopBtn.addEventListener('click', () => {
   void cancelSelectedJob();
 });
 
+async function writeClipboardText(text: string): Promise<boolean> {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback for sandboxed / remote-control browser iframes.
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.insetBlockStart = '-9999px';
+    ta.style.opacity = '0';
+    document.body.append(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 async function copyText(text: string, btn: HTMLButtonElement, label: string): Promise<void> {
   try {
-    await navigator.clipboard.writeText(text);
+    const copied = await writeClipboardText(text);
+    if (!copied) throw new Error('clipboard unavailable');
     announce(`${label} copied`);
     if (btn.classList.contains('icon-action-btn')) {
       const prevTitle = btn.title;

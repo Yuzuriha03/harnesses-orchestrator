@@ -1,11 +1,11 @@
 {
   "name": "harnesses-orchestrator",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": true,
   "type": "module",
-  "description": "Cross-platform Antigravity plugin & MCP App orchestrating configurable CLI coding harnesses (Pi, Codex, DeepSeek Harness, Claude Code, Gemini CLI, OpenCode, or custom CLIs) with a live Workers Monitor & Settings side pane.",
+  "description": "Cross-platform Antigravity plugin & MCP App orchestrating configurable CLI coding harnesses (Pi, Codex, DeepSeek Harness, Claude Code, Gemini CLI, OpenCode, ACP, or custom CLIs) with live Workers Monitor, Usage analytics, and Settings panes.",
   "engines": {
-    "node": ">=24"
+    "node": ">=20"
   },
   "scripts": {
     "build:ui": "node web/build.mjs",
@@ -13,6 +13,8 @@
     "build": "npm run build:ui && npm run build:server",
     "test": "npm --prefix mcp-server test",
     "install:plugin": "node scripts/install-plugin.mjs",
+    "package:plugin": "npm run build && node scripts/package-plugin.mjs",
+    "validate:plugin": "agy plugin validate --strict plugin",
     "setup": "npm --prefix web install && npm run build && npm run install:plugin"
   }
 }

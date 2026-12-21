@@ -309,7 +309,7 @@ test("AcpSessionDriver runs initialize, set_model fallback, streaming, tools, pe
     method: "initialize",
     params: {
       protocolVersion: 1,
-      clientInfo: { name: "harnesses-orchestrator", version: "0.7.0" },
+      clientInfo: { name: "harnesses-orchestrator", version: "0.8.0" },
       clientCapabilities: {},
     },
   });

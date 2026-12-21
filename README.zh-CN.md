@@ -39,7 +39,7 @@
 ```text
 Antigravity 主模型（Orchestrator）
   │
-  ├── 模型可见 MCP 工具（harnesses-orchestrator_workers）
+  ├── 模型可见 MCP 工具（harnesses-orchestrator_run）
   │     ├── StartTask / WaitTasks / CheckTasks          （信号量并发任务池，支持 mode=all|any、tail_events 与实时进度通知）
   │     ├── SteerTask / CancelTask                      （运行中排队续接 / 打断纠偏与主模型主动取消）
   │     ├── RunTask / ResumeTask                        （单任务同步/异步执行与按 session_id 自动路由续接）
@@ -58,6 +58,7 @@ Antigravity 主模型（Orchestrator）
   └── MCP App 前端（ui://harnesses-orchestrator/monitor.html）
         └── 单文件自包含 HTML（内联 @modelcontextprotocol/ext-apps SDK）
             ├── Workers 标签页  （app_list_jobs / app_get_job / app_cancel_job / app_clear_finished / app_worktree_action）
+            ├── Usage 标签页    （app_usage_analytics）
             └── Settings 标签页 （app_get_config / app_save_config / app_reset_config / app_probe_harnesses / app_discover_models）
 ```
 
@@ -65,13 +66,23 @@ Antigravity 主模型（Orchestrator）
 
 ## 环境要求
 
-- **Node.js `>= 24`**（原生 ESM、`node:test` 以及内置 TypeScript 执行能力）
+- **运行时**：Antigravity 内置 Node.js（或本机 **Node.js `>= 20`**）；源码运行测试套件（`npm test`）需要 **Node.js `>= 24`**
 - 至少安装并登录了一个受支持的编程 CLI（**Pi CLI**、**Codex CLI**、**DeepSeek Harness**、**Claude Code**、**Gemini CLI**、**OpenCode** 或自定义 CLI）
 - **Git**（仅在并发修改同一仓库启用 `worktree: true` 时需要）
 
 ---
 
 ## 快速开始
+
+### 方式一：通过 Antigravity CLI 一键安装（推荐）
+
+仓库中的 `plugin/` 目录已自包含编译产物，无需本地编译即可直接安装：
+
+```bash
+agy plugin install https://github.com/Yuzuriha03/harnesses-orchestrator/tree/main/plugin
+```
+
+### 方式二：从源码编译并安装
 
 ```bash
 git clone https://github.com/Yuzuriha03/harnesses-orchestrator.git
@@ -123,6 +134,7 @@ npm run setup
 | `app_probe_harnesses` | 跨平台探测所有配置 Harness 的安装状态、路径与版本。 |
 | `app_discover_models` | 自动扫描本机各 CLI 配置与模型目录（`pi`、`codex`、`dsh`、`claude`、`gemini`、`opencode`），提取非敏感模型元数据与支持的思考深度供 Settings 勾选导入。 |
 | `app_worktree_action` | 安全查看隔离临时 worktree（`harnesses-worktrees/`）的 `git status`/`git diff`、预检无冲突后一键合入主工作区（`apply`）或一键移除。 |
+| `app_usage_analytics` | 聚合统计外部 CLI 的 Token 用量、缓存命中率、TTFT、活跃生成 TPS 以及按模型/主对话维度的明细，驱动 Usage 标签页。 |
 
 ---
 
@@ -169,17 +181,33 @@ npm run setup
 
 ---
 
-## 本地开发与测试
+## 与 Antigravity Remote Control 的兼容性
+
+当你通过浏览器（`antigravity.google.com`）使用 **[Antigravity Remote Control](https://antigravity.google/docs/remote-control)** 远程操控自己电脑上的 Antigravity 时，**本插件默认可直接工作**：
+
+- **执行完全运行在你的电脑宿主机上**：Remote Control 只是把远程浏览器连到你电脑上的 Antigravity 实例，因此本地 `stdio` MCP 服务（`harnesses-orchestrator_run`）、你电脑上装好的各类 CLI（Pi / Codex / Claude 等）、登录凭据和 Git worktree 都在宿主机本地照常运行。
+- **移动端/浏览器端适配**：**Workers Monitor** 面板已支持窄屏响应式布局（`@container` 堆叠 + 2 列 KPI）、触控滚动优化以及在受限 iframe 中自动回退的剪贴板复制机制。
+- **宿主机差异提示**：连向桌面端 **Antigravity App** 时支持完整的 MCP App 交互面板；若连向的是无界面的 **Antigravity CLI (`agy`)** Remote Control 会话，所有编排工具仍会以纯文本 MCP 工具模式正常工作，但不会渲染 `ui://` iframe 面板。
+
+---
+
+## 本地开发、打包与上架校验
 
 ```bash
 # 运行全部单元与回归测试（基于 Node 内置 node:test）
 npm test
 
-# 重新打包 UI 与 MCP 服务端
+# 重新打包 UI 与 MCP 服务端（同时同步自包含的 plugin/ 目录）
 npm run build
 
 # 重新安装同步到 ~/.gemini/config/plugins/harnesses-orchestrator/
 npm run install:plugin
+
+# 生成 Marketplace 提交目录与带版本号的 .zip 包（输出到 dist/）
+npm run package:plugin
+
+# 使用官方 CLI 进行严格模式上架校验（0 error / 0 warning）
+npm run validate:plugin
 ```
 
 ---

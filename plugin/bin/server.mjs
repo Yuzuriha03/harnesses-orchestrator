@@ -1,0 +1,17348 @@
+#!/usr/bin/env node
+
+// mcp-server/src/server.ts
+import fs13 from "node:fs";
+import os7 from "node:os";
+import path14 from "node:path";
+import { spawnSync as spawnSync4 } from "node:child_process";
+
+// mcp-server/src/config.ts
+var SUPPORTED_PROTOCOL_VERSIONS = [
+  "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05"
+];
+var PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
+var SERVER_INFO = {
+  name: "harnesses-orchestrator",
+  version: "0.8.0"
+};
+var MONITOR_URI = "ui://harnesses-orchestrator/monitor.html";
+var MONITOR_MIME = "text/html;profile=mcp-app";
+var MONITOR_NAME = "Workers Monitor";
+var MONITOR_DESCRIPTION = "Real-time side pane monitor, usage analytics, and settings for parallel external CLI workers.";
+var WORKER_CARD_URI = "ui://harnesses-orchestrator/worker-card.html";
+var WORKER_CARD_NAME = "Worker Card";
+var WORKER_CARD_DESCRIPTION = "Inline live status card for delegated CLI workers in the conversation.";
+var DEFAULT_TIMEOUT_SECONDS = 600;
+var PERSISTENT_TIMEOUT_SECONDS = 3600;
+var MAX_TIMEOUT_SECONDS = 86400;
+var MAX_STORED_JOBS = 100;
+var MAX_EVENTS_PER_JOB = 2e3;
+var MAX_EVENT_TEXT_CHARS = 8192;
+var PROMPT_PREVIEW_CHARS = 180;
+var MAX_SESSIONS = 500;
+var MAX_ACTIVITY_CHARS = 240;
+var MAX_STDERR_TAIL_CHARS = 4e3;
+var MAX_WORKERS_LIMIT = 32;
+function getMaxWorkers(env = process.env) {
+  const raw = env.HARNESSES_MAX_WORKERS ?? env.CODEX_MAX_WORKERS ?? "10";
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return 10;
+  return Math.min(MAX_WORKERS_LIMIT, Math.max(1, parsed));
+}
+
+// mcp-server/src/util.ts
+function errorMessage(error) {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  try {
+    return JSON.stringify(error);
+  } catch {
+    return String(error);
+  }
+}
+function clipText(text, maxChars) {
+  if (text.length <= maxChars) return text;
+  return text.slice(0, maxChars);
+}
+function singleLine(text) {
+  return text.replace(/\s+/g, " ").trim();
+}
+function formatJsonText(value) {
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+var TOOL_ARG_PRIORITY_KEYS = [
+  "toolSummary",
+  "toolAction",
+  "description",
+  "summary",
+  "title",
+  "path",
+  "file_path",
+  "filePath",
+  "Path",
+  "command",
+  "CommandLine",
+  "cmd",
+  "pattern",
+  "query",
+  "glob",
+  "offset",
+  "limit",
+  "StartLine",
+  "EndLine",
+  "timeout"
+];
+function formatToolArgs(value) {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const record = value;
+    const ordered = {};
+    for (const key of TOOL_ARG_PRIORITY_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(record, key)) {
+        ordered[key] = record[key];
+      }
+    }
+    for (const key of Object.keys(record)) {
+      if (!Object.prototype.hasOwnProperty.call(ordered, key)) {
+        ordered[key] = record[key];
+      }
+    }
+    try {
+      return JSON.stringify(ordered, null, 2);
+    } catch {
+      return String(value);
+    }
+  }
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+function contentToText(value) {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    return value.map((part) => {
+      if (typeof part === "string") return part;
+      if (part && typeof part === "object") {
+        const record = part;
+        if (typeof record.text === "string") return record.text;
+        if (typeof record.content === "string") return record.content;
+        if (typeof record.output === "string") return record.output;
+      }
+      return "";
+    }).filter((part) => part.trim().length > 0).join("\n");
+  }
+  if (value && typeof value === "object") {
+    const record = value;
+    if (typeof record.text === "string") return record.text;
+    if (typeof record.content === "string") return record.content;
+    if (record.content !== void 0) {
+      const nested = contentToText(record.content);
+      if (nested.trim()) return nested;
+    }
+    if (typeof record.output === "string") return record.output;
+    if (record.output !== void 0) {
+      const nested = contentToText(record.output);
+      if (nested.trim()) return nested;
+    }
+  }
+  if (value === void 0 || value === null) return "";
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+function extractErrorDetail(value) {
+  if (value === void 0 || value === null) return "";
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "object") {
+    const record = value;
+    if (typeof record.message === "string" && record.message.trim()) {
+      return record.message.trim();
+    }
+    if (typeof record.error === "string" && record.error.trim()) {
+      return record.error.trim();
+    }
+    if (record.error !== void 0) {
+      const nested = extractErrorDetail(record.error);
+      if (nested) return nested;
+    }
+    if (typeof record.detail === "string" && record.detail.trim()) {
+      return record.detail.trim();
+    }
+    if (typeof record.reason === "string" && record.reason.trim()) {
+      return record.reason.trim();
+    }
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
+  }
+  return String(value);
+}
+
+// mcp-server/src/agent-names.ts
+var MAX_AGENT_NAME_CHARS = 48;
+var UPPERCASE_ACRONYMS = /* @__PURE__ */ new Set([
+  "ai",
+  "api",
+  "acp",
+  "ci",
+  "cd",
+  "cli",
+  "cpu",
+  "css",
+  "db",
+  "dom",
+  "dsh",
+  "e2e",
+  "ffi",
+  "gpu",
+  "html",
+  "http",
+  "https",
+  "id",
+  "ide",
+  "io",
+  "js",
+  "json",
+  "jsonl",
+  "jwt",
+  "lru",
+  "mcp",
+  "md",
+  "os",
+  "pr",
+  "qa",
+  "rpc",
+  "sdk",
+  "sql",
+  "ssh",
+  "svg",
+  "tls",
+  "ts",
+  "ui",
+  "uri",
+  "url",
+  "ux",
+  "vm",
+  "xml",
+  "yaml"
+]);
+function titleizeToken(word) {
+  const lower = word.toLowerCase();
+  if (UPPERCASE_ACRONYMS.has(lower)) return lower.toUpperCase();
+  if (/^[A-Z0-9]{2,}$/.test(word)) return word;
+  return word.charAt(0).toUpperCase() + word.slice(1);
+}
+function normalizeAgentName(raw) {
+  const cleaned = singleLine(raw).replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  if (/\s/.test(cleaned) || /[^\x20-\x7e]/.test(cleaned)) {
+    return cleaned.length > MAX_AGENT_NAME_CHARS ? cleaned.slice(0, MAX_AGENT_NAME_CHARS).trim() : cleaned;
+  }
+  if (/^[a-z0-9]+(?:[-_][a-z0-9]+)+$/i.test(cleaned)) {
+    const words = cleaned.split(/[-_]+/).filter(Boolean).slice(0, 5);
+    const titled2 = words.map(titleizeToken).join(" ");
+    return titled2.length > MAX_AGENT_NAME_CHARS ? titled2.slice(0, MAX_AGENT_NAME_CHARS).trim() : titled2;
+  }
+  const titled = titleizeToken(cleaned);
+  return titled.length > MAX_AGENT_NAME_CHARS ? titled.slice(0, MAX_AGENT_NAME_CHARS).trim() : titled;
+}
+function deriveAgentNameFromPrompt(prompt, role) {
+  const stripped = prompt.replace(/^\[Attached Context Files[\s\S]*?\]\s*/i, "").trim();
+  const sample = stripped.slice(0, 600).toLowerCase();
+  if (role === "advisor") {
+    if (/\b(security|vuln|auth|permission|sandbox|redact|secret|audit)\b|安全|审计/.test(sample)) {
+      return "Security Auditor";
+    }
+    if (/\b(arch|design|schema|plan|protocol|rfc|spec)\b|架构|设计/.test(sample)) {
+      return "Architecture Advisor";
+    }
+    if (/\b(perf|latency|memory|benchmark|optimi[sz])\b|性能/.test(sample)) {
+      return "Performance Advisor";
+    }
+    return "Code Reviewer";
+  }
+  if (/\b(test|spec|jest|vitest|pytest|unit test|integration test|regression|coverage)\b|测试/.test(sample)) {
+    return "Test Engineer";
+  }
+  if (/\b(debug|fix|bug|crash|error|race|deadlock|leak|broken|failing)\b|修复|排查/.test(sample)) {
+    return "Bug Debugger";
+  }
+  if (/\b(refactor|migrat|rename|extract|split|clean ?up|moderniz)\b|重构|迁移/.test(sample)) {
+    return "Code Refactorer";
+  }
+  if (/\b(audit|review|inspect|investigat|analy[sz]|explor|research|trace|understand)\b|分析|调研|审计/.test(sample)) {
+    return "Codebase Researcher";
+  }
+  if (/\b(build|deploy|release|ci|workflow|docker|script|install|package|bundle)\b|构建|部署|脚本/.test(sample)) {
+    return "Build Engineer";
+  }
+  if (/\b(doc|readme|comment|changelog|translat)\b|文档|注释/.test(sample)) {
+    return "Docs Writer";
+  }
+  return "Implementation Worker";
+}
+function assignAgentName(options) {
+  const base = normalizeAgentName(options.explicitName ?? "") || normalizeAgentName(options.label ?? "") || deriveAgentNameFromPrompt(options.prompt, options.role);
+  const taken = /* @__PURE__ */ new Set();
+  for (const name of options.existingNames) {
+    const clean = name.trim().toLowerCase();
+    if (clean) taken.add(clean);
+  }
+  if (!taken.has(base.toLowerCase())) {
+    return base;
+  }
+  for (let suffix = 2; suffix < 1e3; suffix += 1) {
+    const candidate = `${base} ${suffix}`;
+    if (!taken.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+  }
+  return `${base} ${Date.now() % 1e4}`;
+}
+
+// mcp-server/src/effort.ts
+var VALID_REASONING_EFFORTS = [
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+  "persistent"
+];
+function effortRank(effort) {
+  return VALID_REASONING_EFFORTS.indexOf(effort);
+}
+function compareEffort(a, b) {
+  const rankA = effortRank(a);
+  const rankB = effortRank(b);
+  if (rankA === -1 || rankB === -1) return 0;
+  return rankA - rankB;
+}
+var PI_MODEL_ALIASES = {
+  "deepseek-flash": "magpie/deepseek-flash",
+  "magpie/deepseek-flash": "magpie/deepseek-flash"
+};
+var MODEL_SUPPORTED_EFFORTS = {
+  "magpie/deepseek-flash": ["low", "high", "max"],
+  "deepseek-flash": ["low", "high", "max"],
+  "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
+  "gpt-6.3-astra": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent"
+  ]
+};
+var MODEL_DEFAULT_EFFORT = {
+  "magpie/deepseek-flash": "high",
+  "deepseek-flash": "high",
+  "gpt-6.3-astra": "medium"
+};
+function getDefaultModel(env = process.env) {
+  const configured = env.HARNESSES_DEFAULT_MODEL?.trim() || env.CODEX_DEFAULT_MODEL?.trim();
+  return configured || "magpie/deepseek-flash";
+}
+function canonicalPiModel(model) {
+  const alias = PI_MODEL_ALIASES[model];
+  if (alias) return alias;
+  if (model.startsWith("pi:")) return model.slice(3);
+  return model;
+}
+
+// mcp-server/src/tool-definitions.ts
+var APP_ONLY_META = {
+  ui: {
+    visibility: ["app"]
+  }
+};
+var WORKER_CARD_META = {
+  ui: {
+    resourceUri: WORKER_CARD_URI
+  }
+};
+var OPEN_MONITOR_META = {
+  ui: {
+    resourceUri: MONITOR_URI
+  },
+  "com.google.antigravity/ui": {
+    entrypoints: [
+      { type: "aux_pane", title: "Workers Monitor", hideFloatingComposer: true },
+      { type: "global", title: "Workers Monitor" }
+    ]
+  }
+};
+var EFFORT_ENUM = [...VALID_REASONING_EFFORTS];
+var SANDBOX_ENUM = [
+  "read-only",
+  "workspace-write",
+  "danger-full-access"
+];
+var WORKER_EXEC_SCHEMA = {
+  type: "object",
+  properties: {
+    prompt: {
+      type: "string",
+      description: "Clear, self-contained task instruction for the worker."
+    },
+    label: {
+      type: "string",
+      description: "Optional short human-readable label for the job."
+    },
+    agent_name: {
+      type: "string",
+      description: "Optional Antigravity-style 2-4 word job-title role for this worker (for example 'Dispatch Auditor', 'Auth Refactorer', 'Test Engineer'). Derived automatically from label/prompt if omitted and preserved across resumed/steered turns."
+    },
+    workdir: {
+      type: "string",
+      description: "Working directory for the task. Must exist. Defaults to the server current directory."
+    },
+    harness: {
+      type: "string",
+      description: "Optional harness id override. Supports three tiers: 13 native CLI harnesses ('pi', 'codex', 'claude', 'gemini', 'opencode', 'dsh', 'copilot', 'cursor', 'qwen', 'kimi', 'droid', 'amp', 'goose'), the universal 'acp' Agent Client Protocol harness (configured id with a command in config.json), or a custom harness id from config.json. Disabled harnesses must be enabled in Workers Monitor Settings or config.json first."
+    },
+    model: {
+      type: "string",
+      description: "Model slug or ModelProfile id/alias (for example 'pi-deepseek-flash', 'codex-astra', 'magpie/deepseek-flash', 'gpt-6.3-astra') or '<harnessId>:<model>'. Defaults to the configured defaultExecutionProfile (or defaultAdvisorProfile when role is 'advisor')."
+    },
+    role: {
+      type: "string",
+      enum: ["execution", "advisor"],
+      description: "Optional dispatch role. 'execution' (or omitted) resolves defaultExecutionProfile; 'advisor' resolves defaultAdvisorProfile and defaults reasoning_effort to policy.advisorDefaultEffort. Explicit model/harness overrides win."
+    },
+    reasoning_effort: {
+      type: "string",
+      enum: EFFORT_ENUM,
+      description: "Reasoning depth. magpie/deepseek-flash supports low/high/max (default high); gpt-6.2-sol supports low/medium/high/xhigh/max/ultra; gpt-6.3-astra supports low/medium/high/xhigh/max/ultra/persistent (default medium)."
+    },
+    allow_user_gated_effort: {
+      type: "boolean",
+      default: false,
+      description: "Set to true ONLY when the user explicitly requested an advisor reasoning_effort listed in policy.advisorUserGatedEfforts or above policy.advisorMaxProactiveEffort."
+    },
+    sandbox: {
+      type: "string",
+      enum: SANDBOX_ENUM,
+      default: "danger-full-access",
+      description: "Sandbox policy. Codex, DeepSeek Harness (dsh), Claude, Gemini, OpenCode, Cursor, Qwen, Droid, and universal ACP harnesses support read-only, workspace-write, and danger-full-access (ACP enforces permissions per tool request). Pi CLI supports only 'read-only' (tools restricted to read,grep,find,ls) and 'danger-full-access'; requesting 'workspace-write' for Pi is rejected. Copilot, Kimi, Amp, and Goose headless modes require 'danger-full-access' and reject stricter sandbox modes. Defaults to danger-full-access."
+    },
+    worktree: {
+      type: "boolean",
+      description: "Run in an isolated detached Git worktree tracked by the orchestrator across all backends (including Codex, Pi, DeepSeek Harness, and universal harnesses)."
+    },
+    skip_git_repo_check: {
+      type: "boolean",
+      default: true,
+      description: "Allow Codex to run outside a Git repository. Defaults to true."
+    },
+    timeout_seconds: {
+      type: "integer",
+      minimum: 1,
+      maximum: MAX_TIMEOUT_SECONDS,
+      description: "Execution timeout in seconds (1-86400). Defaults to 600, or 3600 when reasoning_effort is 'persistent'."
+    },
+    idle_timeout_seconds: {
+      type: "integer",
+      minimum: 0,
+      maximum: MAX_TIMEOUT_SECONDS,
+      description: "Idle output watchdog in seconds (0-86400). 0 disables the watchdog (default unless configured). When non-zero, a worker that emits no stdout/stderr output for this many seconds is terminated."
+    },
+    context_files: {
+      type: "array",
+      items: { type: "string" },
+      description: "Optional list of workspace-relative (or absolute) file paths inside workdir to mount as structured context hints at the top of the worker prompt."
+    },
+    conversation_id: {
+      type: "string",
+      description: "Optional owning Antigravity main conversation ID (from <user_information> Conversation ID) so Workers Monitor groups workers under their parent conversation."
+    },
+    conversation_title: {
+      type: "string",
+      description: "Optional short human-readable title (2-8 words) of the owning main conversation for display in Workers Monitor."
+    }
+  },
+  required: ["prompt"]
+};
+var WORKER_STEER_SCHEMA = {
+  type: "object",
+  properties: {
+    job_id: {
+      type: "string",
+      description: "Tracked job id to steer."
+    },
+    prompt: {
+      type: "string",
+      description: "Steering instruction to deliver to the worker session."
+    },
+    mode: {
+      type: "string",
+      enum: ["followup", "interrupt"],
+      default: "followup",
+      description: "'followup' (default) queues the instruction until the current turn finishes; 'interrupt' stops the current turn and resumes immediately with the new instruction."
+    },
+    reasoning_effort: {
+      type: "string",
+      enum: EFFORT_ENUM,
+      description: "Optional reasoning depth override for the steered instruction."
+    },
+    label: {
+      type: "string",
+      description: "Optional short human-readable label for the steered job."
+    }
+  },
+  required: ["job_id", "prompt"]
+};
+var TOOL_DEFINITIONS = [
+  {
+    name: "RunTask",
+    title: "Run task",
+    annotations: { title: "Run task", openWorldHint: true },
+    description: "Run a coding, debugging, or analysis task synchronously via Pi CLI (default magpie/deepseek-flash) or Codex CLI (gpt-6.3-astra, gpt-6.2-sol, etc.). Also appears live in Workers Monitor.",
+    inputSchema: WORKER_EXEC_SCHEMA,
+    _meta: WORKER_CARD_META
+  },
+  {
+    name: "StartTask",
+    title: "Start background task",
+    annotations: { title: "Start background task", openWorldHint: true },
+    description: "Start a Pi CLI or Codex CLI task asynchronously in the bounded background worker pool and immediately return a job summary. Use with WaitTasks for parallel execution.",
+    inputSchema: WORKER_EXEC_SCHEMA,
+    _meta: WORKER_CARD_META
+  },
+  {
+    name: "CheckTasks",
+    title: "Check task status",
+    annotations: { title: "Check task status", readOnlyHint: true },
+    description: "Return JSON summaries for specified tracked jobs, or all tracked jobs when job_ids is omitted.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of job ids to inspect."
+        },
+        tail_events: {
+          type: "integer",
+          minimum: 0,
+          maximum: 50,
+          description: "Optional number of recent timeline events (0-50) to include per job so the Orchestrator can inspect live progress (thinking, tool calls, tool results, errors) before deciding whether to steer or cancel."
+        }
+      }
+    },
+    _meta: WORKER_CARD_META
+  },
+  {
+    name: "WaitTasks",
+    title: "Wait for tasks",
+    annotations: { title: "Wait for tasks", readOnlyHint: true },
+    description: "Wait up to timeout_seconds for the specified jobs to finish, then return formatted output blocks including [session_id: ...] and [worktree: ...] when present.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Job ids to wait for."
+        },
+        timeout_seconds: {
+          type: "integer",
+          minimum: 1,
+          maximum: MAX_TIMEOUT_SECONDS,
+          description: "Maximum seconds to wait (1-86400). Defaults to 600."
+        },
+        mode: {
+          type: "string",
+          enum: ["all", "any"],
+          default: "all",
+          description: "'all' waits for every job_id to finish (default). 'any' returns as soon as any single specified job finishes so the Orchestrator can process completed results while slower jobs keep running."
+        }
+      },
+      required: ["job_ids"]
+    },
+    _meta: WORKER_CARD_META
+  },
+  {
+    name: "CancelTask",
+    title: "Cancel task",
+    annotations: { title: "Cancel task", destructiveHint: true },
+    description: "Cancel one or more queued or running worker jobs (terminating child process trees, clearing queued follow-ups, and releasing worker pool slots once child processes settle).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Single job id to cancel (alternative to job_ids)."
+        },
+        job_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "One or more job ids to cancel."
+        },
+        reason: {
+          type: "string",
+          description: "Optional concise reason for cancellation (defaults to 'Cancelled by orchestrator.')."
+        }
+      }
+    },
+    _meta: WORKER_CARD_META
+  },
+  {
+    name: "ResumeTask",
+    title: "Resume task",
+    annotations: { title: "Resume task", openWorldHint: true },
+    description: "Resume a previous worker session with a follow-up prompt across the 13 native CLI harnesses (Pi, Codex, Claude, Gemini, OpenCode, DeepSeek Harness, Copilot, Cursor, Qwen, Kimi, Droid, Amp, Goose \u2014 using each CLI's native resume flag/continue mode), the universal 'acp' harness (session/load with an explicit session_id), or custom harnesses (resumeArgsTemplate). DeepSeek Harness and Droid require an explicit session_id. Routes to the originally recorded backend/model when model is omitted.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: {
+          type: "string",
+          description: "Follow-up instruction for the resumed worker session."
+        },
+        session_id: {
+          type: "string",
+          description: "Session id to resume. Must not start with '-'. Omit to continue the most recent session (--continue / --last); DeepSeek Harness (dsh) requires an explicit session_id."
+        },
+        label: {
+          type: "string",
+          description: "Optional short human-readable label for the resumed job."
+        },
+        agent_name: {
+          type: "string",
+          description: "Optional Antigravity-style subagent role name override. Automatically inherited from the resumed session if omitted."
+        },
+        sandbox: {
+          type: "string",
+          enum: SANDBOX_ENUM,
+          description: "Optional sandbox override. Omit to inherit the original session's sandbox policy without silently escalating permissions."
+        },
+        workdir: {
+          type: "string",
+          description: "Working directory to run in. Must exist."
+        },
+        harness: {
+          type: "string",
+          description: "Optional harness id override. Omit to reuse the recorded harness for session_id."
+        },
+        model: {
+          type: "string",
+          description: "Optional model override. Omit to reuse the recorded backend/model for session_id."
+        },
+        reasoning_effort: {
+          type: "string",
+          enum: EFFORT_ENUM,
+          description: "Optional reasoning depth override."
+        },
+        timeout_seconds: {
+          type: "integer",
+          minimum: 1,
+          maximum: MAX_TIMEOUT_SECONDS,
+          description: "Execution timeout in seconds (1-86400). Defaults to 600, or 3600 for persistent."
+        },
+        idle_timeout_seconds: {
+          type: "integer",
+          minimum: 0,
+          maximum: MAX_TIMEOUT_SECONDS,
+          description: "Idle output watchdog in seconds (0-86400). 0 disables the watchdog (default unless configured)."
+        },
+        async: {
+          type: "boolean",
+          default: false,
+          description: "When true, start the resumed session asynchronously in the background worker pool and return the job summary immediately (pair with WaitTasks). Recommended for non-trivial follow-up work."
+        },
+        conversation_id: {
+          type: "string",
+          description: "Optional owning Antigravity main conversation ID. Automatically inherited from the resumed session if omitted."
+        },
+        conversation_title: {
+          type: "string",
+          description: "Optional short title of the owning main conversation. Automatically inherited from the resumed session if omitted."
+        }
+      },
+      required: ["prompt"]
+    },
+    _meta: WORKER_CARD_META
+  },
+  {
+    name: "SteerTask",
+    title: "Steer task",
+    annotations: { title: "Steer task", openWorldHint: true },
+    description: "Steer a running, queued, or finished worker session. Use mode='followup' (default) to queue a follow-up instruction that automatically resumes the same session once the current turn finishes without interrupting active edits, or mode='interrupt' to immediately stop the current turn and resume the session with the new instruction (requires an already-emitted session_id for running jobs). The Orchestrator decides which mode fits best.",
+    inputSchema: WORKER_STEER_SCHEMA,
+    _meta: WORKER_CARD_META
+  },
+  {
+    name: "ListHarnesses",
+    title: "List harnesses & policy",
+    annotations: { title: "List harnesses & policy", readOnlyHint: true },
+    description: "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supported/default/user-gated efforts), active default/fallback profiles, maxWorkers, and dispatch policy (runtime-enforced enableParallel & advisor effort limits, plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
+    inputSchema: {
+      type: "object",
+      properties: {}
+    }
+  },
+  {
+    name: "OpenMonitor",
+    title: "Open Workers Monitor",
+    annotations: { title: "Open Workers Monitor", readOnlyHint: true },
+    description: "Open the real-time Workers Monitor side pane showing all running and finished worker jobs.",
+    inputSchema: {
+      type: "object",
+      properties: {}
+    },
+    _meta: OPEN_MONITOR_META
+  },
+  {
+    name: "app_list_jobs",
+    description: "App-only tool: list all tracked worker jobs newest-first for the Workers Monitor UI.",
+    inputSchema: {
+      type: "object",
+      properties: {}
+    },
+    _meta: APP_ONLY_META
+  },
+  {
+    name: "app_get_job",
+    description: "App-only tool: fetch a job summary, prompt, final output, error, and incremental events since since_seq.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Job id to inspect."
+        },
+        since_seq: {
+          type: "integer",
+          minimum: 0,
+          description: "Return events with seq greater than this cursor. Defaults to 0."
+        }
+      },
+      required: ["job_id"]
+    },
+    _meta: APP_ONLY_META
+  },
+  {
+    name: "app_cancel_job",
+    description: "App-only tool: cancel a queued or running worker job and terminate its child process.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Job id to cancel."
+        }
+      },
+      required: ["job_id"]
+    },
+    _meta: APP_ONLY_META
+  },
+  {
+    name: "app_steer_job",
+    description: "App-only tool: steer a running, queued, or finished worker job with followup or interrupt mode.",
+    inputSchema: WORKER_STEER_SCHEMA,
+    _meta: APP_ONLY_META
+  },
+  {
+    name: "app_clear_finished",
+    description: "App-only tool: remove all finished (done/error/cancelled) jobs from the tracked job list.",
+    inputSchema: {
+      type: "object",
+      properties: {}
+    },
+    _meta: APP_ONLY_META
+  },
+  {
+    name: "app_get_config",
+    description: "App-only tool: return the active user config, config.json path, and data directory.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prewarm: {
+          type: "boolean",
+          description: "Optional: kick off background probe and model discovery cache warming."
+        }
+      }
+    },
+    _meta: APP_ONLY_META
+  },
+  {
+    name: "app_save_config",
+    description: "App-only tool: validate and atomically save a full user config object, applying live reload and maxWorkers changes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        config: {
+          type: "object",
+          description: "Complete UserConfig object to validate and save."
+        }
+      },
+      required: ["config"]
+    },
+    _meta: APP_ONLY_META
+  },
+  {
+    name: "app_reset_config",
+    description: "App-only tool: reset config.json to the built-in defaults and apply them live.",
+    inputSchema: {
+      type: "object",
+      properties: {}
+    },
+    _meta: APP_ONLY_META
+  },
+  {
+    name: "app_probe_harnesses",
+    description: "App-only tool: probe configured harness binaries in parallel (resolved path plus --version with a 5s timeout).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        harness_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of harness ids to probe. Defaults to all configured harnesses."
+        },
+        force: {
+          type: "boolean",
+          description: "Bypass the short-lived probe cache and re-run all probes."
+        }
+      }
+    },
+    _meta: APP_ONLY_META
+  },
+  {
+    name: "app_discover_models",
+    description: "App-only tool: discover locally available models from harness config files and read-only CLI listing commands. Never returns credentials.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        harness_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of harness ids to discover. Defaults to all configured harnesses."
+        },
+        force: {
+          type: "boolean",
+          description: "Bypass the short-lived discovery cache and re-scan all harnesses."
+        }
+      }
+    },
+    _meta: APP_ONLY_META
+  },
+  {
+    name: "app_worktree_action",
+    description: "App-only tool: inspect a tracked job worktree diff, safely apply its changes to the main workspace, or remove it (only paths inside <tmpdir>/harnesses-worktrees/).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Job id with a tracked worktree."
+        },
+        action: {
+          type: "string",
+          enum: ["diff", "apply", "remove"],
+          description: "Worktree action to perform."
+        }
+      },
+      required: ["job_id", "action"]
+    },
+    _meta: APP_ONLY_META
+  },
+  {
+    name: "app_usage_analytics",
+    description: "App-only tool: aggregate per-job TTFT, TPS, cache-hit, token usage, and elapsed-time analytics by model and conversation.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        range: {
+          type: "string",
+          enum: ["all", "24h", "7d", "30d"],
+          description: "Optional time window filter relative to now. Defaults to 'all'."
+        },
+        conversation_id: {
+          type: "string",
+          description: "Optional conversation id filter."
+        }
+      }
+    },
+    _meta: APP_ONLY_META
+  },
+  {
+    name: "app_select_job",
+    description: "App-only tool: focus a specific worker job_id in the Workers Monitor side pane.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Job id to focus in Workers Monitor."
+        }
+      },
+      required: ["job_id"]
+    },
+    _meta: APP_ONLY_META
+  }
+];
+var TOOL_MAP = new Map(TOOL_DEFINITIONS.map((tool) => [tool.name, tool]));
+function getToolDefinition(name) {
+  return TOOL_MAP.get(name);
+}
+
+// mcp-server/src/validation.ts
+function asPropertySchema(value) {
+  if (!value || typeof value !== "object") return {};
+  return value;
+}
+function validateToolArguments(name, rawArgs) {
+  const definition = getToolDefinition(name);
+  if (!definition) {
+    throw new Error(`Unknown tool: ${name}`);
+  }
+  let args = rawArgs;
+  if (args === void 0 || args === null) args = {};
+  if (typeof args !== "object" || Array.isArray(args)) {
+    throw new Error("'arguments' must be an object.");
+  }
+  const record = args;
+  const schema = definition.inputSchema;
+  const properties = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
+  const required = Array.isArray(schema.required) ? schema.required : [];
+  for (const key of required) {
+    if (!(key in record) || record[key] === void 0) {
+      throw new Error(`'${key}' is required.`);
+    }
+  }
+  for (const [key, rawSchema] of Object.entries(properties)) {
+    if (!(key in record) || record[key] === void 0) continue;
+    const value = record[key];
+    const prop = asPropertySchema(rawSchema);
+    const isRequired = required.includes(key);
+    if (prop.type === "string") {
+      if (typeof value !== "string") {
+        throw new Error(`'${key}' must be a string.`);
+      }
+      if (isRequired && !value.trim()) {
+        throw new Error(`'${key}' must be a non-empty string.`);
+      }
+    } else if (prop.type === "boolean") {
+      if (typeof value !== "boolean") {
+        throw new Error(`'${key}' must be a boolean.`);
+      }
+    } else if (prop.type === "integer") {
+      if (typeof value !== "number" || !Number.isInteger(value) || !Number.isSafeInteger(value)) {
+        throw new Error(`'${key}' must be an integer.`);
+      }
+      const minimum = typeof prop.minimum === "number" ? prop.minimum : void 0;
+      if (minimum !== void 0 && value < minimum) {
+        throw new Error(`'${key}' must be >= ${minimum}.`);
+      }
+    } else if (prop.type === "object") {
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        throw new Error(`'${key}' must be an object.`);
+      }
+    } else if (prop.type === "array") {
+      if (!Array.isArray(value)) {
+        throw new Error(`'${key}' must be an array.`);
+      }
+      if (isRequired && value.length === 0) {
+        throw new Error(`'${key}' must be a non-empty array.`);
+      }
+      if (prop.items?.type === "string") {
+        for (const item of value) {
+          if (typeof item !== "string" || !item.trim() && name !== "CancelTask" && key !== "context_files") {
+            throw new Error(`'${key}' must be an array of non-empty strings.`);
+          }
+        }
+      }
+    }
+    if (Array.isArray(prop.enum) && !prop.enum.includes(value)) {
+      throw new Error(
+        `Invalid ${key} '${String(value)}'. Expected one of: ${prop.enum.join(", ")}.`
+      );
+    }
+  }
+  return record;
+}
+
+// mcp-server/src/jobs.ts
+import { randomBytes as randomBytes2 } from "node:crypto";
+
+// mcp-server/src/semaphore.ts
+var SemaphoreAbortError = class extends Error {
+  constructor(message = "Semaphore acquire was aborted.") {
+    super(message);
+    this.name = "AbortError";
+  }
+};
+var Semaphore = class {
+  _max;
+  activeCount = 0;
+  waiters = [];
+  constructor(max) {
+    if (!Number.isInteger(max) || max < 1) {
+      throw new Error(`Semaphore max must be a positive integer (got ${max}).`);
+    }
+    this._max = max;
+  }
+  get max() {
+    return this._max;
+  }
+  get active() {
+    return this.activeCount;
+  }
+  get pending() {
+    return this.waiters.length;
+  }
+  /**
+   * Adjust the maximum concurrency live. Raising the limit immediately
+   * admits queued waiters; lowering it lets active work finish naturally.
+   */
+  setMax(max) {
+    if (!Number.isInteger(max) || max < 1) {
+      throw new Error(`Semaphore max must be a positive integer (got ${max}).`);
+    }
+    this._max = max;
+    this.drainWaiters();
+  }
+  acquire(signal) {
+    if (signal?.aborted) {
+      return Promise.reject(new SemaphoreAbortError());
+    }
+    if (this.activeCount < this._max) {
+      this.activeCount += 1;
+      return Promise.resolve(this.makeRelease());
+    }
+    return new Promise((resolve, reject) => {
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const waiter = {
+        grant: () => {
+          cleanup();
+          this.activeCount += 1;
+          resolve(this.makeRelease());
+        },
+        reject: (error) => {
+          cleanup();
+          reject(error);
+        }
+      };
+      const onAbort = () => {
+        const index = this.waiters.indexOf(waiter);
+        if (index !== -1) this.waiters.splice(index, 1);
+        waiter.reject(new SemaphoreAbortError());
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      this.waiters.push(waiter);
+    });
+  }
+  drainWaiters() {
+    while (this.activeCount < this._max && this.waiters.length > 0) {
+      const next = this.waiters.shift();
+      if (!next) break;
+      next.grant();
+    }
+  }
+  makeRelease() {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeCount -= 1;
+      this.drainWaiters();
+    };
+  }
+};
+
+// mcp-server/src/sessions.ts
+var SessionStore = class {
+  records = /* @__PURE__ */ new Map();
+  maxSessions;
+  constructor(maxSessions = MAX_SESSIONS) {
+    this.maxSessions = Math.max(1, maxSessions);
+  }
+  set(sessionId, record) {
+    const id = sessionId.trim();
+    if (!id) return;
+    if (this.records.has(id)) this.records.delete(id);
+    const stored = {
+      backend: record.backend,
+      model: record.model
+    };
+    if (record.harness_id && record.harness_id !== record.backend) {
+      stored.harness_id = record.harness_id;
+    }
+    if (record.sandbox) {
+      stored.sandbox = record.sandbox;
+    }
+    if (record.role === "execution" || record.role === "advisor") {
+      stored.role = record.role;
+    }
+    if (record.worktree) {
+      stored.worktree = record.worktree;
+    }
+    if (record.agent_name?.trim()) {
+      stored.agent_name = record.agent_name.trim();
+    }
+    this.records.set(id, stored);
+    while (this.records.size > this.maxSessions) {
+      const oldest = this.records.keys().next().value;
+      if (oldest === void 0) break;
+      this.records.delete(oldest);
+    }
+  }
+  get(sessionId) {
+    const existing = this.records.get(sessionId);
+    if (!existing) return void 0;
+    this.records.delete(sessionId);
+    this.records.set(sessionId, existing);
+    return { ...existing };
+  }
+  get size() {
+    return this.records.size;
+  }
+};
+
+// mcp-server/src/process-utils.ts
+import fs2 from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+
+// mcp-server/src/discovery.ts
+import fs from "node:fs";
+function isFile(filePath) {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+function isDirectory(dirPath) {
+  try {
+    return fs.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+// mcp-server/src/process-utils.ts
+function unresolvedWindowsShimError(file) {
+  return new Error(
+    `Refusing to execute Windows command shim '${file}': could not resolve it to a native executable or Node.js JS entrypoint. Configure the harness command to point directly at the native binary or JS entrypoint instead of a .cmd/.bat shim.`
+  );
+}
+function assertWindowsCommandSafe(file, env = process.env) {
+  if (process.platform !== "win32" || !/\.(cmd|bat)$/i.test(file)) return;
+  if (!resolveWindowsShim(file, [], env)) {
+    throw unresolvedWindowsShimError(file);
+  }
+}
+function findShimNode(shimDir, env) {
+  const localNode = path.join(shimDir, "node.exe");
+  if (isFile(localNode)) return localNode;
+  const envNode = env.npm_node_execpath?.trim() || env.NODE_EXE?.trim();
+  if (envNode && isFile(envNode)) return envNode;
+  if (process.execPath && isFile(process.execPath)) return process.execPath;
+  return "node";
+}
+var DISALLOWED_SHIM_EXECUTABLES = /* @__PURE__ */ new Set([
+  "node.exe",
+  "cmd.exe",
+  "powershell.exe",
+  "pwsh.exe",
+  "sh.exe",
+  "bash.exe",
+  "wscript.exe",
+  "cscript.exe",
+  "mshta.exe",
+  "rundll32.exe"
+]);
+function isAllowedNativeShimTarget(candidatePath) {
+  const base = path.basename(candidatePath).toLowerCase();
+  if (!base.endsWith(".exe")) return false;
+  if (DISALLOWED_SHIM_EXECUTABLES.has(base)) return false;
+  return isFile(candidatePath);
+}
+var WINDOWS_SHELL_META_CHARS = /[&|<>^!]/;
+function containsDisallowedEnvExpansion(raw) {
+  const stripped = raw.replace(/%dp0%/gi, "").replace(/%~dp0/gi, "");
+  return stripped.includes("%");
+}
+function expandAllowedDp0(raw, shimDir) {
+  const dir = shimDir.endsWith(path.sep) ? shimDir : `${shimDir}${path.sep}`;
+  return raw.replace(/%dp0%\\?/gi, dir).replace(/%~dp0\\?/gi, dir);
+}
+function tokenizeWindowsCommand(command) {
+  const tokens = [];
+  let index = 0;
+  while (index < command.length) {
+    while (index < command.length && /\s/.test(command[index])) index += 1;
+    if (index >= command.length) break;
+    if (command[index] === '"') {
+      const start = index + 1;
+      index += 1;
+      while (index < command.length && command[index] !== '"') index += 1;
+      if (index >= command.length) return null;
+      const value = command.slice(start, index);
+      index += 1;
+      if (index < command.length && !/\s/.test(command[index])) return null;
+      tokens.push({ value, quoted: true });
+    } else {
+      const start = index;
+      while (index < command.length && !/\s/.test(command[index])) {
+        index += 1;
+      }
+      const value = command.slice(start, index);
+      if (/["()]/.test(value)) return null;
+      tokens.push({ value, quoted: false });
+    }
+  }
+  return tokens;
+}
+function extractIfExistCommand(line) {
+  const match = /^if\s+exist\s+(?:"[^"]*"|\S+)\s+(.+)$/i.exec(line);
+  if (!match) return null;
+  let rest = match[1]?.trim() ?? "";
+  if (!rest) return null;
+  if (rest.startsWith("(")) {
+    if (!rest.endsWith(")")) return null;
+    if (/\)\s*else\b/i.test(rest)) return null;
+    rest = rest.slice(1, -1).trim();
+    if (!rest || /[()]/.test(rest)) return null;
+    return rest;
+  }
+  if (/[()]/.test(rest)) return null;
+  return rest;
+}
+function parseNativeShimCommand(command, shimDir) {
+  if (WINDOWS_SHELL_META_CHARS.test(command)) return { status: "unsafe" };
+  const tokens = tokenizeWindowsCommand(command);
+  if (!tokens || tokens.length === 0) return { status: "unsafe" };
+  const first = tokens[0];
+  const rawExe = first.value;
+  if (!/\.exe$/i.test(rawExe)) return { status: "skip" };
+  if (containsDisallowedEnvExpansion(rawExe)) return { status: "unsafe" };
+  const normalized = rawExe.replace(/%dp0%\\?/gi, "").replace(/%~dp0\\?/gi, "");
+  if (normalized.includes("%")) return { status: "unsafe" };
+  const entry = path.isAbsolute(normalized) ? normalized : path.resolve(shimDir, normalized.replace(/[\\/]/g, path.sep));
+  if (DISALLOWED_SHIM_EXECUTABLES.has(path.basename(entry).toLowerCase())) {
+    return { status: "unsafe" };
+  }
+  if (!isAllowedNativeShimTarget(entry)) return { status: "skip" };
+  const fixedArgs = [];
+  let wildcardIndex = -1;
+  for (let i = 1; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (!token.quoted && token.value === "%*") {
+      wildcardIndex = i;
+      break;
+    }
+    if (containsDisallowedEnvExpansion(token.value)) {
+      return { status: "unsafe" };
+    }
+    fixedArgs.push(expandAllowedDp0(token.value, shimDir));
+  }
+  if (wildcardIndex === -1) return { status: "unsafe" };
+  if (wildcardIndex !== tokens.length - 1) return { status: "unsafe" };
+  return { status: "ok", executable: entry, fixedArgs };
+}
+function resolveWindowsShim(file, args = [], env = process.env) {
+  if (!/\.(cmd|bat)$/i.test(file)) return null;
+  let content;
+  try {
+    content = fs2.readFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
+  const shimDir = path.dirname(file);
+  const patterns = [
+    /%dp0%\\([^"\r\n]+?\.(?:c|m)?js)\b/gi,
+    /%~dp0\\([^"\r\n]+?\.(?:c|m)?js)\b/gi,
+    /%~dp0([^"\r\n]+?\.(?:c|m)?js)\b/gi
+  ];
+  for (const pattern of patterns) {
+    for (const match of content.matchAll(pattern)) {
+      const relative = match[1];
+      if (!relative) continue;
+      const entry = path.resolve(shimDir, relative.replace(/[\\/]/g, path.sep));
+      if (!isFile(entry)) continue;
+      return [findShimNode(shimDir, env), entry, ...args];
+    }
+  }
+  const fallback = /"([^"\r\n]*node_modules[^"\r\n]+?\.(?:c|m)?js)"/gi;
+  for (const match of content.matchAll(fallback)) {
+    const raw = match[1]?.trim();
+    if (!raw) continue;
+    const normalized = raw.replace(/%dp0%\\?/gi, "").replace(/%~dp0\\?/gi, "");
+    const entry = path.isAbsolute(normalized) ? normalized : path.resolve(shimDir, normalized.replace(/[\\/]/g, path.sep));
+    if (!isFile(entry)) continue;
+    return [findShimNode(shimDir, env), entry, ...args];
+  }
+  for (const rawLine of content.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith("@")) line = line.slice(1).trim();
+    if (!line) continue;
+    if (/^(?:echo\b|rem\b|::|set\b|goto\b|call\b|:)/i.test(line)) {
+      continue;
+    }
+    if (/^if\b/i.test(line)) {
+      const extracted = extractIfExistCommand(line);
+      if (!extracted) continue;
+      line = extracted.startsWith("@") ? extracted.slice(1).trim() : extracted;
+    }
+    if (!/%\*/.test(line)) continue;
+    const parsed = parseNativeShimCommand(line, shimDir);
+    if (parsed.status === "unsafe") return null;
+    if (parsed.status === "ok") {
+      return [parsed.executable, ...parsed.fixedArgs, ...args];
+    }
+  }
+  return null;
+}
+function spawnProcess(command, options) {
+  const [file, ...args] = command;
+  if (!file) {
+    throw new Error("Cannot spawn an empty command.");
+  }
+  const spawnOptions = process.platform === "win32" ? options : { ...options, detached: options.detached ?? true };
+  if (process.platform === "win32" && /\.(cmd|bat)$/i.test(file)) {
+    const env = options.env ?? process.env;
+    const resolvedShim = resolveWindowsShim(file, args, env);
+    if (resolvedShim && resolvedShim.length > 0) {
+      const [exe, ...rest] = resolvedShim;
+      return spawn(exe, rest, options);
+    }
+    throw unresolvedWindowsShimError(file);
+  }
+  return spawn(file, args, spawnOptions);
+}
+function terminateChild(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const pid = child.pid;
+  if (process.platform === "win32") {
+    const fallback = () => {
+      try {
+        child.kill();
+      } catch {
+      }
+    };
+    if (!pid) {
+      fallback();
+      return;
+    }
+    let fellBack = false;
+    const fallbackOnce = () => {
+      if (fellBack) return;
+      fellBack = true;
+      fallback();
+    };
+    try {
+      const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true
+      });
+      killer.once("error", fallbackOnce);
+      killer.once("exit", (code) => {
+        if (code !== 0) fallbackOnce();
+      });
+    } catch {
+      fallbackOnce();
+    }
+    return;
+  }
+  const signalTree = (signal) => {
+    let sentToGroup = false;
+    if (pid) {
+      try {
+        process.kill(-pid, signal);
+        sentToGroup = true;
+      } catch {
+      }
+    }
+    if (!sentToGroup) {
+      try {
+        child.kill(signal);
+      } catch {
+      }
+    }
+  };
+  signalTree("SIGTERM");
+  const forceTimer = setTimeout(() => {
+    if (pid) {
+      try {
+        process.kill(-pid, "SIGKILL");
+        return;
+      } catch {
+      }
+    }
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+      }
+    }
+  }, 2e3);
+  forceTimer.unref?.();
+}
+function waitForChildExit(child, timeoutMs) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== void 0) clearTimeout(timer);
+      child.off("exit", finish);
+      child.off("close", finish);
+      child.off("error", finish);
+      resolve();
+    };
+    timer = setTimeout(finish, Math.max(0, timeoutMs));
+    timer.unref?.();
+    child.once("exit", finish);
+    child.once("close", finish);
+    child.once("error", finish);
+  });
+}
+
+// mcp-server/src/runner.ts
+import fs6 from "node:fs";
+import os4 from "node:os";
+import path8 from "node:path";
+import { StringDecoder } from "node:string_decoder";
+
+// mcp-server/src/backends/pi.ts
+import path3 from "node:path";
+import os from "node:os";
+
+// mcp-server/src/backends/command.ts
+import path2 from "node:path";
+function candidateNames(name) {
+  if (process.platform !== "win32") return [name];
+  if (/\.(exe|cmd|bat|com|ps1)$/i.test(name)) return [name];
+  return [`${name}.exe`, `${name}.cmd`, `${name}.bat`, name];
+}
+function pathDirs(env) {
+  const pathValue = env.PATH ?? env.Path ?? env.path ?? "";
+  return pathValue.split(path2.delimiter).filter(Boolean);
+}
+function findExecutablePath(nameOrPath, env = process.env) {
+  const raw = nameOrPath.trim();
+  if (!raw) return null;
+  const looksLikePath = path2.isAbsolute(raw) || raw.includes("/") || raw.includes("\\") || raw.startsWith(".");
+  if (looksLikePath) {
+    const resolved = path2.resolve(raw);
+    return isFile(resolved) ? resolved : null;
+  }
+  if (isFile(path2.resolve(raw))) return path2.resolve(raw);
+  for (const dir of pathDirs(env)) {
+    for (const name of candidateNames(raw)) {
+      const found = path2.join(dir, name);
+      if (isFile(found)) return found;
+    }
+  }
+  return null;
+}
+function resolveExecutable(override, defaultName, env = process.env) {
+  const requested = override?.trim() || defaultName;
+  const found = findExecutablePath(requested, env);
+  if (!found) return null;
+  const shim = resolveWindowsShim(found, [], env);
+  return {
+    command: shim ?? [found],
+    resolvedPath: found
+  };
+}
+function resolveExecutableOrThrow(override, defaultName, env, label) {
+  const resolved = resolveExecutable(override, defaultName, env);
+  if (resolved) return resolved;
+  const hint = override?.trim() ? `configured command '${override.trim()}' was not found` : `add '${defaultName}' to PATH`;
+  throw new Error(
+    `Could not locate ${label} CLI (${hint}). Set a command override for the harness or install the CLI.`
+  );
+}
+
+// mcp-server/src/usage.ts
+function asNumber(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return void 0;
+}
+function readFirst(record, keys) {
+  for (const key of keys) {
+    if (record[key] === void 0) continue;
+    const value = asNumber(record[key]);
+    if (value !== void 0) return value;
+  }
+  return void 0;
+}
+function hasAny(usage) {
+  return usage.input_tokens !== void 0 || usage.output_tokens !== void 0 || usage.cache_read_tokens !== void 0 || usage.reasoning_tokens !== void 0 || usage.total_tokens !== void 0;
+}
+function mergeUsage(current, next) {
+  if (!next || !hasAny(next)) return current ?? null;
+  const merged = { ...current ?? {} };
+  for (const key of [
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "reasoning_tokens",
+    "total_tokens"
+  ]) {
+    const value = next[key];
+    if (value !== void 0) merged[key] = value;
+  }
+  return merged;
+}
+function normalizeUsage(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value;
+  const usage = {};
+  const input = readFirst(record, [
+    "input_tokens",
+    "inputTokens",
+    "input",
+    "prompt_tokens",
+    "promptTokens",
+    "promptTokenCount",
+    "prompt_token_count",
+    "input_token_count"
+  ]);
+  if (input !== void 0) usage.input_tokens = input;
+  const output = readFirst(record, [
+    "output_tokens",
+    "outputTokens",
+    "output",
+    "completion_tokens",
+    "completionTokens",
+    "candidatesTokenCount",
+    "candidates_tokens",
+    "output_token_count"
+  ]);
+  if (output !== void 0) usage.output_tokens = output;
+  let cacheRead = readFirst(record, [
+    "cache_read_tokens",
+    "cacheReadTokens",
+    "cache_read_input_tokens",
+    "cacheReadInputTokens",
+    "cache_read",
+    "cacheRead",
+    "cached_tokens",
+    "cachedTokens",
+    "cached_input_tokens",
+    "cachedInputTokens",
+    "cachedContentTokenCount",
+    "cached_token_count"
+  ]);
+  if (cacheRead === void 0 && record.cache && typeof record.cache === "object") {
+    const cache = record.cache;
+    cacheRead = readFirst(cache, ["read", "read_tokens", "cache_read"]);
+  }
+  if (cacheRead !== void 0) usage.cache_read_tokens = cacheRead;
+  const reasoning = readFirst(record, [
+    "reasoning_tokens",
+    "reasoningTokens",
+    "reasoning_output_tokens",
+    "reasoningTokensCount",
+    "reasoning",
+    "thoughtsTokenCount",
+    "thinking_tokens"
+  ]);
+  if (reasoning !== void 0) usage.reasoning_tokens = reasoning;
+  const total = readFirst(record, [
+    "total_tokens",
+    "totalTokens",
+    "totalTokenCount",
+    "total_token_count",
+    "total"
+  ]);
+  if (total !== void 0) usage.total_tokens = total;
+  for (const nestedKey of ["tokens", "usage", "stats"]) {
+    const nested = record[nestedKey];
+    if (nested === void 0) continue;
+    const normalized = normalizeUsage(nested);
+    if (!normalized) continue;
+    if (usage.input_tokens === void 0 && normalized.input_tokens !== void 0) {
+      usage.input_tokens = normalized.input_tokens;
+    }
+    if (usage.output_tokens === void 0 && normalized.output_tokens !== void 0) {
+      usage.output_tokens = normalized.output_tokens;
+    }
+    if (usage.cache_read_tokens === void 0 && normalized.cache_read_tokens !== void 0) {
+      usage.cache_read_tokens = normalized.cache_read_tokens;
+    }
+    if (usage.reasoning_tokens === void 0 && normalized.reasoning_tokens !== void 0) {
+      usage.reasoning_tokens = normalized.reasoning_tokens;
+    }
+    if (usage.total_tokens === void 0 && normalized.total_tokens !== void 0) {
+      usage.total_tokens = normalized.total_tokens;
+    }
+  }
+  const stats = record.stats;
+  if (stats && typeof stats === "object" && !Array.isArray(stats)) {
+    const models = stats.models;
+    if (models && typeof models === "object" && !Array.isArray(models)) {
+      const summed = {};
+      let found = false;
+      for (const entry of Object.values(models)) {
+        if (!entry || typeof entry !== "object") continue;
+        const entryRecord = entry;
+        const tokenValue = entryRecord.tokens ?? entryRecord;
+        const normalized = normalizeUsage(tokenValue);
+        if (!normalized) continue;
+        found = true;
+        summed.input_tokens = (summed.input_tokens ?? 0) + (normalized.input_tokens ?? 0);
+        summed.output_tokens = (summed.output_tokens ?? 0) + (normalized.output_tokens ?? 0);
+        if (normalized.cache_read_tokens !== void 0) {
+          summed.cache_read_tokens = (summed.cache_read_tokens ?? 0) + normalized.cache_read_tokens;
+        }
+        if (normalized.reasoning_tokens !== void 0) {
+          summed.reasoning_tokens = (summed.reasoning_tokens ?? 0) + normalized.reasoning_tokens;
+        }
+        if (normalized.total_tokens !== void 0) {
+          summed.total_tokens = (summed.total_tokens ?? 0) + normalized.total_tokens;
+        }
+      }
+      if (found) {
+        if (usage.input_tokens === void 0 && summed.input_tokens !== void 0) {
+          usage.input_tokens = summed.input_tokens;
+        }
+        if (usage.output_tokens === void 0 && summed.output_tokens !== void 0) {
+          usage.output_tokens = summed.output_tokens;
+        }
+        if (usage.cache_read_tokens === void 0 && summed.cache_read_tokens !== void 0) {
+          usage.cache_read_tokens = summed.cache_read_tokens;
+        }
+        if (usage.reasoning_tokens === void 0 && summed.reasoning_tokens !== void 0) {
+          usage.reasoning_tokens = summed.reasoning_tokens;
+        }
+        if (usage.total_tokens === void 0 && summed.total_tokens !== void 0) {
+          usage.total_tokens = summed.total_tokens;
+        }
+      }
+    }
+  }
+  if (!hasAny(usage) && usage.total_tokens === void 0) return null;
+  if (!hasAny(usage)) return null;
+  return usage;
+}
+
+// mcp-server/src/backends/pi.ts
+function findPiCommand(env = process.env, commandOverride11) {
+  const override = commandOverride11?.trim();
+  if (override) {
+    const resolved = resolveExecutable(override, "pi", env);
+    if (resolved) return resolved.command;
+    throw new Error(
+      `Could not locate Pi CLI: configured command '${override}' was not found.`
+    );
+  }
+  const envCli = env.PI_CLI_JS?.trim();
+  const envNode = env.PI_NODE_EXE?.trim();
+  const nodeFromEnv = envNode && isFile(envNode) ? envNode : null;
+  const processNode = process.execPath && isFile(process.execPath) ? process.execPath : null;
+  const nodeExe = nodeFromEnv || processNode;
+  if (envCli && isFile(envCli) && nodeExe) {
+    return [nodeExe, envCli];
+  }
+  const prefix = env.npm_config_prefix?.trim();
+  const globalCandidates = [];
+  if (prefix) {
+    if (process.platform === "win32") {
+      globalCandidates.push(
+        path3.join(
+          prefix,
+          "node_modules",
+          "@earendil-works",
+          "pi-coding-agent",
+          "dist",
+          "bundle",
+          "cli.js"
+        )
+      );
+    } else {
+      globalCandidates.push(
+        path3.join(
+          prefix,
+          "lib",
+          "node_modules",
+          "@earendil-works",
+          "pi-coding-agent",
+          "dist",
+          "bundle",
+          "cli.js"
+        )
+      );
+    }
+  }
+  if (process.platform === "win32") {
+    const appdata = env.APPDATA || "";
+    const npmDir = path3.join(appdata, "npm");
+    const bundled = path3.join(
+      npmDir,
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "cli.js"
+    );
+    if (isFile(bundled)) {
+      const localNode = path3.join(npmDir, "node.exe");
+      const resolvedNode = isFile(localNode) ? localNode : nodeExe;
+      if (resolvedNode) return [resolvedNode, bundled];
+    }
+  } else {
+    globalCandidates.push(
+      "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+      "/usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+      path3.join(
+        os.homedir(),
+        ".npm-global",
+        "lib",
+        "node_modules",
+        "@earendil-works",
+        "pi-coding-agent",
+        "dist",
+        "bundle",
+        "cli.js"
+      )
+    );
+  }
+  for (const candidate of globalCandidates) {
+    if (isFile(candidate) && nodeExe) {
+      return [nodeExe, candidate];
+    }
+  }
+  const candidateNames2 = process.platform === "win32" ? ["pi.cmd", "pi.exe", "pi.bat", "pi"] : ["pi"];
+  const pathValue = env.PATH ?? env.Path ?? env.path ?? "";
+  for (const dir of pathValue.split(path3.delimiter).filter(Boolean)) {
+    for (const name of candidateNames2) {
+      const found = path3.join(dir, name);
+      if (!isFile(found)) continue;
+      if (process.platform === "win32" && /\.(cmd|bat)$/i.test(found)) {
+        const foundDir = path3.dirname(found);
+        const bundled = path3.join(
+          foundDir,
+          "node_modules",
+          "@earendil-works",
+          "pi-coding-agent",
+          "dist",
+          "bundle",
+          "cli.js"
+        );
+        const localNode = path3.join(foundDir, "node.exe");
+        if (isFile(bundled)) {
+          const resolvedNode = isFile(localNode) ? localNode : nodeExe;
+          if (resolvedNode) return [resolvedNode, bundled];
+        }
+      }
+      return [found];
+    }
+  }
+  throw new Error(
+    "Could not locate Pi CLI. Install @earendil-works/pi-coding-agent, add 'pi' to PATH, or set PI_CLI_JS."
+  );
+}
+var PI_WORKSPACE_WRITE_ERROR = "Pi CLI does not support sandbox 'workspace-write'. Use 'read-only' (tools limited to read,grep,find,ls) or 'danger-full-access' (workspace-write is only supported by Codex CLI).";
+function buildPiArgs(options) {
+  if (options.sandbox === "workspace-write") {
+    throw new Error(PI_WORKSPACE_WRITE_ERROR);
+  }
+  const args = ["--print", "--mode", "json", "--model", options.model];
+  if (options.effort) {
+    args.push("--thinking", options.effort);
+  }
+  if (options.sandbox === "read-only") {
+    args.push("--tools", "read,grep,find,ls");
+  }
+  if (options.resume) {
+    if (options.sessionId) {
+      args.push("--session", options.sessionId);
+    } else {
+      args.push("--continue");
+    }
+  }
+  if (options.extraArgs && options.extraArgs.length > 0) {
+    args.push(...options.extraArgs);
+  }
+  return args;
+}
+function formatToolResult(value) {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    const texts = value.map((part) => {
+      if (typeof part === "string") return part;
+      if (part && typeof part === "object") {
+        const record = part;
+        if (typeof record.text === "string") return record.text;
+        if (typeof record.content === "string") return record.content;
+      }
+      return "";
+    }).filter((part) => part.trim().length > 0);
+    if (texts.length > 0) return texts.join("\n");
+    try {
+      return JSON.stringify(value, null, 2);
+    } catch {
+      return String(value);
+    }
+  }
+  if (value && typeof value === "object") {
+    const record = value;
+    if (record.content !== void 0) {
+      const nested = formatToolResult(record.content);
+      if (nested.trim()) return nested;
+    }
+    if (typeof record.output === "string") return record.output;
+    if (typeof record.text === "string") return record.text;
+  }
+  if (value === void 0 || value === null) return "";
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+var PiStreamParser = class {
+  sessionId = null;
+  finalMessage = "";
+  error = "";
+  usage = null;
+  sink;
+  seenToolCallIds = /* @__PURE__ */ new Set();
+  toolNames = /* @__PURE__ */ new Map();
+  seenMessageFingerprints = /* @__PURE__ */ new Set();
+  seenUsageKeys = /* @__PURE__ */ new Set();
+  pendingMessageUsage = null;
+  streamText = "";
+  streamThinking = "";
+  constructor(sink) {
+    this.sink = sink;
+  }
+  feedLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      event = parsed;
+    } catch {
+      return;
+    }
+    this.feedEvent(event);
+  }
+  feedEvent(event) {
+    const kind = typeof event.type === "string" ? event.type : "";
+    switch (kind) {
+      case "session": {
+        const id = typeof event.id === "string" ? event.id.trim() : "";
+        if (id) {
+          this.sessionId = id;
+          this.sink.setSessionId(id);
+          this.sink.updateActivity(`Session ${id}`);
+        }
+        break;
+      }
+      case "message_update": {
+        this.handleMessageUpdate(event);
+        break;
+      }
+      case "message_end":
+      case "turn_end": {
+        this.sink.markGenerationEnd?.();
+        const message = event.message;
+        if (message && typeof message === "object") {
+          this.handleMessage(
+            message,
+            event.usage,
+            kind === "turn_end"
+          );
+        } else {
+          this.accumulateUsage(event.usage);
+        }
+        break;
+      }
+      case "tool_execution_start": {
+        this.sink.markGenerationEnd?.();
+        this.handleToolExecutionStart(event);
+        break;
+      }
+      case "tool_execution_end": {
+        this.handleToolExecutionEnd(event);
+        break;
+      }
+      case "error": {
+        const detail = this.extractEventError(event);
+        if (detail) this.setError(detail, true);
+        break;
+      }
+      case "agent_settled": {
+        if (event.aborted === true && !this.error) {
+          this.setError("Pi session aborted.", true);
+        }
+        this.sink.updateActivity("Pi agent settled");
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  finalize() {
+    if (this.streamThinking.trim()) {
+      const text = this.streamThinking.trim();
+      this.streamThinking = "";
+      this.sink.addEvent("thinking", "Thinking", text);
+    }
+    if (this.streamText.trim()) {
+      const text = this.streamText.trim();
+      this.streamText = "";
+      this.finalMessage = text;
+      this.sink.addEvent("message", "Assistant message", text);
+    }
+  }
+  accumulateUsage(raw) {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return false;
+    const clamp = (value) => {
+      if (value === void 0 || !Number.isFinite(value)) return void 0;
+      return Math.max(0, value);
+    };
+    const turn = {};
+    for (const key of [
+      "input_tokens",
+      "output_tokens",
+      "cache_read_tokens",
+      "reasoning_tokens",
+      "total_tokens"
+    ]) {
+      const value = clamp(normalized[key]);
+      if (value !== void 0) turn[key] = value;
+    }
+    const summed = { ...this.usage ?? {} };
+    for (const key of [
+      "input_tokens",
+      "output_tokens",
+      "cache_read_tokens",
+      "reasoning_tokens"
+    ]) {
+      const value = turn[key];
+      if (value !== void 0) {
+        summed[key] = (summed[key] ?? 0) + value;
+      }
+    }
+    const hasComponents = turn.input_tokens !== void 0 || turn.output_tokens !== void 0 || turn.cache_read_tokens !== void 0;
+    const turnComponents = (turn.input_tokens ?? 0) + (turn.cache_read_tokens ?? 0) + (turn.output_tokens ?? 0);
+    let turnTotal;
+    if (hasComponents) {
+      const explicit = turn.total_tokens;
+      turnTotal = explicit !== void 0 && explicit > 0 && explicit <= turnComponents * 2 ? explicit : turnComponents;
+    } else if (turn.total_tokens !== void 0) {
+      turnTotal = turn.total_tokens;
+    }
+    if (turnTotal !== void 0) {
+      summed.total_tokens = (summed.total_tokens ?? 0) + turnTotal;
+    }
+    const summedComponents = (summed.input_tokens ?? 0) + (summed.cache_read_tokens ?? 0) + (summed.output_tokens ?? 0);
+    if (summed.total_tokens !== void 0) {
+      summed.total_tokens = Math.max(summed.total_tokens, summedComponents);
+    } else if (hasComponents) {
+      summed.total_tokens = summedComponents;
+    }
+    this.usage = summed;
+    this.sink.setUsage?.(this.usage);
+    return true;
+  }
+  rememberUsageKey(key) {
+    this.seenUsageKeys.add(key);
+    if (this.seenUsageKeys.size > 200) {
+      const oldest = this.seenUsageKeys.values().next().value;
+      if (oldest !== void 0) this.seenUsageKeys.delete(oldest);
+    }
+  }
+  handleMessageUsage(message, fingerprint, hasTimestamp, fallbackUsage, isTurnEnd) {
+    const msgUsage = message.usage;
+    const rawUsage = msgUsage !== void 0 ? msgUsage : fallbackUsage;
+    const usagePresent = rawUsage !== void 0 && rawUsage !== null;
+    if (!isTurnEnd) {
+      if (hasTimestamp) {
+        const key = `ts:${fingerprint}`;
+        if (this.seenUsageKeys.has(key)) {
+          this.pendingMessageUsage = { fingerprint, recorded: true };
+          return;
+        }
+        const recorded3 = usagePresent && this.accumulateUsage(rawUsage);
+        if (recorded3) this.rememberUsageKey(key);
+        this.pendingMessageUsage = { fingerprint, recorded: recorded3 };
+        return;
+      }
+      const recorded2 = usagePresent && this.accumulateUsage(rawUsage);
+      this.pendingMessageUsage = { fingerprint, recorded: recorded2 };
+      return;
+    }
+    if (hasTimestamp) {
+      const key = `ts:${fingerprint}`;
+      if (this.seenUsageKeys.has(key)) return;
+      if (!usagePresent) return;
+      if (this.pendingMessageUsage && this.pendingMessageUsage.fingerprint === fingerprint && this.pendingMessageUsage.recorded) {
+        this.rememberUsageKey(key);
+        return;
+      }
+      if (this.accumulateUsage(rawUsage)) {
+        this.rememberUsageKey(key);
+      }
+      this.pendingMessageUsage = { fingerprint, recorded: true };
+      return;
+    }
+    if (this.pendingMessageUsage && this.pendingMessageUsage.fingerprint === fingerprint) {
+      if (this.pendingMessageUsage.recorded || !usagePresent) return;
+      if (this.accumulateUsage(rawUsage)) {
+        this.pendingMessageUsage.recorded = true;
+      }
+      return;
+    }
+    if (!usagePresent) return;
+    const recorded = this.accumulateUsage(rawUsage);
+    this.pendingMessageUsage = { fingerprint, recorded };
+  }
+  handleMessageUpdate(event) {
+    const update = event.assistantMessageEvent;
+    if (!update || typeof update !== "object") return;
+    const record = update;
+    const updateType = typeof record.type === "string" ? record.type : "";
+    if (updateType === "text_delta" && typeof record.delta === "string") {
+      this.sink.markFirstToken?.();
+      this.streamText += record.delta;
+      const preview = this.streamText.replace(/\s+/g, " ").trim().slice(0, 120);
+      this.sink.updateActivity(`Writing: ${preview}`);
+      return;
+    }
+    if (updateType === "thinking_delta" && typeof record.delta === "string") {
+      this.sink.markFirstToken?.();
+      this.streamThinking += record.delta;
+      const preview = this.streamThinking.replace(/\s+/g, " ").trim().slice(0, 120);
+      this.sink.updateActivity(`Thinking: ${preview}`);
+      return;
+    }
+    if (updateType === "toolcall_start") {
+      this.sink.markFirstToken?.();
+      const name = typeof record.toolName === "string" ? record.toolName : typeof record.name === "string" ? record.name : "tool";
+      this.sink.updateActivity(`Calling tool: ${name}`);
+      return;
+    }
+    if (updateType === "toolcall_end") {
+      const toolCall = record.toolCall;
+      if (toolCall && typeof toolCall === "object") {
+        const tc = toolCall;
+        this.emitToolCall(tc);
+      }
+      return;
+    }
+    if (updateType === "error") {
+      const detail = this.extractEventError(record);
+      if (detail) this.setError(detail, true);
+    }
+  }
+  handleMessage(message, fallbackUsage, isTurnEnd = false) {
+    if (!message || message.role !== "assistant") return;
+    const fingerprint = this.fingerprintMessage(message);
+    const hasTimestamp = message.timestamp !== void 0 && message.timestamp !== null && String(message.timestamp).trim() !== "";
+    this.handleMessageUsage(
+      message,
+      fingerprint,
+      hasTimestamp,
+      fallbackUsage,
+      isTurnEnd
+    );
+    if (this.seenMessageFingerprints.has(fingerprint)) return;
+    this.seenMessageFingerprints.add(fingerprint);
+    if (this.seenMessageFingerprints.size > 200) {
+      const oldest = this.seenMessageFingerprints.values().next().value;
+      if (oldest !== void 0) this.seenMessageFingerprints.delete(oldest);
+    }
+    const parts = Array.isArray(message.content) ? message.content : typeof message.content === "string" ? [{ type: "text", text: message.content }] : [];
+    const thinkingParts = [];
+    const textParts = [];
+    const toolCallParts = [];
+    for (const part of parts) {
+      if (!part || typeof part !== "object") continue;
+      if (part.type === "thinking" && typeof part.thinking === "string") {
+        const text = part.thinking.trim();
+        if (text) thinkingParts.push(text);
+      } else if (part.type === "text" && typeof part.text === "string") {
+        if (part.text.trim()) textParts.push(part.text);
+      } else if (part.type === "toolCall") {
+        toolCallParts.push(part);
+      }
+    }
+    for (const thinking of thinkingParts) {
+      this.sink.addEvent("thinking", "Thinking", thinking);
+    }
+    if (thinkingParts.length === 0 && this.streamThinking.trim()) {
+      const buffered = this.streamThinking.trim();
+      this.sink.addEvent("thinking", "Thinking", buffered);
+    }
+    const joinedText = textParts.join("\n").trim();
+    if (joinedText) {
+      this.finalMessage = joinedText;
+      this.sink.addEvent("message", "Assistant message", joinedText);
+    } else if (textParts.length === 0 && this.streamText.trim()) {
+      const buffered = this.streamText.trim();
+      this.finalMessage = buffered;
+      this.sink.addEvent("message", "Assistant message", buffered);
+    }
+    for (const tc of toolCallParts) {
+      this.emitToolCall(tc);
+    }
+    this.streamText = "";
+    this.streamThinking = "";
+    if (message.stopReason === "error" || message.errorMessage) {
+      const detail = typeof message.errorMessage === "string" && message.errorMessage.trim() || "Pi model error";
+      this.setError(detail, true);
+    } else if (message.stopReason === "aborted") {
+      this.setError("Pi session aborted.", true);
+    } else if (message.stopReason === "length") {
+      this.setError(
+        "Response was truncated: the model reached its output token limit.",
+        true
+      );
+    } else if (message.stopReason === "stop" || message.stopReason === "toolUse") {
+      if (!message.errorMessage) {
+        this.error = "";
+      }
+    }
+  }
+  emitToolCall(tc) {
+    const id = typeof tc.id === "string" ? tc.id : "";
+    const name = typeof tc.name === "string" && tc.name ? tc.name : "tool";
+    if (id && this.seenToolCallIds.has(id)) {
+      this.toolNames.set(id, name);
+      return;
+    }
+    if (id) this.seenToolCallIds.add(id);
+    if (id) this.toolNames.set(id, name);
+    const args = tc.arguments === void 0 ? {} : tc.arguments;
+    this.sink.addEvent("tool_call", `Tool call: ${name}`, formatToolArgs(args));
+    this.sink.updateActivity(`Calling tool: ${name}`);
+  }
+  handleToolExecutionStart(event) {
+    const id = typeof event.toolCallId === "string" ? event.toolCallId : "";
+    const name = typeof event.toolName === "string" && event.toolName ? event.toolName : "tool";
+    if (id) this.toolNames.set(id, name);
+    if (id && this.seenToolCallIds.has(id)) return;
+    if (id) this.seenToolCallIds.add(id);
+    const args = event.args === void 0 ? {} : event.args;
+    this.sink.addEvent("tool_call", `Tool call: ${name}`, formatToolArgs(args));
+    this.sink.updateActivity(`Calling tool: ${name}`);
+  }
+  handleToolExecutionEnd(event) {
+    const id = typeof event.toolCallId === "string" ? event.toolCallId : "";
+    const name = typeof event.toolName === "string" && event.toolName || (id ? this.toolNames.get(id) : void 0) || "tool";
+    const isError = event.isError === true;
+    const resultText = formatToolResult(event.result);
+    this.sink.addEvent(
+      "tool_result",
+      `${isError ? "Tool error" : "Tool result"}: ${name}`,
+      resultText
+    );
+    this.sink.updateActivity(
+      isError ? `Tool failed: ${name}` : `Tool finished: ${name}`
+    );
+  }
+  setError(detail, emit) {
+    const normalized = detail.trim();
+    if (!normalized) return;
+    const changed = normalized !== this.error;
+    this.error = normalized;
+    if (emit && (changed || !this.error)) {
+      this.sink.addEvent("error", "Pi error", normalized);
+    }
+    this.sink.updateActivity(`Error: ${normalized}`);
+  }
+  extractEventError(event) {
+    const source = event.error ?? event.message ?? event;
+    if (typeof source === "string") return source.trim();
+    if (source && typeof source === "object") {
+      const record = source;
+      if (typeof record.message === "string" && record.message.trim()) {
+        return record.message.trim();
+      }
+      if (typeof record.errorMessage === "string" && record.errorMessage.trim()) {
+        return record.errorMessage.trim();
+      }
+      if (record.error !== void 0) {
+        return this.extractEventError(record);
+      }
+    }
+    if (typeof event.message === "string" && event.message.trim()) {
+      return event.message.trim();
+    }
+    return "";
+  }
+  fingerprintMessage(message) {
+    let content = "";
+    try {
+      content = JSON.stringify(message.content ?? "");
+    } catch {
+      content = String(message.content ?? "");
+    }
+    return `${message.timestamp ?? ""}|${message.stopReason ?? ""}|${content}`;
+  }
+};
+
+// mcp-server/src/backends/codex.ts
+import fs3 from "node:fs";
+import path4 from "node:path";
+import os2 from "node:os";
+import { spawnSync } from "node:child_process";
+function findCodexExeInInstallLocations(installLocations) {
+  for (const raw of installLocations) {
+    const dir = raw.trim();
+    if (!dir) continue;
+    for (const candidate of [
+      path4.join(dir, "app", "resources", "codex.exe"),
+      path4.join(dir, "codex.exe")
+    ]) {
+      if (isFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+var APPX_CODEX_DISCOVERY_PS = [
+  "$pkgs = Get-AppxPackage | Where-Object Name -like 'OpenAI.Codex*';",
+  "$pkgs | Sort-Object @{Expression={$_.Name -eq 'OpenAI.Codex'}; Descending=$true},",
+  "@{Expression={$_.Version}; Descending=$true} |",
+  "ForEach-Object { $_.InstallLocation }"
+].join(" ");
+function findCodexExe(env = process.env, commandOverride11) {
+  const override = commandOverride11?.trim();
+  if (override) {
+    const resolved = resolveExecutable(override, "codex", env);
+    if (resolved) return resolved.resolvedPath;
+    throw new Error(
+      `Could not locate Codex CLI: configured command '${override}' was not found.`
+    );
+  }
+  const envPath = env.CODEX_CLI_PATH?.trim();
+  if (envPath && isFile(envPath)) return envPath;
+  const pathValue = env.PATH ?? env.Path ?? env.path ?? "";
+  const candidateNames2 = process.platform === "win32" ? ["codex.exe", "codex.cmd", "codex.bat", "codex"] : ["codex"];
+  for (const dir of pathValue.split(path4.delimiter).filter(Boolean)) {
+    for (const name of candidateNames2) {
+      const found = path4.join(dir, name);
+      if (isFile(found)) return found;
+    }
+  }
+  const home = env.USERPROFILE || env.HOME || os2.homedir();
+  const configToml = path4.join(home, ".codex", "config.toml");
+  if (isFile(configToml)) {
+    try {
+      const text = fs3.readFileSync(configToml, "utf8");
+      const pattern = /CODEX_CLI_PATH\s*=\s*['"]([^'"]+)['"]/g;
+      for (const match of text.matchAll(pattern)) {
+        const candidate = match[1];
+        if (candidate && isFile(candidate)) return candidate;
+      }
+    } catch {
+    }
+  }
+  if (process.platform === "win32") {
+    try {
+      const ps = spawnSync(
+        "powershell.exe",
+        ["-NoProfile", "-Command", APPX_CODEX_DISCOVERY_PS],
+        {
+          encoding: "utf8",
+          timeout: 1e4,
+          windowsHide: true
+        }
+      );
+      const installLocations = (ps.stdout || "").split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
+      const candidate = findCodexExeInInstallLocations(installLocations);
+      if (candidate) return candidate;
+    } catch {
+    }
+  }
+  throw new Error(
+    "Could not locate Codex CLI. Set CODEX_CLI_PATH or add codex to PATH."
+  );
+}
+function findCodexCommand(env = process.env, commandOverride11) {
+  const exe = findCodexExe(env, commandOverride11);
+  const resolved = resolveWindowsShim(exe, [], env);
+  return resolved ?? [exe];
+}
+function buildCodexExecArgs(options) {
+  const args = [
+    "exec",
+    "-m",
+    options.model,
+    "-s",
+    options.sandbox,
+    "--color",
+    "never"
+  ];
+  if (options.effort) {
+    args.push("-c", `model_reasoning_effort="${options.effort}"`);
+  }
+  if (options.workdir) {
+    args.push("-C", options.workdir);
+  }
+  if (options.worktree) {
+    args.push("--worktree");
+  }
+  if (options.skipGitRepoCheck) {
+    args.push("--skip-git-repo-check");
+  }
+  args.push("--json", "-o", options.outFile, "-");
+  if (options.extraArgs && options.extraArgs.length > 0) {
+    args.splice(args.length - 1, 0, ...options.extraArgs);
+  }
+  return args;
+}
+function buildCodexResumeArgs(options) {
+  const args = ["exec", "resume", "-m", options.model];
+  if (options.effort) {
+    args.push("-c", `model_reasoning_effort="${options.effort}"`);
+  }
+  if (options.skipGitRepoCheck) {
+    args.push("--skip-git-repo-check");
+  }
+  if (options.sessionId) {
+    args.push(options.sessionId);
+  } else {
+    args.push("--last");
+  }
+  args.push("--json", "-o", options.outFile, "-");
+  if (options.extraArgs && options.extraArgs.length > 0) {
+    args.splice(args.length - 1, 0, ...options.extraArgs);
+  }
+  return args;
+}
+function extractItemText(item) {
+  for (const key of ["text", "summary", "content", "message", "output"]) {
+    if (item[key] === void 0) continue;
+    const text = contentToText(item[key]);
+    if (text.trim()) return text.trim();
+  }
+  return "";
+}
+function formatChanges(changes) {
+  if (Array.isArray(changes)) {
+    const lines = changes.map((change) => {
+      if (typeof change === "string") return change;
+      if (change && typeof change === "object") {
+        const record = change;
+        const kind = typeof record.kind === "string" ? record.kind : "change";
+        const filePath = typeof record.path === "string" ? record.path : typeof record.file === "string" ? record.file : "";
+        return filePath ? `${kind}: ${filePath}` : formatJsonText(record);
+      }
+      return String(change);
+    });
+    return lines.join("\n");
+  }
+  return formatJsonText(changes);
+}
+var CodexStreamParser = class {
+  sessionId = null;
+  finalMessage = "";
+  error = "";
+  usage = null;
+  sink;
+  seenToolCallKeys = /* @__PURE__ */ new Set();
+  errorRecoverable = false;
+  constructor(sink) {
+    this.sink = sink;
+  }
+  feedLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      event = parsed;
+    } catch {
+      return;
+    }
+    this.feedEvent(event);
+  }
+  feedEvent(event) {
+    const kind = typeof event.type === "string" ? event.type : "";
+    switch (kind) {
+      case "thread.started": {
+        const threadId = typeof event.thread_id === "string" ? event.thread_id.trim() : typeof event.threadId === "string" ? event.threadId.trim() : "";
+        if (threadId) {
+          this.sessionId = threadId;
+          this.sink.setSessionId(threadId);
+          this.sink.updateActivity(`Thread ${threadId}`);
+        }
+        break;
+      }
+      case "turn.started": {
+        this.sink.updateActivity("Codex turn started");
+        break;
+      }
+      case "turn.completed": {
+        this.sink.markGenerationEnd?.();
+        if (this.error) this.clearError();
+        this.ingestUsage(event.usage ?? event);
+        this.sink.updateActivity("Codex turn completed");
+        break;
+      }
+      case "item.started": {
+        const item = this.asItem(event.item);
+        const itemType = typeof item?.type === "string" ? item.type : "";
+        if (itemType === "reasoning" || itemType === "agent_message" || !itemType) {
+          this.sink.markFirstToken?.();
+        } else {
+          this.sink.markGenerationEnd?.();
+        }
+        if (item) this.handleItemStarted(item);
+        break;
+      }
+      case "item.updated": {
+        const item = this.asItem(event.item);
+        if (item) this.handleItemUpdated(item);
+        break;
+      }
+      case "item.completed": {
+        const item = this.asItem(event.item);
+        const itemType = typeof item?.type === "string" ? item.type : "";
+        if (itemType === "reasoning" || itemType === "agent_message") {
+          this.sink.markGenerationEnd?.();
+        }
+        if (item) this.handleItemCompleted(item);
+        break;
+      }
+      case "turn.failed": {
+        const detail = extractErrorDetail(event.error ?? event.message ?? event) || "Codex turn failed.";
+        this.setError(detail, true, false);
+        break;
+      }
+      case "error": {
+        const detail = extractErrorDetail(event.error ?? event.message ?? event) || "Codex error.";
+        this.setError(detail, true, true);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  finalize() {
+  }
+  ingestUsage(raw) {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    this.usage = mergeUsage(this.usage, normalized);
+    if (this.usage) this.sink.setUsage?.(this.usage);
+  }
+  asItem(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    return value;
+  }
+  itemKey(item) {
+    const id = typeof item.id === "string" ? item.id : "";
+    const type = typeof item.type === "string" ? item.type : "";
+    return id ? `${type}:${id}` : "";
+  }
+  handleItemStarted(item) {
+    const type = typeof item.type === "string" ? item.type : "";
+    if (type === "command_execution") {
+      const command = typeof item.command === "string" ? item.command : formatJsonText(item.command ?? "");
+      const key = this.itemKey(item);
+      if (!key || !this.seenToolCallKeys.has(key)) {
+        if (key) this.seenToolCallKeys.add(key);
+        this.sink.addEvent(
+          "tool_call",
+          "Command",
+          command || formatJsonText(item)
+        );
+      }
+      this.sink.updateActivity(`Running: ${command.slice(0, 120)}`);
+      return;
+    }
+    if (type === "mcp_tool_call") {
+      const server2 = typeof item.server === "string" ? item.server : "";
+      const tool = typeof item.tool === "string" ? item.tool : "tool";
+      const label = server2 ? `MCP ${server2}.${tool}` : `MCP ${tool}`;
+      const key = this.itemKey(item);
+      if (!key || !this.seenToolCallKeys.has(key)) {
+        if (key) this.seenToolCallKeys.add(key);
+        this.sink.addEvent(
+          "tool_call",
+          label,
+          formatJsonText(item.arguments ?? item.args ?? {})
+        );
+      }
+      this.sink.updateActivity(`Calling ${label}`);
+      return;
+    }
+    if (type === "reasoning") {
+      this.sink.updateActivity("Reasoning...");
+      return;
+    }
+    if (type === "file_change") {
+      this.sink.updateActivity("Applying file changes...");
+      return;
+    }
+    if (type === "agent_message") {
+      const text = extractItemText(item);
+      if (text) this.sink.updateActivity(`Writing: ${text.slice(0, 120)}`);
+    }
+  }
+  handleItemUpdated(item) {
+    const type = typeof item.type === "string" ? item.type : "";
+    if (type === "command_execution") {
+      const command = typeof item.command === "string" ? item.command : "";
+      if (command) this.sink.updateActivity(`Running: ${command.slice(0, 120)}`);
+    } else if (type === "reasoning") {
+      this.sink.updateActivity("Reasoning...");
+    } else if (type === "agent_message") {
+      const text = extractItemText(item);
+      if (text) this.sink.updateActivity(`Writing: ${text.slice(0, 120)}`);
+    }
+  }
+  handleItemCompleted(item) {
+    const type = typeof item.type === "string" ? item.type : "";
+    if (type === "reasoning") {
+      const text = extractItemText(item);
+      if (text) {
+        this.sink.addEvent("thinking", "Reasoning", text);
+        this.sink.updateActivity(`Thinking: ${text.slice(0, 120)}`);
+      }
+      return;
+    }
+    if (type === "command_execution") {
+      const command = typeof item.command === "string" ? item.command : "";
+      const output = contentToText(
+        item.aggregated_output ?? item.output ?? item.content ?? ""
+      );
+      const exitCode = item.exit_code ?? item.exitCode;
+      const exitSuffix = typeof exitCode === "number" ? ` (exit ${exitCode})` : "";
+      const sections = [];
+      if (command) sections.push(`$ ${command}`);
+      if (output.trim()) sections.push(output.trim());
+      const text = sections.join("\n") || command || formatJsonText(item);
+      this.sink.addEvent(
+        "tool_result",
+        `Command result${exitSuffix}`,
+        text
+      );
+      this.sink.updateActivity(`Command finished${exitSuffix}`);
+      return;
+    }
+    if (type === "file_change") {
+      const changes = item.changes ?? item.files ?? item;
+      const text = formatChanges(changes);
+      this.sink.addEvent("tool_result", "File changes", text);
+      this.sink.updateActivity("File changes applied");
+      return;
+    }
+    if (type === "mcp_tool_call") {
+      const server2 = typeof item.server === "string" ? item.server : "";
+      const tool = typeof item.tool === "string" ? item.tool : "tool";
+      const label = server2 ? `MCP ${server2}.${tool}` : `MCP ${tool}`;
+      const result = item.result ?? item.error ?? item.output ?? item;
+      const text = formatJsonText(result);
+      this.sink.addEvent("tool_result", `${label} result`, text);
+      this.sink.updateActivity(`${label} finished`);
+      return;
+    }
+    if (type === "agent_message") {
+      const text = extractItemText(item);
+      if (text) {
+        this.finalMessage = text;
+        this.sink.addEvent("message", "Agent message", text);
+        this.sink.updateActivity(`Message: ${text.slice(0, 120)}`);
+      }
+      return;
+    }
+    if (type === "error") {
+      const detail = extractItemText(item) || formatJsonText(item) || "Codex item error.";
+      this.setError(detail, true, false);
+    }
+  }
+  clearError() {
+    this.error = "";
+    this.errorRecoverable = false;
+  }
+  hasRecoverableError() {
+    return Boolean(this.error) && this.errorRecoverable;
+  }
+  setError(detail, emit, recoverable) {
+    const normalized = detail.trim();
+    if (!normalized) return;
+    const changed = normalized !== this.error;
+    this.error = normalized;
+    this.errorRecoverable = recoverable;
+    if (emit && changed) {
+      this.sink.addEvent("error", "Codex error", normalized);
+    }
+    this.sink.updateActivity(`Error: ${normalized}`);
+  }
+};
+
+// mcp-server/src/backends/claude.ts
+function commandOverride(source) {
+  if (typeof source === "string") return source;
+  return source?.command;
+}
+function findClaudeCommand(env = process.env, source) {
+  return resolveExecutableOrThrow(
+    commandOverride(source),
+    "claude",
+    env,
+    "Claude"
+  ).command;
+}
+function buildClaudeArgs(options) {
+  const args = [
+    "-p",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--model",
+    options.model
+  ];
+  if (options.effort) {
+    args.push("--effort", options.effort);
+  }
+  if (options.sandbox === "read-only") {
+    args.push("--permission-mode", "plan");
+  } else if (options.sandbox === "danger-full-access") {
+    args.push("--dangerously-skip-permissions");
+  }
+  if (options.resume) {
+    if (options.sessionId) {
+      args.push("--resume", options.sessionId);
+    } else {
+      args.push("--continue");
+    }
+  }
+  if (options.extraArgs && options.extraArgs.length > 0) {
+    args.push(...options.extraArgs);
+  }
+  return args;
+}
+var ClaudeStreamParser = class {
+  sessionId = null;
+  finalMessage = "";
+  error = "";
+  usage = null;
+  sink;
+  seenAssistant = /* @__PURE__ */ new Set();
+  toolNames = /* @__PURE__ */ new Map();
+  lastEmittedMessage = "";
+  constructor(sink) {
+    this.sink = sink;
+  }
+  feedLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      event = parsed;
+    } catch {
+      return;
+    }
+    this.feedEvent(event);
+  }
+  feedEvent(event) {
+    const kind = typeof event.type === "string" ? event.type : "";
+    const session = this.extractSessionId(event);
+    if (session && session !== this.sessionId) {
+      this.sessionId = session;
+      this.sink.setSessionId(session);
+      this.sink.updateActivity(`Session ${session}`);
+    }
+    this.ingestUsage(event.usage);
+    switch (kind) {
+      case "system": {
+        this.sink.markGenerationStart?.();
+        this.sink.updateActivity("Claude session initialized");
+        break;
+      }
+      case "assistant": {
+        this.handleAssistant(event);
+        break;
+      }
+      case "user": {
+        this.handleUser(event);
+        break;
+      }
+      case "result": {
+        this.handleResult(event);
+        break;
+      }
+      case "error": {
+        const detail = extractErrorDetail(event.error ?? event.message ?? event) || "Claude error.";
+        this.setError(detail);
+        break;
+      }
+      default: {
+        if (event.content_block && typeof event.content_block === "object") {
+          this.handleContentBlock(event.content_block);
+        }
+        break;
+      }
+    }
+  }
+  finalize() {
+  }
+  extractSessionId(event) {
+    const candidates = [
+      event.session_id,
+      event.sessionId,
+      event.message?.session_id
+    ];
+    for (const value of candidates) {
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+    return null;
+  }
+  handleAssistant(event) {
+    const messageRaw = event.message;
+    const message = messageRaw && typeof messageRaw === "object" && !Array.isArray(messageRaw) ? messageRaw : event;
+    this.ingestUsage(message.usage);
+    this.ingestUsage(event.usage);
+    const content = message.content ?? event.content;
+    const parts = Array.isArray(content) ? content : typeof content === "string" ? [{ type: "text", text: content }] : [];
+    const fingerprint = this.fingerprint(message, parts);
+    if (this.seenAssistant.has(fingerprint)) return;
+    this.seenAssistant.add(fingerprint);
+    if (this.seenAssistant.size > 200) {
+      const oldest = this.seenAssistant.values().next().value;
+      if (oldest !== void 0) this.seenAssistant.delete(oldest);
+    }
+    const textParts = [];
+    for (const part of parts) {
+      if (!part || typeof part !== "object") continue;
+      if (part.type === "thinking" || part.type === "redacted_thinking") {
+        const text = typeof part.thinking === "string" ? part.thinking.trim() : typeof part.text === "string" ? part.text.trim() : "";
+        if (text) {
+          this.sink.addEvent("thinking", "Thinking", text);
+          this.sink.updateActivity("Thinking...");
+        }
+      } else if (part.type === "text") {
+        if (typeof part.text === "string" && part.text.trim()) {
+          textParts.push(part.text);
+        }
+      } else if (part.type === "tool_use") {
+        this.emitToolUse(part);
+      }
+    }
+    const joined = textParts.join("\n").trim();
+    if (joined) {
+      this.finalMessage = joined;
+      this.emitMessage(joined);
+    }
+  }
+  handleContentBlock(part) {
+    if (part.type === "tool_use") {
+      this.emitToolUse(part);
+    } else if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
+      this.finalMessage = part.text.trim();
+      this.emitMessage(this.finalMessage);
+    } else if (part.type === "tool_result") {
+      this.emitToolResult(part);
+    }
+  }
+  emitToolUse(part) {
+    this.sink.markGenerationEnd?.();
+    const id = typeof part.id === "string" ? part.id : "";
+    const name = typeof part.name === "string" && part.name ? part.name : "tool";
+    if (id) this.toolNames.set(id, name);
+    const input = part.input === void 0 ? {} : part.input;
+    this.sink.addEvent(
+      "tool_call",
+      `Tool call: ${name}`,
+      typeof input === "string" ? input : formatToolArgs(input)
+    );
+    this.sink.updateActivity(`Calling tool: ${name}`);
+  }
+  handleUser(event) {
+    const messageRaw = event.message;
+    const message = messageRaw && typeof messageRaw === "object" && !Array.isArray(messageRaw) ? messageRaw : event;
+    const content = message.content ?? event.content;
+    if (Array.isArray(content)) {
+      for (const part of content) {
+        if (!part || typeof part !== "object") continue;
+        const record = part;
+        if (record.type === "tool_result") {
+          this.emitToolResult(record);
+        }
+      }
+    }
+  }
+  emitToolResult(part) {
+    const id = typeof part.tool_use_id === "string" ? part.tool_use_id : "";
+    const name = (id ? this.toolNames.get(id) : void 0) || typeof part.name === "string" && part.name || "tool";
+    const isError = part.is_error === true;
+    const text = contentToText(part.content) || (isError ? "Tool returned an error." : "Tool completed.");
+    this.sink.addEvent(
+      "tool_result",
+      `${isError ? "Tool error" : "Tool result"}: ${name}`,
+      text
+    );
+    this.sink.updateActivity(
+      isError ? `Tool failed: ${name}` : `Tool finished: ${name}`
+    );
+    this.sink.markGenerationStart?.();
+  }
+  handleResult(event) {
+    this.sink.markGenerationEnd?.();
+    this.ingestUsage(event.usage);
+    this.ingestUsage(event);
+    let text = "";
+    if (typeof event.result === "string") text = event.result.trim();
+    else if (event.result !== void 0) text = contentToText(event.result).trim();
+    if (!text && typeof event.text === "string") text = event.text.trim();
+    if (text) {
+      this.finalMessage = text;
+      this.emitMessage(text);
+    } else if (this.finalMessage) {
+      this.emitMessage(this.finalMessage);
+    }
+    const subtype = typeof event.subtype === "string" ? event.subtype : "";
+    const isError = event.is_error === true || /error|fail/i.test(subtype) || typeof event.status === "string" && /error|fail/i.test(event.status);
+    if (isError) {
+      const detail = extractErrorDetail(event.error ?? event.message ?? event.result) || (text ? `Claude error: ${text}` : "Claude error.");
+      this.setError(detail);
+    }
+  }
+  emitMessage(text) {
+    if (text === this.lastEmittedMessage) return;
+    this.lastEmittedMessage = text;
+    this.sink.addEvent("message", "Assistant message", text);
+    this.sink.updateActivity(`Message: ${text.slice(0, 120)}`);
+  }
+  ingestUsage(raw) {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    this.usage = mergeUsage(this.usage, normalized);
+    if (this.usage) this.sink.setUsage?.(this.usage);
+  }
+  setError(detail) {
+    const normalized = detail.trim();
+    if (!normalized) return;
+    if (normalized === this.error) return;
+    this.error = normalized;
+    this.sink.addEvent("error", "Claude error", normalized);
+    this.sink.updateActivity(`Error: ${normalized}`);
+  }
+  fingerprint(message, parts) {
+    let content = "";
+    try {
+      content = JSON.stringify(message.content ?? parts);
+    } catch {
+      content = String(message.content ?? "");
+    }
+    return `${message.id ?? ""}|${message.stop_reason ?? ""}|${content}`;
+  }
+};
+
+// mcp-server/src/backends/gemini.ts
+function commandOverride2(source) {
+  if (typeof source === "string") return source;
+  return source?.command;
+}
+function findGeminiCommand(env = process.env, source) {
+  return resolveExecutableOrThrow(
+    commandOverride2(source),
+    "gemini",
+    env,
+    "Gemini"
+  ).command;
+}
+function assertGeminiSandbox(sandbox) {
+  if (!sandbox) return;
+  if (sandbox === "read-only") {
+    throw new Error(
+      "Gemini CLI does not safely enforce sandbox 'read-only': headless Plan Mode can auto-transition to YOLO write mode. Use 'workspace-write' or 'danger-full-access' instead."
+    );
+  }
+  if (sandbox !== "workspace-write" && sandbox !== "danger-full-access") {
+    throw new Error(
+      `Gemini CLI does not support sandbox '${sandbox}'. Supported sandboxes: workspace-write, danger-full-access.`
+    );
+  }
+}
+function buildGeminiArgs(options) {
+  assertGeminiSandbox(options.sandbox);
+  const args = [
+    "-p",
+    options.prompt !== void 0 ? options.prompt : "",
+    "--output-format",
+    "stream-json",
+    "-m",
+    options.model
+  ];
+  if (options.sandbox === "workspace-write") {
+    args.push("--approval-mode", "auto_edit");
+  } else if (options.sandbox === "danger-full-access") {
+    args.push("--approval-mode", "yolo");
+  }
+  if (options.resume) {
+    args.push("--resume", options.sessionId || "latest");
+  }
+  if (options.extraArgs && options.extraArgs.length > 0) {
+    args.push(...options.extraArgs);
+  }
+  return args;
+}
+var GeminiStreamParser = class {
+  sessionId = null;
+  finalMessage = "";
+  error = "";
+  usage = null;
+  sink;
+  toolNames = /* @__PURE__ */ new Map();
+  streamText = "";
+  lastEmittedMessage = "";
+  constructor(sink) {
+    this.sink = sink;
+  }
+  feedLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      event = parsed;
+    } catch {
+      return;
+    }
+    this.feedEvent(event);
+  }
+  feedEvent(event) {
+    const kind = typeof event.type === "string" ? event.type : "";
+    const session = this.extractSessionId(event);
+    if (session && session !== this.sessionId) {
+      this.sessionId = session;
+      this.sink.setSessionId(session);
+      this.sink.updateActivity(`Session ${session}`);
+    }
+    switch (kind) {
+      case "init":
+      case "session":
+      case "system": {
+        this.sink.updateActivity("Gemini session initialized");
+        break;
+      }
+      case "message":
+      case "assistant": {
+        this.handleMessage(event);
+        break;
+      }
+      case "thought":
+      case "thinking": {
+        const text = typeof event.text === "string" ? event.text : typeof event.content === "string" ? event.content : contentToText(event.content ?? event.message);
+        if (text.trim()) {
+          this.sink.addEvent("thinking", "Thinking", text.trim());
+          this.sink.updateActivity(`Thinking: ${text.trim().slice(0, 120)}`);
+        }
+        break;
+      }
+      case "tool_use":
+      case "tool_call":
+      case "function_call": {
+        this.handleToolUse(event);
+        break;
+      }
+      case "tool_result":
+      case "function_response": {
+        this.handleToolResult(event);
+        break;
+      }
+      case "result": {
+        this.handleResult(event);
+        break;
+      }
+      case "error": {
+        const detail = extractErrorDetail(event.error ?? event.message ?? event) || "Gemini error.";
+        const severity = typeof event.severity === "string" ? event.severity.trim().toLowerCase() : "";
+        if (severity === "warning" || severity === "warn") {
+          if (detail.trim()) {
+            this.sink.addEvent("status", "Gemini warning", detail);
+            this.sink.updateActivity(`Warning: ${detail.slice(0, 120)}`);
+          }
+          break;
+        }
+        this.setError(detail);
+        break;
+      }
+      default: {
+        this.ingestUsage(event.usage ?? event.stats ?? event);
+        break;
+      }
+    }
+  }
+  finalize() {
+    if (this.streamText.trim()) {
+      const text = this.streamText.trim();
+      this.streamText = "";
+      this.finalMessage = text;
+      this.emitMessage(text);
+    }
+  }
+  extractSessionId(event) {
+    for (const value of [event.session_id, event.sessionId, event.thread_id]) {
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+    return null;
+  }
+  handleMessage(event) {
+    const role = typeof event.role === "string" ? event.role : "assistant";
+    if (role !== "assistant" && role !== "model") return;
+    const raw = event.content ?? event.text ?? event.message ?? event.delta;
+    const text = typeof raw === "string" ? raw : raw !== void 0 ? contentToText(raw) : "";
+    if (!text) return;
+    if (event.delta === true) {
+      this.streamText += text;
+      this.sink.updateActivity(`Writing: ${this.streamText.trim().slice(0, 120)}`);
+      return;
+    }
+    const combined = this.streamText ? `${this.streamText}${text}` : text;
+    this.streamText = "";
+    this.finalMessage = combined.trim();
+    this.emitMessage(this.finalMessage);
+  }
+  handleToolUse(event) {
+    const nested = event.tool && typeof event.tool === "object" ? event.tool : {};
+    const name = typeof event.tool_name === "string" && event.tool_name || typeof event.name === "string" && event.name || typeof nested.name === "string" && nested.name || "tool";
+    const id = typeof event.tool_id === "string" && event.tool_id || typeof event.id === "string" && event.id || typeof event.call_id === "string" && event.call_id || "";
+    if (id) this.toolNames.set(id, name);
+    const args = event.parameters ?? event.args ?? event.input ?? event.arguments ?? nested.args ?? {};
+    this.sink.addEvent(
+      "tool_call",
+      `Tool call: ${name}`,
+      typeof args === "string" ? args : formatToolArgs(args)
+    );
+    this.sink.updateActivity(`Calling tool: ${name}`);
+  }
+  handleToolResult(event) {
+    const id = typeof event.tool_id === "string" && event.tool_id || typeof event.tool_use_id === "string" && event.tool_use_id || typeof event.id === "string" && event.id || typeof event.call_id === "string" && event.call_id || "";
+    const name = typeof event.tool_name === "string" && event.tool_name || typeof event.name === "string" && event.name || (id ? this.toolNames.get(id) : void 0) || "tool";
+    const isError = event.is_error === true || event.isError === true || event.status === "error" || event.status === "failed";
+    const text = contentToText(
+      event.output ?? event.result ?? event.content ?? event.response ?? ""
+    ) || (isError ? "Tool returned an error." : "Tool completed.");
+    this.sink.addEvent(
+      "tool_result",
+      `${isError ? "Tool error" : "Tool result"}: ${name}`,
+      text
+    );
+    this.sink.updateActivity(
+      isError ? `Tool failed: ${name}` : `Tool finished: ${name}`
+    );
+  }
+  handleResult(event) {
+    this.ingestUsage(event.usage ?? event.stats ?? event);
+    let text = "";
+    if (typeof event.result === "string") text = event.result.trim();
+    else if (typeof event.response === "string") text = event.response.trim();
+    else if (typeof event.content === "string") text = event.content.trim();
+    else if (event.result !== void 0) text = contentToText(event.result).trim();
+    else if (event.message !== void 0) text = contentToText(event.message).trim();
+    if (!text && this.streamText.trim()) {
+      text = this.streamText.trim();
+      this.streamText = "";
+    }
+    if (text) {
+      this.finalMessage = text;
+      this.emitMessage(text);
+    }
+    const isError = event.is_error === true || event.isError === true || event.status === "error" || event.status === "failed" || Boolean(event.error);
+    if (isError) {
+      const detail = extractErrorDetail(event.error ?? event.message ?? event.result) || "Gemini error.";
+      this.setError(detail);
+    }
+  }
+  emitMessage(text) {
+    if (!text || text === this.lastEmittedMessage) return;
+    this.lastEmittedMessage = text;
+    this.sink.addEvent("message", "Assistant message", text);
+    this.sink.updateActivity(`Message: ${text.slice(0, 120)}`);
+  }
+  ingestUsage(raw) {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    this.usage = mergeUsage(this.usage, normalized);
+    if (this.usage) this.sink.setUsage?.(this.usage);
+  }
+  setError(detail) {
+    const normalized = detail.trim();
+    if (!normalized || normalized === this.error) return;
+    this.error = normalized;
+    this.sink.addEvent("error", "Gemini error", normalized);
+    this.sink.updateActivity(`Error: ${normalized}`);
+  }
+};
+
+// mcp-server/src/backends/opencode.ts
+function commandOverride3(source) {
+  if (typeof source === "string") return source;
+  return source?.command;
+}
+function findOpencodeCommand(env = process.env, source) {
+  return resolveExecutableOrThrow(
+    commandOverride3(source),
+    "opencode",
+    env,
+    "OpenCode"
+  ).command;
+}
+function assertOpencodeSandbox(sandbox) {
+  if (!sandbox || sandbox === "danger-full-access") return;
+  throw new Error(
+    `OpenCode CLI does not support or enforce sandbox '${sandbox}'. Only 'danger-full-access' is supported because OpenCode cannot enforce read-only or workspace-write sandboxes.`
+  );
+}
+function buildOpencodeArgs(options) {
+  assertOpencodeSandbox(options.sandbox);
+  const args = ["run", "--format", "json"];
+  const model = options.model?.trim() ?? "";
+  if (model && model.toLowerCase() !== "default") {
+    args.push("-m", options.model);
+  }
+  if (options.resume) {
+    if (options.sessionId) {
+      args.push("--session", options.sessionId);
+    } else {
+      args.push("--continue");
+    }
+  }
+  if (options.extraArgs && options.extraArgs.length > 0) {
+    args.push(...options.extraArgs);
+  }
+  return args;
+}
+var OpenCodeStreamParser = class {
+  sessionId = null;
+  finalMessage = "";
+  error = "";
+  usage = null;
+  sink;
+  toolNames = /* @__PURE__ */ new Map();
+  seenToolCalls = /* @__PURE__ */ new Set();
+  seenToolResults = /* @__PURE__ */ new Set();
+  streamText = "";
+  lastEmittedMessage = "";
+  constructor(sink) {
+    this.sink = sink;
+  }
+  feedLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      event = parsed;
+    } catch {
+      return;
+    }
+    this.feedEvent(event);
+  }
+  feedEvent(event) {
+    const partRaw = event.part;
+    const part = partRaw && typeof partRaw === "object" && !Array.isArray(partRaw) ? partRaw : {};
+    const kind = typeof event.type === "string" && event.type || typeof part.type === "string" && part.type || "";
+    const session = this.extractSessionId(event, part);
+    if (session && session !== this.sessionId) {
+      this.sessionId = session;
+      this.sink.setSessionId(session);
+      this.sink.updateActivity(`Session ${session}`);
+    }
+    this.ingestUsage(event.usage ?? event.tokens);
+    this.ingestUsage(part.usage ?? part.tokens);
+    if (kind === "text" || kind === "output") {
+      this.handleText(event, part);
+      return;
+    }
+    if (kind === "reasoning" || kind === "thinking") {
+      const text = typeof part.text === "string" && part.text || typeof event.text === "string" && event.text || "";
+      if (text.trim()) {
+        this.sink.addEvent("thinking", "Thinking", text.trim());
+        this.sink.updateActivity(`Thinking: ${text.trim().slice(0, 120)}`);
+      }
+      return;
+    }
+    if (kind === "tool" || kind === "tool_call" || kind === "tool_use") {
+      this.handleTool(event, part);
+      return;
+    }
+    if (kind === "tool_result" || kind === "tool-result") {
+      this.handleToolResultEvent(event, part);
+      return;
+    }
+    if (kind === "step_finish" || kind === "step-finish" || kind === "finish" || kind === "usage") {
+      this.ingestUsage(part.tokens ?? part.usage ?? event);
+      this.sink.updateActivity("OpenCode step finished");
+      return;
+    }
+    if (kind === "result" || kind === "final") {
+      const text = this.extractText(event, part);
+      if (text) {
+        if (this.streamText) {
+          this.finalMessage = `${this.streamText}${text}`.trim();
+          this.streamText = "";
+        } else {
+          this.finalMessage = text;
+        }
+        this.emitMessage(this.finalMessage);
+      } else if (this.streamText.trim()) {
+        this.finalMessage = this.streamText.trim();
+        this.streamText = "";
+        this.emitMessage(this.finalMessage);
+      }
+      this.ingestUsage(part.tokens ?? event.tokens ?? event);
+      return;
+    }
+    if (kind === "error" || event.error !== void 0) {
+      const detail = extractErrorDetail(event.error ?? event.message ?? part.text ?? event) || "OpenCode error.";
+      this.setError(detail);
+      return;
+    }
+    if (typeof part.text === "string" && part.text.trim()) {
+      this.handleText(event, part);
+      return;
+    }
+    if (event.error) {
+      this.setError(
+        extractErrorDetail(event.error) || "OpenCode error."
+      );
+    }
+  }
+  finalize() {
+    if (this.streamText.trim()) {
+      const text = this.streamText.trim();
+      this.streamText = "";
+      this.finalMessage = text;
+      this.emitMessage(text);
+    }
+  }
+  extractSessionId(event, part) {
+    for (const value of [
+      event.sessionID,
+      event.sessionId,
+      event.session_id,
+      part.sessionID,
+      part.sessionId
+    ]) {
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+    return null;
+  }
+  extractText(event, part) {
+    const raw = part.text ?? event.text ?? event.content ?? event.message ?? event.delta;
+    if (typeof raw === "string") return raw;
+    if (raw !== void 0) return contentToText(raw);
+    return "";
+  }
+  handleText(event, part) {
+    const text = this.extractText(event, part);
+    if (!text) return;
+    if (event.delta === true) {
+      this.streamText += text;
+      this.sink.updateActivity(`Writing: ${this.streamText.trim().slice(0, 120)}`);
+      return;
+    }
+    const combined = this.streamText ? `${this.streamText}${text}` : text;
+    this.streamText = "";
+    this.finalMessage = combined.trim();
+    this.emitMessage(this.finalMessage);
+  }
+  handleTool(event, part) {
+    const stateRaw = part.state ?? event.state;
+    const state = stateRaw && typeof stateRaw === "object" && !Array.isArray(stateRaw) ? stateRaw : {};
+    const name = typeof part.tool === "string" && part.tool || typeof part.name === "string" && part.name || typeof event.tool === "string" && event.tool || typeof event.name === "string" && event.name || "tool";
+    const id = typeof part.callID === "string" && part.callID || typeof part.callId === "string" && part.callId || typeof part.id === "string" && part.id || typeof event.callID === "string" && event.callID || typeof event.id === "string" && event.id || "";
+    if (id) this.toolNames.set(id, name);
+    const status = typeof state.status === "string" ? state.status : typeof event.status === "string" ? event.status : "running";
+    const key = id || `${name}:${JSON.stringify(state.input ?? part.input ?? {})}`;
+    if (status === "completed" || status === "error" || status === "failed") {
+      this.emitToolResult(
+        key,
+        name,
+        status !== "completed",
+        state.output ?? state.error ?? part.output ?? part.result ?? event.output
+      );
+      return;
+    }
+    if (this.seenToolCalls.has(key)) return;
+    this.seenToolCalls.add(key);
+    const input = state.input ?? part.input ?? event.args ?? event.input ?? {};
+    const stateTitle = typeof state.title === "string" ? state.title.trim() : "";
+    let formattedInput;
+    if (typeof input === "string") {
+      formattedInput = input;
+    } else if (stateTitle && input && typeof input === "object" && !Array.isArray(input)) {
+      const rec = input;
+      const hasSummary = typeof rec.toolSummary === "string" && rec.toolSummary.trim() || typeof rec.description === "string" && rec.description.trim() || typeof rec.summary === "string" && rec.summary.trim() || typeof rec.title === "string" && rec.title.trim();
+      formattedInput = hasSummary ? formatToolArgs(rec) : formatToolArgs({ title: stateTitle, ...rec });
+    } else {
+      formattedInput = formatToolArgs(input);
+    }
+    this.sink.addEvent(
+      "tool_call",
+      `Tool call: ${name}`,
+      formattedInput
+    );
+    this.sink.updateActivity(`Calling tool: ${name}`);
+  }
+  handleToolResultEvent(event, part) {
+    const name = typeof part.tool === "string" && part.tool || typeof part.name === "string" && part.name || typeof event.tool === "string" && event.tool || typeof event.name === "string" && event.name || "tool";
+    const id = typeof part.callID === "string" && part.callID || typeof event.callID === "string" && event.callID || typeof event.id === "string" && event.id || `${name}:${part.output ?? event.output ?? ""}`;
+    const isError = event.is_error === true || event.isError === true || event.status === "error" || event.status === "failed";
+    this.emitToolResult(
+      id,
+      name,
+      isError,
+      part.output ?? event.output ?? event.result ?? event.content
+    );
+  }
+  emitToolResult(key, name, isError, rawOutput) {
+    if (this.seenToolResults.has(key)) return;
+    this.seenToolResults.add(key);
+    const text = contentToText(rawOutput ?? "") || (isError ? "Tool returned an error." : "Tool completed.");
+    this.sink.addEvent(
+      "tool_result",
+      `${isError ? "Tool error" : "Tool result"}: ${name}`,
+      text
+    );
+    this.sink.updateActivity(
+      isError ? `Tool failed: ${name}` : `Tool finished: ${name}`
+    );
+  }
+  emitMessage(text) {
+    if (!text || text === this.lastEmittedMessage) return;
+    this.lastEmittedMessage = text;
+    this.sink.addEvent("message", "Assistant message", text);
+    this.sink.updateActivity(`Message: ${text.slice(0, 120)}`);
+  }
+  ingestUsage(raw) {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    this.usage = mergeUsage(this.usage, normalized);
+    if (this.usage) this.sink.setUsage?.(this.usage);
+  }
+  setError(detail) {
+    const normalized = detail.trim();
+    if (!normalized || normalized === this.error) return;
+    this.error = normalized;
+    this.sink.addEvent("error", "OpenCode error", normalized);
+    this.sink.updateActivity(`Error: ${normalized}`);
+  }
+};
+
+// mcp-server/src/backends/dsh.ts
+import fs4 from "node:fs";
+import os3 from "node:os";
+import path5 from "node:path";
+import { spawnSync as spawnSync2 } from "node:child_process";
+var DSH_CLI_RELATIVE = path5.join(
+  "dsh",
+  "node_modules",
+  "@deepseek-ai",
+  "dsh-desktop-host",
+  "lib",
+  "cli.js"
+);
+var DSH_ELECTRON_ENV = {
+  ELECTRON_RUN_AS_NODE: "1"
+};
+var DSH_APP_BASENAME = /^DeepSeek Harness(?:\.exe)?$/i;
+function homeDirFromEnv(env) {
+  return env.USERPROFILE?.trim() || env.HOME?.trim() || (env.HOMEDRIVE && env.HOMEPATH ? path5.join(env.HOMEDRIVE, env.HOMEPATH) : "") || os3.homedir();
+}
+function asarPathForInstallDir(installDir) {
+  if (process.platform === "darwin") {
+    if (path5.extname(installDir).toLowerCase() === ".app") {
+      return path5.join(installDir, "Contents", "Resources", "app.asar");
+    }
+    const macOsDir = path5.dirname(installDir);
+    if (path5.basename(macOsDir).toLowerCase() === "macos" && path5.basename(path5.dirname(macOsDir)).toLowerCase() === "contents") {
+      return path5.join(
+        path5.dirname(macOsDir),
+        "Resources",
+        "app.asar"
+      );
+    }
+  }
+  return path5.join(installDir, "resources", "app.asar");
+}
+function exePathForInstallDir(installDir) {
+  if (process.platform === "darwin") {
+    if (path5.extname(installDir).toLowerCase() === ".app") {
+      return path5.join(
+        installDir,
+        "Contents",
+        "MacOS",
+        "DeepSeek Harness"
+      );
+    }
+    if (path5.basename(path5.dirname(installDir)).toLowerCase() === "macos" && path5.basename(path5.dirname(path5.dirname(installDir))).toLowerCase() === "contents") {
+      return installDir;
+    }
+  }
+  if (process.platform === "win32") {
+    return path5.join(installDir, "DeepSeek Harness.exe");
+  }
+  return path5.join(installDir, "DeepSeek Harness");
+}
+function electronCommandForLayout(exePath, asarPath) {
+  if (!isFile(exePath) || !isFile(asarPath)) return null;
+  const cliJs = path5.join(asarPath, DSH_CLI_RELATIVE);
+  return {
+    command: [exePath, "--expose-internals", cliJs],
+    resolvedPath: exePath,
+    env: { ...DSH_ELECTRON_ENV }
+  };
+}
+function resolveInstallDir(installDir) {
+  return electronCommandForLayout(
+    exePathForInstallDir(installDir),
+    asarPathForInstallDir(installDir)
+  );
+}
+function ascendForInstallDir(startDir) {
+  let current = path5.resolve(startDir);
+  for (let depth = 0; depth < 8; depth += 1) {
+    const resolved = resolveInstallDir(current);
+    if (resolved) return resolved;
+    const parent = path5.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return null;
+}
+function resolveDshCandidate(foundPath, env) {
+  void env;
+  const normalized = path5.resolve(foundPath);
+  if (/\.(cmd|bat)$/i.test(normalized)) {
+    const resolved = ascendForInstallDir(path5.dirname(normalized));
+    if (resolved) return resolved;
+    throw new Error(
+      `Could not unwrap DeepSeek Harness command shim '${foundPath}': expected a bundled 'DeepSeek Harness.exe' with 'resources/app.asar' in a parent directory. Refusing to invoke cmd.exe.`
+    );
+  }
+  const baseName = path5.basename(normalized);
+  if (DSH_APP_BASENAME.test(baseName)) {
+    let asarPath;
+    if (process.platform === "darwin" && path5.basename(path5.dirname(normalized)).toLowerCase() === "macos" && path5.basename(path5.dirname(path5.dirname(normalized))).toLowerCase() === "contents") {
+      asarPath = path5.join(
+        path5.dirname(path5.dirname(normalized)),
+        "Resources",
+        "app.asar"
+      );
+    } else {
+      asarPath = path5.join(
+        path5.dirname(normalized),
+        "resources",
+        "app.asar"
+      );
+    }
+    const resolved = electronCommandForLayout(normalized, asarPath);
+    if (resolved) return resolved;
+    throw new Error(
+      `Could not locate DeepSeek Harness app.asar next to '${foundPath}' (expected '${asarPath}' or macOS Contents/Resources/app.asar).`
+    );
+  }
+  if (/\.(?:c|m)?js$/i.test(normalized)) {
+    const segments = normalized.split(path5.sep);
+    const asarIndex = segments.findIndex(
+      (segment) => segment.toLowerCase().endsWith("app.asar")
+    );
+    if (asarIndex > 0) {
+      const asarPath = segments.slice(0, asarIndex + 1).join(path5.sep);
+      const exePath = path5.join(
+        path5.dirname(asarPath),
+        "..",
+        ...process.platform === "darwin" ? ["MacOS", "DeepSeek Harness"] : process.platform === "win32" ? ["DeepSeek Harness.exe"] : ["DeepSeek Harness"]
+      );
+      const resolved = electronCommandForLayout(path5.normalize(exePath), asarPath);
+      if (resolved) return resolved;
+    }
+    return {
+      command: [process.execPath, normalized],
+      resolvedPath: normalized
+    };
+  }
+  return { command: [normalized], resolvedPath: normalized };
+}
+function findDshOnPath(env) {
+  const pathValue = env.PATH ?? env.Path ?? env.path ?? "";
+  const dirs = pathValue.split(path5.delimiter).filter(Boolean);
+  const candidateNames2 = process.platform === "win32" ? ["dsh.cmd", "dsh.exe", "dsh.bat", "dsh"] : ["dsh"];
+  for (const dir of dirs) {
+    for (const name of candidateNames2) {
+      const candidate = path5.join(dir, name);
+      if (isFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+function defaultInstallDirs(env) {
+  if (process.platform === "win32") {
+    const dirs2 = [];
+    const localAppData = env.LOCALAPPDATA?.trim();
+    if (localAppData) {
+      dirs2.push(path5.join(localAppData, "Programs", "DeepSeek Harness"));
+    }
+    const programFiles = env.ProgramFiles?.trim() || env.PROGRAMFILES?.trim() || "";
+    if (programFiles) {
+      dirs2.push(path5.join(programFiles, "DeepSeek Harness"));
+    }
+    return dirs2;
+  }
+  if (process.platform === "darwin") {
+    const dirs2 = ["/Applications/DeepSeek Harness.app"];
+    const home2 = homeDirFromEnv(env);
+    if (home2) {
+      dirs2.push(path5.join(home2, "Applications", "DeepSeek Harness.app"));
+    }
+    return dirs2;
+  }
+  const dirs = ["/opt/DeepSeek Harness"];
+  const home = homeDirFromEnv(env);
+  if (home) {
+    dirs.push(path5.join(home, ".local", "share", "DeepSeek Harness"));
+  }
+  return dirs;
+}
+function findDshCommand(env = process.env, source) {
+  const commandOverride11 = typeof source === "string" ? source : source?.command;
+  const override = commandOverride11?.trim();
+  if (override) {
+    const found = findExecutablePath(override, env);
+    if (!found) {
+      throw new Error(
+        `Could not locate DeepSeek Harness CLI: configured command '${override}' was not found.`
+      );
+    }
+    return resolveDshCandidate(found, env);
+  }
+  const envCliPath = env.DSH_CLI_PATH?.trim();
+  if (envCliPath) {
+    const found = findExecutablePath(envCliPath, env);
+    if (!found) {
+      throw new Error(
+        `Could not locate DeepSeek Harness CLI: DSH_CLI_PATH '${envCliPath}' was not found.`
+      );
+    }
+    return resolveDshCandidate(found, env);
+  }
+  const onPath = findDshOnPath(env);
+  if (onPath) return resolveDshCandidate(onPath, env);
+  for (const installDir of defaultInstallDirs(env)) {
+    const resolved = resolveInstallDir(installDir);
+    if (resolved) return resolved;
+  }
+  throw new Error(
+    "Could not locate DeepSeek Harness CLI (dsh). Install DeepSeek Harness, add 'dsh' to PATH, set DSH_CLI_PATH, or configure a command override for the harness."
+  );
+}
+function parseDshModelSpec(rawModel) {
+  const raw = typeof rawModel === "string" ? rawModel.trim() : "";
+  if (!raw || raw.toLowerCase() === "default") return null;
+  const slash = raw.indexOf("/");
+  if (slash > 0) {
+    const provider = raw.slice(0, slash).trim();
+    const model = raw.slice(slash + 1).trim();
+    if (provider && model) {
+      return { provider, model };
+    }
+  }
+  return { provider: "deepseek-official", model: raw };
+}
+function leadingIndent(line) {
+  let count = 0;
+  while (count < line.length && (line[count] === " " || line[count] === "	")) {
+    count += 1;
+  }
+  return count;
+}
+function extractLlmPiAiBlock(text) {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  let start = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (/^- id:\s*(?:llm-pi-ai|"llm-pi-ai"|'llm-pi-ai')\s*(?:#.*)?$/.test(
+      lines[i] ?? ""
+    )) {
+      start = i;
+      break;
+    }
+  }
+  if (start === -1) return null;
+  const block = [];
+  let skipIndent = null;
+  for (let i = start; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (i > start && /^- /.test(line)) break;
+    if (skipIndent !== null) {
+      if (line.trim() === "" || leadingIndent(line) > skipIndent) {
+        continue;
+      }
+      skipIndent = null;
+    }
+    if (line.includes("!!js")) {
+      skipIndent = leadingIndent(line);
+      continue;
+    }
+    block.push(line);
+  }
+  while (block.length > 0 && !(block[block.length - 1] ?? "").trim()) {
+    block.pop();
+  }
+  return block.length > 0 ? block.join("\n") : null;
+}
+function buildDshOverlayYaml(options = {}) {
+  const env = options.env ?? process.env;
+  const entries = [];
+  if (env.DSH_HEADLESS_LOCAL_CREDENTIALS !== "0") {
+    entries.push("- id: credentials\n  disabled: false");
+  }
+  if (env.DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS !== "0") {
+    const home = options.homeDir?.trim() || homeDirFromEnv(env);
+    const dshHome = options.dshHome?.trim() || env.DSH_HOME?.trim() || path5.join(home, ".dsh");
+    const desktopPatch = path5.join(
+      dshHome,
+      "profiles",
+      "desktop",
+      "cordis.patch.yml"
+    );
+    if (isFile(desktopPatch)) {
+      try {
+        const text = fs4.readFileSync(desktopPatch, "utf8");
+        const block = extractLlmPiAiBlock(text);
+        if (block) entries.push(block);
+      } catch {
+      }
+    }
+  }
+  const spec = parseDshModelSpec(options.model);
+  if (spec) {
+    const lines = [
+      "- id: agent-default-model",
+      "  config:",
+      `    provider: ${JSON.stringify(spec.provider)}`,
+      `    model: ${JSON.stringify(spec.model)}`
+    ];
+    const effort = typeof options.effort === "string" ? options.effort.trim() : "";
+    if (effort) {
+      lines.push(`    reasoningEffort: ${JSON.stringify(effort)}`);
+    }
+    entries.push(lines.join("\n"));
+  }
+  if (entries.length === 0) return "[]\n";
+  return `${entries.join("\n")}
+`;
+}
+var DSH_SANDBOX_MODES = [
+  "read-only",
+  "workspace-write",
+  "danger-full-access"
+];
+var DSH_RESUME_SESSION_REQUIRED_ERROR = "DeepSeek Harness (dsh) resume requires an explicit non-empty session_id; 'dsh --profile headless' does not support --continue/--last.";
+function assertDshSandbox(sandbox) {
+  if (!DSH_SANDBOX_MODES.includes(sandbox)) {
+    throw new Error(
+      `DeepSeek Harness (dsh) does not support sandbox '${sandbox}'. Supported sandboxes: ${DSH_SANDBOX_MODES.join(", ")}.`
+    );
+  }
+}
+function buildDshArgs(options) {
+  const sandbox = options.sandbox ?? "danger-full-access";
+  assertDshSandbox(sandbox);
+  const sessionId = typeof options.sessionId === "string" ? options.sessionId.trim() : "";
+  if (options.resume && !sessionId) {
+    throw new Error(DSH_RESUME_SESSION_REQUIRED_ERROR);
+  }
+  const args = [
+    "--profile",
+    "headless",
+    "--patch",
+    options.patchFile,
+    "--json",
+    "--permission-mode",
+    sandbox,
+    "--approval-policy",
+    "never"
+  ];
+  for (const addDir of options.addDirs ?? []) {
+    if (typeof addDir === "string" && addDir.trim()) {
+      args.push("--add-dir", addDir);
+    }
+  }
+  if (options.resume) {
+    args.push("--session-id", sessionId);
+  }
+  if (options.extraArgs && options.extraArgs.length > 0) {
+    args.push(...options.extraArgs);
+  }
+  args.push("-");
+  return args;
+}
+function resolveDshWorktreeAddDir(worktreeCwd) {
+  try {
+    const result = spawnSync2(
+      "git",
+      ["-C", worktreeCwd, "rev-parse", "--git-common-dir"],
+      {
+        encoding: "utf8",
+        timeout: 1e4,
+        windowsHide: true
+      }
+    );
+    if (result.error || result.status !== 0) return null;
+    const raw = (result.stdout || "").trim();
+    if (!raw) return null;
+    const resolved = path5.resolve(worktreeCwd, raw);
+    return resolved || null;
+  } catch {
+    return null;
+  }
+}
+function asRecord(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return value;
+}
+function dshReasonErrorDetail(reason, fallback) {
+  const record = asRecord(reason);
+  if (record) {
+    if (record.error !== void 0 && record.error !== null && record.error !== false) {
+      const detail2 = extractErrorDetail(record.error).trim();
+      if (detail2) return detail2;
+    }
+    const code = typeof record.code === "string" ? record.code.trim() : typeof record.code === "number" ? String(record.code) : "";
+    const message = typeof record.message === "string" ? record.message.trim() : "";
+    if (code && message) return `${code}: ${message}`;
+    if (message) return message;
+    if (code) return code;
+    const detail = extractErrorDetail(record).trim();
+    if (detail && detail !== "{}" && detail !== "null") return detail;
+    if (typeof record.kind === "string" && record.kind && record.kind !== "completed") {
+      return `${fallback} (${record.kind})`;
+    }
+    return fallback;
+  }
+  if (typeof reason === "string" && reason.trim()) return reason.trim();
+  return fallback;
+}
+var DshStreamParser = class {
+  sessionId = null;
+  finalMessage = "";
+  error = "";
+  usage = null;
+  sink;
+  toolNames = /* @__PURE__ */ new Map();
+  lastEmittedMessage = "";
+  constructor(sink) {
+    this.sink = sink;
+  }
+  feedLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      event = parsed;
+    } catch {
+      return;
+    }
+    this.feedEvent(event);
+  }
+  feedEvent(event) {
+    const kind = typeof event.type === "string" ? event.type : "";
+    switch (kind) {
+      case "session": {
+        const sessionId = typeof event.sessionId === "string" && event.sessionId.trim() || typeof event.session_id === "string" && event.session_id.trim() || "";
+        if (sessionId) {
+          this.setSessionId(sessionId);
+          this.sink.updateActivity(`Session ${sessionId}`);
+        }
+        break;
+      }
+      case "status": {
+        this.handleStatus(event);
+        break;
+      }
+      case "thinking": {
+        const text = typeof event.text === "string" ? event.text.trim() : "";
+        if (text) {
+          this.sink.addEvent("thinking", "Thinking", text);
+          this.sink.updateActivity("Thinking...");
+        }
+        break;
+      }
+      case "text": {
+        const text = typeof event.text === "string" ? event.text : "";
+        if (text.trim()) {
+          this.finalMessage = text;
+          this.emitMessage(text);
+          this.sink.updateActivity(`Message: ${text.trim().slice(0, 120)}`);
+        }
+        break;
+      }
+      case "tool_call": {
+        this.handleToolCall(event);
+        break;
+      }
+      case "tool_result": {
+        this.handleToolResult(event);
+        break;
+      }
+      case "final": {
+        this.handleFinal(event);
+        break;
+      }
+      case "error": {
+        const detail = extractErrorDetail(event.message ?? event.error ?? event) || "DeepSeek Harness error.";
+        this.setError(detail, true);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  finalize() {
+    if (this.finalMessage && this.finalMessage !== this.lastEmittedMessage) {
+      this.emitMessage(this.finalMessage);
+    }
+    if (this.error && this.error !== this.emittedError) {
+      this.setError(this.error, true);
+    }
+  }
+  setSessionId(sessionId) {
+    if (!sessionId || sessionId === this.sessionId) return;
+    this.sessionId = sessionId;
+    this.sink.setSessionId(sessionId);
+  }
+  handleStatus(event) {
+    const phase = typeof event.phase === "string" ? event.phase : "";
+    const turn = typeof event.turn === "number" || typeof event.turn === "string" ? event.turn : "";
+    const step = typeof event.step === "number" || typeof event.step === "string" ? event.step : "";
+    if (phase === "turn_start") {
+      this.sink.updateActivity(
+        turn !== "" ? `Turn ${turn} started` : "Turn started"
+      );
+      return;
+    }
+    if (phase === "step_start") {
+      this.sink.updateActivity(
+        step !== "" ? `Turn ${turn} step ${step}` : "Step started"
+      );
+      return;
+    }
+    if (phase === "step_end") {
+      this.accumulateUsage(event.usage);
+      this.sink.updateActivity(
+        step !== "" ? `Turn ${turn} step ${step} finished` : "Step finished"
+      );
+      return;
+    }
+    if (phase === "turn_end") {
+      const reason = event.reason;
+      const reasonRecord = asRecord(reason);
+      const reasonKind = reasonRecord && typeof reasonRecord.kind === "string" ? reasonRecord.kind : "";
+      if (reasonKind === "error") {
+        this.setError(
+          dshReasonErrorDetail(reason, "DeepSeek Harness turn failed."),
+          false
+        );
+      } else if (reasonKind === "completed") {
+        if (this.error) this.clearError();
+      }
+      if (reasonRecord || typeof reason === "string") {
+        if (reasonKind !== "error") {
+          this.sink.updateActivity(
+            reasonKind === "completed" ? `Turn ${turn} completed` : "Turn ended"
+          );
+        }
+      }
+      return;
+    }
+  }
+  accumulateUsage(raw) {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    const summed = { ...this.usage ?? {} };
+    for (const key of [
+      "input_tokens",
+      "output_tokens",
+      "cache_read_tokens",
+      "reasoning_tokens",
+      "total_tokens"
+    ]) {
+      const value = normalized[key];
+      if (value !== void 0) {
+        summed[key] = (summed[key] ?? 0) + value;
+      }
+    }
+    this.usage = summed;
+    this.sink.setUsage?.(this.usage);
+  }
+  handleToolCall(event) {
+    const callId = typeof event.callId === "string" && event.callId.trim() || typeof event.call_id === "string" && event.call_id.trim() || "";
+    const name = typeof event.tool === "string" && event.tool.trim() || typeof event.name === "string" && event.name.trim() || typeof event.tool_name === "string" && event.tool_name.trim() || "tool";
+    if (callId) this.toolNames.set(callId, name);
+    const input = event.input ?? event.args ?? {};
+    this.sink.addEvent(
+      "tool_call",
+      `Tool call: ${name}`,
+      typeof input === "string" ? input : formatToolArgs(input)
+    );
+    this.sink.updateActivity(`Calling tool: ${name}`);
+  }
+  handleToolResult(event) {
+    const callId = typeof event.callId === "string" && event.callId.trim() || typeof event.call_id === "string" && event.call_id.trim() || "";
+    const name = (callId ? this.toolNames.get(callId) : void 0) || typeof event.tool === "string" && event.tool.trim() || typeof event.name === "string" && event.name.trim() || "tool";
+    const isError = event.status === "error" || event.status === "failed" || event.isError === true || event.is_error === true;
+    let text = "";
+    if (isError) {
+      if (event.error !== void 0 && event.error !== null) {
+        text = typeof event.error === "string" ? event.error.trim() : extractErrorDetail(event.error).trim();
+      }
+      if (!text && event.result !== void 0) text = formatJsonText(event.result);
+    } else {
+      const raw = event.result ?? event.output ?? event.error;
+      text = formatResultText(raw);
+    }
+    if (!text) {
+      text = isError ? "Tool returned an error." : "Tool completed.";
+    }
+    this.sink.addEvent(
+      "tool_result",
+      `${isError ? "Tool error" : "Tool result"}: ${name}`,
+      text
+    );
+    this.sink.updateActivity(
+      isError ? `Tool failed: ${name}` : `Tool finished: ${name}`
+    );
+  }
+  handleFinal(event) {
+    const sessionId = typeof event.sessionId === "string" && event.sessionId.trim() || typeof event.session_id === "string" && event.session_id.trim() || "";
+    if (sessionId) this.setSessionId(sessionId);
+    if (typeof event.text === "string" && event.text.trim()) {
+      this.finalMessage = event.text;
+      this.emitMessage(event.text);
+    } else if (this.finalMessage) {
+      this.emitMessage(this.finalMessage);
+    }
+    const reason = event.reason;
+    const reasonRecord = asRecord(reason);
+    if (reasonRecord) {
+      const kind = typeof reasonRecord.kind === "string" ? reasonRecord.kind : "";
+      if (kind === "completed") {
+        if (this.error) this.clearError();
+      } else {
+        const fallback = kind === "error" ? "DeepSeek Harness error." : kind ? `DeepSeek Harness ended: ${kind}` : "DeepSeek Harness run did not complete.";
+        this.setError(dshReasonErrorDetail(reasonRecord, fallback), true);
+      }
+    } else if (typeof reason === "string" && reason.trim()) {
+      if (reason.trim() === "completed") {
+        if (this.error) this.clearError();
+      } else {
+        this.setError(reason.trim(), true);
+      }
+    }
+  }
+  emitMessage(text) {
+    if (!text || text === this.lastEmittedMessage) return;
+    this.lastEmittedMessage = text;
+    this.sink.addEvent("message", "Assistant message", text);
+  }
+  emittedError = "";
+  setError(detail, emit) {
+    const normalized = detail.trim();
+    if (!normalized) return;
+    this.error = normalized;
+    if (emit && normalized !== this.emittedError) {
+      this.emittedError = normalized;
+      this.sink.addEvent("error", "DeepSeek Harness error", normalized);
+    }
+    this.sink.updateActivity(`Error: ${normalized}`);
+  }
+  clearError() {
+    this.error = "";
+    this.emittedError = "";
+  }
+};
+function formatResultText(raw) {
+  if (typeof raw === "string") return raw;
+  if (raw === void 0 || raw === null) return "";
+  if (Array.isArray(raw)) {
+    const parts = raw.map((part) => {
+      if (typeof part === "string") return part;
+      const record2 = asRecord(part);
+      if (!record2) return "";
+      if (typeof record2.text === "string") return record2.text;
+      if (typeof record2.content === "string") return record2.content;
+      return "";
+    }).filter((part) => part.trim().length > 0);
+    if (parts.length > 0) return parts.join("\n");
+  }
+  const record = asRecord(raw);
+  if (record) {
+    if (typeof record.text === "string") return record.text;
+    if (typeof record.content === "string") return record.content;
+    if (record.content !== void 0) {
+      const nested = formatResultText(record.content);
+      if (nested.trim()) return nested;
+    }
+    if (typeof record.output === "string") return record.output;
+    if (record.output !== void 0) {
+      const nested = formatResultText(record.output);
+      if (nested.trim()) return nested;
+    }
+  }
+  return formatJsonText(raw);
+}
+
+// mcp-server/src/backends/copilot.ts
+function commandOverride4(source) {
+  if (typeof source === "string") return source;
+  return source?.command;
+}
+function asRecord2(value) {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value;
+  }
+  return {};
+}
+function firstString(...values) {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+function safeStringify(value) {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+function findCopilotCommand(env = process.env, source) {
+  return resolveExecutableOrThrow(
+    commandOverride4(source),
+    "copilot",
+    env,
+    "Copilot"
+  ).command;
+}
+function assertCopilotSandbox(sandbox) {
+  if (!sandbox || sandbox === "danger-full-access") return;
+  throw new Error(
+    `Copilot CLI headless mode requires --allow-all and cannot enforce sandbox '${sandbox}'. Only 'danger-full-access' is supported.`
+  );
+}
+function buildCopilotArgs(options) {
+  assertCopilotSandbox(options.sandbox);
+  const args = [
+    "-p",
+    options.prompt ?? "",
+    "--output-format",
+    "json"
+  ];
+  const model = options.model?.trim() ?? "";
+  if (model && model.toLowerCase() !== "default") {
+    args.push("--model", options.model);
+  }
+  if (options.sandbox === "danger-full-access") {
+    args.push("--allow-all");
+  }
+  if (options.resume) {
+    if (options.sessionId) {
+      args.push("--resume", options.sessionId);
+    } else {
+      args.push("--continue");
+    }
+  }
+  if (options.extraArgs && options.extraArgs.length > 0) {
+    args.push(...options.extraArgs);
+  }
+  return args;
+}
+var CopilotStreamParser = class {
+  sessionId = null;
+  finalMessage = "";
+  error = "";
+  usage = null;
+  sink;
+  toolNames = /* @__PURE__ */ new Map();
+  seenToolCalls = /* @__PURE__ */ new Set();
+  seenToolResults = /* @__PURE__ */ new Set();
+  seenAssistant = /* @__PURE__ */ new Set();
+  streamText = "";
+  lastEmittedMessage = "";
+  constructor(sink) {
+    this.sink = sink;
+  }
+  feedLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      event = parsed;
+    } catch {
+      return;
+    }
+    this.feedEvent(event);
+  }
+  feedEvent(event) {
+    const kind = typeof event.type === "string" ? event.type : "";
+    const data = asRecord2(event.data);
+    const session = this.extractSessionId(event, data);
+    if (session && session !== this.sessionId) {
+      this.sessionId = session;
+      this.sink.setSessionId(session);
+      this.sink.updateActivity(`Session ${session}`);
+    }
+    this.ingestUsage(event.usage);
+    this.ingestUsage(data.usage);
+    switch (kind) {
+      case "session.start":
+      case "session.resume": {
+        this.sink.updateActivity("Copilot session initialized");
+        break;
+      }
+      case "assistant.message_delta": {
+        this.handleDelta(event, data);
+        break;
+      }
+      case "assistant.message": {
+        this.handleAssistantMessage(event, data);
+        break;
+      }
+      case "tool.execution_start": {
+        this.handleToolStart(event, data);
+        break;
+      }
+      case "tool.execution_complete": {
+        this.handleToolComplete(event, data);
+        break;
+      }
+      case "result":
+      case "session.shutdown": {
+        this.handleResult(event, data);
+        break;
+      }
+      case "error": {
+        const detail = extractErrorDetail(
+          event.error ?? event.message ?? data.error ?? data.message ?? event
+        ) || "Copilot error.";
+        this.setError(detail);
+        break;
+      }
+      // Claude-compatible shapes emitted by some Copilot builds.
+      case "assistant": {
+        this.handleClaudeAssistant(event);
+        break;
+      }
+      case "user": {
+        this.handleClaudeUser(event);
+        break;
+      }
+      case "tool_call": {
+        this.handleGenericToolCall(event);
+        break;
+      }
+      case "tool_result": {
+        this.handleGenericToolResult(event);
+        break;
+      }
+      default: {
+        break;
+      }
+    }
+  }
+  finalize() {
+    if (this.streamText.trim()) {
+      const text = this.streamText.trim();
+      this.streamText = "";
+      this.finalMessage = text;
+      this.emitMessage(text);
+    }
+  }
+  extractSessionId(event, data) {
+    const session = firstString(
+      data.sessionId,
+      data.session_id,
+      event.sessionId,
+      event.session_id
+    );
+    return session || null;
+  }
+  handleDelta(event, data) {
+    const raw = data.deltaContent ?? data.delta ?? data.text ?? event.deltaContent ?? event.delta ?? event.text;
+    const text = typeof raw === "string" ? raw : raw !== void 0 ? contentToText(raw) : "";
+    if (!text) return;
+    this.streamText += text;
+    this.sink.updateActivity(
+      `Writing: ${this.streamText.trim().slice(0, 120)}`
+    );
+  }
+  handleAssistantMessage(event, data) {
+    this.ingestUsage(data.usage ?? event.usage);
+    const reasoning = firstString(
+      data.reasoningText,
+      data.reasoning,
+      event.reasoningText,
+      event.reasoning
+    );
+    const contentRaw = data.content ?? event.content;
+    const contentText = typeof contentRaw === "string" ? contentRaw.trim() : contentRaw !== void 0 ? contentToText(contentRaw).trim() : "";
+    const toolRequestsRaw = data.toolRequests ?? event.toolRequests;
+    const toolRequests = Array.isArray(toolRequestsRaw) ? toolRequestsRaw : [];
+    const fingerprint = `${firstString(data.messageId, event.messageId, event.id)}|${safeStringify(contentRaw)}|${safeStringify(toolRequestsRaw)}|${reasoning}`;
+    if (contentRaw !== void 0 || reasoning || toolRequests.length > 0) {
+      if (this.seenAssistant.has(fingerprint)) return;
+      this.seenAssistant.add(fingerprint);
+      if (this.seenAssistant.size > 200) {
+        const oldest = this.seenAssistant.values().next().value;
+        if (oldest !== void 0) this.seenAssistant.delete(oldest);
+      }
+    }
+    if (reasoning) {
+      this.sink.addEvent("thinking", "Thinking", reasoning);
+      this.sink.updateActivity("Thinking...");
+    }
+    let text = contentText;
+    if (!text && this.streamText.trim()) {
+      text = this.streamText.trim();
+    }
+    this.streamText = "";
+    if (text) {
+      this.finalMessage = text;
+      this.emitMessage(text);
+    }
+    for (const rawRequest of toolRequests) {
+      const request = asRecord2(rawRequest);
+      const name = firstString(
+        request.name,
+        request.toolName,
+        request.tool,
+        "tool"
+      );
+      const id = firstString(
+        request.id,
+        request.toolCallId,
+        request.callId
+      );
+      const args = request.arguments ?? request.args ?? request.input ?? request.parameters ?? {};
+      this.emitToolCall(id, name, args);
+    }
+  }
+  handleToolStart(event, data) {
+    const name = firstString(
+      data.toolName,
+      data.name,
+      event.toolName,
+      event.name,
+      "tool"
+    );
+    const id = firstString(
+      data.toolCallId,
+      data.toolCallID,
+      data.id,
+      event.toolCallId,
+      event.id
+    );
+    const args = data.arguments ?? data.args ?? data.input ?? event.arguments ?? event.args ?? event.input ?? {};
+    this.emitToolCall(id, name, args);
+  }
+  handleToolComplete(event, data) {
+    const id = firstString(
+      data.toolCallId,
+      data.toolCallID,
+      data.callId,
+      event.toolCallId,
+      event.id
+    );
+    const name = firstString(
+      data.toolName,
+      data.name,
+      event.toolName,
+      event.name,
+      id ? this.toolNames.get(id) : void 0,
+      "tool"
+    );
+    const isError = data.success === false || data.isError === true || data.is_error === true || event.success === false || event.isError === true || event.is_error === true;
+    const raw = isError ? data.error ?? data.result ?? data.output ?? event.error ?? event.result ?? event.output : data.result ?? data.output ?? data.error ?? event.result ?? event.output ?? event.error;
+    const text = contentToText(raw ?? "") || (isError ? "Tool returned an error." : "Tool completed.");
+    this.emitToolResult(id, name, isError, text);
+  }
+  handleResult(event, data) {
+    this.ingestUsage(
+      event.usage ?? data.usage ?? event.stats ?? data.stats ?? event
+    );
+    const raw = event.result ?? data.result ?? event.content ?? data.content;
+    let text = "";
+    if (typeof raw === "string") text = raw.trim();
+    else if (raw !== void 0) text = contentToText(raw).trim();
+    if (!text && this.streamText.trim()) {
+      text = this.streamText.trim();
+    }
+    this.streamText = "";
+    if (text) {
+      this.finalMessage = text;
+      this.emitMessage(text);
+    } else if (this.finalMessage) {
+      this.emitMessage(this.finalMessage);
+    }
+    const subtype = typeof event.subtype === "string" ? event.subtype : "";
+    const isError = event.is_error === true || event.isError === true || event.success === false || Boolean(event.error) || /error|fail/i.test(subtype) || typeof event.status === "string" && /error|fail/i.test(event.status);
+    if (isError) {
+      const detail = extractErrorDetail(
+        event.error ?? data.error ?? event.message ?? event.result
+      ) || (text ? `Copilot error: ${text}` : "Copilot error.");
+      this.setError(detail);
+    }
+  }
+  handleClaudeAssistant(event) {
+    const message = event.message && typeof event.message === "object" ? event.message : event;
+    this.ingestUsage(message.usage);
+    this.ingestUsage(event.usage);
+    const content = message.content ?? event.content;
+    const parts = Array.isArray(content) ? content : typeof content === "string" ? [{ type: "text", text: content }] : [];
+    const fingerprint = `${safeStringify(message.id ?? "")}|${safeStringify(content)}`;
+    if (this.seenAssistant.has(fingerprint)) return;
+    this.seenAssistant.add(fingerprint);
+    if (this.seenAssistant.size > 200) {
+      const oldest = this.seenAssistant.values().next().value;
+      if (oldest !== void 0) this.seenAssistant.delete(oldest);
+    }
+    const textParts = [];
+    for (const part of parts) {
+      if (!part || typeof part !== "object") continue;
+      if (part.type === "thinking" || part.type === "redacted_thinking") {
+        const text = firstString(part.thinking, part.text);
+        if (text) {
+          this.sink.addEvent("thinking", "Thinking", text);
+          this.sink.updateActivity("Thinking...");
+        }
+      } else if (part.type === "text") {
+        if (typeof part.text === "string" && part.text.trim()) {
+          textParts.push(part.text);
+        }
+      } else if (part.type === "tool_use") {
+        const id = typeof part.id === "string" ? part.id : "";
+        const name = firstString(part.name, "tool");
+        this.emitToolCall(id, name, part.input ?? {});
+      }
+    }
+    const joined = textParts.join("\n").trim();
+    if (joined) {
+      this.finalMessage = joined;
+      this.emitMessage(joined);
+    }
+  }
+  handleClaudeUser(event) {
+    const message = event.message && typeof event.message === "object" ? event.message : event;
+    const content = message.content ?? event.content;
+    if (!Array.isArray(content)) return;
+    for (const part of content) {
+      if (!part || typeof part !== "object") continue;
+      const record = part;
+      if (record.type !== "tool_result") continue;
+      const id = typeof record.tool_use_id === "string" ? record.tool_use_id : "";
+      const name = (id ? this.toolNames.get(id) : void 0) || typeof record.name === "string" && record.name || "tool";
+      const isError = record.is_error === true;
+      const text = contentToText(record.content) || (isError ? "Tool returned an error." : "Tool completed.");
+      this.emitToolResult(id, name, isError, text);
+    }
+  }
+  handleGenericToolCall(event) {
+    const data = asRecord2(event.data);
+    const name = firstString(
+      event.toolName,
+      event.name,
+      event.tool,
+      data.toolName,
+      data.name,
+      "tool"
+    );
+    const id = firstString(
+      event.toolCallId,
+      event.tool_call_id,
+      event.call_id,
+      event.id,
+      data.toolCallId,
+      data.id
+    );
+    const args = event.arguments ?? event.args ?? event.input ?? event.parameters ?? data.arguments ?? data.args ?? data.input ?? {};
+    this.emitToolCall(id, name, args);
+  }
+  handleGenericToolResult(event) {
+    const data = asRecord2(event.data);
+    const id = firstString(
+      event.toolCallId,
+      event.tool_use_id,
+      event.toolCallID,
+      event.call_id,
+      event.id,
+      data.toolCallId,
+      data.id
+    );
+    const name = firstString(
+      event.toolName,
+      event.name,
+      event.tool,
+      data.toolName,
+      data.name,
+      id ? this.toolNames.get(id) : void 0,
+      "tool"
+    );
+    const isError = event.isError === true || event.is_error === true || event.success === false || data.isError === true || data.is_error === true || data.success === false;
+    const raw = event.result ?? event.output ?? event.content ?? event.error ?? data.result ?? data.output ?? data.content ?? data.error;
+    const text = contentToText(raw ?? "") || (isError ? "Tool returned an error." : "Tool completed.");
+    this.emitToolResult(id, name, isError, text);
+  }
+  emitToolCall(id, name, rawArgs) {
+    if (id) this.toolNames.set(id, name);
+    const key = id || `${name}:${safeStringify(rawArgs)}`;
+    if (this.seenToolCalls.has(key)) return;
+    this.seenToolCalls.add(key);
+    const formatted = typeof rawArgs === "string" ? rawArgs : formatToolArgs(rawArgs);
+    this.sink.addEvent("tool_call", `Tool call: ${name}`, formatted);
+    this.sink.updateActivity(`Calling tool: ${name}`);
+  }
+  emitToolResult(id, name, isError, text) {
+    const key = id || `${name}:${text}`;
+    if (this.seenToolResults.has(key)) return;
+    this.seenToolResults.add(key);
+    this.sink.addEvent(
+      "tool_result",
+      `${isError ? "Tool error" : "Tool result"}: ${name}`,
+      text
+    );
+    this.sink.updateActivity(
+      isError ? `Tool failed: ${name}` : `Tool finished: ${name}`
+    );
+  }
+  emitMessage(text) {
+    if (!text || text === this.lastEmittedMessage) return;
+    this.lastEmittedMessage = text;
+    this.sink.addEvent("message", "Assistant message", text);
+    this.sink.updateActivity(`Message: ${text.slice(0, 120)}`);
+  }
+  ingestUsage(raw) {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    this.usage = mergeUsage(this.usage, normalized);
+    if (this.usage) this.sink.setUsage?.(this.usage);
+  }
+  setError(detail) {
+    const normalized = detail.trim();
+    if (!normalized || normalized === this.error) return;
+    this.error = normalized;
+    this.sink.addEvent("error", "Copilot error", normalized);
+    this.sink.updateActivity(`Error: ${normalized}`);
+  }
+};
+
+// mcp-server/src/backends/cursor.ts
+function commandOverride5(source) {
+  if (typeof source === "string") return source;
+  return source?.command;
+}
+function asRecord3(value) {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value;
+  }
+  return {};
+}
+function firstString2(...values) {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+function safeStringify2(value) {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+var CURSOR_FORBIDDEN_SANDBOX_FLAGS = [
+  "--yolo",
+  "--force",
+  "-f",
+  "--sandbox",
+  "--mode"
+];
+function assertCursorExtraArgsAllowed(extraArgs, sandbox) {
+  if (sandbox === "danger-full-access" || !extraArgs) return;
+  for (const raw of extraArgs) {
+    const arg = String(raw);
+    const match = CURSOR_FORBIDDEN_SANDBOX_FLAGS.find(
+      (flag) => arg === flag || arg.startsWith(`${flag}=`)
+    );
+    if (match) {
+      throw new Error(
+        `Cursor CLI extraArgs cannot override sandbox/approval flag '${match}' when sandbox is '${sandbox ?? "default"}'; use sandbox: "danger-full-access" to opt in.`
+      );
+    }
+  }
+}
+function findCursorCommand(env = process.env, source) {
+  const override = commandOverride5(source)?.trim();
+  if (override) {
+    return resolveExecutableOrThrow(override, "cursor-agent", env, "Cursor").command;
+  }
+  const cursorAgent = resolveExecutable(void 0, "cursor-agent", env);
+  if (cursorAgent) return cursorAgent.command;
+  const agent = resolveExecutable(void 0, "agent", env);
+  if (agent) return agent.command;
+  throw new Error(
+    "Could not locate Cursor CLI (add 'cursor-agent' or 'agent' to PATH, or set a command override for the harness)."
+  );
+}
+function buildCursorArgs(options) {
+  assertCursorExtraArgsAllowed(options.extraArgs, options.sandbox);
+  const args = ["-p", "--output-format", "stream-json"];
+  const model = options.model?.trim() ?? "";
+  const lowered = model.toLowerCase();
+  if (model && lowered !== "default" && lowered !== "auto") {
+    args.push("--model", options.model);
+  }
+  if (options.sandbox === "read-only") {
+    args.push("--mode", "ask");
+  } else if (options.sandbox === "workspace-write") {
+    args.push("--force", "--sandbox", "enabled");
+  } else if (options.sandbox === "danger-full-access") {
+    args.push("--force", "--sandbox", "disabled");
+  }
+  if (options.resume) {
+    if (options.sessionId) {
+      args.push("--resume", options.sessionId);
+    } else {
+      args.push("--continue");
+    }
+  }
+  if (options.extraArgs && options.extraArgs.length > 0) {
+    args.push(...options.extraArgs);
+  }
+  return args;
+}
+var CursorStreamParser = class {
+  sessionId = null;
+  finalMessage = "";
+  error = "";
+  usage = null;
+  sink;
+  toolNames = /* @__PURE__ */ new Map();
+  seenToolCalls = /* @__PURE__ */ new Set();
+  seenToolResults = /* @__PURE__ */ new Set();
+  seenAssistant = /* @__PURE__ */ new Set();
+  lastEmittedMessage = "";
+  constructor(sink) {
+    this.sink = sink;
+  }
+  feedLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      event = parsed;
+    } catch {
+      return;
+    }
+    this.feedEvent(event);
+  }
+  feedEvent(event) {
+    const kind = typeof event.type === "string" ? event.type : "";
+    const session = this.extractSessionId(event);
+    if (session && session !== this.sessionId) {
+      this.sessionId = session;
+      this.sink.setSessionId(session);
+      this.sink.updateActivity(`Session ${session}`);
+    }
+    this.ingestUsage(event.usage);
+    this.ingestUsage(asRecord3(event.data).usage);
+    switch (kind) {
+      case "system":
+      case "init": {
+        this.sink.updateActivity("Cursor session initialized");
+        break;
+      }
+      case "thinking": {
+        const text = firstString2(event.text, event.thinking) || contentToText(event.content ?? event.message ?? event.delta);
+        if (text.trim()) {
+          this.sink.addEvent("thinking", "Thinking", text.trim());
+          this.sink.updateActivity(`Thinking: ${text.trim().slice(0, 120)}`);
+        }
+        break;
+      }
+      case "assistant": {
+        this.handleAssistant(event);
+        break;
+      }
+      case "tool_call": {
+        this.handleToolCall(event);
+        break;
+      }
+      case "tool_result": {
+        this.handleToolResult(event);
+        break;
+      }
+      case "result": {
+        this.handleResult(event);
+        break;
+      }
+      case "error": {
+        const detail = extractErrorDetail(event.error ?? event.message ?? event) || "Cursor error.";
+        this.setError(detail);
+        break;
+      }
+      default: {
+        break;
+      }
+    }
+  }
+  finalize() {
+  }
+  extractSessionId(event) {
+    const session = firstString2(
+      event.session_id,
+      event.sessionId,
+      asRecord3(event.message).session_id
+    );
+    return session || null;
+  }
+  handleAssistant(event) {
+    const messageRaw = event.message;
+    const message = messageRaw && typeof messageRaw === "object" && !Array.isArray(messageRaw) ? messageRaw : event;
+    this.ingestUsage(message.usage);
+    this.ingestUsage(event.usage);
+    const content = message.content ?? event.content;
+    const parts = Array.isArray(content) ? content : typeof content === "string" ? [{ type: "text", text: content }] : [];
+    const fingerprint = `${safeStringify2(message.id ?? "")}|${safeStringify2(content)}`;
+    if (this.seenAssistant.has(fingerprint)) return;
+    this.seenAssistant.add(fingerprint);
+    if (this.seenAssistant.size > 200) {
+      const oldest = this.seenAssistant.values().next().value;
+      if (oldest !== void 0) this.seenAssistant.delete(oldest);
+    }
+    const textParts = [];
+    for (const part of parts) {
+      if (!part || typeof part !== "object") continue;
+      if (part.type === "thinking" || part.type === "redacted_thinking") {
+        const text = firstString2(part.thinking, part.text);
+        if (text) {
+          this.sink.addEvent("thinking", "Thinking", text);
+          this.sink.updateActivity("Thinking...");
+        }
+      } else if (part.type === "text") {
+        if (typeof part.text === "string" && part.text.trim()) {
+          textParts.push(part.text);
+        }
+      } else if (part.type === "tool_use" || part.type === "tool_call") {
+        const id = typeof part.id === "string" ? part.id : "";
+        const name = firstString2(part.name, "tool");
+        const args = part.input ?? part.arguments ?? part.args ?? {};
+        this.emitToolCall(id, name, args);
+      }
+    }
+    const joined = textParts.join("\n").trim();
+    if (joined) {
+      this.finalMessage = joined;
+      this.emitMessage(joined);
+    }
+  }
+  handleToolCall(event) {
+    const subtype = typeof event.subtype === "string" ? event.subtype.toLowerCase() : "";
+    const toolCallRaw = event.tool_call;
+    let nestedName = "";
+    let nested = {};
+    if (toolCallRaw && typeof toolCallRaw === "object" && !Array.isArray(toolCallRaw)) {
+      const direct = toolCallRaw;
+      if (typeof direct.name === "string" || typeof direct.toolName === "string" || typeof direct.args === "object") {
+        nested = direct;
+      } else {
+        for (const [key, value] of Object.entries(direct)) {
+          if (value && typeof value === "object" && !Array.isArray(value)) {
+            nestedName = key;
+            nested = value;
+            break;
+          }
+        }
+      }
+    }
+    const name = firstString2(
+      event.toolName,
+      event.tool_name,
+      event.name,
+      event.tool,
+      nestedName,
+      nested.name,
+      nested.toolName,
+      "tool"
+    );
+    const id = firstString2(
+      event.call_id,
+      event.tool_call_id,
+      event.toolCallId,
+      event.id,
+      event.callId,
+      nested.id
+    );
+    if (id) this.toolNames.set(id, name);
+    const args = nested.args ?? nested.arguments ?? nested.parameters ?? nested.input ?? event.args ?? event.arguments ?? event.input ?? event.parameters ?? {};
+    const result = nested.result ?? event.result ?? event.output ?? event.content;
+    const isError = event.isError === true || event.is_error === true || nested.isError === true || nested.is_error === true || typeof nested.status === "string" && /error|fail/i.test(nested.status) || result && typeof result === "object" && !Array.isArray(result) && result.success === false;
+    if (subtype === "completed" || subtype === "complete") {
+      const raw = isError ? nested.error ?? event.error ?? result : result;
+      const text = contentToText(raw ?? "") || (isError ? "Tool returned an error." : "Tool completed.");
+      this.emitToolResult(id, name, isError, text);
+      return;
+    }
+    this.emitToolCall(id, name, args);
+  }
+  handleToolResult(event) {
+    const data = asRecord3(event.data);
+    const id = firstString2(
+      event.tool_call_id,
+      event.toolCallId,
+      event.call_id,
+      event.id,
+      data.tool_call_id,
+      data.toolCallId
+    );
+    const name = firstString2(
+      event.toolName,
+      event.tool_name,
+      event.name,
+      event.tool,
+      data.toolName,
+      data.name,
+      id ? this.toolNames.get(id) : void 0,
+      "tool"
+    );
+    const isError = event.isError === true || event.is_error === true || event.success === false || data.isError === true || data.is_error === true;
+    const raw = event.result ?? event.output ?? event.content ?? event.value ?? event.error ?? data.result ?? data.output ?? data.content ?? data.error;
+    const text = contentToText(raw ?? "") || (isError ? "Tool returned an error." : "Tool completed.");
+    this.emitToolResult(id, name, isError, text);
+  }
+  handleResult(event) {
+    this.ingestUsage(event.usage ?? event.stats ?? event);
+    const raw = event.result ?? event.text ?? event.content ?? event.message;
+    let text = "";
+    if (typeof raw === "string") text = raw.trim();
+    else if (raw !== void 0 && typeof raw !== "object") {
+      text = contentToText(raw).trim();
+    } else if (raw !== void 0) {
+      const maybe = contentToText(raw).trim();
+      if (maybe && !maybe.startsWith("{")) text = maybe;
+    }
+    if (text) {
+      this.finalMessage = text;
+      this.emitMessage(text);
+    } else if (this.finalMessage) {
+      this.emitMessage(this.finalMessage);
+    }
+    const subtype = typeof event.subtype === "string" ? event.subtype : "";
+    const isError = event.is_error === true || event.isError === true || event.success === false || Boolean(event.error) || /error|fail/i.test(subtype) || typeof event.status === "string" && /error|fail/i.test(event.status);
+    if (isError) {
+      const detail = extractErrorDetail(event.error ?? event.message ?? event.result) || (text ? `Cursor error: ${text}` : "Cursor error.");
+      this.setError(detail);
+    }
+  }
+  emitToolCall(id, name, rawArgs) {
+    if (id) this.toolNames.set(id, name);
+    const key = id || `${name}:${safeStringify2(rawArgs)}`;
+    if (this.seenToolCalls.has(key)) return;
+    this.seenToolCalls.add(key);
+    const formatted = typeof rawArgs === "string" ? rawArgs : formatToolArgs(rawArgs);
+    this.sink.addEvent("tool_call", `Tool call: ${name}`, formatted);
+    this.sink.updateActivity(`Calling tool: ${name}`);
+  }
+  emitToolResult(id, name, isError, text) {
+    const key = id || `${name}:${text}`;
+    if (this.seenToolResults.has(key)) return;
+    this.seenToolResults.add(key);
+    this.sink.addEvent(
+      "tool_result",
+      `${isError ? "Tool error" : "Tool result"}: ${name}`,
+      text
+    );
+    this.sink.updateActivity(
+      isError ? `Tool failed: ${name}` : `Tool finished: ${name}`
+    );
+  }
+  emitMessage(text) {
+    if (!text || text === this.lastEmittedMessage) return;
+    this.lastEmittedMessage = text;
+    this.sink.addEvent("message", "Assistant message", text);
+    this.sink.updateActivity(`Message: ${text.slice(0, 120)}`);
+  }
+  ingestUsage(raw) {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    this.usage = mergeUsage(this.usage, normalized);
+    if (this.usage) this.sink.setUsage?.(this.usage);
+  }
+  setError(detail) {
+    const normalized = detail.trim();
+    if (!normalized || normalized === this.error) return;
+    this.error = normalized;
+    this.sink.addEvent("error", "Cursor error", normalized);
+    this.sink.updateActivity(`Error: ${normalized}`);
+  }
+};
+
+// mcp-server/src/backends/qwen.ts
+function commandOverride6(source) {
+  if (typeof source === "string") return source;
+  return source?.command;
+}
+function asRecord4(value) {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value;
+  }
+  return {};
+}
+function firstString3(...values) {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+function safeStringify3(value) {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+var QWEN_FORBIDDEN_SANDBOX_FLAGS = [
+  "--yolo",
+  "-y",
+  "--approval-mode"
+];
+function assertQwenExtraArgsAllowed(extraArgs, sandbox) {
+  if (sandbox === "danger-full-access" || !extraArgs) return;
+  for (const raw of extraArgs) {
+    const arg = String(raw);
+    const match = QWEN_FORBIDDEN_SANDBOX_FLAGS.find(
+      (flag) => arg === flag || arg.startsWith(`${flag}=`)
+    );
+    if (match) {
+      throw new Error(
+        `Qwen CLI extraArgs cannot override sandbox/approval flag '${match}' when sandbox is '${sandbox ?? "default"}'; use sandbox: "danger-full-access" to opt in.`
+      );
+    }
+  }
+}
+function findQwenCommand(env = process.env, source) {
+  return resolveExecutableOrThrow(
+    commandOverride6(source),
+    "qwen",
+    env,
+    "Qwen"
+  ).command;
+}
+function buildQwenArgs(options) {
+  assertQwenExtraArgsAllowed(options.extraArgs, options.sandbox);
+  const args = [
+    "-p",
+    options.prompt !== void 0 ? options.prompt : "",
+    "--output-format",
+    "stream-json"
+  ];
+  const model = options.model?.trim() ?? "";
+  if (model && model.toLowerCase() !== "default") {
+    args.push("-m", options.model);
+  }
+  if (options.sandbox === "read-only") {
+    args.push("--approval-mode", "plan");
+  } else if (options.sandbox === "workspace-write") {
+    args.push("--approval-mode", "auto-edit");
+  } else if (options.sandbox === "danger-full-access") {
+    args.push("--yolo");
+  }
+  if (options.resume) {
+    if (options.sessionId) {
+      args.push("--resume", options.sessionId);
+    } else {
+      args.push("--continue");
+    }
+  }
+  if (options.extraArgs && options.extraArgs.length > 0) {
+    args.push(...options.extraArgs);
+  }
+  return args;
+}
+var QwenStreamParser = class {
+  sessionId = null;
+  finalMessage = "";
+  error = "";
+  usage = null;
+  sink;
+  toolNames = /* @__PURE__ */ new Map();
+  seenToolCalls = /* @__PURE__ */ new Set();
+  seenToolResults = /* @__PURE__ */ new Set();
+  seenAssistant = /* @__PURE__ */ new Set();
+  streamText = "";
+  lastEmittedMessage = "";
+  constructor(sink) {
+    this.sink = sink;
+  }
+  feedLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      event = parsed;
+    } catch {
+      return;
+    }
+    this.feedEvent(event);
+  }
+  feedEvent(event) {
+    const kind = typeof event.type === "string" ? event.type : "";
+    const session = this.extractSessionId(event);
+    if (session && session !== this.sessionId) {
+      this.sessionId = session;
+      this.sink.setSessionId(session);
+      this.sink.updateActivity(`Session ${session}`);
+    }
+    this.ingestUsage(event.usage);
+    this.ingestUsage(event.stats);
+    switch (kind) {
+      case "init":
+      case "session":
+      case "system": {
+        this.sink.updateActivity("Qwen session initialized");
+        break;
+      }
+      case "thought":
+      case "thinking": {
+        this.handleThinking(event);
+        break;
+      }
+      case "message": {
+        this.handleGeminiMessage(event);
+        break;
+      }
+      case "assistant": {
+        this.handleClaudeAssistant(event);
+        break;
+      }
+      case "user": {
+        this.handleClaudeUser(event);
+        break;
+      }
+      case "tool_use":
+      case "tool_call":
+      case "function_call": {
+        this.handleToolUse(event);
+        break;
+      }
+      case "tool_result":
+      case "function_response": {
+        this.handleToolResult(event);
+        break;
+      }
+      case "result": {
+        this.handleResult(event);
+        break;
+      }
+      case "error": {
+        const detail = extractErrorDetail(event.error ?? event.message ?? event) || "Qwen error.";
+        const severity = typeof event.severity === "string" ? event.severity.trim().toLowerCase() : "";
+        if (severity === "warning" || severity === "warn") {
+          if (detail.trim()) {
+            this.sink.addEvent("status", "Qwen warning", detail);
+            this.sink.updateActivity(`Warning: ${detail.slice(0, 120)}`);
+          }
+          break;
+        }
+        this.setError(detail);
+        break;
+      }
+      default: {
+        break;
+      }
+    }
+  }
+  finalize() {
+    if (this.streamText.trim()) {
+      const text = this.streamText.trim();
+      this.streamText = "";
+      this.finalMessage = text;
+      this.emitMessage(text);
+    }
+  }
+  extractSessionId(event) {
+    const session = firstString3(
+      event.session_id,
+      event.sessionId,
+      event.thread_id,
+      asRecord4(event.message).session_id
+    );
+    return session || null;
+  }
+  handleThinking(event) {
+    const text = firstString3(event.text, event.thinking, event.thought) || contentToText(event.content ?? event.message ?? "");
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    this.sink.addEvent("thinking", "Thinking", trimmed);
+    this.sink.updateActivity(`Thinking: ${trimmed.slice(0, 120)}`);
+  }
+  handleGeminiMessage(event) {
+    const role = typeof event.role === "string" ? event.role : "assistant";
+    if (role !== "assistant" && role !== "model") return;
+    const raw = event.content ?? event.text ?? event.message ?? event.delta;
+    const text = typeof raw === "string" ? raw : raw !== void 0 ? contentToText(raw) : "";
+    if (!text) return;
+    if (event.delta === true) {
+      this.streamText += text;
+      this.sink.updateActivity(
+        `Writing: ${this.streamText.trim().slice(0, 120)}`
+      );
+      return;
+    }
+    const combined = this.streamText ? `${this.streamText}${text}` : text;
+    this.streamText = "";
+    this.finalMessage = combined.trim();
+    this.emitMessage(this.finalMessage);
+  }
+  handleClaudeAssistant(event) {
+    const messageRaw = event.message;
+    const message = messageRaw && typeof messageRaw === "object" && !Array.isArray(messageRaw) ? messageRaw : event;
+    this.ingestUsage(message.usage);
+    this.ingestUsage(event.usage);
+    const content = message.content ?? event.content;
+    const parts = Array.isArray(content) ? content : typeof content === "string" ? [{ type: "text", text: content }] : [];
+    const fingerprint = `${safeStringify3(message.id ?? "")}|${safeStringify3(content)}`;
+    if (this.seenAssistant.has(fingerprint)) return;
+    this.seenAssistant.add(fingerprint);
+    if (this.seenAssistant.size > 200) {
+      const oldest = this.seenAssistant.values().next().value;
+      if (oldest !== void 0) this.seenAssistant.delete(oldest);
+    }
+    const textParts = [];
+    for (const part of parts) {
+      if (!part || typeof part !== "object") continue;
+      if (part.type === "thinking" || part.type === "redacted_thinking") {
+        const text = firstString3(part.thinking, part.text);
+        if (text) {
+          this.sink.addEvent("thinking", "Thinking", text);
+          this.sink.updateActivity("Thinking...");
+        }
+      } else if (part.type === "text") {
+        if (typeof part.text === "string" && part.text.trim()) {
+          textParts.push(part.text);
+        }
+      } else if (part.type === "tool_use" || part.type === "tool_call") {
+        const id = typeof part.id === "string" ? part.id : "";
+        const name = firstString3(part.name, "tool");
+        this.emitToolCall(id, name, part.input ?? {});
+      }
+    }
+    const joined = textParts.join("\n").trim();
+    if (joined) {
+      this.finalMessage = joined;
+      this.emitMessage(joined);
+    }
+  }
+  handleClaudeUser(event) {
+    const messageRaw = event.message;
+    const message = messageRaw && typeof messageRaw === "object" && !Array.isArray(messageRaw) ? messageRaw : event;
+    const content = message.content ?? event.content;
+    if (!Array.isArray(content)) return;
+    for (const part of content) {
+      if (!part || typeof part !== "object") continue;
+      const record = part;
+      if (record.type !== "tool_result") continue;
+      const id = typeof record.tool_use_id === "string" ? record.tool_use_id : "";
+      const name = (id ? this.toolNames.get(id) : void 0) || typeof record.name === "string" && record.name || "tool";
+      const isError = record.is_error === true;
+      const text = contentToText(record.content) || (isError ? "Tool returned an error." : "Tool completed.");
+      this.emitToolResult(id, name, isError, text);
+    }
+  }
+  handleToolUse(event) {
+    const nested = asRecord4(event.tool);
+    const name = firstString3(
+      event.tool_name,
+      event.name,
+      nested.name,
+      event.tool,
+      "tool"
+    );
+    const id = firstString3(
+      event.tool_id,
+      event.id,
+      event.call_id,
+      event.tool_call_id
+    );
+    const args = event.parameters ?? event.args ?? event.input ?? event.arguments ?? nested.args ?? {};
+    this.emitToolCall(id, name, args);
+  }
+  handleToolResult(event) {
+    const id = firstString3(
+      event.tool_id,
+      event.tool_use_id,
+      event.tool_call_id,
+      event.call_id,
+      event.id
+    );
+    const name = firstString3(
+      event.tool_name,
+      event.name,
+      id ? this.toolNames.get(id) : void 0,
+      "tool"
+    );
+    const isError = event.is_error === true || event.isError === true || event.success === false || event.status === "error" || event.status === "failed";
+    const raw = event.output ?? event.result ?? event.content ?? event.response ?? event.error;
+    const text = contentToText(raw ?? "") || (isError ? "Tool returned an error." : "Tool completed.");
+    this.emitToolResult(id, name, isError, text);
+  }
+  handleResult(event) {
+    this.ingestUsage(event.usage ?? event.stats ?? event);
+    let text = "";
+    if (typeof event.result === "string") text = event.result.trim();
+    else if (typeof event.response === "string") text = event.response.trim();
+    else if (typeof event.content === "string") text = event.content.trim();
+    else if (typeof event.message === "string") text = event.message.trim();
+    else if (typeof event.text === "string") text = event.text.trim();
+    else if (event.result !== void 0) {
+      text = contentToText(event.result).trim();
+    }
+    if (!text && this.streamText.trim()) {
+      text = this.streamText.trim();
+    }
+    this.streamText = "";
+    if (text) {
+      this.finalMessage = text;
+      this.emitMessage(text);
+    } else if (this.finalMessage) {
+      this.emitMessage(this.finalMessage);
+    }
+    const subtype = typeof event.subtype === "string" ? event.subtype : "";
+    const isError = event.is_error === true || event.isError === true || event.success === false || Boolean(event.error) || /error|fail/i.test(subtype) || typeof event.status === "string" && /error|fail/i.test(event.status);
+    if (isError) {
+      const detail = extractErrorDetail(
+        event.error ?? event.message ?? event.result ?? event.text
+      ) || "Qwen error.";
+      this.setError(detail);
+    }
+  }
+  emitToolCall(id, name, rawArgs) {
+    if (id) this.toolNames.set(id, name);
+    const key = id || `${name}:${safeStringify3(rawArgs)}`;
+    if (this.seenToolCalls.has(key)) return;
+    this.seenToolCalls.add(key);
+    const formatted = typeof rawArgs === "string" ? rawArgs : formatToolArgs(rawArgs);
+    this.sink.addEvent("tool_call", `Tool call: ${name}`, formatted);
+    this.sink.updateActivity(`Calling tool: ${name}`);
+  }
+  emitToolResult(id, name, isError, text) {
+    const key = id || `${name}:${text}`;
+    if (this.seenToolResults.has(key)) return;
+    this.seenToolResults.add(key);
+    this.sink.addEvent(
+      "tool_result",
+      `${isError ? "Tool error" : "Tool result"}: ${name}`,
+      text
+    );
+    this.sink.updateActivity(
+      isError ? `Tool failed: ${name}` : `Tool finished: ${name}`
+    );
+  }
+  emitMessage(text) {
+    if (!text || text === this.lastEmittedMessage) return;
+    this.lastEmittedMessage = text;
+    this.sink.addEvent("message", "Assistant message", text);
+    this.sink.updateActivity(`Message: ${text.slice(0, 120)}`);
+  }
+  ingestUsage(raw) {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    this.usage = mergeUsage(this.usage, normalized);
+    if (this.usage) this.sink.setUsage?.(this.usage);
+  }
+  setError(detail) {
+    const normalized = detail.trim();
+    if (!normalized || normalized === this.error) return;
+    this.error = normalized;
+    this.sink.addEvent("error", "Qwen error", normalized);
+    this.sink.updateActivity(`Error: ${normalized}`);
+  }
+};
+
+// mcp-server/src/backends/kimi.ts
+function commandOverride7(source) {
+  if (typeof source === "string") return source;
+  return source?.command;
+}
+function asRecord5(value) {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value;
+  }
+  return {};
+}
+function firstString4(...values) {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+function safeStringify4(value) {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+function findKimiCommand(env = process.env, source) {
+  return resolveExecutableOrThrow(
+    commandOverride7(source),
+    "kimi",
+    env,
+    "Kimi"
+  ).command;
+}
+function assertKimiSandbox(sandbox) {
+  if (!sandbox || sandbox === "danger-full-access") return;
+  throw new Error(
+    `Kimi CLI print mode only supports --yolo and cannot enforce sandbox '${sandbox}'. Only 'danger-full-access' is supported.`
+  );
+}
+function buildKimiArgs(options) {
+  assertKimiSandbox(options.sandbox);
+  const args = [
+    "--print",
+    "--output-format",
+    "stream-json",
+    "--prompt",
+    options.prompt ?? ""
+  ];
+  const model = options.model?.trim() ?? "";
+  if (model && model.toLowerCase() !== "default") {
+    args.push("--model", options.model);
+  }
+  if (options.sandbox === "danger-full-access") {
+    args.push("--yolo");
+  }
+  if (options.resume) {
+    if (options.sessionId) {
+      args.push("--session", options.sessionId);
+    } else {
+      args.push("--continue");
+    }
+  }
+  if (options.extraArgs && options.extraArgs.length > 0) {
+    args.push(...options.extraArgs);
+  }
+  return args;
+}
+var KimiStreamParser = class {
+  sessionId = null;
+  finalMessage = "";
+  error = "";
+  usage = null;
+  sink;
+  toolNames = /* @__PURE__ */ new Map();
+  seenToolCalls = /* @__PURE__ */ new Set();
+  seenToolResults = /* @__PURE__ */ new Set();
+  seenAssistant = /* @__PURE__ */ new Set();
+  lastEmittedMessage = "";
+  constructor(sink) {
+    this.sink = sink;
+  }
+  feedLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      event = parsed;
+    } catch {
+      return;
+    }
+    this.feedEvent(event);
+  }
+  feedEvent(event) {
+    const kind = typeof event.type === "string" ? event.type : "";
+    const role = typeof event.role === "string" ? event.role : "";
+    const session = this.extractSessionId(event, kind);
+    if (session && session !== this.sessionId) {
+      this.sessionId = session;
+      this.sink.setSessionId(session);
+      this.sink.updateActivity(`Session ${session}`);
+    }
+    this.ingestUsage(event.usage);
+    this.ingestUsage(asRecord5(event.message).usage);
+    if (kind === "error") {
+      const detail = extractErrorDetail(event.error ?? event.message ?? event) || "Kimi error.";
+      this.setError(detail);
+      return;
+    }
+    if (kind === "session" || kind === "init") {
+      this.sink.updateActivity("Kimi session initialized");
+      return;
+    }
+    if (role === "assistant") {
+      this.handleAssistant(event);
+      return;
+    }
+    if (role === "tool") {
+      this.handleToolRole(event);
+      return;
+    }
+    switch (kind) {
+      case "tool_call": {
+        this.handleToolCallEvent(event);
+        break;
+      }
+      case "tool_result": {
+        this.handleToolResultEvent(event);
+        break;
+      }
+      case "result": {
+        this.handleResult(event);
+        break;
+      }
+      default: {
+        break;
+      }
+    }
+  }
+  finalize() {
+  }
+  extractSessionId(event, kind) {
+    const direct = firstString4(
+      event.session_id,
+      event.sessionId,
+      event.thread_id,
+      asRecord5(event.message).session_id
+    );
+    if (direct) return direct;
+    if (kind === "session" || kind === "init") {
+      const id = firstString4(event.id);
+      if (id) return id;
+    }
+    return null;
+  }
+  handleAssistant(event) {
+    const messageRaw = event.message;
+    const message = messageRaw && typeof messageRaw === "object" && !Array.isArray(messageRaw) ? messageRaw : event;
+    this.ingestUsage(message.usage);
+    this.ingestUsage(event.usage);
+    const content = message.content ?? event.content;
+    const toolCallsRaw = message.tool_calls ?? message.toolCalls ?? event.tool_calls ?? event.toolCalls;
+    const toolCalls = Array.isArray(toolCallsRaw) ? toolCallsRaw : [];
+    const fingerprint = `${safeStringify4(message.id ?? "")}|${safeStringify4(content)}|${safeStringify4(toolCallsRaw)}`;
+    if (content !== void 0 || toolCalls.length > 0) {
+      if (this.seenAssistant.has(fingerprint)) return;
+      this.seenAssistant.add(fingerprint);
+      if (this.seenAssistant.size > 200) {
+        const oldest = this.seenAssistant.values().next().value;
+        if (oldest !== void 0) this.seenAssistant.delete(oldest);
+      }
+    }
+    const textParts = [];
+    if (typeof content === "string") {
+      if (content.trim()) textParts.push(content);
+    } else if (Array.isArray(content)) {
+      for (const rawPart of content) {
+        if (typeof rawPart === "string") {
+          if (rawPart.trim()) textParts.push(rawPart);
+          continue;
+        }
+        if (!rawPart || typeof rawPart !== "object") continue;
+        const part = rawPart;
+        const partType = typeof part.type === "string" ? part.type.toLowerCase() : "";
+        if (partType === "think" || partType === "thinking" || partType === "reasoning" || part.think !== void 0 || part.thinking !== void 0) {
+          const thinkText = firstString4(
+            part.think,
+            part.thinking,
+            part.text,
+            part.content
+          );
+          if (thinkText) {
+            this.sink.addEvent("thinking", "Thinking", thinkText);
+            this.sink.updateActivity(`Thinking: ${thinkText.slice(0, 120)}`);
+          }
+          continue;
+        }
+        if (partType === "tool_use" || partType === "tool_call" || partType === "tool_use_block") {
+          const id = firstString4(part.id, part.tool_call_id);
+          const name = firstString4(part.name, part.toolName, "tool");
+          const args = part.input ?? part.arguments ?? part.args ?? part.parameters ?? {};
+          this.emitToolCall(id, name, args);
+          continue;
+        }
+        const text = firstString4(part.text, part.content);
+        if (text) textParts.push(text);
+      }
+    }
+    const joined = textParts.join("\n").trim();
+    if (joined) {
+      this.finalMessage = joined;
+      this.emitMessage(joined);
+    }
+    for (const rawCall of toolCalls) {
+      const call = asRecord5(rawCall);
+      const fn = asRecord5(call.function);
+      const name = firstString4(
+        fn.name,
+        call.name,
+        call.toolName,
+        call.tool_name,
+        "tool"
+      );
+      const id = firstString4(call.id, call.tool_call_id, call.toolCallId);
+      const args = fn.arguments ?? call.arguments ?? call.args ?? call.input ?? call.parameters ?? {};
+      this.emitToolCall(id, name, args);
+    }
+  }
+  handleToolRole(event) {
+    const id = firstString4(
+      event.tool_call_id,
+      event.toolCallId,
+      event.call_id,
+      event.id
+    );
+    const name = firstString4(
+      event.name,
+      event.tool_name,
+      id ? this.toolNames.get(id) : void 0,
+      "tool"
+    );
+    const isError = event.is_error === true || event.isError === true || event.status === "error" || event.status === "failed";
+    const raw = event.content ?? event.result ?? event.output ?? event.error;
+    const text = contentToText(raw ?? "") || (isError ? "Tool returned an error." : "Tool completed.");
+    this.emitToolResult(id, name, isError, text);
+  }
+  handleToolCallEvent(event) {
+    const name = firstString4(
+      event.tool_name,
+      event.toolName,
+      event.name,
+      event.tool,
+      "tool"
+    );
+    const id = firstString4(
+      event.tool_call_id,
+      event.toolCallId,
+      event.call_id,
+      event.id
+    );
+    const args = event.arguments ?? event.args ?? event.input ?? event.parameters ?? {};
+    this.emitToolCall(id, name, args);
+  }
+  handleToolResultEvent(event) {
+    const id = firstString4(
+      event.tool_call_id,
+      event.toolCallId,
+      event.tool_use_id,
+      event.call_id,
+      event.id
+    );
+    const name = firstString4(
+      event.tool_name,
+      event.toolName,
+      event.name,
+      id ? this.toolNames.get(id) : void 0,
+      "tool"
+    );
+    const isError = event.is_error === true || event.isError === true || event.success === false || event.status === "error" || event.status === "failed";
+    const raw = event.result ?? event.output ?? event.content ?? event.error;
+    const text = contentToText(raw ?? "") || (isError ? "Tool returned an error." : "Tool completed.");
+    this.emitToolResult(id, name, isError, text);
+  }
+  handleResult(event) {
+    this.ingestUsage(event.usage ?? event.stats ?? event);
+    let text = "";
+    if (typeof event.result === "string") text = event.result.trim();
+    else if (typeof event.response === "string") text = event.response.trim();
+    else if (typeof event.content === "string") text = event.content.trim();
+    else if (typeof event.message === "string") text = event.message.trim();
+    else if (typeof event.text === "string") text = event.text.trim();
+    else if (event.result !== void 0) {
+      text = contentToText(event.result).trim();
+    }
+    if (text) {
+      this.finalMessage = text;
+      this.emitMessage(text);
+    } else if (this.finalMessage) {
+      this.emitMessage(this.finalMessage);
+    }
+    const subtype = typeof event.subtype === "string" ? event.subtype : "";
+    const isError = event.is_error === true || event.isError === true || event.success === false || Boolean(event.error) || /error|fail/i.test(subtype) || typeof event.status === "string" && /error|fail/i.test(event.status);
+    if (isError) {
+      const detail = extractErrorDetail(
+        event.error ?? event.message ?? event.result ?? event.text
+      ) || "Kimi error.";
+      this.setError(detail);
+    }
+  }
+  emitToolCall(id, name, rawArgs) {
+    if (id) this.toolNames.set(id, name);
+    const key = id || `${name}:${safeStringify4(rawArgs)}`;
+    if (this.seenToolCalls.has(key)) return;
+    this.seenToolCalls.add(key);
+    const formatted = typeof rawArgs === "string" ? rawArgs : formatToolArgs(rawArgs);
+    this.sink.addEvent("tool_call", `Tool call: ${name}`, formatted);
+    this.sink.updateActivity(`Calling tool: ${name}`);
+  }
+  emitToolResult(id, name, isError, text) {
+    const key = id || `${name}:${text}`;
+    if (this.seenToolResults.has(key)) return;
+    this.seenToolResults.add(key);
+    this.sink.addEvent(
+      "tool_result",
+      `${isError ? "Tool error" : "Tool result"}: ${name}`,
+      text
+    );
+    this.sink.updateActivity(
+      isError ? `Tool failed: ${name}` : `Tool finished: ${name}`
+    );
+  }
+  emitMessage(text) {
+    if (!text || text === this.lastEmittedMessage) return;
+    this.lastEmittedMessage = text;
+    this.sink.addEvent("message", "Assistant message", text);
+    this.sink.updateActivity(`Message: ${text.slice(0, 120)}`);
+  }
+  ingestUsage(raw) {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    this.usage = mergeUsage(this.usage, normalized);
+    if (this.usage) this.sink.setUsage?.(this.usage);
+  }
+  setError(detail) {
+    const normalized = detail.trim();
+    if (!normalized || normalized === this.error) return;
+    this.error = normalized;
+    this.sink.addEvent("error", "Kimi error", normalized);
+    this.sink.updateActivity(`Error: ${normalized}`);
+  }
+};
+
+// mcp-server/src/backends/droid.ts
+function commandOverride8(source) {
+  if (typeof source === "string") return source;
+  return source?.command;
+}
+function asRecord6(value) {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value;
+  }
+  return {};
+}
+function firstString5(...values) {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+function safeStringify5(value) {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+var DROID_FORBIDDEN_SANDBOX_FLAGS = ["--auto"];
+function assertDroidExtraArgsAllowed(extraArgs, sandbox) {
+  if (sandbox === "danger-full-access" || !extraArgs) return;
+  for (const raw of extraArgs) {
+    const arg = String(raw);
+    const match = DROID_FORBIDDEN_SANDBOX_FLAGS.find(
+      (flag) => arg === flag || arg.startsWith(`${flag}=`)
+    );
+    if (match) {
+      throw new Error(
+        `Droid CLI extraArgs cannot override sandbox/approval flag '${match}' when sandbox is '${sandbox ?? "default"}'; use sandbox: "danger-full-access" to opt in.`
+      );
+    }
+  }
+}
+var DROID_RESUME_SESSION_REQUIRED_ERROR = "Droid CLI resume requires an explicit sessionId (--session-id).";
+function findDroidCommand(env = process.env, source) {
+  return resolveExecutableOrThrow(
+    commandOverride8(source),
+    "droid",
+    env,
+    "Droid"
+  ).command;
+}
+function buildDroidArgs(options) {
+  if (options.resume && !options.sessionId) {
+    throw new Error(DROID_RESUME_SESSION_REQUIRED_ERROR);
+  }
+  assertDroidExtraArgsAllowed(options.extraArgs, options.sandbox);
+  const args = ["exec", "--output-format", "stream-json"];
+  const model = options.model?.trim() ?? "";
+  if (model && model.toLowerCase() !== "default") {
+    args.push("-m", options.model);
+  }
+  const effort = options.effort?.trim() ?? "";
+  if (effort) {
+    args.push("-r", effort);
+  }
+  if (options.sandbox === "workspace-write") {
+    args.push("--auto", "medium");
+  } else if (options.sandbox === "danger-full-access") {
+    args.push("--auto", "high");
+  }
+  if (options.resume && options.sessionId) {
+    args.push("--session-id", options.sessionId);
+  }
+  if (options.extraArgs && options.extraArgs.length > 0) {
+    args.push(...options.extraArgs);
+  }
+  return args;
+}
+var DroidStreamParser = class {
+  sessionId = null;
+  finalMessage = "";
+  error = "";
+  usage = null;
+  sink;
+  toolNames = /* @__PURE__ */ new Map();
+  seenToolCalls = /* @__PURE__ */ new Set();
+  seenToolResults = /* @__PURE__ */ new Set();
+  seenAssistant = /* @__PURE__ */ new Set();
+  lastEmittedMessage = "";
+  constructor(sink) {
+    this.sink = sink;
+  }
+  feedLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      event = parsed;
+    } catch {
+      return;
+    }
+    this.feedEvent(event);
+  }
+  feedEvent(event) {
+    const kind = typeof event.type === "string" ? event.type : "";
+    const session = this.extractSessionId(event);
+    if (session && session !== this.sessionId) {
+      this.sessionId = session;
+      this.sink.setSessionId(session);
+      this.sink.updateActivity(`Session ${session}`);
+    }
+    this.ingestUsage(event.usage);
+    switch (kind) {
+      case "system": {
+        this.sink.updateActivity("Droid session initialized");
+        break;
+      }
+      case "message": {
+        this.handleMessage(event);
+        break;
+      }
+      case "thinking": {
+        const text = firstString5(event.text, event.thinking, event.content) || contentToText(event.message ?? "");
+        if (text.trim()) {
+          this.sink.addEvent("thinking", "Thinking", text.trim());
+          this.sink.updateActivity(`Thinking: ${text.trim().slice(0, 120)}`);
+        }
+        break;
+      }
+      case "tool_call": {
+        this.handleToolCall(event);
+        break;
+      }
+      case "tool_result": {
+        this.handleToolResult(event);
+        break;
+      }
+      case "completion": {
+        this.handleCompletion(event);
+        break;
+      }
+      case "result": {
+        this.handleResult(event);
+        break;
+      }
+      case "error": {
+        const detail = extractErrorDetail(event.error ?? event.message ?? event) || "Droid error.";
+        this.setError(detail);
+        break;
+      }
+      default: {
+        break;
+      }
+    }
+  }
+  finalize() {
+  }
+  extractSessionId(event) {
+    const session = firstString5(
+      event.session_id,
+      event.sessionId,
+      asRecord6(event.message).session_id
+    );
+    return session || null;
+  }
+  handleMessage(event) {
+    const msgRaw = event.message;
+    const message = msgRaw && typeof msgRaw === "object" && !Array.isArray(msgRaw) ? msgRaw : event;
+    this.ingestUsage(message.usage);
+    this.ingestUsage(event.usage);
+    const role = typeof message.role === "string" ? message.role : typeof event.role === "string" ? event.role : "assistant";
+    if (role !== "assistant" && role !== "model") return;
+    const content = message.content ?? event.content;
+    if (content === void 0) return;
+    const fingerprint = `${safeStringify5(message.id ?? "")}|${safeStringify5(content)}`;
+    if (this.seenAssistant.has(fingerprint)) return;
+    this.seenAssistant.add(fingerprint);
+    if (this.seenAssistant.size > 200) {
+      const oldest = this.seenAssistant.values().next().value;
+      if (oldest !== void 0) this.seenAssistant.delete(oldest);
+    }
+    const textParts = [];
+    if (typeof content === "string") {
+      if (content.trim()) textParts.push(content);
+    } else if (Array.isArray(content)) {
+      for (const rawPart of content) {
+        if (typeof rawPart === "string") {
+          if (rawPart.trim()) textParts.push(rawPart);
+          continue;
+        }
+        if (!rawPart || typeof rawPart !== "object") continue;
+        const part = rawPart;
+        const partType = typeof part.type === "string" ? part.type.toLowerCase() : "";
+        if (partType === "thinking" || partType === "think" || partType === "reasoning" || part.thinking !== void 0) {
+          const thinkText = firstString5(part.thinking, part.think, part.text);
+          if (thinkText) {
+            this.sink.addEvent("thinking", "Thinking", thinkText);
+            this.sink.updateActivity("Thinking...");
+          }
+        } else if (partType === "tool_use" || partType === "tool_call") {
+          const id = firstString5(part.id, part.tool_call_id);
+          const name = firstString5(part.name, part.toolName, "tool");
+          const args = part.input ?? part.arguments ?? part.args ?? part.parameters ?? {};
+          this.emitToolCall(id, name, args);
+        } else {
+          const text = firstString5(part.text);
+          if (text) textParts.push(text);
+        }
+      }
+    } else {
+      const text = contentToText(content).trim();
+      if (text) textParts.push(text);
+    }
+    const joined = textParts.join("\n").trim();
+    if (joined) {
+      this.finalMessage = joined;
+      this.emitMessage(joined);
+    }
+  }
+  handleToolCall(event) {
+    const name = firstString5(
+      event.toolName,
+      event.tool_name,
+      event.name,
+      event.tool,
+      "tool"
+    );
+    const id = firstString5(
+      event.toolCallId,
+      event.tool_call_id,
+      event.call_id,
+      event.id
+    );
+    const args = event.parameters ?? event.arguments ?? event.args ?? event.input ?? {};
+    this.emitToolCall(id, name, args);
+  }
+  handleToolResult(event) {
+    const id = firstString5(
+      event.toolCallId,
+      event.tool_call_id,
+      event.tool_use_id,
+      event.call_id,
+      event.id
+    );
+    const name = firstString5(
+      event.toolName,
+      event.tool_name,
+      event.name,
+      id ? this.toolNames.get(id) : void 0,
+      "tool"
+    );
+    const isError = event.isError === true || event.is_error === true || event.success === false || event.status === "error" || event.status === "failed";
+    const raw = event.value ?? event.result ?? event.output ?? event.content ?? event.error;
+    const text = contentToText(raw ?? "") || (isError ? "Tool returned an error." : "Tool completed.");
+    this.emitToolResult(id, name, isError, text);
+  }
+  handleCompletion(event) {
+    this.ingestUsage(event.usage ?? event.stats ?? event);
+    const raw = event.finalText ?? event.summary ?? event.result ?? event.text ?? event.message;
+    let text = "";
+    if (typeof raw === "string") text = raw.trim();
+    else if (raw !== void 0) text = contentToText(raw).trim();
+    if (text) {
+      this.finalMessage = text;
+      this.emitMessage(text);
+    } else if (this.finalMessage) {
+      this.emitMessage(this.finalMessage);
+    }
+  }
+  handleResult(event) {
+    this.ingestUsage(event.usage ?? event.stats ?? event);
+    const raw = event.finalText ?? event.result ?? event.text ?? event.message ?? event.content;
+    let text = "";
+    if (typeof raw === "string") text = raw.trim();
+    else if (raw !== void 0) {
+      const converted = contentToText(raw).trim();
+      if (converted && !converted.startsWith("{")) text = converted;
+    }
+    if (text) {
+      this.finalMessage = text;
+      this.emitMessage(text);
+    } else if (this.finalMessage) {
+      this.emitMessage(this.finalMessage);
+    }
+    const subtype = typeof event.subtype === "string" ? event.subtype : "";
+    const isError = event.is_error === true || event.isError === true || event.success === false || Boolean(event.error) || /error|fail/i.test(subtype) || typeof event.status === "string" && /error|fail/i.test(event.status);
+    if (isError) {
+      const detail = extractErrorDetail(
+        event.error ?? event.message ?? event.result ?? event.text
+      ) || "Droid error.";
+      this.setError(detail);
+    }
+  }
+  emitToolCall(id, name, rawArgs) {
+    if (id) this.toolNames.set(id, name);
+    const key = id || `${name}:${safeStringify5(rawArgs)}`;
+    if (this.seenToolCalls.has(key)) return;
+    this.seenToolCalls.add(key);
+    const formatted = typeof rawArgs === "string" ? rawArgs : formatToolArgs(rawArgs);
+    this.sink.addEvent("tool_call", `Tool call: ${name}`, formatted);
+    this.sink.updateActivity(`Calling tool: ${name}`);
+  }
+  emitToolResult(id, name, isError, text) {
+    const key = id || `${name}:${text}`;
+    if (this.seenToolResults.has(key)) return;
+    this.seenToolResults.add(key);
+    this.sink.addEvent(
+      "tool_result",
+      `${isError ? "Tool error" : "Tool result"}: ${name}`,
+      text
+    );
+    this.sink.updateActivity(
+      isError ? `Tool failed: ${name}` : `Tool finished: ${name}`
+    );
+  }
+  emitMessage(text) {
+    if (!text || text === this.lastEmittedMessage) return;
+    this.lastEmittedMessage = text;
+    this.sink.addEvent("message", "Assistant message", text);
+    this.sink.updateActivity(`Message: ${text.slice(0, 120)}`);
+  }
+  ingestUsage(raw) {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    this.usage = mergeUsage(this.usage, normalized);
+    if (this.usage) this.sink.setUsage?.(this.usage);
+  }
+  setError(detail) {
+    const normalized = detail.trim();
+    if (!normalized || normalized === this.error) return;
+    this.error = normalized;
+    this.sink.addEvent("error", "Droid error", normalized);
+    this.sink.updateActivity(`Error: ${normalized}`);
+  }
+};
+
+// mcp-server/src/backends/amp.ts
+function commandOverride9(source) {
+  if (typeof source === "string") return source;
+  return source?.command;
+}
+function firstString6(...values) {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+function safeStringify6(value) {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+function findAmpCommand(env = process.env, source) {
+  return resolveExecutableOrThrow(
+    commandOverride9(source),
+    "amp",
+    env,
+    "Amp"
+  ).command;
+}
+function assertAmpSandbox(sandbox) {
+  if (!sandbox || sandbox === "danger-full-access") return;
+  throw new Error(
+    `Amp CLI headless execute mode requires --dangerously-allow-all and cannot enforce sandbox '${sandbox}'. Only 'danger-full-access' is supported.`
+  );
+}
+var AMP_MODES = /* @__PURE__ */ new Set(["smart", "rush", "deep", "free", "large"]);
+function buildAmpArgs(options) {
+  assertAmpSandbox(options.sandbox);
+  const args = [];
+  if (options.resume) {
+    args.push("threads", "continue");
+    if (options.sessionId) args.push(options.sessionId);
+    args.push("--execute", "--stream-json");
+  } else {
+    args.push("--execute", "--stream-json");
+  }
+  const model = options.model?.trim().toLowerCase() ?? "";
+  if (model && AMP_MODES.has(model)) {
+    args.push("--mode", model);
+  }
+  if (options.sandbox === "danger-full-access") {
+    args.push("--dangerously-allow-all");
+  }
+  if (options.extraArgs && options.extraArgs.length > 0) {
+    args.push(...options.extraArgs);
+  }
+  return args;
+}
+var AmpStreamParser = class {
+  sessionId = null;
+  finalMessage = "";
+  error = "";
+  usage = null;
+  sink;
+  toolNames = /* @__PURE__ */ new Map();
+  seenToolCalls = /* @__PURE__ */ new Set();
+  seenToolResults = /* @__PURE__ */ new Set();
+  seenAssistant = /* @__PURE__ */ new Set();
+  lastEmittedMessage = "";
+  constructor(sink) {
+    this.sink = sink;
+  }
+  feedLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      event = parsed;
+    } catch {
+      return;
+    }
+    this.feedEvent(event);
+  }
+  feedEvent(event) {
+    const kind = typeof event.type === "string" ? event.type : "";
+    const session = this.extractSessionId(event);
+    if (session && session !== this.sessionId) {
+      this.sessionId = session;
+      this.sink.setSessionId(session);
+      this.sink.updateActivity(`Session ${session}`);
+    }
+    this.ingestUsage(event.usage);
+    switch (kind) {
+      case "system": {
+        this.sink.updateActivity("Amp session initialized");
+        break;
+      }
+      case "assistant": {
+        this.handleAssistant(event);
+        break;
+      }
+      case "user": {
+        this.handleUser(event);
+        break;
+      }
+      case "result": {
+        this.handleResult(event);
+        break;
+      }
+      case "error": {
+        const detail = extractErrorDetail(event.error ?? event.message ?? event) || "Amp error.";
+        this.setError(detail);
+        break;
+      }
+      default: {
+        break;
+      }
+    }
+  }
+  finalize() {
+  }
+  extractSessionId(event) {
+    const session = firstString6(
+      event.session_id,
+      event.sessionId,
+      event.message?.session_id
+    );
+    return session || null;
+  }
+  handleAssistant(event) {
+    const messageRaw = event.message;
+    const message = messageRaw && typeof messageRaw === "object" && !Array.isArray(messageRaw) ? messageRaw : event;
+    this.ingestUsage(message.usage);
+    this.ingestUsage(event.usage);
+    const content = message.content ?? event.content;
+    const parts = Array.isArray(content) ? content : typeof content === "string" ? [{ type: "text", text: content }] : [];
+    const fingerprint = `${safeStringify6(message.id ?? "")}|${safeStringify6(content)}`;
+    if (this.seenAssistant.has(fingerprint)) return;
+    this.seenAssistant.add(fingerprint);
+    if (this.seenAssistant.size > 200) {
+      const oldest = this.seenAssistant.values().next().value;
+      if (oldest !== void 0) this.seenAssistant.delete(oldest);
+    }
+    const textParts = [];
+    for (const part of parts) {
+      if (!part || typeof part !== "object") continue;
+      if (part.type === "thinking" || part.type === "redacted_thinking") {
+        const text = firstString6(part.thinking, part.text);
+        if (text) {
+          this.sink.addEvent("thinking", "Thinking", text);
+          this.sink.updateActivity("Thinking...");
+        }
+      } else if (part.type === "text") {
+        if (typeof part.text === "string" && part.text.trim()) {
+          textParts.push(part.text);
+        }
+      } else if (part.type === "tool_use") {
+        const id = typeof part.id === "string" ? part.id : "";
+        const name = firstString6(part.name, "tool");
+        this.emitToolCall(id, name, part.input ?? {});
+      }
+    }
+    const joined = textParts.join("\n").trim();
+    if (joined) {
+      this.finalMessage = joined;
+      this.emitMessage(joined);
+    }
+  }
+  handleUser(event) {
+    const messageRaw = event.message;
+    const message = messageRaw && typeof messageRaw === "object" && !Array.isArray(messageRaw) ? messageRaw : event;
+    const content = message.content ?? event.content;
+    if (!Array.isArray(content)) return;
+    for (const part of content) {
+      if (!part || typeof part !== "object") continue;
+      const record = part;
+      if (record.type !== "tool_result") continue;
+      const id = typeof record.tool_use_id === "string" ? record.tool_use_id : "";
+      const name = (id ? this.toolNames.get(id) : void 0) || typeof record.name === "string" && record.name || "tool";
+      const isError = record.is_error === true;
+      const text = contentToText(record.content) || (isError ? "Tool returned an error." : "Tool completed.");
+      this.emitToolResult(id, name, isError, text);
+    }
+  }
+  handleResult(event) {
+    this.ingestUsage(event.usage ?? event.stats ?? event);
+    let text = "";
+    if (typeof event.result === "string") text = event.result.trim();
+    else if (typeof event.text === "string") text = event.text.trim();
+    else if (typeof event.message === "string") text = event.message.trim();
+    else if (typeof event.content === "string") text = event.content.trim();
+    else if (event.result !== void 0) {
+      text = contentToText(event.result).trim();
+    }
+    if (text) {
+      this.finalMessage = text;
+      this.emitMessage(text);
+    } else if (this.finalMessage) {
+      this.emitMessage(this.finalMessage);
+    }
+    const subtype = typeof event.subtype === "string" ? event.subtype : "";
+    const isError = event.is_error === true || event.isError === true || event.success === false || Boolean(event.error) || /error|fail/i.test(subtype) || typeof event.status === "string" && /error|fail/i.test(event.status);
+    if (isError) {
+      const detail = extractErrorDetail(
+        event.error ?? event.message ?? event.result ?? event.text
+      ) || "Amp error.";
+      this.setError(detail);
+    }
+  }
+  emitToolCall(id, name, rawArgs) {
+    if (id) this.toolNames.set(id, name);
+    const key = id || `${name}:${safeStringify6(rawArgs)}`;
+    if (this.seenToolCalls.has(key)) return;
+    this.seenToolCalls.add(key);
+    const formatted = typeof rawArgs === "string" ? rawArgs : formatToolArgs(rawArgs);
+    this.sink.addEvent("tool_call", `Tool call: ${name}`, formatted);
+    this.sink.updateActivity(`Calling tool: ${name}`);
+  }
+  emitToolResult(id, name, isError, text) {
+    const key = id || `${name}:${text}`;
+    if (this.seenToolResults.has(key)) return;
+    this.seenToolResults.add(key);
+    this.sink.addEvent(
+      "tool_result",
+      `${isError ? "Tool error" : "Tool result"}: ${name}`,
+      text
+    );
+    this.sink.updateActivity(
+      isError ? `Tool failed: ${name}` : `Tool finished: ${name}`
+    );
+  }
+  emitMessage(text) {
+    if (!text || text === this.lastEmittedMessage) return;
+    this.lastEmittedMessage = text;
+    this.sink.addEvent("message", "Assistant message", text);
+    this.sink.updateActivity(`Message: ${text.slice(0, 120)}`);
+  }
+  ingestUsage(raw) {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    this.usage = mergeUsage(this.usage, normalized);
+    if (this.usage) this.sink.setUsage?.(this.usage);
+  }
+  setError(detail) {
+    const normalized = detail.trim();
+    if (!normalized || normalized === this.error) return;
+    this.error = normalized;
+    this.sink.addEvent("error", "Amp error", normalized);
+    this.sink.updateActivity(`Error: ${normalized}`);
+  }
+};
+
+// mcp-server/src/backends/goose.ts
+function commandOverride10(source) {
+  if (typeof source === "string") return source;
+  return source?.command;
+}
+function asRecord7(value) {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value;
+  }
+  return {};
+}
+function firstString7(...values) {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+function safeStringify7(value) {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+function findGooseCommand(env = process.env, source) {
+  return resolveExecutableOrThrow(
+    commandOverride10(source),
+    "goose",
+    env,
+    "Goose"
+  ).command;
+}
+function assertGooseSandbox(sandbox) {
+  if (!sandbox || sandbox === "danger-full-access") return;
+  throw new Error(
+    `Goose CLI headless mode requires GOOSE_MODE=auto and cannot enforce sandbox '${sandbox}'. Only 'danger-full-access' is supported.`
+  );
+}
+function buildGooseArgs(options) {
+  assertGooseSandbox(options.sandbox);
+  const args = ["run", "-i", "-", "--output-format", "stream-json"];
+  const model = options.model?.trim() ?? "";
+  if (model && model.toLowerCase() !== "default") {
+    args.push("--model", options.model);
+  }
+  if (options.resume) {
+    args.push("--resume");
+    if (options.sessionId) {
+      args.push("--name", options.sessionId);
+    }
+  }
+  if (options.extraArgs && options.extraArgs.length > 0) {
+    args.push(...options.extraArgs);
+  }
+  return args;
+}
+var GooseStreamParser = class {
+  sessionId = null;
+  finalMessage = "";
+  error = "";
+  usage = null;
+  sink;
+  toolNames = /* @__PURE__ */ new Map();
+  seenToolCalls = /* @__PURE__ */ new Set();
+  seenToolResults = /* @__PURE__ */ new Set();
+  seenAssistant = /* @__PURE__ */ new Set();
+  lastEmittedMessage = "";
+  constructor(sink) {
+    this.sink = sink;
+  }
+  feedLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      event = parsed;
+    } catch {
+      return;
+    }
+    this.feedEvent(event);
+  }
+  feedEvent(event) {
+    const kind = typeof event.type === "string" ? event.type : "";
+    const session = this.extractSessionId(event, kind);
+    if (session && session !== this.sessionId) {
+      this.sessionId = session;
+      this.sink.setSessionId(session);
+      this.sink.updateActivity(`Session ${session}`);
+    }
+    this.ingestUsage(event.usage);
+    this.ingestUsage(asRecord7(event.message).usage);
+    switch (kind) {
+      case "message": {
+        this.handleMessage(event);
+        break;
+      }
+      case "complete":
+      case "result": {
+        this.handleComplete(event);
+        break;
+      }
+      case "notification": {
+        this.handleNotification(event);
+        break;
+      }
+      case "error": {
+        const detail = extractErrorDetail(event.error ?? event.message ?? event) || "Goose error.";
+        this.setError(detail);
+        break;
+      }
+      case "tool_call":
+      case "tool_use": {
+        this.handleDirectToolCall(event);
+        break;
+      }
+      case "tool_result": {
+        this.handleDirectToolResult(event);
+        break;
+      }
+      case "session":
+      case "init":
+      case "system": {
+        this.sink.updateActivity("Goose session initialized");
+        break;
+      }
+      default: {
+        break;
+      }
+    }
+  }
+  finalize() {
+  }
+  extractSessionId(event, kind) {
+    const direct = firstString7(
+      event.session_id,
+      event.sessionId,
+      asRecord7(event.message).session_id,
+      asRecord7(event.message).sessionId
+    );
+    if (direct) return direct;
+    if (kind === "session" || kind === "init") {
+      const id = firstString7(event.id);
+      if (id) return id;
+    }
+    return null;
+  }
+  handleMessage(event) {
+    const msgRaw = event.message;
+    const message = msgRaw && typeof msgRaw === "object" && !Array.isArray(msgRaw) ? msgRaw : event;
+    this.ingestUsage(message.usage);
+    this.ingestUsage(event.usage);
+    const role = typeof message.role === "string" ? message.role : typeof event.role === "string" ? event.role : "assistant";
+    const allowText = role === "assistant" || role === "model" || role === "";
+    const content = message.content ?? event.content;
+    if (content === void 0) return;
+    const fingerprint = `${safeStringify7(message.id ?? "")}|${safeStringify7(content)}`;
+    if (this.seenAssistant.has(fingerprint)) return;
+    this.seenAssistant.add(fingerprint);
+    if (this.seenAssistant.size > 200) {
+      const oldest = this.seenAssistant.values().next().value;
+      if (oldest !== void 0) this.seenAssistant.delete(oldest);
+    }
+    const textParts = [];
+    const items = Array.isArray(content) ? content : [content];
+    for (const item of items) {
+      if (typeof item === "string") {
+        if (allowText && item.trim()) textParts.push(item);
+        continue;
+      }
+      if (!item || typeof item !== "object") continue;
+      const block = item;
+      const blockType = typeof block.type === "string" ? block.type.toLowerCase() : "";
+      if (blockType === "thinking" || blockType === "think" || blockType === "reasoning" || block.thinking !== void 0) {
+        const text = firstString7(block.thinking, block.think, block.text);
+        if (text) {
+          this.sink.addEvent("thinking", "Thinking", text);
+          this.sink.updateActivity(`Thinking: ${text.slice(0, 120)}`);
+        }
+        continue;
+      }
+      if (blockType === "toolrequest" || blockType === "tool_request" || blockType === "tool_call" || blockType === "tool_use") {
+        this.handleToolRequestBlock(block);
+        continue;
+      }
+      if (blockType === "toolresponse" || blockType === "tool_response" || blockType === "tool_result") {
+        this.handleToolResponseBlock(block);
+        continue;
+      }
+      if (blockType === "text" || typeof block.text === "string") {
+        if (allowText && typeof block.text === "string" && block.text.trim()) {
+          textParts.push(block.text);
+        }
+      }
+    }
+    const joined = textParts.join("\n").trim();
+    if (joined) {
+      this.finalMessage = joined;
+      this.emitMessage(joined);
+    }
+  }
+  handleToolRequestBlock(block) {
+    const toolCall = asRecord7(block.toolCall ?? block.tool_call);
+    const value = asRecord7(toolCall.value);
+    const call = value.name !== void 0 || value.arguments !== void 0 ? value : toolCall;
+    const id = firstString7(
+      block.id,
+      block.toolCallId,
+      block.tool_call_id,
+      toolCall.id,
+      call.id
+    );
+    const name = firstString7(
+      call.name,
+      call.toolName,
+      block.name,
+      block.toolName,
+      "tool"
+    );
+    const args = call.arguments ?? call.args ?? call.input ?? call.parameters ?? block.arguments ?? block.args ?? block.input ?? block.parameters ?? {};
+    this.emitToolCall(id, name, args);
+  }
+  handleToolResponseBlock(block) {
+    const toolResult = asRecord7(block.toolResult ?? block.tool_result);
+    const value = asRecord7(toolResult.value);
+    const id = firstString7(
+      block.id,
+      block.toolCallId,
+      block.tool_call_id,
+      toolResult.id
+    );
+    const name = firstString7(
+      block.name,
+      block.toolName,
+      toolResult.name,
+      toolResult.toolName,
+      id ? this.toolNames.get(id) : void 0,
+      "tool"
+    );
+    const status = firstString7(block.status, toolResult.status);
+    const isError = block.isError === true || block.is_error === true || toolResult.isError === true || toolResult.is_error === true || /error|fail/i.test(status);
+    const raw = block.result ?? block.value ?? block.output ?? block.content ?? block.error ?? toolResult.result ?? value.output ?? value.result ?? toolResult.value ?? toolResult.output ?? toolResult.content ?? toolResult.error ?? block.error;
+    const text = contentToText(raw ?? "") || (isError ? "Tool returned an error." : "Tool completed.");
+    this.emitToolResult(id, name, isError, text);
+  }
+  handleComplete(event) {
+    this.ingestUsage(
+      event.usage ?? event.stats ?? event.message ?? event
+    );
+    const raw = event.finalText ?? event.finalMessage ?? event.result ?? event.text ?? event.message ?? event.content;
+    let text = "";
+    if (typeof raw === "string") text = raw.trim();
+    else if (raw !== void 0) {
+      const converted = contentToText(raw).trim();
+      if (converted && !converted.startsWith("{")) text = converted;
+    }
+    if (text) {
+      this.finalMessage = text;
+      this.emitMessage(text);
+    } else if (this.finalMessage) {
+      this.emitMessage(this.finalMessage);
+    }
+    const subtype = typeof event.subtype === "string" ? event.subtype : "";
+    const isError = event.is_error === true || event.isError === true || event.success === false || Boolean(event.error) || /error|fail/i.test(subtype) || typeof event.status === "string" && /error|fail/i.test(event.status);
+    if (isError) {
+      const detail = extractErrorDetail(
+        event.error ?? event.message ?? event.result ?? event.text
+      ) || "Goose error.";
+      this.setError(detail);
+    }
+  }
+  handleNotification(event) {
+    const detail = extractErrorDetail(
+      event.message ?? event.text ?? event.notification ?? event.data ?? event
+    ) || "Notification";
+    this.sink.addEvent("status", "Goose notification", detail);
+    this.sink.updateActivity(`Notification: ${detail.slice(0, 120)}`);
+  }
+  handleDirectToolCall(event) {
+    const toolCall = asRecord7(event.toolCall ?? event.tool_call);
+    const value = asRecord7(toolCall.value);
+    const call = value.name !== void 0 ? value : toolCall;
+    const id = firstString7(
+      event.id,
+      event.tool_call_id,
+      event.toolCallId,
+      toolCall.id
+    );
+    const name = firstString7(
+      event.toolName,
+      event.name,
+      event.tool_name,
+      call.name,
+      call.toolName,
+      "tool"
+    );
+    const args = event.arguments ?? event.args ?? event.input ?? event.parameters ?? call.arguments ?? call.args ?? call.input ?? call.parameters ?? {};
+    this.emitToolCall(id, name, args);
+  }
+  handleDirectToolResult(event) {
+    const id = firstString7(
+      event.tool_call_id,
+      event.toolCallId,
+      event.tool_use_id,
+      event.call_id,
+      event.id
+    );
+    const name = firstString7(
+      event.toolName,
+      event.tool_name,
+      event.name,
+      id ? this.toolNames.get(id) : void 0,
+      "tool"
+    );
+    const isError = event.isError === true || event.is_error === true || event.success === false || event.status === "error" || event.status === "failed";
+    const raw = event.result ?? event.output ?? event.content ?? event.error;
+    const text = contentToText(raw ?? "") || (isError ? "Tool returned an error." : "Tool completed.");
+    this.emitToolResult(id, name, isError, text);
+  }
+  emitToolCall(id, name, rawArgs) {
+    if (id) this.toolNames.set(id, name);
+    const key = id || `${name}:${safeStringify7(rawArgs)}`;
+    if (this.seenToolCalls.has(key)) return;
+    this.seenToolCalls.add(key);
+    const formatted = typeof rawArgs === "string" ? rawArgs : formatToolArgs(rawArgs);
+    this.sink.addEvent("tool_call", `Tool call: ${name}`, formatted);
+    this.sink.updateActivity(`Calling tool: ${name}`);
+  }
+  emitToolResult(id, name, isError, text) {
+    const key = id || `${name}:${text}`;
+    if (this.seenToolResults.has(key)) return;
+    this.seenToolResults.add(key);
+    this.sink.addEvent(
+      "tool_result",
+      `${isError ? "Tool error" : "Tool result"}: ${name}`,
+      text
+    );
+    this.sink.updateActivity(
+      isError ? `Tool failed: ${name}` : `Tool finished: ${name}`
+    );
+  }
+  emitMessage(text) {
+    if (!text || text === this.lastEmittedMessage) return;
+    this.lastEmittedMessage = text;
+    this.sink.addEvent("message", "Assistant message", text);
+    this.sink.updateActivity(`Message: ${text.slice(0, 120)}`);
+  }
+  ingestUsage(raw) {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    this.usage = mergeUsage(this.usage, normalized);
+    if (this.usage) this.sink.setUsage?.(this.usage);
+  }
+  setError(detail) {
+    const normalized = detail.trim();
+    if (!normalized || normalized === this.error) return;
+    this.error = normalized;
+    this.sink.addEvent("error", "Goose error", normalized);
+    this.sink.updateActivity(`Error: ${normalized}`);
+  }
+};
+
+// mcp-server/src/backends/acp.ts
+import fs5 from "node:fs";
+import path6 from "node:path";
+var MAX_THOUGHT_BUFFER_BYTES = 64 * 1024;
+var MAX_STREAM_BUFFER_BYTES = 2 * 1024 * 1024;
+var MAX_TRACKED_TOOLS = 2e3;
+function sliceToByteLimit(text, maxBytes) {
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (Buffer.byteLength(text.slice(0, mid), "utf8") <= maxBytes) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return text.slice(0, low);
+}
+function appendBoundedText(current, addition, maxBytes) {
+  if (!addition) return { value: current, truncated: false };
+  const currentBytes = Buffer.byteLength(current, "utf8");
+  if (currentBytes >= maxBytes) {
+    return { value: current, truncated: true };
+  }
+  const remaining = maxBytes - currentBytes;
+  if (Buffer.byteLength(addition, "utf8") <= remaining) {
+    return { value: current + addition, truncated: false };
+  }
+  return {
+    value: current + sliceToByteLimit(addition, remaining),
+    truncated: true
+  };
+}
+function findAcpCommand(harness, env = process.env) {
+  const command = harness.command?.trim();
+  if (!command) {
+    throw new Error(
+      `Harness '${harness.id}' (acp) requires a 'command' override in config.json.`
+    );
+  }
+  const resolved = resolveExecutableOrThrow(
+    command,
+    command,
+    env,
+    harness.displayName || harness.id
+  ).command;
+  if (resolved.length === 1) {
+    assertWindowsCommandSafe(resolved[0], env);
+  }
+  return resolved;
+}
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function extractOptions(params) {
+  const raw = params.options;
+  if (!Array.isArray(raw)) return [];
+  const options = [];
+  for (const entry of raw) {
+    if (typeof entry === "string") {
+      if (entry.trim()) options.push({ optionId: entry });
+      continue;
+    }
+    if (!isPlainObject(entry)) continue;
+    const id = (typeof entry.optionId === "string" && entry.optionId.trim() ? entry.optionId : void 0) ?? (typeof entry.id === "string" && entry.id.trim() ? entry.id : void 0);
+    if (!id) continue;
+    options.push({
+      optionId: id,
+      kind: typeof entry.kind === "string" ? entry.kind : void 0,
+      name: typeof entry.name === "string" ? entry.name : void 0
+    });
+  }
+  return options;
+}
+function pickAllow(options) {
+  const exact = options.find((option) => {
+    const kind = option.kind?.toLowerCase();
+    return kind === "allow_always" || kind === "allow_once";
+  });
+  if (exact) return exact;
+  return options.find((option) => /allow/i.test(option.optionId)) ?? null;
+}
+function pickReject(options) {
+  const exact = options.find((option) => {
+    const kind = option.kind?.toLowerCase();
+    return kind === "reject_once" || kind === "reject_always";
+  });
+  if (exact) return exact;
+  return options.find((option) => /reject|deny/i.test(option.optionId)) ?? null;
+}
+function allowDecision(options) {
+  const option = pickAllow(options);
+  return option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" };
+}
+function rejectDecision(options) {
+  const option = pickReject(options);
+  return option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" };
+}
+function realpathOrResolve(target) {
+  const resolved = path6.resolve(target);
+  try {
+    return fs5.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+function resolveRealTarget(candidate, cwd) {
+  const absolute = path6.resolve(cwd, candidate);
+  const suffix = [];
+  let current = absolute;
+  for (; ; ) {
+    try {
+      const real = fs5.realpathSync(current);
+      return suffix.length > 0 ? path6.join(real, ...suffix.reverse()) : real;
+    } catch {
+      const parent = path6.dirname(current);
+      if (parent === current) return null;
+      suffix.push(path6.basename(current));
+      current = parent;
+    }
+  }
+}
+function isPathInsideRealCwd(realCwd, resolvedTarget) {
+  const from = process.platform === "win32" ? realCwd.toLowerCase() : realCwd;
+  const to = process.platform === "win32" ? resolvedTarget.toLowerCase() : resolvedTarget;
+  const relative = path6.relative(from, to);
+  if (!relative) return true;
+  if (path6.isAbsolute(relative)) return false;
+  if (relative === "..") return false;
+  if (relative.startsWith(`..${path6.sep}`)) return false;
+  if (relative.startsWith("../") || relative.startsWith("..\\")) {
+    return false;
+  }
+  return true;
+}
+function extractLocationPaths(toolCall) {
+  const paths = [];
+  if (Array.isArray(toolCall.locations)) {
+    for (const location of toolCall.locations) {
+      if (typeof location === "string") {
+        if (location.trim()) paths.push(location);
+        continue;
+      }
+      if (isPlainObject(location)) {
+        if (typeof location.path === "string" && location.path.trim()) {
+          paths.push(location.path);
+        }
+      }
+    }
+  }
+  if (isPlainObject(toolCall.rawInput)) {
+    for (const key of ["path", "file_path", "filePath", "Path"]) {
+      const value = toolCall.rawInput[key];
+      if (typeof value === "string" && value.trim()) paths.push(value);
+    }
+  }
+  return paths;
+}
+function chooseAcpPermissionOption(params, sandbox, cwd) {
+  const options = extractOptions(params);
+  const rawToolCall = isPlainObject(params.toolCall) ? params.toolCall : {};
+  const toolCall = {
+    kind: typeof rawToolCall.kind === "string" ? rawToolCall.kind : void 0,
+    title: typeof rawToolCall.title === "string" ? rawToolCall.title : void 0,
+    locations: Array.isArray(rawToolCall.locations) ? rawToolCall.locations : void 0,
+    rawInput: rawToolCall.rawInput
+  };
+  const kind = toolCall.kind?.toLowerCase() ?? "";
+  if (sandbox === "danger-full-access") {
+    return allowDecision(options);
+  }
+  const readKinds = /* @__PURE__ */ new Set(["read", "search", "think"]);
+  if (sandbox === "read-only") {
+    if (readKinds.has(kind)) {
+      const allow = pickAllow(options);
+      if (allow) return { outcome: "selected", optionId: allow.optionId };
+      return rejectDecision(options);
+    }
+    return rejectDecision(options);
+  }
+  if (readKinds.has(kind)) {
+    const allow = pickAllow(options);
+    if (allow) return { outcome: "selected", optionId: allow.optionId };
+    return rejectDecision(options);
+  }
+  if (kind === "execute") {
+    return rejectDecision(options);
+  }
+  const writeKinds = /* @__PURE__ */ new Set(["edit", "delete", "move"]);
+  if (writeKinds.has(kind)) {
+    const locationPaths = extractLocationPaths(toolCall);
+    if (locationPaths.length === 0) {
+      return rejectDecision(options);
+    }
+    const realCwd = realpathOrResolve(cwd);
+    for (const locationPath of locationPaths) {
+      const resolvedTarget = resolveRealTarget(locationPath, cwd);
+      if (!resolvedTarget || !isPathInsideRealCwd(realCwd, resolvedTarget)) {
+        return rejectDecision(options);
+      }
+    }
+    const allow = pickAllow(options);
+    if (allow) return { outcome: "selected", optionId: allow.optionId };
+    return rejectDecision(options);
+  }
+  return rejectDecision(options);
+}
+function chunkText(value) {
+  if (typeof value === "string") return value;
+  if (value === void 0 || value === null) return "";
+  return contentToText(value);
+}
+function toolOutputText(value) {
+  if (value === void 0 || value === null) return "";
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return contentToText(value);
+  if (isPlainObject(value)) {
+    if (value.text !== void 0 || value.content !== void 0 || value.output !== void 0) {
+      return contentToText(value);
+    }
+    return formatToolArgs(value);
+  }
+  return contentToText(value);
+}
+var AcpSessionDriver = class {
+  sessionId = null;
+  finalMessage = "";
+  error = "";
+  usage = null;
+  sink;
+  prompt;
+  cwd;
+  sandbox;
+  model;
+  resumeSessionId;
+  sendMessage;
+  onDone;
+  initId = 1;
+  sessionIdReqId = 2;
+  setModelId = 3;
+  promptId = 4;
+  done = false;
+  thoughtBuffer = "";
+  streamText = "";
+  fullText = "";
+  bufferTruncationNotified = false;
+  lastEmittedMessage = "";
+  toolCallSeq = 0;
+  toolNames = /* @__PURE__ */ new Map();
+  seenToolResults = /* @__PURE__ */ new Set();
+  constructor(options) {
+    this.sink = options.sink;
+    this.prompt = options.prompt;
+    this.cwd = options.cwd;
+    this.sandbox = options.sandbox;
+    this.model = typeof options.model === "string" ? options.model : "";
+    this.resumeSessionId = typeof options.resumeSessionId === "string" && options.resumeSessionId.trim() ? options.resumeSessionId : null;
+    this.sendMessage = options.sendMessage;
+    this.onDone = options.onDone;
+  }
+  start() {
+    this.sendMessage({
+      jsonrpc: "2.0",
+      id: this.initId,
+      method: "initialize",
+      params: {
+        protocolVersion: 1,
+        clientInfo: {
+          name: "harnesses-orchestrator",
+          version: "0.8.0"
+        },
+        clientCapabilities: {}
+      }
+    });
+  }
+  feedLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+    if (!isPlainObject(parsed)) return;
+    this.feedMessage(parsed);
+  }
+  feedMessage(msg) {
+    const hasId = msg.id !== void 0 && msg.id !== null;
+    const method = typeof msg.method === "string" ? msg.method : "";
+    if (method && hasId) {
+      this.handleReverseRequest(msg, method);
+      return;
+    }
+    if (hasId && this.matchesRequestId(msg.id, this.initId)) {
+      this.handleInitializeResponse(msg);
+      return;
+    }
+    if (hasId && this.matchesRequestId(msg.id, this.sessionIdReqId)) {
+      this.handleSessionResponse(msg);
+      return;
+    }
+    if (hasId && this.matchesRequestId(msg.id, this.setModelId)) {
+      this.handleSetModelResponse(msg);
+      return;
+    }
+    if (hasId && this.matchesRequestId(msg.id, this.promptId)) {
+      this.handlePromptResponse(msg);
+      return;
+    }
+    if (method === "session/update") {
+      this.handleSessionUpdate(msg.params);
+    }
+  }
+  cancel() {
+    if (!this.sessionId || this.done) return;
+    this.sendMessage({
+      jsonrpc: "2.0",
+      method: "session/cancel",
+      params: { sessionId: this.sessionId }
+    });
+  }
+  finalize() {
+    this.flushThought();
+    this.flushMessage();
+    const text = this.fullText.trim();
+    if (text && !this.finalMessage) this.finalMessage = text;
+  }
+  matchesRequestId(id, expected) {
+    return id === expected || String(id) === String(expected);
+  }
+  handleInitializeResponse(msg) {
+    if (msg.error !== void 0 && msg.error !== null) {
+      this.fail(
+        extractErrorDetail(msg.error) || "ACP initialize failed."
+      );
+      return;
+    }
+    const result = isPlainObject(msg.result) ? msg.result : {};
+    const agentCapabilities = isPlainObject(result.agentCapabilities) ? result.agentCapabilities : {};
+    const loadSession = agentCapabilities.loadSession;
+    if (this.resumeSessionId) {
+      if (loadSession === false) {
+        this.fail("ACP agent does not advertise session/load capability.");
+        return;
+      }
+      this.sendMessage({
+        jsonrpc: "2.0",
+        id: this.sessionIdReqId,
+        method: "session/load",
+        params: {
+          sessionId: this.resumeSessionId,
+          cwd: this.cwd,
+          mcpServers: []
+        }
+      });
+      return;
+    }
+    this.sendMessage({
+      jsonrpc: "2.0",
+      id: this.sessionIdReqId,
+      method: "session/new",
+      params: {
+        cwd: this.cwd,
+        mcpServers: []
+      }
+    });
+  }
+  handleSessionResponse(msg) {
+    if (msg.error !== void 0 && msg.error !== null) {
+      this.fail(
+        extractErrorDetail(msg.error) || "ACP session setup failed."
+      );
+      return;
+    }
+    const result = isPlainObject(msg.result) ? msg.result : {};
+    const candidate = typeof result.sessionId === "string" && result.sessionId.trim() ? result.sessionId : this.resumeSessionId;
+    if (!candidate) {
+      this.fail("ACP session did not return a sessionId.");
+      return;
+    }
+    this.sessionId = candidate;
+    this.sink.setSessionId(candidate);
+    this.sink.updateActivity(`Session ${candidate}`);
+    const model = this.model.trim();
+    if (model && model.toLowerCase() !== "default") {
+      this.sendMessage({
+        jsonrpc: "2.0",
+        id: this.setModelId,
+        method: "session/set_model",
+        params: {
+          sessionId: candidate,
+          modelId: model
+        }
+      });
+      return;
+    }
+    this.sendPrompt();
+  }
+  handleSetModelResponse(msg) {
+    if (msg.error !== void 0 && msg.error !== null) {
+      const errorRecord = isPlainObject(msg.error) ? msg.error : {};
+      if (errorRecord.code === -32601 || errorRecord.code === "-32601") {
+        const detail = "ACP agent does not support session/set_model (-32601); using the agent default model.";
+        this.sink.addEvent("status", "ACP model selection", detail);
+        this.sink.updateActivity(detail);
+        this.sendPrompt();
+        return;
+      }
+      this.fail(
+        extractErrorDetail(msg.error) || "ACP session/set_model failed."
+      );
+      return;
+    }
+    this.sendPrompt();
+  }
+  sendPrompt() {
+    if (!this.sessionId || this.done) return;
+    this.sendMessage({
+      jsonrpc: "2.0",
+      id: this.promptId,
+      method: "session/prompt",
+      params: {
+        sessionId: this.sessionId,
+        prompt: [{ type: "text", text: this.prompt }]
+      }
+    });
+  }
+  handlePromptResponse(msg) {
+    const result = isPlainObject(msg.result) ? msg.result : {};
+    if (result.usage !== void 0) {
+      this.ingestUsage(result.usage);
+    }
+    this.flushThought();
+    this.flushMessage();
+    const text = this.fullText.trim();
+    if (text) this.finalMessage = text;
+    if (msg.error !== void 0 && msg.error !== null) {
+      const detail = extractErrorDetail(msg.error) || "ACP prompt failed.";
+      this.setError(detail);
+      this.finish();
+      return;
+    }
+    const stopReason = typeof result.stopReason === "string" ? result.stopReason : void 0;
+    if (stopReason === "refusal") {
+      this.setError("ACP agent refused the request.");
+    } else if (stopReason === "cancelled") {
+      this.setError("ACP prompt cancelled.");
+    }
+    this.finish(stopReason);
+  }
+  handleReverseRequest(msg, method) {
+    if (method === "session/request_permission") {
+      const params = isPlainObject(msg.params) ? msg.params : {};
+      const decision = chooseAcpPermissionOption(
+        params,
+        this.sandbox,
+        this.cwd
+      );
+      this.sendMessage({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { outcome: decision }
+      });
+      return;
+    }
+    this.sendMessage({
+      jsonrpc: "2.0",
+      id: msg.id,
+      error: {
+        code: -32601,
+        message: "Method not supported by client"
+      }
+    });
+  }
+  handleSessionUpdate(rawParams) {
+    const params = isPlainObject(rawParams) ? rawParams : {};
+    const update = isPlainObject(params.update) ? params.update : params;
+    const kindRaw = update.sessionUpdate ?? update.type ?? "";
+    const kind = typeof kindRaw === "string" ? kindRaw : "";
+    if (isPlainObject(update.usage)) {
+      this.ingestUsage(update.usage);
+    }
+    if (kind === "agent_thought_chunk" || kind === "thought") {
+      const text = chunkText(update.content ?? update.text);
+      if (text) {
+        const appended = appendBoundedText(
+          this.thoughtBuffer,
+          text,
+          MAX_THOUGHT_BUFFER_BYTES
+        );
+        this.thoughtBuffer = appended.value;
+        if (appended.truncated) this.notifyBufferTruncation();
+        this.sink.updateActivity("Thinking...");
+      }
+      return;
+    }
+    if (kind === "agent_message_chunk" || kind === "textDelta") {
+      const text = chunkText(update.content ?? update.text);
+      if (!text) return;
+      this.flushThought();
+      const streamAppended = appendBoundedText(
+        this.streamText,
+        text,
+        MAX_STREAM_BUFFER_BYTES
+      );
+      this.streamText = streamAppended.value;
+      const fullAppended = appendBoundedText(
+        this.fullText,
+        text,
+        MAX_STREAM_BUFFER_BYTES
+      );
+      this.fullText = fullAppended.value;
+      if (streamAppended.truncated || fullAppended.truncated) {
+        this.notifyBufferTruncation();
+      }
+      this.sink.updateActivity(
+        `Writing: ${this.streamText.trim().slice(0, 120)}`
+      );
+      return;
+    }
+    if (kind === "tool_call") {
+      this.handleToolCallUpdate(update);
+      return;
+    }
+    if (kind === "tool_call_update") {
+      this.handleToolCallStatusUpdate(update);
+      return;
+    }
+    if (kind === "usage_update") {
+      this.ingestUsage(update.usage ?? update.tokens ?? update);
+      return;
+    }
+  }
+  handleToolCallUpdate(update) {
+    this.flushThought();
+    this.flushMessage();
+    const rawName = update.kind ?? update.name ?? update.title ?? "tool";
+    const name = typeof rawName === "string" && rawName.trim() ? rawName : "tool";
+    const rawId = update.toolCallId ?? update.tool_call_id ?? update.id ?? update.callId;
+    const id = typeof rawId === "string" && rawId.trim() ? rawId : String(rawId ?? `tool-${++this.toolCallSeq}`);
+    this.setToolName(id, name);
+    let payload = {};
+    if (typeof update.title === "string" && update.title.trim()) {
+      payload.title = update.title;
+    }
+    const rawInput = update.rawInput;
+    if (isPlainObject(rawInput)) {
+      payload = { ...payload, ...rawInput };
+    } else if (rawInput !== void 0) {
+      payload = { ...payload, input: rawInput };
+    }
+    this.sink.addEvent(
+      "tool_call",
+      `Tool call: ${name}`,
+      formatToolArgs(payload)
+    );
+    this.sink.updateActivity(`Calling tool: ${name}`);
+  }
+  handleToolCallStatusUpdate(update) {
+    const statusRaw = update.status;
+    const status = typeof statusRaw === "string" ? statusRaw.toLowerCase() : "";
+    const terminal = status === "completed" || status === "failed" || status === "error";
+    const rawOutput = update.rawOutput ?? update.content ?? update.output ?? update.result;
+    if (!terminal && (rawOutput === void 0 || status === "in_progress")) {
+      return;
+    }
+    if (!terminal && rawOutput === void 0) return;
+    const rawId = update.toolCallId ?? update.tool_call_id ?? update.id ?? update.callId;
+    const id = typeof rawId === "string" && rawId.trim() ? rawId : rawId !== void 0 && rawId !== null ? String(rawId) : "";
+    const mappedName = id ? this.toolNames.get(id) : void 0;
+    const fallbackName = typeof update.kind === "string" && update.kind || typeof update.name === "string" && update.name || typeof update.title === "string" && update.title || "tool";
+    const resolvedName = mappedName || fallbackName;
+    const dedupeKey = id || resolvedName;
+    if (!this.markToolResultSeen(dedupeKey)) return;
+    const isError = status === "failed" || status === "error";
+    const explicitError = update.error !== void 0 ? contentToText(update.error) : "";
+    const text = toolOutputText(rawOutput) || explicitError || (isError ? "Tool returned an error." : "Tool completed.");
+    this.sink.addEvent(
+      "tool_result",
+      `${isError ? "Tool error" : "Tool result"}: ${resolvedName}`,
+      text
+    );
+    this.sink.updateActivity(
+      isError ? `Tool failed: ${resolvedName}` : `Tool finished: ${resolvedName}`
+    );
+  }
+  notifyBufferTruncation() {
+    if (this.bufferTruncationNotified) return;
+    this.bufferTruncationNotified = true;
+    const detail = "ACP output exceeded buffer limits; further text was truncated.";
+    this.sink.addEvent("status", "ACP output truncated", detail);
+    this.sink.updateActivity(detail);
+  }
+  setToolName(id, name) {
+    if (!this.toolNames.has(id) && this.toolNames.size >= MAX_TRACKED_TOOLS) {
+      const oldest = this.toolNames.keys().next().value;
+      if (oldest !== void 0) this.toolNames.delete(oldest);
+    }
+    this.toolNames.set(id, name);
+  }
+  markToolResultSeen(key) {
+    if (this.seenToolResults.has(key)) return false;
+    if (this.seenToolResults.size >= MAX_TRACKED_TOOLS) {
+      const oldest = this.seenToolResults.values().next().value;
+      if (oldest !== void 0) this.seenToolResults.delete(oldest);
+    }
+    this.seenToolResults.add(key);
+    return true;
+  }
+  flushThought() {
+    const text = this.thoughtBuffer.trim();
+    this.thoughtBuffer = "";
+    if (!text) return;
+    this.sink.addEvent("thinking", "Thinking", text);
+    this.sink.updateActivity(`Thinking: ${text.slice(0, 120)}`);
+  }
+  flushMessage() {
+    const text = this.streamText.trim();
+    this.streamText = "";
+    if (!text || text === this.lastEmittedMessage) return;
+    this.lastEmittedMessage = text;
+    this.sink.addEvent("message", "Assistant message", text);
+    this.sink.updateActivity(`Message: ${text.slice(0, 120)}`);
+  }
+  ingestUsage(raw) {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    this.usage = mergeUsage(this.usage, normalized);
+    if (this.usage) this.sink.setUsage?.(this.usage);
+  }
+  setError(detail) {
+    const normalized = detail.trim();
+    if (!normalized || normalized === this.error) return;
+    this.error = normalized;
+    this.sink.addEvent("error", "ACP error", normalized);
+    this.sink.updateActivity(`Error: ${normalized}`);
+  }
+  fail(detail) {
+    const normalized = detail.trim() || "ACP agent error.";
+    this.setError(normalized);
+    this.finish();
+  }
+  finish(stopReason) {
+    if (this.done) return;
+    this.done = true;
+    this.flushThought();
+    this.flushMessage();
+    const text = this.fullText.trim();
+    if (text) this.finalMessage = text;
+    const result = {
+      finalMessage: this.finalMessage,
+      error: this.error,
+      usage: this.usage
+    };
+    if (typeof stopReason === "string") result.stopReason = stopReason;
+    this.onDone(result);
+  }
+};
+
+// mcp-server/src/backends/custom.ts
+import path7 from "node:path";
+var TOKEN_REGEX = /\{\{\s*(prompt|model|effort|workdir|session_id|sandbox)\s*\}\}/g;
+var PLACEHOLDER_ONLY_REGEX = /^\s*(?:\{\{\s*(?:prompt|model|effort|workdir|session_id|sandbox)\s*\}\}\s*)+$/;
+var MAX_FALLBACK_TEXT_BYTES = 256 * 1024;
+function findCustomCommand(harness, env = process.env) {
+  const command = harness.command?.trim();
+  if (!command) {
+    throw new Error(
+      `Harness '${harness.id}' (custom) requires a 'command' override in config.json.`
+    );
+  }
+  const resolved = resolveExecutableOrThrow(
+    command,
+    command,
+    env,
+    harness.displayName || harness.id
+  ).command;
+  if (resolved.length === 1) {
+    assertWindowsCommandSafe(resolved[0], env);
+  }
+  return resolved;
+}
+function substituteCustomArgs(template, values) {
+  const tokenValues = {
+    prompt: values.prompt ?? "",
+    model: values.model ?? "",
+    effort: values.effort ?? "",
+    workdir: values.workdir ?? "",
+    session_id: values.session_id ?? "",
+    sandbox: values.sandbox ?? ""
+  };
+  const result = [];
+  for (const raw of template) {
+    const text = String(raw);
+    const hasTokens = new RegExp(TOKEN_REGEX.source).test(text);
+    if (!hasTokens) {
+      result.push(text);
+      continue;
+    }
+    let missing = false;
+    const replaced = text.replace(
+      new RegExp(TOKEN_REGEX.source, "g"),
+      (_match, rawName) => {
+        const value = tokenValues[rawName] ?? "";
+        if (!value) {
+          missing = true;
+          return "";
+        }
+        return value;
+      }
+    );
+    if (missing) {
+      if (PLACEHOLDER_ONLY_REGEX.test(text)) {
+        const last = result.length > 0 ? result[result.length - 1] : void 0;
+        if (last !== void 0 && /^--?[A-Za-z0-9]/.test(last) && !last.includes("=")) {
+          result.pop();
+        }
+        continue;
+      }
+      if (/^--?[A-Za-z0-9][^=]*=/.test(text) && replaced.trim().endsWith("=")) {
+        continue;
+      }
+      if (!replaced.trim()) continue;
+      result.push(replaced);
+      continue;
+    }
+    result.push(replaced);
+  }
+  return result;
+}
+function buildCustomArgs(harness, values, options = {}) {
+  const resume = options.resume === true;
+  const template = (resume ? harness.resumeArgsTemplate : void 0) ?? harness.argsTemplate ?? (harness.promptMode === "arg" ? ["{{prompt}}"] : []);
+  const hasPromptToken = template.some(
+    (entry) => /\{\{\s*prompt\s*\}\}/.test(entry)
+  );
+  const args = substituteCustomArgs(template, values);
+  if (harness.extraArgs && harness.extraArgs.length > 0) {
+    args.push(...harness.extraArgs);
+  }
+  if (harness.promptMode === "arg" && !hasPromptToken && values.prompt) {
+    args.push(values.prompt);
+  }
+  return args;
+}
+var TextStreamParser = class {
+  sessionId = null;
+  finalMessage = "";
+  error = "";
+  usage = null;
+  sink;
+  lines = [];
+  constructor(sink) {
+    this.sink = sink;
+  }
+  feedLine(line) {
+    this.lines.push(line);
+    const preview = line.trim().slice(0, 120);
+    if (preview) this.sink.updateActivity(preview);
+  }
+  finalize() {
+    const text = this.lines.join("\n").trim();
+    if (!text) return;
+    this.finalMessage = text;
+    this.sink.addEvent("message", "Output", text);
+  }
+};
+var CustomStreamParser = class {
+  sessionId = null;
+  finalMessage = "";
+  error = "";
+  usage = null;
+  sink;
+  seenToolCalls = /* @__PURE__ */ new Set();
+  seenToolResults = /* @__PURE__ */ new Set();
+  toolNames = /* @__PURE__ */ new Map();
+  fallbackTextLines = [];
+  fallbackTextBytes = 0;
+  streamText = "";
+  lastEmittedMessage = "";
+  constructor(sink) {
+    this.sink = sink;
+  }
+  feedLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        this.appendFallbackLine(line);
+        return;
+      }
+      event = parsed;
+    } catch {
+      this.appendFallbackLine(line);
+      return;
+    }
+    this.feedEvent(event);
+  }
+  feedEvent(rawEvent) {
+    let event = rawEvent;
+    if (Boolean(event.data) && typeof event.data === "object" && !Array.isArray(event.data)) {
+      event = { ...event.data, ...event };
+    }
+    const kindRaw = event.type ?? event.kind ?? event.event ?? event.event_type;
+    const kind = typeof kindRaw === "string" ? kindRaw.toLowerCase() : "";
+    const session = this.extractSessionId(event, kind);
+    if (session && session !== this.sessionId) {
+      this.sessionId = session;
+      this.sink.setSessionId(session);
+      this.sink.updateActivity(`Session ${session}`);
+    }
+    if (event.usage !== void 0 || event.tokens !== void 0 || event.stats !== void 0) {
+      this.ingestUsage(event.usage ?? event.tokens ?? event.stats ?? event);
+    }
+    if (kind.includes("error")) {
+      const detail = extractErrorDetail(event.error ?? event.message ?? event.text ?? event) || "Custom harness error.";
+      this.setError(detail);
+      return;
+    }
+    const message = event.message;
+    if (message && typeof message === "object" && !Array.isArray(message) && Array.isArray(message.content)) {
+      const messageRecord = message;
+      if (messageRecord.usage !== void 0) {
+        this.ingestUsage(messageRecord.usage);
+      }
+      this.handleMessageContent(
+        messageRecord.content,
+        event.delta === true
+      );
+      return;
+    }
+    if (kind.includes("tool_result") || kind.includes("tool-result") || kind.includes("function_response")) {
+      this.handleToolResult(event);
+      return;
+    }
+    if (kind.includes("tool") || kind.includes("function_call") || kind.includes("function_call")) {
+      this.handleToolCall(event);
+      return;
+    }
+    if (kind.includes("think") || kind.includes("reason")) {
+      const text = this.extractText(event);
+      if (text.trim()) {
+        this.sink.addEvent("thinking", "Thinking", text.trim());
+        this.sink.updateActivity(`Thinking: ${text.trim().slice(0, 120)}`);
+      }
+      return;
+    }
+    const hasText = typeof event.text === "string" || typeof event.content === "string" || Array.isArray(event.content) || typeof event.message === "string" || typeof event.delta === "string";
+    if (kind.includes("result") || kind.includes("final") || kind.includes("complete") || kind.includes("done")) {
+      const explicitError = event.error;
+      const hasExplicitError = explicitError !== void 0 && explicitError !== null && explicitError !== false && !(typeof explicitError === "string" && !explicitError.trim());
+      if (hasExplicitError) {
+        const detail = extractErrorDetail(explicitError) || extractErrorDetail(event.message ?? event.text ?? event) || "Custom harness error.";
+        this.setError(detail);
+        return;
+      }
+      const text = this.extractText(event);
+      if (text) {
+        const combined = this.streamText ? `${this.streamText}${text}` : text;
+        this.streamText = "";
+        this.finalMessage = combined.trim();
+        this.emitMessage(this.finalMessage);
+      } else if (this.streamText.trim()) {
+        this.finalMessage = this.streamText.trim();
+        this.streamText = "";
+        this.emitMessage(this.finalMessage);
+      }
+      return;
+    }
+    if (kind.includes("message") || kind.includes("assistant") || kind.includes("text") || kind.includes("delta") || kind.includes("output") || hasText) {
+      const text = this.extractText(event);
+      if (!text) return;
+      if (event.delta === true) {
+        this.streamText += text;
+        this.sink.updateActivity(`Writing: ${this.streamText.trim().slice(0, 120)}`);
+        return;
+      }
+      const combined = this.streamText ? `${this.streamText}${text}` : text;
+      this.streamText = "";
+      this.finalMessage = combined.trim();
+      this.emitMessage(this.finalMessage);
+      return;
+    }
+    if (event.error !== void 0) {
+      this.setError(
+        extractErrorDetail(event.error) || "Custom harness error."
+      );
+      return;
+    }
+    this.sink.updateActivity(kind ? `Event: ${kind}` : "Custom harness event");
+  }
+  finalize() {
+    if (this.streamText.trim()) {
+      const text = this.streamText.trim();
+      this.streamText = "";
+      this.finalMessage = text;
+      this.emitMessage(text);
+    }
+    if (!this.finalMessage && !this.error && this.fallbackTextLines.length > 0) {
+      const fallback = this.fallbackTextLines.join("\n").trim();
+      if (fallback) {
+        this.finalMessage = fallback;
+        this.emitMessage(fallback);
+      }
+    }
+  }
+  appendFallbackLine(line) {
+    if (!line.trim()) return;
+    let remaining = MAX_FALLBACK_TEXT_BYTES - this.fallbackTextBytes;
+    if (remaining <= 0) return;
+    if (this.fallbackTextLines.length > 0) {
+      remaining -= 1;
+      if (remaining <= 0) return;
+      this.fallbackTextBytes += 1;
+    }
+    let text = line;
+    if (Buffer.byteLength(text, "utf8") > remaining) {
+      text = text.slice(0, remaining);
+      while (text.length > 0 && Buffer.byteLength(text, "utf8") > remaining) {
+        text = text.slice(0, -1);
+      }
+    }
+    if (!text) return;
+    this.fallbackTextLines.push(text);
+    this.fallbackTextBytes += Buffer.byteLength(text, "utf8");
+  }
+  handleMessageContent(content, delta) {
+    let pendingText = "";
+    const flushText = () => {
+      if (!pendingText) return;
+      const text = pendingText;
+      pendingText = "";
+      this.emitAssistantText(text, delta);
+    };
+    for (const partRaw of content) {
+      if (typeof partRaw === "string") {
+        pendingText += partRaw;
+        continue;
+      }
+      if (!partRaw || typeof partRaw !== "object" || Array.isArray(partRaw)) {
+        continue;
+      }
+      const part = partRaw;
+      const type = typeof part.type === "string" ? part.type.toLowerCase() : "";
+      if (type === "thinking" || type === "reasoning") {
+        flushText();
+        const text2 = contentToText(
+          part.thinking ?? part.text ?? part.content ?? ""
+        );
+        if (text2.trim()) {
+          this.sink.addEvent("thinking", "Thinking", text2.trim());
+          this.sink.updateActivity(`Thinking: ${text2.trim().slice(0, 120)}`);
+        }
+        continue;
+      }
+      if (type === "tool_use" || type === "tool_call") {
+        flushText();
+        this.handleToolCall({
+          id: part.id,
+          name: part.name,
+          args: part.input ?? part.arguments ?? part.args
+        });
+        continue;
+      }
+      if (type === "tool_result") {
+        flushText();
+        this.handleToolResult({
+          tool_call_id: part.tool_use_id ?? part.tool_call_id ?? part.id,
+          content: part.content ?? part.output ?? part.result,
+          is_error: part.is_error ?? part.isError,
+          error: part.error
+        });
+        continue;
+      }
+      const text = typeof part.text === "string" ? part.text : typeof part.content === "string" ? part.content : "";
+      if (text) pendingText += text;
+    }
+    flushText();
+  }
+  emitAssistantText(text, delta) {
+    if (!text) return;
+    if (delta) {
+      this.streamText += text;
+      this.sink.updateActivity(
+        `Writing: ${this.streamText.trim().slice(0, 120)}`
+      );
+      return;
+    }
+    const combined = this.streamText ? `${this.streamText}${text}` : text;
+    this.streamText = "";
+    this.finalMessage = combined.trim();
+    this.emitMessage(this.finalMessage);
+  }
+  extractSessionId(event, kind) {
+    const direct = [
+      event.session_id,
+      event.sessionId,
+      event.sessionID,
+      event.thread_id
+    ];
+    for (const value of direct) {
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+    if ((kind.includes("session") || kind.includes("init") || kind === "system" || kind.includes("thread")) && typeof event.id === "string" && event.id.trim()) {
+      return event.id.trim();
+    }
+    return null;
+  }
+  extractText(event) {
+    const delta = event.delta;
+    if (typeof delta === "string" && delta) return delta;
+    const raw = event.text ?? event.content ?? event.message ?? event.output ?? event.result;
+    if (typeof raw === "string") return raw;
+    if (raw !== void 0) return contentToText(raw);
+    return "";
+  }
+  handleToolCall(event) {
+    const name = typeof event.tool === "string" && event.tool || typeof event.name === "string" && event.name || typeof event.tool_name === "string" && event.tool_name || "tool";
+    const id = typeof event.id === "string" && event.id || typeof event.call_id === "string" && event.call_id || typeof event.callID === "string" && event.callID || `${name}:${JSON.stringify(event.args ?? event.input ?? event.arguments ?? {})}`;
+    if (this.seenToolCalls.has(id)) return;
+    this.seenToolCalls.add(id);
+    this.toolNames.set(id, name);
+    const args = event.args ?? event.input ?? event.arguments ?? event.parameters ?? {};
+    this.sink.addEvent(
+      "tool_call",
+      `Tool call: ${name}`,
+      typeof args === "string" ? args : formatToolArgs(args)
+    );
+    this.sink.updateActivity(`Calling tool: ${name}`);
+  }
+  handleToolResult(event) {
+    const explicitName = typeof event.tool === "string" && event.tool || typeof event.name === "string" && event.name || typeof event.tool_name === "string" && event.tool_name || "";
+    const id = typeof event.tool_call_id === "string" && event.tool_call_id || typeof event.call_id === "string" && event.call_id || typeof event.id === "string" && event.id || `${explicitName || "tool"}:${JSON.stringify(event.output ?? event.result ?? event.content ?? "")}`;
+    const name = explicitName || this.toolNames.get(id) || "tool";
+    if (this.seenToolResults.has(id)) return;
+    this.seenToolResults.add(id);
+    const isError = event.is_error === true || event.isError === true || event.status === "error" || event.status === "failed";
+    const raw = event.output ?? event.result ?? event.content ?? event.error;
+    const text = contentToText(raw ?? "") || (isError ? "Tool returned an error." : "Tool completed.");
+    this.sink.addEvent(
+      "tool_result",
+      `${isError ? "Tool error" : "Tool result"}: ${name}`,
+      text
+    );
+    this.sink.updateActivity(
+      isError ? `Tool failed: ${name}` : `Tool finished: ${name}`
+    );
+  }
+  emitMessage(text) {
+    if (!text || text === this.lastEmittedMessage) return;
+    this.lastEmittedMessage = text;
+    this.sink.addEvent("message", "Assistant message", text);
+    this.sink.updateActivity(`Message: ${text.slice(0, 120)}`);
+  }
+  ingestUsage(raw) {
+    const normalized = normalizeUsage(raw);
+    if (!normalized) return;
+    this.usage = mergeUsage(this.usage, normalized);
+    if (this.usage) this.sink.setUsage?.(this.usage);
+  }
+  setError(detail) {
+    const normalized = detail.trim();
+    if (!normalized || normalized === this.error) return;
+    this.error = normalized;
+    this.sink.addEvent("error", "Custom harness error", normalized);
+    this.sink.updateActivity(`Error: ${normalized}`);
+  }
+};
+function resolveCustomTemplateValues(options) {
+  return {
+    prompt: options.prompt,
+    model: options.model,
+    effort: options.effort,
+    workdir: path7.resolve(options.workdir),
+    session_id: options.sessionId,
+    sandbox: options.sandbox
+  };
+}
+
+// mcp-server/src/runner.ts
+var PIPE_CLOSE_GRACE_MS = 500;
+var ACP_DONE_GRACE_MS = 250;
+function cleanupTempDir(dir) {
+  if (!dir) return;
+  try {
+    fs6.rmSync(dir, { recursive: true, force: true });
+  } catch {
+  }
+}
+function attachLineReader(stream, onLine) {
+  const decoder = new StringDecoder("utf8");
+  let buffer = "";
+  let ended = false;
+  const emit = (raw) => {
+    onLine(raw.endsWith("\r") ? raw.slice(0, -1) : raw);
+  };
+  const drainLines = () => {
+    let index = buffer.indexOf("\n");
+    while (index !== -1) {
+      const line = buffer.slice(0, index);
+      buffer = buffer.slice(index + 1);
+      emit(line);
+      index = buffer.indexOf("\n");
+    }
+  };
+  const flush = () => {
+    if (ended) return;
+    ended = true;
+    buffer += decoder.end();
+    drainLines();
+    if (buffer.length > 0) {
+      const rest = buffer;
+      buffer = "";
+      emit(rest);
+    }
+  };
+  const onData = (chunk) => {
+    buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
+    drainLines();
+  };
+  const onEnd = () => {
+    flush();
+  };
+  stream.on("data", onData);
+  stream.on("end", onEnd);
+  return {
+    flush,
+    stop() {
+      stream.off("data", onData);
+      stream.off("end", onEnd);
+    }
+  };
+}
+function createParser(prep, job) {
+  switch (prep.backend) {
+    case "pi":
+      return new PiStreamParser(job);
+    case "codex":
+      return new CodexStreamParser(job);
+    case "claude":
+      return new ClaudeStreamParser(job);
+    case "gemini":
+      return new GeminiStreamParser(job);
+    case "opencode":
+      return new OpenCodeStreamParser(job);
+    case "dsh":
+      return new DshStreamParser(job);
+    case "copilot":
+      return new CopilotStreamParser(job);
+    case "cursor":
+      return new CursorStreamParser(job);
+    case "qwen":
+      return new QwenStreamParser(job);
+    case "kimi":
+      return new KimiStreamParser(job);
+    case "droid":
+      return new DroidStreamParser(job);
+    case "amp":
+      return new AmpStreamParser(job);
+    case "goose":
+      return new GooseStreamParser(job);
+    case "acp":
+      return new TextStreamParser(job);
+    case "custom":
+      return prep.outputMode === "text" ? new TextStreamParser(job) : new CustomStreamParser(job);
+    default:
+      return new TextStreamParser(job);
+  }
+}
+function labelFor(prep) {
+  if (prep.harness_name?.trim()) return prep.harness_name.trim();
+  switch (prep.backend) {
+    case "pi":
+      return "Pi";
+    case "codex":
+      return "Codex";
+    case "claude":
+      return "Claude";
+    case "gemini":
+      return "Gemini";
+    case "opencode":
+      return "OpenCode";
+    case "dsh":
+      return "DeepSeek Harness";
+    case "copilot":
+      return "Copilot";
+    case "cursor":
+      return "Cursor";
+    case "qwen":
+      return "Qwen";
+    case "kimi":
+      return "Kimi";
+    case "droid":
+      return "Droid";
+    case "amp":
+      return "Amp";
+    case "goose":
+      return "Goose";
+    case "acp":
+      return "ACP";
+    case "custom":
+      return "Custom";
+    default:
+      return String(prep.backend);
+  }
+}
+function runAcpJob(job, prep, spawnEnv) {
+  const label = labelFor(prep);
+  if (job.status === "cancelled" || job.cancelled || job.cancelSignal.aborted) {
+    return Promise.resolve({
+      finalOutput: job.final_output,
+      error: job.error ?? "Cancelled.",
+      isError: true,
+      exitCode: null
+    });
+  }
+  let command;
+  try {
+    command = prep.createCommand(null);
+  } catch (error) {
+    return Promise.resolve({
+      finalOutput: null,
+      error: errorMessage(error),
+      isError: true,
+      exitCode: null
+    });
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let boundaryCompleting = false;
+    let timedOut = false;
+    let idleTimedOut = false;
+    let stderrTail = "";
+    let timer = null;
+    let idleTimer = null;
+    let graceTimer = null;
+    let outReader = null;
+    let errReader = null;
+    let child = null;
+    let driver = null;
+    let doneResult = null;
+    let stdinClosed = false;
+    let cancelling = false;
+    let abortHandler = null;
+    let observedExitCode;
+    const clearIdleTimer = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      clearIdleTimer();
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      if (abortHandler) {
+        try {
+          job.cancelSignal.removeEventListener("abort", abortHandler);
+        } catch {
+        }
+        abortHandler = null;
+      }
+      outReader?.stop();
+      outReader = null;
+      errReader?.stop();
+      errReader = null;
+      try {
+        child?.stdin?.destroy();
+        child?.stdout?.destroy();
+        child?.stderr?.destroy();
+      } catch {
+      }
+    };
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(outcome);
+    };
+    const endStdin = () => {
+      if (stdinClosed) return;
+      stdinClosed = true;
+      const stdin = child?.stdin;
+      if (!stdin || stdin.destroyed || stdin.writableEnded) return;
+      try {
+        stdin.end();
+      } catch {
+      }
+    };
+    const sendMessage = (msg) => {
+      const stdin = child?.stdin;
+      if (!stdin || stdinClosed || stdin.destroyed || stdin.writableEnded) {
+        return;
+      }
+      try {
+        stdin.write(`${JSON.stringify(msg)}
+`);
+      } catch {
+      }
+    };
+    const finishCancelled = (exitCode) => {
+      if (settled || cancelling) return;
+      cancelling = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      clearIdleTimer();
+      try {
+        driver?.cancel();
+      } catch {
+      }
+      endStdin();
+      const complete = () => {
+        if (settled) return;
+        if (child) terminateChild(child);
+        const finalMessage = driver?.finalMessage.trim() || job.final_output || null;
+        finish({
+          finalOutput: finalMessage,
+          error: job.error ?? "Cancelled.",
+          isError: true,
+          exitCode: exitCode ?? child?.exitCode ?? null
+        });
+      };
+      if (child && child.exitCode === null && child.signalCode === null) {
+        const cancelTimer = setTimeout(() => {
+          if (graceTimer === cancelTimer) graceTimer = null;
+          complete();
+        }, 30);
+        cancelTimer.unref?.();
+        graceTimer = cancelTimer;
+        child.once("exit", () => {
+          if (graceTimer === cancelTimer) {
+            clearTimeout(cancelTimer);
+            graceTimer = null;
+          }
+          complete();
+        });
+        return;
+      }
+      complete();
+    };
+    const finishFromDone = (exitCode) => {
+      if (settled || !doneResult) return;
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      clearIdleTimer();
+      if (doneResult.usage) job.setUsage(doneResult.usage);
+      const finalMessage = (doneResult.finalMessage ?? "").trim();
+      let errorDetail = "";
+      if (doneResult.error && doneResult.error.trim()) {
+        errorDetail = doneResult.error.trim();
+      } else if (!finalMessage) {
+        errorDetail = stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || "No final message.";
+      }
+      const failed = Boolean(errorDetail);
+      if (failed && job.status === "running" && !(doneResult.error && doneResult.error.trim())) {
+        job.addEvent("error", `${label} error`, errorDetail);
+      }
+      finish({
+        finalOutput: finalMessage || job.final_output || null,
+        error: failed ? errorDetail : null,
+        isError: failed,
+        exitCode
+      });
+    };
+    const completeFromExit = (code) => {
+      if (settled || boundaryCompleting) return;
+      outReader?.flush();
+      errReader?.flush();
+      if (settled) return;
+      if (doneResult) {
+        if (job.status === "cancelled" || job.cancelled || cancelling) {
+          finishCancelled(code);
+        } else {
+          finishFromDone(code);
+        }
+        return;
+      }
+      if (job.status === "cancelled" || job.cancelled || cancelling) {
+        finishCancelled(code);
+        return;
+      }
+      driver?.finalize();
+      const finalMessage = (driver?.finalMessage ?? "").trim();
+      const driverError = (driver?.error ?? "").trim();
+      let errorDetail = "";
+      if (idleTimedOut) {
+        errorDetail = `${label} stalled with no output for ${prep.idleTimeoutSeconds}s.`;
+      } else if (timedOut) {
+        errorDetail = `${label} timed out after ${prep.timeoutSeconds}s.`;
+      } else if (driverError) {
+        errorDetail = driverError;
+      } else if (code !== 0) {
+        errorDetail = stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || `${label} exited with code ${code ?? "unknown"}.`;
+      } else if (!finalMessage) {
+        errorDetail = stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || "No final message.";
+      }
+      const failed = Boolean(errorDetail);
+      if (failed && job.status === "running" && !driverError && !timedOut) {
+        job.addEvent("error", `${label} error`, errorDetail);
+      }
+      finish({
+        finalOutput: finalMessage || null,
+        error: failed ? errorDetail : null,
+        isError: failed,
+        exitCode: code
+      });
+    };
+    const handleDone = (result) => {
+      if (settled || doneResult) return;
+      doneResult = result;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      clearIdleTimer();
+      endStdin();
+      if (job.status === "cancelled" || job.cancelled || cancelling) {
+        finishCancelled(child?.exitCode ?? null);
+        return;
+      }
+      if (child && (child.exitCode !== null || child.signalCode !== null)) {
+        completeFromExit(child.exitCode);
+        return;
+      }
+      graceTimer = setTimeout(() => {
+        graceTimer = null;
+        if (settled) return;
+        if (child) terminateChild(child);
+        graceTimer = setTimeout(() => {
+          graceTimer = null;
+          finishFromDone(child?.exitCode ?? null);
+        }, PIPE_CLOSE_GRACE_MS);
+        graceTimer.unref?.();
+      }, ACP_DONE_GRACE_MS);
+      graceTimer.unref?.();
+    };
+    const resetIdleTimer = () => {
+      if (settled || doneResult) return;
+      if (!prep.idleTimeoutSeconds || prep.idleTimeoutSeconds <= 0) return;
+      clearIdleTimer();
+      idleTimer = setTimeout(() => {
+        idleTimer = null;
+        if (settled || doneResult) return;
+        if (job.status === "cancelled" || job.cancelled) {
+          finishCancelled(child?.exitCode ?? null);
+          return;
+        }
+        try {
+          driver?.cancel();
+        } catch {
+        }
+        endStdin();
+        if (child) terminateChild(child);
+        idleTimedOut = true;
+        const message = `${label} stalled with no output for ${prep.idleTimeoutSeconds}s.`;
+        if (job.status === "running") {
+          job.addEvent("error", "Idle timeout", message);
+        }
+        finish({
+          finalOutput: driver?.finalMessage.trim() || job.final_output || null,
+          error: message,
+          isError: true,
+          exitCode: child?.exitCode ?? null
+        });
+      }, prep.idleTimeoutSeconds * 1e3);
+      idleTimer.unref?.();
+    };
+    try {
+      if (job.status === "cancelled" || job.cancelled || job.cancelSignal.aborted) {
+        finishCancelled(null);
+        return;
+      }
+      child = spawnProcess(command, {
+        cwd: prep.cwd,
+        env: spawnEnv,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true
+      });
+    } catch (error) {
+      const detail = `Failed to start ${label} CLI: ${errorMessage(error)}`;
+      if (job.status === "running") {
+        job.addEvent("error", `${label} CLI error`, detail);
+      }
+      finish({
+        finalOutput: null,
+        error: detail,
+        isError: true,
+        exitCode: null
+      });
+      return;
+    }
+    job.setChild(child);
+    child.stdin?.on("error", () => {
+    });
+    driver = new AcpSessionDriver({
+      sink: job,
+      prompt: prep.prompt,
+      cwd: prep.cwd,
+      sandbox: prep.sandbox,
+      model: prep.model,
+      resumeSessionId: prep.resumeSessionId,
+      sendMessage,
+      onDone: handleDone
+    });
+    if (child.stdout) {
+      child.stdout.on("data", resetIdleTimer);
+      outReader = attachLineReader(child.stdout, (line) => {
+        if (settled) return;
+        if (job.status === "cancelled" || job.cancelled) {
+          finishCancelled(child?.exitCode ?? null);
+          return;
+        }
+        try {
+          driver?.feedLine(line);
+        } catch (error) {
+          job.addEvent("error", "Parse error", errorMessage(error));
+        }
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on("data", resetIdleTimer);
+      errReader = attachLineReader(child.stderr, (line) => {
+        if (!line.trim()) return;
+        stderrTail = (stderrTail + line + "\n").slice(-MAX_STDERR_TAIL_CHARS);
+        if (job.status !== "running") return;
+        job.addEvent("stderr", "stderr", line);
+      });
+    }
+    timer = setTimeout(() => {
+      timer = null;
+      if (settled || doneResult) return;
+      if (job.status === "cancelled" || job.cancelled) {
+        finishCancelled(child?.exitCode ?? null);
+        return;
+      }
+      try {
+        driver?.cancel();
+      } catch {
+      }
+      endStdin();
+      if (child) terminateChild(child);
+      timedOut = true;
+      const message = `${label} timed out after ${prep.timeoutSeconds}s.`;
+      if (job.status === "running") {
+        job.addEvent("error", "Timeout", message);
+      }
+      finish({
+        finalOutput: driver?.finalMessage.trim() || job.final_output || null,
+        error: message,
+        isError: true,
+        exitCode: child?.exitCode ?? null
+      });
+    }, prep.timeoutSeconds * 1e3);
+    timer.unref?.();
+    resetIdleTimer();
+    abortHandler = () => {
+      finishCancelled(child?.exitCode ?? null);
+    };
+    try {
+      job.cancelSignal.addEventListener("abort", abortHandler, { once: true });
+    } catch {
+    }
+    child.once("error", (error) => {
+      const detail = `Failed to start ${label} CLI: ${error.message}`;
+      if (job.status === "running") {
+        job.addEvent("error", `${label} CLI error`, detail);
+      }
+      finish({
+        finalOutput: job.final_output,
+        error: detail,
+        isError: true,
+        exitCode: null
+      });
+    });
+    child.once("exit", (code) => {
+      observedExitCode = code;
+      if (settled) return;
+      if (doneResult) {
+        completeFromExit(code);
+        return;
+      }
+      if (job.status === "cancelled" || job.cancelled || cancelling) {
+        finishCancelled(code);
+        return;
+      }
+      if (!graceTimer) {
+        graceTimer = setTimeout(() => {
+          graceTimer = null;
+          completeFromExit(observedExitCode ?? null);
+        }, PIPE_CLOSE_GRACE_MS);
+        graceTimer.unref?.();
+      }
+    });
+    child.once("close", (code) => {
+      if (settled) return;
+      completeFromExit(code ?? observedExitCode ?? null);
+    });
+    if (job.cancelSignal.aborted) {
+      finishCancelled(child.exitCode);
+      return;
+    }
+    try {
+      driver.start();
+    } catch (error) {
+      const detail = `Failed to start ${label} ACP session: ${errorMessage(error)}`;
+      if (job.status === "running") {
+        job.addEvent("error", `${label} ACP error`, detail);
+      }
+      endStdin();
+      terminateChild(child);
+      finish({
+        finalOutput: null,
+        error: detail,
+        isError: true,
+        exitCode: null
+      });
+    }
+  });
+}
+function runPreparedJob(job, prep, env = process.env) {
+  let outDir = null;
+  let outFile = null;
+  const spawnEnv = prep.envOverrides ? { ...env, ...prep.envOverrides } : env;
+  if (prep.backend === "acp") {
+    return runAcpJob(job, prep, spawnEnv);
+  }
+  if (prep.backend === "codex") {
+    try {
+      outDir = fs6.mkdtempSync(path8.join(os4.tmpdir(), "harnesses-codex-"));
+      outFile = path8.join(outDir, "last-message.txt");
+    } catch (error) {
+      return Promise.resolve({
+        finalOutput: null,
+        error: `Failed to create Codex temp output file: ${errorMessage(error)}`,
+        isError: true,
+        exitCode: null
+      });
+    }
+  } else if (prep.backend === "dsh") {
+    try {
+      outDir = fs6.mkdtempSync(path8.join(os4.tmpdir(), "harnesses-dsh-"));
+      outFile = path8.join(outDir, "cordis.patch.yml");
+      const overlay = buildDshOverlayYaml({
+        model: prep.model,
+        effort: prep.reasoning_effort,
+        env: spawnEnv
+      });
+      fs6.writeFileSync(outFile, overlay, {
+        encoding: "utf8",
+        mode: 384,
+        flag: "wx"
+      });
+      try {
+        fs6.chmodSync(outFile, 384);
+      } catch {
+      }
+    } catch (error) {
+      cleanupTempDir(outDir);
+      outDir = null;
+      return Promise.resolve({
+        finalOutput: null,
+        error: `Failed to create DeepSeek Harness temp patch file: ${errorMessage(error)}`,
+        isError: true,
+        exitCode: null
+      });
+    }
+  }
+  let command;
+  try {
+    command = prep.createCommand(outFile);
+  } catch (error) {
+    cleanupTempDir(outDir);
+    return Promise.resolve({
+      finalOutput: null,
+      error: errorMessage(error),
+      isError: true,
+      exitCode: null
+    });
+  }
+  const label = labelFor(prep);
+  if (job.status === "cancelled" || job.cancelled || job.cancelSignal.aborted) {
+    cleanupTempDir(outDir);
+    return Promise.resolve({
+      finalOutput: job.final_output,
+      error: job.error ?? "Cancelled.",
+      isError: true,
+      exitCode: null
+    });
+  }
+  const parser = createParser(prep, job);
+  return new Promise((resolve) => {
+    let settled = false;
+    let boundaryCompleting = false;
+    let timedOut = false;
+    let idleTimedOut = false;
+    let stderrTail = "";
+    let timer = null;
+    let idleTimer = null;
+    let closeGraceTimer = null;
+    let cancelGraceTimer = null;
+    let abortHandler = null;
+    let outReader = null;
+    let errReader = null;
+    let child = null;
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (closeGraceTimer) {
+        clearTimeout(closeGraceTimer);
+        closeGraceTimer = null;
+      }
+      if (cancelGraceTimer) {
+        clearTimeout(cancelGraceTimer);
+        cancelGraceTimer = null;
+      }
+      if (abortHandler) {
+        try {
+          job.cancelSignal.removeEventListener("abort", abortHandler);
+        } catch {
+        }
+        abortHandler = null;
+      }
+      outReader?.stop();
+      outReader = null;
+      errReader?.stop();
+      errReader = null;
+      try {
+        child?.stdout?.destroy();
+        child?.stderr?.destroy();
+      } catch {
+      }
+      cleanupTempDir(outDir);
+    };
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(outcome);
+    };
+    const completedOutputAtBoundary = () => {
+      outReader?.flush();
+      errReader?.flush();
+      parser.finalize();
+      if (parser.usage) job.setUsage(parser.usage);
+      let fileMessage = "";
+      if (outFile && prep.backend === "codex") {
+        try {
+          fileMessage = fs6.readFileSync(outFile, "utf8").trim();
+        } catch {
+        }
+      }
+      const parserMessage = parser.finalMessage.trim();
+      const hasCodexFileMessage = prep.backend === "codex" && fileMessage.length > 0;
+      return {
+        completed: !parser.error && (parserMessage.length > 0 || hasCodexFileMessage),
+        finalOutput: parserMessage || fileMessage || job.final_output || null
+      };
+    };
+    const clearIdleTimer = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+    const onIdleTimeout = () => {
+      if (settled) return;
+      idleTimer = null;
+      if (job.status === "cancelled" || job.cancelled) return;
+      const boundary = completedOutputAtBoundary();
+      if (boundary.completed) {
+        boundaryCompleting = true;
+        if (job.status === "running") {
+          job.addEvent(
+            "status",
+            "Completed at idle check",
+            "Worker already produced final output; finishing cleanly."
+          );
+        }
+        const exitCode = child?.exitCode ?? 0;
+        const activeChild2 = child;
+        if (activeChild2) terminateChild(activeChild2);
+        void (activeChild2 ? waitForChildExit(activeChild2, 2500) : Promise.resolve()).then(() => {
+          finish({
+            finalOutput: boundary.finalOutput,
+            error: null,
+            isError: false,
+            exitCode
+          });
+        });
+        return;
+      }
+      boundaryCompleting = true;
+      idleTimedOut = true;
+      const message = `${label} stalled with no output for ${prep.idleTimeoutSeconds}s.`;
+      if (job.status === "running") {
+        job.addEvent("error", "Idle timeout", message);
+      }
+      const activeChild = child;
+      if (activeChild) terminateChild(activeChild);
+      void (activeChild ? waitForChildExit(activeChild, 2500) : Promise.resolve()).then(() => {
+        finish({
+          finalOutput: job.final_output,
+          error: message,
+          isError: true,
+          exitCode: activeChild?.exitCode ?? null
+        });
+      });
+    };
+    const resetIdleTimer = () => {
+      if (settled) return;
+      if (!prep.idleTimeoutSeconds || prep.idleTimeoutSeconds <= 0) return;
+      clearIdleTimer();
+      idleTimer = setTimeout(
+        onIdleTimeout,
+        prep.idleTimeoutSeconds * 1e3
+      );
+      idleTimer.unref?.();
+    };
+    const completeFromExit = (code) => {
+      if (settled || boundaryCompleting) return;
+      if (job.status === "cancelled" || job.cancelled) {
+        finish({
+          finalOutput: job.final_output,
+          error: job.error ?? "Cancelled.",
+          isError: true,
+          exitCode: code
+        });
+        return;
+      }
+      outReader?.flush();
+      errReader?.flush();
+      parser.finalize();
+      if (parser.usage) job.setUsage(parser.usage);
+      let fileMessage = "";
+      if (outFile && prep.backend === "codex") {
+        try {
+          fileMessage = fs6.readFileSync(outFile, "utf8").trim();
+        } catch {
+        }
+      }
+      let finalMessage = parser.finalMessage.trim();
+      if (!finalMessage && fileMessage) {
+        finalMessage = fileMessage;
+        if (job.status === "running") {
+          job.addEvent("message", "Final message", finalMessage);
+        }
+      }
+      if (prep.backend === "codex" && code === 0 && finalMessage && parser instanceof CodexStreamParser && parser.hasRecoverableError()) {
+        parser.clearError();
+      }
+      let errorDetail = "";
+      if (idleTimedOut) {
+        errorDetail = `${label} stalled with no output for ${prep.idleTimeoutSeconds}s.`;
+      } else if (timedOut) {
+        errorDetail = `${label} timed out after ${prep.timeoutSeconds}s.`;
+      } else if (parser.error) {
+        errorDetail = parser.error;
+      } else if (code !== 0) {
+        errorDetail = stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || `${label} exited with code ${code ?? "unknown"}.`;
+      } else if (!finalMessage) {
+        errorDetail = stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || "No final message.";
+      }
+      const failed = idleTimedOut || timedOut || code !== 0 || Boolean(parser.error) || !finalMessage;
+      if (failed && job.status === "running") {
+        if (!parser.error && !timedOut) {
+          job.addEvent("error", `${label} error`, errorDetail || "Worker failed.");
+        }
+      }
+      finish({
+        finalOutput: finalMessage || null,
+        error: failed ? errorDetail || "Worker failed." : null,
+        isError: failed,
+        exitCode: code
+      });
+    };
+    abortHandler = () => {
+      if (settled) return;
+      if (child) terminateChild(child);
+      if (!cancelGraceTimer) {
+        cancelGraceTimer = setTimeout(() => {
+          cancelGraceTimer = null;
+          if (settled) return;
+          finish({
+            finalOutput: job.final_output,
+            error: job.error ?? "Cancelled.",
+            isError: true,
+            exitCode: child?.exitCode ?? null
+          });
+        }, 2500);
+        cancelGraceTimer.unref?.();
+      }
+    };
+    job.cancelSignal.addEventListener("abort", abortHandler, { once: true });
+    try {
+      if (job.status === "cancelled" || job.cancelled || job.cancelSignal.aborted) {
+        finish({
+          finalOutput: job.final_output,
+          error: job.error ?? "Cancelled.",
+          isError: true,
+          exitCode: null
+        });
+        return;
+      }
+      child = spawnProcess(command, {
+        cwd: prep.cwd,
+        env: spawnEnv,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true
+      });
+    } catch (error) {
+      const detail = `Failed to start ${label} CLI: ${errorMessage(error)}`;
+      if (job.status === "running") {
+        job.addEvent("error", `${label} CLI error`, detail);
+      }
+      finish({
+        finalOutput: null,
+        error: detail,
+        isError: true,
+        exitCode: null
+      });
+      return;
+    }
+    job.setChild(child);
+    child.stdin?.on("error", () => {
+    });
+    try {
+      if (prep.promptMode === "arg") {
+        child.stdin?.end();
+      } else {
+        child.stdin?.end(prep.prompt, "utf8");
+      }
+    } catch {
+    }
+    timer = setTimeout(() => {
+      outReader?.flush();
+      errReader?.flush();
+      parser.finalize();
+      if (parser.usage) job.setUsage(parser.usage);
+      let fileMessage = "";
+      if (outFile && prep.backend === "codex") {
+        try {
+          fileMessage = fs6.readFileSync(outFile, "utf8").trim();
+        } catch {
+        }
+      }
+      const parserMessage = parser.finalMessage.trim();
+      const hasCodexFileMessage = prep.backend === "codex" && fileMessage.length > 0;
+      const completedAtTimeoutCheck = !parser.error && (parserMessage.length > 0 || hasCodexFileMessage);
+      if (completedAtTimeoutCheck) {
+        boundaryCompleting = true;
+        const finalOutput = parserMessage || fileMessage || job.final_output || null;
+        if (job.status === "running") {
+          job.addEvent(
+            "status",
+            "Completed at timeout check",
+            "Worker already produced final output; finishing cleanly."
+          );
+        }
+        const exitCode = child?.exitCode ?? 0;
+        const activeChild2 = child;
+        if (activeChild2) terminateChild(activeChild2);
+        void (activeChild2 ? waitForChildExit(activeChild2, 2500) : Promise.resolve()).then(() => {
+          finish({
+            finalOutput,
+            error: null,
+            isError: false,
+            exitCode
+          });
+        });
+        return;
+      }
+      timedOut = true;
+      if (job.status === "running") {
+        job.addEvent(
+          "error",
+          "Timeout",
+          `${label} timed out after ${prep.timeoutSeconds}s.`
+        );
+      }
+      const activeChild = child;
+      if (activeChild) terminateChild(activeChild);
+      if (!cancelGraceTimer) {
+        cancelGraceTimer = setTimeout(() => {
+          cancelGraceTimer = null;
+          if (settled) return;
+          completeFromExit(activeChild?.exitCode ?? null);
+        }, 2500);
+        cancelGraceTimer.unref?.();
+      }
+    }, prep.timeoutSeconds * 1e3);
+    timer.unref?.();
+    if (child.stdout) {
+      child.stdout.on("data", resetIdleTimer);
+      outReader = attachLineReader(child.stdout, (line) => {
+        if (job.status !== "running") return;
+        try {
+          parser.feedLine(line);
+        } catch (error) {
+          job.addEvent("error", "Parse error", errorMessage(error));
+        }
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on("data", resetIdleTimer);
+      errReader = attachLineReader(child.stderr, (line) => {
+        if (!line.trim()) return;
+        stderrTail = (stderrTail + line + "\n").slice(-MAX_STDERR_TAIL_CHARS);
+        if (job.status !== "running") return;
+        job.addEvent("stderr", "stderr", line);
+      });
+    }
+    resetIdleTimer();
+    let observedExitCode;
+    child.once("error", (error) => {
+      const detail = `Failed to start ${label} CLI: ${error.message}`;
+      if (job.status === "running") {
+        job.addEvent("error", `${label} CLI error`, detail);
+      }
+      finish({
+        finalOutput: job.final_output,
+        error: detail,
+        isError: true,
+        exitCode: null
+      });
+    });
+    child.once("exit", (code) => {
+      observedExitCode = code;
+      if (settled || closeGraceTimer) return;
+      if (job.status === "cancelled" || job.cancelled) {
+        completeFromExit(code);
+        return;
+      }
+      closeGraceTimer = setTimeout(() => {
+        closeGraceTimer = null;
+        completeFromExit(observedExitCode ?? null);
+      }, PIPE_CLOSE_GRACE_MS);
+      closeGraceTimer.unref?.();
+    });
+    child.once("close", (code) => {
+      if (settled) return;
+      completeFromExit(code ?? observedExitCode ?? null);
+    });
+  });
+}
+
+// mcp-server/src/worktree.ts
+import { spawnSync as spawnSync3 } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import fs7 from "node:fs";
+import os5 from "node:os";
+import path9 from "node:path";
+function createTempWorktree(baseDir) {
+  const top = spawnSync3("git", ["-C", baseDir, "rev-parse", "--show-toplevel"], {
+    encoding: "utf8",
+    timeout: 15e3,
+    windowsHide: true
+  });
+  const repoRoot = (top.stdout || "").trim();
+  if (top.error || top.status !== 0 || !repoRoot) {
+    throw new Error(`worktree=true requires a Git repository (cwd: ${baseDir}).`);
+  }
+  const repoName = path9.basename(path9.resolve(repoRoot)) || "repo";
+  const shortId = randomBytes(4).toString("hex");
+  const worktreeDir = path9.join(
+    os5.tmpdir(),
+    "harnesses-worktrees",
+    `${repoName}-${shortId}`
+  );
+  fs7.mkdirSync(path9.dirname(worktreeDir), { recursive: true });
+  const added = spawnSync3(
+    "git",
+    ["-C", repoRoot, "worktree", "add", "--detach", worktreeDir, "HEAD"],
+    {
+      encoding: "utf8",
+      timeout: 3e4,
+      windowsHide: true
+    }
+  );
+  if (added.error || added.status !== 0) {
+    const detail = (added.stderr || "").trim() || (added.stdout || "").trim() || (added.error ? added.error.message : "");
+    throw new Error(`git worktree add failed: ${detail}`);
+  }
+  return worktreeDir;
+}
+function normalizePath(value) {
+  const resolved = path9.resolve(value);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+function isInsideTempWorktreeRoot(candidate) {
+  const root = path9.join(os5.tmpdir(), "harnesses-worktrees");
+  const rel = path9.relative(normalizePath(root), normalizePath(candidate));
+  return Boolean(rel) && rel !== "." && rel !== ".." && !rel.startsWith(`..${path9.sep}`) && !path9.isAbsolute(rel);
+}
+function removeTempWorktree(worktreePath) {
+  if (!worktreePath) return false;
+  const resolved = path9.resolve(worktreePath);
+  if (!isInsideTempWorktreeRoot(resolved)) return false;
+  if (!fs7.existsSync(resolved)) return true;
+  const listRes = spawnSync3(
+    "git",
+    ["-C", resolved, "worktree", "list", "--porcelain"],
+    { encoding: "utf8", timeout: 1e4, windowsHide: true }
+  );
+  let mainRoot = resolved;
+  if (!listRes.error && listRes.status === 0) {
+    for (const line of (listRes.stdout || "").split(/\r?\n/)) {
+      if (line.startsWith("worktree ")) {
+        mainRoot = line.slice("worktree ".length).trim() || resolved;
+        break;
+      }
+    }
+  }
+  const removed = spawnSync3(
+    "git",
+    ["-C", mainRoot, "worktree", "remove", "--force", resolved],
+    { encoding: "utf8", timeout: 15e3, windowsHide: true }
+  );
+  if (!removed.error && removed.status === 0) {
+    return true;
+  }
+  try {
+    fs7.rmSync(resolved, { recursive: true, force: true });
+    if (mainRoot !== resolved) {
+      spawnSync3("git", ["-C", mainRoot, "worktree", "prune"], {
+        encoding: "utf8",
+        timeout: 1e4,
+        windowsHide: true
+      });
+    }
+    return !fs7.existsSync(resolved);
+  } catch {
+    return false;
+  }
+}
+
+// mcp-server/src/history.ts
+import fs9 from "node:fs";
+
+// mcp-server/src/user-config.ts
+import fs8 from "node:fs";
+import os6 from "node:os";
+import path10 from "node:path";
+import { randomUUID } from "node:crypto";
+var DEFAULT_DISPATCH_POLICY = {
+  advisorReviewMode: "selective",
+  advisorDefaultEffort: "medium",
+  advisorMaxProactiveEffort: "xhigh",
+  advisorUserGatedEfforts: ["max", "ultra", "persistent"],
+  executionMaxRetries: 1,
+  advisorMaxRetries: 1,
+  skipFrontend: true,
+  skipPureText: true,
+  skipTrivial: true,
+  enableParallel: true
+};
+function defaultDispatchPolicy() {
+  return {
+    advisorReviewMode: DEFAULT_DISPATCH_POLICY.advisorReviewMode,
+    advisorDefaultEffort: DEFAULT_DISPATCH_POLICY.advisorDefaultEffort,
+    advisorMaxProactiveEffort: DEFAULT_DISPATCH_POLICY.advisorMaxProactiveEffort,
+    advisorUserGatedEfforts: [
+      ...DEFAULT_DISPATCH_POLICY.advisorUserGatedEfforts
+    ],
+    executionMaxRetries: DEFAULT_DISPATCH_POLICY.executionMaxRetries,
+    advisorMaxRetries: DEFAULT_DISPATCH_POLICY.advisorMaxRetries,
+    skipFrontend: DEFAULT_DISPATCH_POLICY.skipFrontend,
+    skipPureText: DEFAULT_DISPATCH_POLICY.skipPureText,
+    skipTrivial: DEFAULT_DISPATCH_POLICY.skipTrivial,
+    enableParallel: DEFAULT_DISPATCH_POLICY.enableParallel
+  };
+}
+var HARNESS_TYPES = [
+  "pi",
+  "codex",
+  "claude",
+  "gemini",
+  "opencode",
+  "dsh",
+  "copilot",
+  "cursor",
+  "qwen",
+  "kimi",
+  "droid",
+  "amp",
+  "goose",
+  "acp",
+  "custom"
+];
+var MODEL_ROLES = ["execution", "advisor", "both"];
+var DEFAULT_HARNESSES = {
+  pi: {
+    id: "pi",
+    type: "pi",
+    displayName: "Pi CLI",
+    enabled: true
+  },
+  codex: {
+    id: "codex",
+    type: "codex",
+    displayName: "Codex CLI",
+    enabled: true
+  },
+  claude: {
+    id: "claude",
+    type: "claude",
+    displayName: "Claude Code",
+    enabled: false
+  },
+  gemini: {
+    id: "gemini",
+    type: "gemini",
+    displayName: "Gemini CLI",
+    enabled: false
+  },
+  opencode: {
+    id: "opencode",
+    type: "opencode",
+    displayName: "OpenCode",
+    enabled: false
+  },
+  dsh: {
+    id: "dsh",
+    type: "dsh",
+    displayName: "DeepSeek Harness",
+    enabled: false
+  },
+  copilot: {
+    id: "copilot",
+    type: "copilot",
+    displayName: "GitHub Copilot CLI",
+    enabled: false
+  },
+  cursor: {
+    id: "cursor",
+    type: "cursor",
+    displayName: "Cursor CLI",
+    enabled: false
+  },
+  qwen: {
+    id: "qwen",
+    type: "qwen",
+    displayName: "Qwen Code",
+    enabled: false
+  },
+  kimi: {
+    id: "kimi",
+    type: "kimi",
+    displayName: "Kimi CLI",
+    enabled: false
+  },
+  droid: {
+    id: "droid",
+    type: "droid",
+    displayName: "Factory Droid",
+    enabled: false
+  },
+  amp: {
+    id: "amp",
+    type: "amp",
+    displayName: "Amp CLI",
+    enabled: false
+  },
+  goose: {
+    id: "goose",
+    type: "goose",
+    displayName: "Goose CLI",
+    enabled: false
+  }
+};
+var DEFAULT_MODELS = [
+  {
+    id: "pi-deepseek-flash",
+    label: "Pi \xB7 DeepSeek Flash",
+    harness: "pi",
+    model: "magpie/deepseek-flash",
+    aliases: ["magpie/deepseek-flash", "deepseek-flash"],
+    role: "execution",
+    supportedEfforts: ["low", "high", "max"],
+    defaultEffort: "high"
+  },
+  {
+    id: "codex-astra",
+    label: "Codex \xB7 GPT-6.3 Astra",
+    harness: "codex",
+    model: "gpt-6.3-astra",
+    aliases: ["gpt-6.3-astra"],
+    role: "advisor",
+    supportedEfforts: [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "ultra",
+      "persistent"
+    ],
+    defaultEffort: "medium",
+    userGatedEfforts: ["max", "ultra", "persistent"]
+  },
+  {
+    id: "codex-sol",
+    label: "Codex \xB7 GPT-6.2 Sol",
+    harness: "codex",
+    model: "gpt-6.2-sol",
+    aliases: ["gpt-6.2-sol"],
+    role: "both",
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+    defaultEffort: "medium"
+  },
+  {
+    id: "claude-sonnet",
+    label: "Claude \xB7 Sonnet",
+    harness: "claude",
+    model: "sonnet",
+    aliases: ["claude-sonnet", "sonnet"],
+    role: "both",
+    supportedEfforts: ["low", "medium", "high", "max"],
+    defaultEffort: "medium"
+  },
+  {
+    id: "gemini-pro",
+    label: "Gemini \xB7 Pro",
+    harness: "gemini",
+    model: "gemini-2.5-pro",
+    aliases: ["gemini-pro", "gemini-2.5-pro"],
+    role: "both",
+    supportedEfforts: ["low", "medium", "high"],
+    defaultEffort: "high"
+  },
+  {
+    id: "opencode-default",
+    label: "OpenCode \xB7 Default",
+    harness: "opencode",
+    model: "default",
+    aliases: ["opencode-default"],
+    role: "both"
+  },
+  {
+    id: "dsh-deepseek-flash",
+    label: "DSH \xB7 DeepSeek Flash",
+    harness: "dsh",
+    model: "deepseek-official/deepseek-flash",
+    aliases: ["dsh-flash"],
+    role: "both",
+    supportedEfforts: ["low", "high", "max"],
+    defaultEffort: "high"
+  },
+  {
+    id: "copilot-default",
+    label: "Copilot \xB7 Default",
+    harness: "copilot",
+    model: "default",
+    aliases: ["copilot-default"],
+    role: "both"
+  },
+  {
+    id: "cursor-auto",
+    label: "Cursor \xB7 Auto",
+    harness: "cursor",
+    model: "auto",
+    aliases: ["cursor-auto"],
+    role: "both"
+  },
+  {
+    id: "qwen-coder",
+    label: "Qwen \xB7 Coder",
+    harness: "qwen",
+    model: "default",
+    aliases: ["qwen-coder"],
+    role: "both"
+  },
+  {
+    id: "kimi-default",
+    label: "Kimi \xB7 Default",
+    harness: "kimi",
+    model: "default",
+    aliases: ["kimi-default"],
+    role: "both"
+  },
+  {
+    id: "droid-default",
+    label: "Droid \xB7 Default",
+    harness: "droid",
+    model: "default",
+    aliases: ["droid-default"],
+    role: "both",
+    supportedEfforts: ["low", "medium", "high"],
+    defaultEffort: "medium"
+  },
+  {
+    id: "amp-smart",
+    label: "Amp \xB7 Smart",
+    harness: "amp",
+    model: "smart",
+    aliases: ["amp-smart"],
+    role: "both"
+  },
+  {
+    id: "goose-default",
+    label: "Goose \xB7 Default",
+    harness: "goose",
+    model: "default",
+    aliases: ["goose-default"],
+    role: "both"
+  }
+];
+function cloneHarness(harness) {
+  const copy = {
+    id: harness.id,
+    type: harness.type,
+    displayName: harness.displayName,
+    enabled: harness.enabled
+  };
+  if (harness.command !== void 0) copy.command = harness.command;
+  if (harness.extraArgs !== void 0) copy.extraArgs = [...harness.extraArgs];
+  if (harness.env !== void 0) copy.env = { ...harness.env };
+  if (harness.argsTemplate !== void 0) {
+    copy.argsTemplate = [...harness.argsTemplate];
+  }
+  if (harness.resumeArgsTemplate !== void 0) {
+    copy.resumeArgsTemplate = [...harness.resumeArgsTemplate];
+  }
+  if (harness.promptMode !== void 0) copy.promptMode = harness.promptMode;
+  if (harness.outputMode !== void 0) copy.outputMode = harness.outputMode;
+  if (harness.userAdded !== void 0) copy.userAdded = harness.userAdded;
+  return copy;
+}
+function cloneModel(model) {
+  const copy = {
+    id: model.id,
+    label: model.label,
+    harness: model.harness,
+    model: model.model,
+    role: model.role
+  };
+  if (model.aliases !== void 0) copy.aliases = [...model.aliases];
+  if (model.supportedEfforts !== void 0) {
+    copy.supportedEfforts = [...model.supportedEfforts];
+  }
+  if (model.defaultEffort !== void 0) copy.defaultEffort = model.defaultEffort;
+  if (model.userGatedEfforts !== void 0) {
+    copy.userGatedEfforts = [...model.userGatedEfforts];
+  }
+  if (model.defaultSandbox !== void 0) {
+    copy.defaultSandbox = model.defaultSandbox;
+  }
+  if (model.userAdded !== void 0) copy.userAdded = model.userAdded;
+  return copy;
+}
+function cloneDispatchPolicy(policy) {
+  const copy = {
+    advisorReviewMode: policy.advisorReviewMode,
+    advisorDefaultEffort: policy.advisorDefaultEffort,
+    advisorMaxProactiveEffort: policy.advisorMaxProactiveEffort,
+    advisorUserGatedEfforts: [...policy.advisorUserGatedEfforts],
+    executionMaxRetries: policy.executionMaxRetries,
+    advisorMaxRetries: policy.advisorMaxRetries,
+    skipFrontend: policy.skipFrontend,
+    skipPureText: policy.skipPureText,
+    skipTrivial: policy.skipTrivial,
+    enableParallel: policy.enableParallel
+  };
+  if (policy.customNotes !== void 0) {
+    copy.customNotes = policy.customNotes;
+  }
+  return copy;
+}
+function cloneUserConfig(config) {
+  const harnesses = {};
+  for (const [id, harness] of Object.entries(config.harnesses)) {
+    harnesses[id] = cloneHarness(harness);
+  }
+  const copy = {
+    version: 1,
+    maxWorkers: config.maxWorkers,
+    defaultTimeoutSeconds: config.defaultTimeoutSeconds,
+    persistentTimeoutSeconds: config.persistentTimeoutSeconds,
+    defaultExecutionProfile: config.defaultExecutionProfile,
+    defaultAdvisorProfile: config.defaultAdvisorProfile,
+    persistHistory: config.persistHistory,
+    policy: cloneDispatchPolicy(config.policy),
+    harnesses,
+    models: config.models.map(cloneModel)
+  };
+  if (config.defaultIdleTimeoutSeconds !== void 0) {
+    copy.defaultIdleTimeoutSeconds = config.defaultIdleTimeoutSeconds;
+  }
+  if (config.fallbackExecutionProfile !== void 0) {
+    copy.fallbackExecutionProfile = config.fallbackExecutionProfile;
+  }
+  if (config.fallbackAdvisorProfile !== void 0) {
+    copy.fallbackAdvisorProfile = config.fallbackAdvisorProfile;
+  }
+  return copy;
+}
+function getEffectiveHomeDir(env = process.env) {
+  const userProfile = env.USERPROFILE?.trim();
+  if (userProfile) return userProfile;
+  const home = env.HOME?.trim();
+  if (home) return home;
+  if (env.HOMEDRIVE && env.HOMEPATH) {
+    return path10.join(env.HOMEDRIVE, env.HOMEPATH);
+  }
+  return os6.homedir();
+}
+function resolveDataDir(env = process.env) {
+  const explicitData = env.HARNESSES_DATA_DIR?.trim();
+  if (explicitData) return path10.resolve(explicitData);
+  const explicitConfig = env.HARNESSES_CONFIG_PATH?.trim();
+  if (explicitConfig) return path10.dirname(path10.resolve(explicitConfig));
+  return path10.join(getEffectiveHomeDir(env), ".gemini", "harnesses-orchestrator");
+}
+function resolveConfigPath(env = process.env) {
+  const explicitConfig = env.HARNESSES_CONFIG_PATH?.trim();
+  if (explicitConfig) return path10.resolve(explicitConfig);
+  return path10.join(resolveDataDir(env), "config.json");
+}
+function defaultUserConfig(env = process.env) {
+  const harnesses = {};
+  for (const [id, harness] of Object.entries(DEFAULT_HARNESSES)) {
+    harnesses[id] = cloneHarness(harness);
+  }
+  return {
+    version: 1,
+    maxWorkers: getMaxWorkers(env),
+    defaultTimeoutSeconds: 600,
+    persistentTimeoutSeconds: 3600,
+    defaultIdleTimeoutSeconds: 0,
+    defaultExecutionProfile: "pi-deepseek-flash",
+    defaultAdvisorProfile: "codex-astra",
+    persistHistory: true,
+    policy: defaultDispatchPolicy(),
+    harnesses,
+    models: DEFAULT_MODELS.map(cloneModel)
+  };
+}
+function schemaError(pathLabel, detail) {
+  throw new Error(`Invalid user config at '${pathLabel}': ${detail}`);
+}
+function isPlainObject2(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function assertObject(value, pathLabel) {
+  if (!isPlainObject2(value)) {
+    schemaError(pathLabel, "expected an object.");
+  }
+  return value;
+}
+function rejectUnknownKeys(record, allowed, pathLabel) {
+  for (const key of Object.keys(record)) {
+    if (!allowed.includes(key)) {
+      schemaError(`${pathLabel}.${key}`, "unknown field.");
+    }
+  }
+}
+function requireString(record, key, pathLabel, options = {}) {
+  const value = record[key];
+  if (typeof value !== "string") {
+    schemaError(`${pathLabel}.${key}`, "expected a string.");
+  }
+  if (!options.allowEmpty && !value.trim()) {
+    schemaError(`${pathLabel}.${key}`, "must be a non-empty string.");
+  }
+  return value;
+}
+function optionalString(record, key, pathLabel) {
+  if (record[key] === void 0) return void 0;
+  return requireString(record, key, pathLabel);
+}
+function optionalStringArray(record, key, pathLabel) {
+  if (record[key] === void 0) return void 0;
+  const value = record[key];
+  if (!Array.isArray(value)) {
+    schemaError(`${pathLabel}.${key}`, "expected an array of strings.");
+  }
+  const result = [];
+  for (let i = 0; i < value.length; i += 1) {
+    const entry = value[i];
+    if (typeof entry !== "string" || !entry.trim()) {
+      schemaError(
+        `${pathLabel}.${key}[${i}]`,
+        "expected a non-empty string."
+      );
+    }
+    result.push(entry);
+  }
+  return result;
+}
+function requireBoundedTimeoutInteger(record, key, pathLabel) {
+  const value = record[key];
+  if (typeof value !== "number" || !Number.isInteger(value) || !Number.isSafeInteger(value) || value < 1 || value > MAX_TIMEOUT_SECONDS) {
+    schemaError(
+      `${pathLabel}.${key}`,
+      `expected an integer between 1 and ${MAX_TIMEOUT_SECONDS}.`
+    );
+  }
+  return value;
+}
+function validateEffortString(value, label) {
+  if (typeof value !== "string" || !value.trim()) {
+    schemaError(label, "expected a non-empty string.");
+  }
+  if (!VALID_REASONING_EFFORTS.includes(value)) {
+    schemaError(
+      label,
+      `expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`
+    );
+  }
+  return value;
+}
+function validateDispatchPolicy(raw, pathLabel) {
+  const policy = defaultDispatchPolicy();
+  if (raw === void 0) return policy;
+  const record = assertObject(raw, pathLabel);
+  rejectUnknownKeys(
+    record,
+    [
+      "advisorReviewMode",
+      "advisorDefaultEffort",
+      "advisorMaxProactiveEffort",
+      "advisorUserGatedEfforts",
+      "executionMaxRetries",
+      "advisorMaxRetries",
+      "skipFrontend",
+      "skipPureText",
+      "skipTrivial",
+      "enableParallel",
+      "customNotes"
+    ],
+    pathLabel
+  );
+  if (record.advisorReviewMode !== void 0) {
+    const mode = record.advisorReviewMode;
+    if (mode !== "off" && mode !== "selective" && mode !== "always") {
+      schemaError(
+        `${pathLabel}.advisorReviewMode`,
+        "expected one of: off, selective, always."
+      );
+    }
+    policy.advisorReviewMode = mode;
+  }
+  if (record.advisorDefaultEffort !== void 0) {
+    policy.advisorDefaultEffort = validateEffortString(
+      record.advisorDefaultEffort,
+      `${pathLabel}.advisorDefaultEffort`
+    );
+  }
+  if (record.advisorMaxProactiveEffort !== void 0) {
+    policy.advisorMaxProactiveEffort = validateEffortString(
+      record.advisorMaxProactiveEffort,
+      `${pathLabel}.advisorMaxProactiveEffort`
+    );
+  }
+  if (record.advisorUserGatedEfforts !== void 0) {
+    if (!Array.isArray(record.advisorUserGatedEfforts)) {
+      schemaError(
+        `${pathLabel}.advisorUserGatedEfforts`,
+        "expected an array of strings."
+      );
+    }
+    const gated = [];
+    for (let i = 0; i < record.advisorUserGatedEfforts.length; i += 1) {
+      gated.push(
+        validateEffortString(
+          record.advisorUserGatedEfforts[i],
+          `${pathLabel}.advisorUserGatedEfforts[${i}]`
+        )
+      );
+    }
+    policy.advisorUserGatedEfforts = gated;
+  }
+  const retryField = (key) => {
+    const value = record[key];
+    if (value === void 0) return;
+    if (typeof value !== "number" || !Number.isInteger(value) || !Number.isSafeInteger(value) || value < 0 || value > 3) {
+      schemaError(
+        `${pathLabel}.${key}`,
+        "expected an integer between 0 and 3."
+      );
+    }
+    policy[key] = value;
+  };
+  retryField("executionMaxRetries");
+  retryField("advisorMaxRetries");
+  const booleanField = (key) => {
+    const value = record[key];
+    if (value === void 0) return;
+    if (typeof value !== "boolean") {
+      schemaError(`${pathLabel}.${key}`, "expected a boolean.");
+    }
+    policy[key] = value;
+  };
+  booleanField("skipFrontend");
+  booleanField("skipPureText");
+  booleanField("skipTrivial");
+  booleanField("enableParallel");
+  if (record.customNotes !== void 0) {
+    if (typeof record.customNotes !== "string") {
+      schemaError(`${pathLabel}.customNotes`, "expected a string.");
+    }
+    if (record.customNotes.length > 2e3) {
+      schemaError(
+        `${pathLabel}.customNotes`,
+        "must be at most 2000 characters."
+      );
+    }
+    policy.customNotes = record.customNotes;
+  }
+  return policy;
+}
+function validateHarnessConfig(raw, key, pathLabel) {
+  const record = assertObject(raw, pathLabel);
+  rejectUnknownKeys(
+    record,
+    [
+      "id",
+      "type",
+      "displayName",
+      "enabled",
+      "command",
+      "extraArgs",
+      "env",
+      "argsTemplate",
+      "resumeArgsTemplate",
+      "promptMode",
+      "outputMode",
+      "userAdded"
+    ],
+    pathLabel
+  );
+  const id = requireString(record, "id", pathLabel);
+  if (id !== key) {
+    schemaError(`${pathLabel}.id`, `must match its key '${key}'.`);
+  }
+  const type = requireString(record, "type", pathLabel);
+  if (!HARNESS_TYPES.includes(type)) {
+    schemaError(
+      `${pathLabel}.type`,
+      `expected one of: ${HARNESS_TYPES.join(", ")}.`
+    );
+  }
+  const displayName = requireString(record, "displayName", pathLabel);
+  if (typeof record.enabled !== "boolean") {
+    schemaError(`${pathLabel}.enabled`, "expected a boolean.");
+  }
+  const harness = {
+    id,
+    type,
+    displayName,
+    enabled: record.enabled
+  };
+  const command = optionalString(record, "command", pathLabel);
+  if (command !== void 0) harness.command = command;
+  const extraArgs = optionalStringArray(record, "extraArgs", pathLabel);
+  if (extraArgs !== void 0) harness.extraArgs = extraArgs;
+  const argsTemplate = optionalStringArray(record, "argsTemplate", pathLabel);
+  if (argsTemplate !== void 0) harness.argsTemplate = argsTemplate;
+  const resumeArgsTemplate = optionalStringArray(
+    record,
+    "resumeArgsTemplate",
+    pathLabel
+  );
+  if (resumeArgsTemplate !== void 0) {
+    harness.resumeArgsTemplate = resumeArgsTemplate;
+  }
+  if (record.env !== void 0) {
+    const envRecord = assertObject(record.env, `${pathLabel}.env`);
+    const env = {};
+    for (const [envKey, envValue] of Object.entries(envRecord)) {
+      if (!envKey.trim()) {
+        schemaError(`${pathLabel}.env`, "environment variable names must be non-empty.");
+      }
+      if (typeof envValue !== "string") {
+        schemaError(
+          `${pathLabel}.env.${envKey}`,
+          "expected a string value."
+        );
+      }
+      env[envKey] = envValue;
+    }
+    harness.env = env;
+  }
+  if (record.promptMode !== void 0) {
+    if (record.promptMode !== "stdin" && record.promptMode !== "arg") {
+      schemaError(`${pathLabel}.promptMode`, "expected 'stdin' or 'arg'.");
+    }
+    if (record.promptMode === "arg" && type !== "custom") {
+      schemaError(
+        `${pathLabel}.promptMode`,
+        `'arg' is only supported for custom harnesses; harness type '${type}' uses stdin prompt delivery.`
+      );
+    }
+    harness.promptMode = record.promptMode;
+  }
+  if (record.outputMode !== void 0) {
+    if (record.outputMode !== "text" && record.outputMode !== "jsonl") {
+      schemaError(`${pathLabel}.outputMode`, "expected 'text' or 'jsonl'.");
+    }
+    harness.outputMode = record.outputMode;
+  }
+  if (record.userAdded !== void 0) {
+    if (typeof record.userAdded !== "boolean") {
+      schemaError(`${pathLabel}.userAdded`, "expected a boolean.");
+    }
+    harness.userAdded = record.userAdded;
+  }
+  return harness;
+}
+function validateModelProfile(raw, index, pathLabel, harnessIds) {
+  const record = assertObject(raw, pathLabel);
+  rejectUnknownKeys(
+    record,
+    [
+      "id",
+      "label",
+      "harness",
+      "model",
+      "aliases",
+      "role",
+      "supportedEfforts",
+      "defaultEffort",
+      "userGatedEfforts",
+      "defaultSandbox",
+      "userAdded"
+    ],
+    pathLabel
+  );
+  const id = requireString(record, "id", pathLabel);
+  const label = requireString(record, "label", pathLabel);
+  const harness = requireString(record, "harness", pathLabel);
+  if (!harnessIds.has(harness)) {
+    schemaError(
+      `${pathLabel}.harness`,
+      `references unknown harness '${harness}'.`
+    );
+  }
+  const model = requireString(record, "model", pathLabel);
+  const rawRole = requireString(record, "role", pathLabel);
+  const role = rawRole === "review" ? "advisor" : rawRole;
+  if (!MODEL_ROLES.includes(role)) {
+    schemaError(
+      `${pathLabel}.role`,
+      `expected one of: ${MODEL_ROLES.join(", ")} (legacy 'review' is accepted as 'advisor').`
+    );
+  }
+  const profile = { id, label, harness, model, role };
+  const aliases = optionalStringArray(record, "aliases", pathLabel);
+  if (aliases !== void 0) profile.aliases = aliases;
+  const validateEffort = (value, label2) => {
+    if (typeof value !== "string" || !value.trim()) {
+      schemaError(label2, "expected a non-empty string.");
+    }
+    if (!VALID_REASONING_EFFORTS.includes(value)) {
+      schemaError(
+        label2,
+        `expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`
+      );
+    }
+    return value;
+  };
+  if (record.supportedEfforts !== void 0) {
+    if (!Array.isArray(record.supportedEfforts)) {
+      schemaError(`${pathLabel}.supportedEfforts`, "expected an array of strings.");
+    }
+    const efforts = [];
+    for (let i = 0; i < record.supportedEfforts.length; i += 1) {
+      efforts.push(
+        validateEffort(
+          record.supportedEfforts[i],
+          `${pathLabel}.supportedEfforts[${i}]`
+        )
+      );
+    }
+    profile.supportedEfforts = efforts;
+  }
+  if (record.defaultEffort !== void 0) {
+    profile.defaultEffort = validateEffort(
+      record.defaultEffort,
+      `${pathLabel}.defaultEffort`
+    );
+    if (profile.supportedEfforts && profile.supportedEfforts.length > 0 && !profile.supportedEfforts.includes(profile.defaultEffort)) {
+      schemaError(
+        `${pathLabel}.defaultEffort`,
+        `must be included in supportedEfforts.`
+      );
+    }
+  }
+  if (record.userGatedEfforts !== void 0) {
+    if (!Array.isArray(record.userGatedEfforts)) {
+      schemaError(`${pathLabel}.userGatedEfforts`, "expected an array of strings.");
+    }
+    const gated = [];
+    for (let i = 0; i < record.userGatedEfforts.length; i += 1) {
+      const effort = validateEffort(
+        record.userGatedEfforts[i],
+        `${pathLabel}.userGatedEfforts[${i}]`
+      );
+      if (profile.supportedEfforts && profile.supportedEfforts.length > 0 && !profile.supportedEfforts.includes(effort)) {
+        schemaError(
+          `${pathLabel}.userGatedEfforts[${i}]`,
+          "must be included in supportedEfforts."
+        );
+      }
+      gated.push(effort);
+    }
+    profile.userGatedEfforts = gated;
+  }
+  if (record.defaultSandbox !== void 0) {
+    const sandbox = requireString(record, "defaultSandbox", pathLabel);
+    if (sandbox !== "read-only" && sandbox !== "workspace-write" && sandbox !== "danger-full-access") {
+      schemaError(
+        `${pathLabel}.defaultSandbox`,
+        "expected one of: read-only, workspace-write, danger-full-access."
+      );
+    }
+    profile.defaultSandbox = sandbox;
+  }
+  if (record.userAdded !== void 0) {
+    if (typeof record.userAdded !== "boolean") {
+      schemaError(`${pathLabel}.userAdded`, "expected a boolean.");
+    }
+    profile.userAdded = record.userAdded;
+  }
+  void index;
+  return profile;
+}
+function validateUserConfig(value) {
+  const root = assertObject(value, "$");
+  rejectUnknownKeys(
+    root,
+    [
+      "version",
+      "maxWorkers",
+      "defaultTimeoutSeconds",
+      "persistentTimeoutSeconds",
+      "defaultIdleTimeoutSeconds",
+      "defaultExecutionProfile",
+      "defaultAdvisorProfile",
+      "fallbackExecutionProfile",
+      "fallbackAdvisorProfile",
+      "defaultReviewProfile",
+      "persistHistory",
+      "policy",
+      "harnesses",
+      "models"
+    ],
+    "$"
+  );
+  if (root.version !== 1) {
+    schemaError("version", "expected 1.");
+  }
+  if (typeof root.maxWorkers !== "number" || !Number.isInteger(root.maxWorkers) || root.maxWorkers < 1 || root.maxWorkers > MAX_WORKERS_LIMIT) {
+    schemaError(
+      "maxWorkers",
+      `expected an integer between 1 and ${MAX_WORKERS_LIMIT}.`
+    );
+  }
+  const defaultTimeoutSeconds = requireBoundedTimeoutInteger(
+    root,
+    "defaultTimeoutSeconds",
+    "$"
+  );
+  const persistentTimeoutSeconds = requireBoundedTimeoutInteger(
+    root,
+    "persistentTimeoutSeconds",
+    "$"
+  );
+  let defaultIdleTimeoutSeconds = 0;
+  if (root.defaultIdleTimeoutSeconds !== void 0) {
+    const rawIdle = root.defaultIdleTimeoutSeconds;
+    if (typeof rawIdle !== "number" || !Number.isInteger(rawIdle) || !Number.isSafeInteger(rawIdle) || rawIdle < 0 || rawIdle > 86400) {
+      schemaError(
+        "defaultIdleTimeoutSeconds",
+        "expected an integer between 0 and 86400."
+      );
+    }
+    defaultIdleTimeoutSeconds = rawIdle;
+  }
+  const defaultExecutionProfile = requireString(
+    root,
+    "defaultExecutionProfile",
+    "$"
+  );
+  let defaultAdvisorProfile;
+  if (root.defaultAdvisorProfile !== void 0) {
+    defaultAdvisorProfile = requireString(root, "defaultAdvisorProfile", "$");
+    if (root.defaultReviewProfile !== void 0) {
+      requireString(root, "defaultReviewProfile", "$");
+    }
+  } else if (root.defaultReviewProfile !== void 0) {
+    defaultAdvisorProfile = requireString(root, "defaultReviewProfile", "$");
+  } else {
+    schemaError("defaultAdvisorProfile", "expected a string.");
+  }
+  if (typeof root.persistHistory !== "boolean") {
+    schemaError("persistHistory", "expected a boolean.");
+  }
+  const policy = validateDispatchPolicy(root.policy, "policy");
+  const harnessesRaw = assertObject(root.harnesses, "harnesses");
+  const harnesses = {};
+  for (const [key, rawHarness] of Object.entries(harnessesRaw)) {
+    if (!key.trim()) {
+      schemaError("harnesses", "harness keys must be non-empty.");
+    }
+    harnesses[key] = validateHarnessConfig(
+      rawHarness,
+      key,
+      `harnesses.${key}`
+    );
+  }
+  if (!Array.isArray(root.models)) {
+    schemaError("models", "expected an array.");
+  }
+  const harnessIds = new Set(Object.keys(harnesses));
+  const models = [];
+  const modelIds = /* @__PURE__ */ new Set();
+  for (let i = 0; i < root.models.length; i += 1) {
+    const profile = validateModelProfile(
+      root.models[i],
+      i,
+      `models[${i}]`,
+      harnessIds
+    );
+    if (modelIds.has(profile.id)) {
+      schemaError(`models[${i}].id`, `duplicate model id '${profile.id}'.`);
+    }
+    modelIds.add(profile.id);
+    models.push(profile);
+  }
+  if (!modelIds.has(defaultExecutionProfile)) {
+    schemaError(
+      "defaultExecutionProfile",
+      `references unknown model profile '${defaultExecutionProfile}'.`
+    );
+  }
+  if (!modelIds.has(defaultAdvisorProfile)) {
+    schemaError(
+      "defaultAdvisorProfile",
+      `references unknown model profile '${defaultAdvisorProfile}'.`
+    );
+  }
+  const optionalFallbackProfile = (key) => {
+    if (root[key] === void 0) return void 0;
+    const raw = root[key];
+    if (typeof raw !== "string") {
+      schemaError(key, "expected a string.");
+    }
+    if (!raw.trim()) return void 0;
+    if (!modelIds.has(raw)) {
+      schemaError(key, `references unknown model profile '${raw}'.`);
+    }
+    return raw;
+  };
+  const fallbackExecutionProfile = optionalFallbackProfile(
+    "fallbackExecutionProfile"
+  );
+  const fallbackAdvisorProfile = optionalFallbackProfile(
+    "fallbackAdvisorProfile"
+  );
+  const normalized = {
+    version: 1,
+    maxWorkers: root.maxWorkers,
+    defaultTimeoutSeconds,
+    persistentTimeoutSeconds,
+    defaultIdleTimeoutSeconds,
+    defaultExecutionProfile,
+    defaultAdvisorProfile,
+    persistHistory: root.persistHistory,
+    policy,
+    harnesses,
+    models
+  };
+  if (fallbackExecutionProfile !== void 0) {
+    normalized.fallbackExecutionProfile = fallbackExecutionProfile;
+  }
+  if (fallbackAdvisorProfile !== void 0) {
+    normalized.fallbackAdvisorProfile = fallbackAdvisorProfile;
+  }
+  return normalized;
+}
+function parseUserConfigJson(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`Invalid user config JSON: ${detail}`);
+  }
+  return validateUserConfig(parsed);
+}
+function collectHarnessEnvSecrets(config) {
+  const secrets = /* @__PURE__ */ new Set();
+  for (const harness of Object.values(config.harnesses)) {
+    if (!harness.env) continue;
+    for (const value of Object.values(harness.env)) {
+      if (typeof value === "string" && value.length > 0) {
+        secrets.add(value);
+      }
+    }
+  }
+  return [...secrets].sort((a, b) => b.length - a.length);
+}
+function atomicWriteFileSync(targetPath, content) {
+  const dir = path10.dirname(targetPath);
+  fs8.mkdirSync(dir, { recursive: true, mode: 448 });
+  try {
+    fs8.chmodSync(dir, 448);
+  } catch {
+  }
+  const tmpPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    fs8.writeFileSync(tmpPath, content, {
+      encoding: "utf8",
+      mode: 384,
+      flag: "wx"
+    });
+    try {
+      fs8.chmodSync(tmpPath, 384);
+    } catch {
+    }
+    fs8.renameSync(tmpPath, targetPath);
+    try {
+      fs8.chmodSync(targetPath, 384);
+    } catch {
+    }
+  } catch (error) {
+    try {
+      fs8.rmSync(tmpPath, { force: true });
+    } catch {
+    }
+    throw error;
+  }
+}
+var ConfigStore = class {
+  env;
+  configPath;
+  dataDir;
+  current;
+  lastStamp = null;
+  loadedFromFile = false;
+  lastError = null;
+  constructor(options = {}) {
+    this.env = options.env ?? process.env;
+    this.configPath = options.configPath ?? resolveConfigPath(this.env);
+    this.dataDir = options.dataDir ?? resolveDataDir(this.env);
+    this.current = defaultUserConfig(this.env);
+    this.reloadFromDisk(false);
+  }
+  getConfig() {
+    this.reloadIfChanged();
+    return cloneUserConfig(this.current);
+  }
+  get() {
+    return this.getConfig();
+  }
+  getLastError() {
+    return this.lastError;
+  }
+  hasConfigFile() {
+    return this.loadedFromFile;
+  }
+  exists() {
+    return fs8.existsSync(this.configPath);
+  }
+  reloadIfChanged() {
+    return this.reloadFromDisk(false);
+  }
+  save(config) {
+    const validated = validateUserConfig(config);
+    atomicWriteFileSync(
+      this.configPath,
+      `${JSON.stringify(validated, null, 2)}
+`
+    );
+    const snapshot = this.readSnapshot();
+    if (!snapshot) {
+      this.current = cloneUserConfig(validated);
+      this.loadedFromFile = true;
+      this.lastError = null;
+      this.lastStamp = this.readStamp();
+      return cloneUserConfig(this.current);
+    }
+    const parsed = parseUserConfigJson(snapshot.text);
+    this.current = parsed;
+    this.loadedFromFile = true;
+    this.lastError = null;
+    this.lastStamp = snapshot.stamp;
+    return cloneUserConfig(this.current);
+  }
+  reset() {
+    return this.save(defaultUserConfig(this.env));
+  }
+  reloadFromDisk(throwOnError) {
+    const quickStamp = this.readStamp();
+    if (quickStamp === this.lastStamp) return false;
+    const snapshot = this.readSnapshot();
+    const stamp = snapshot ? snapshot.stamp : "missing";
+    if (stamp === this.lastStamp) return false;
+    this.lastStamp = stamp;
+    if (!snapshot) {
+      if (this.loadedFromFile) {
+        this.current = defaultUserConfig(this.env);
+        this.loadedFromFile = false;
+        this.lastError = null;
+        return true;
+      }
+      return false;
+    }
+    try {
+      const parsed = parseUserConfigJson(snapshot.text);
+      this.current = parsed;
+      this.loadedFromFile = true;
+      this.lastError = null;
+      return true;
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      this.lastError = detail;
+      if (throwOnError) throw error;
+      return false;
+    }
+  }
+  readSnapshot() {
+    let fd = null;
+    try {
+      fd = fs8.openSync(this.configPath, "r");
+      const stat = fs8.fstatSync(fd);
+      if (!stat.isFile()) return null;
+      const text = fs8.readFileSync(fd, "utf8");
+      return { stamp: `${stat.mtimeMs}:${stat.size}`, text };
+    } catch {
+      return null;
+    } finally {
+      if (fd !== null) {
+        try {
+          fs8.closeSync(fd);
+        } catch {
+        }
+      }
+    }
+  }
+  readStamp() {
+    try {
+      const stat = fs8.statSync(this.configPath);
+      if (!stat.isFile()) return "missing";
+      return `${stat.mtimeMs}:${stat.size}`;
+    } catch {
+      return "missing";
+    }
+  }
+};
+
+// mcp-server/src/history.ts
+var HISTORY_FILENAME = "history.json";
+var MAX_HISTORY_JOBS = 50;
+var MAX_HISTORY_PROMPT_CHARS = 4e3;
+var MAX_HISTORY_OUTPUT_CHARS = 8e3;
+var MAX_HISTORY_ERROR_CHARS = 4e3;
+var MAX_HISTORY_EVENTS = 50;
+var MAX_HISTORY_EVENT_TEXT_CHARS = 1e3;
+function truncateHistoryText(text, maxChars) {
+  if (text === null || text === void 0) return null;
+  if (text.length <= maxChars) return text;
+  const suffix = "\n\u2026[truncated]";
+  return `${text.slice(0, Math.max(0, maxChars - suffix.length))}${suffix}`;
+}
+function truncateSnapshot(snapshot) {
+  return {
+    ...snapshot,
+    prompt: clipText(snapshot.prompt ?? "", MAX_HISTORY_PROMPT_CHARS),
+    final_output: truncateHistoryText(
+      snapshot.final_output,
+      MAX_HISTORY_OUTPUT_CHARS
+    ),
+    error: truncateHistoryText(snapshot.error, MAX_HISTORY_ERROR_CHARS),
+    events: snapshot.events ? snapshot.events.slice(-MAX_HISTORY_EVENTS).map((event) => ({
+      ...event,
+      text: clipText(event.text ?? "", MAX_HISTORY_EVENT_TEXT_CHARS)
+    })) : void 0
+  };
+}
+function isSnapshotLike(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value;
+  return typeof record.job_id === "string" && typeof record.backend === "string" && typeof record.model === "string" && typeof record.status === "string" && typeof record.started_at_ms === "number";
+}
+var REDACTED_SECRET = "[REDACTED]";
+function redactString(text, secrets) {
+  if (!text || secrets.length === 0) return text;
+  let result = text;
+  for (const secret of secrets) {
+    if (!secret) continue;
+    if (result.includes(secret)) {
+      result = result.split(secret).join(REDACTED_SECRET);
+    }
+  }
+  return result;
+}
+function redactValue(value, secrets) {
+  if (typeof value === "string") return redactString(value, secrets);
+  if (Array.isArray(value)) {
+    return value.map((entry) => redactValue(entry, secrets));
+  }
+  if (value && typeof value === "object") {
+    const result = {};
+    for (const [key, entry] of Object.entries(value)) {
+      result[key] = redactValue(entry, secrets);
+    }
+    return result;
+  }
+  return value;
+}
+function orderSecrets(secrets) {
+  return [...new Set(secrets.filter((secret) => secret.length > 0))].sort((a, b) => b.length - a.length);
+}
+function redactTextSecrets(text, secrets) {
+  const ordered = orderSecrets(secrets);
+  if (ordered.length === 0) return text;
+  return redactString(text, ordered);
+}
+function redactSnapshotSecrets(snapshot, secrets) {
+  const ordered = orderSecrets(secrets);
+  if (ordered.length === 0) return snapshot;
+  return redactValue(snapshot, ordered);
+}
+function snapshotRecency(snapshot) {
+  return snapshot.finished_at_ms ?? snapshot.started_at_ms;
+}
+var HistoryStore = class {
+  path;
+  maxEntries;
+  debounceMs;
+  pending = null;
+  pendingRemoved = /* @__PURE__ */ new Set();
+  timer = null;
+  isEnabled;
+  redactSecrets;
+  constructor(options) {
+    this.path = options.path;
+    this.maxEntries = Math.max(1, options.maxEntries ?? MAX_HISTORY_JOBS);
+    this.debounceMs = Math.max(0, options.debounceMs ?? 75);
+    this.isEnabled = options.isEnabled;
+    this.redactSecrets = options.redactSecrets;
+  }
+  setEnabledPredicate(fn) {
+    this.isEnabled = fn;
+  }
+  setRedactionSecretsProvider(fn) {
+    this.redactSecrets = fn;
+  }
+  secrets() {
+    try {
+      return this.redactSecrets?.() ?? [];
+    } catch {
+      return [];
+    }
+  }
+  readExisting() {
+    if (!fs9.existsSync(this.path)) return [];
+    try {
+      const text = fs9.readFileSync(this.path, "utf8");
+      const parsed = JSON.parse(text);
+      const jobs = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" && Array.isArray(parsed.jobs) ? parsed.jobs : [];
+      return jobs.filter(isSnapshotLike);
+    } catch {
+      return [];
+    }
+  }
+  load() {
+    const secrets = this.secrets();
+    return this.readExisting().sort((a, b) => snapshotRecency(b) - snapshotRecency(a)).slice(0, this.maxEntries).map(
+      (snapshot) => truncateSnapshot(redactSnapshotSecrets(snapshot, secrets))
+    );
+  }
+  schedule(snapshots, removedJobIds = []) {
+    const secrets = this.secrets();
+    this.pending = snapshots.map(
+      (snapshot) => truncateSnapshot(redactSnapshotSecrets(snapshot, secrets))
+    ).sort((a, b) => snapshotRecency(b) - snapshotRecency(a)).slice(0, this.maxEntries);
+    for (const id of removedJobIds) {
+      if (id) this.pendingRemoved.add(id);
+    }
+    for (const snapshot of this.pending) {
+      this.pendingRemoved.delete(snapshot.job_id);
+    }
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.flush();
+    }, this.debounceMs);
+    this.timer.unref?.();
+  }
+  flush() {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (!this.pending) return;
+    const pending = this.pending;
+    const removed = this.pendingRemoved;
+    this.pending = null;
+    this.pendingRemoved = /* @__PURE__ */ new Set();
+    if (this.isEnabled && !this.isEnabled()) return;
+    const secrets = this.secrets();
+    const byId = /* @__PURE__ */ new Map();
+    for (const existing of this.readExisting()) {
+      byId.set(existing.job_id, existing);
+    }
+    for (const id of removed) {
+      byId.delete(id);
+    }
+    for (const snapshot of pending) {
+      byId.set(snapshot.job_id, snapshot);
+    }
+    const jobs = [...byId.values()].map(
+      (snapshot) => truncateSnapshot(redactSnapshotSecrets(snapshot, secrets))
+    ).sort((a, b) => snapshotRecency(b) - snapshotRecency(a)).slice(0, this.maxEntries);
+    const payload = {
+      version: 1,
+      updated_at_ms: Date.now(),
+      jobs
+    };
+    try {
+      atomicWriteFileSync(this.path, `${JSON.stringify(payload)}
+`);
+    } catch {
+    }
+  }
+  clear() {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.pending = null;
+    this.pendingRemoved = /* @__PURE__ */ new Set();
+    try {
+      fs9.rmSync(this.path, { force: true });
+    } catch {
+    }
+  }
+};
+
+// mcp-server/src/usage-analytics.ts
+var VALID_RANGES = /* @__PURE__ */ new Set(["all", "24h", "7d", "30d"]);
+var INCLUSIVE_CACHE_BACKENDS = /* @__PURE__ */ new Set([
+  "codex",
+  "gemini",
+  "copilot"
+]);
+var SUBSTANTIVE_EVENT_KINDS = /* @__PURE__ */ new Set([
+  "thinking",
+  "message",
+  "tool_call"
+]);
+var MIN_TPS_WINDOW_SECONDS = 0.25;
+var MAX_LEGACY_TTFT_MS = 24 * 60 * 60 * 1e3;
+var LEGACY_FINISH_SKEW_MS = 1e3;
+var RECENT_RUNS_LIMIT = 50;
+function finiteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : void 0;
+}
+function round1(value) {
+  return Math.round(value * 10) / 10;
+}
+function round2(value) {
+  return Math.round(value * 100) / 100;
+}
+function nonNegative(value) {
+  const n = finiteNumber(value);
+  return n !== void 0 && n > 0 ? n : 0;
+}
+function isSubstantiveEventKind(kind) {
+  return typeof kind === "string" && SUBSTANTIVE_EVENT_KINDS.has(kind);
+}
+function computePromptTokens(backend, usage) {
+  if (!usage) return null;
+  const inputRaw = finiteNumber(usage.input_tokens);
+  const cacheRaw = finiteNumber(usage.cache_read_tokens);
+  if (inputRaw === void 0 && cacheRaw === void 0) return null;
+  const input = inputRaw ?? 0;
+  const cache = cacheRaw ?? 0;
+  const inclusive = typeof backend === "string" && INCLUSIVE_CACHE_BACKENDS.has(backend.toLowerCase());
+  if (cache > input) return input + cache;
+  if (inclusive) return Math.max(input, cache);
+  return input + cache;
+}
+function computeJobTotalTokens(backend, usage) {
+  if (!usage) return 0;
+  const explicitTotal = finiteNumber(usage.total_tokens);
+  if (explicitTotal !== void 0) return Math.max(0, explicitTotal);
+  const prompt = computePromptTokens(backend, usage) ?? 0;
+  const output = nonNegative(usage.output_tokens);
+  return prompt + output;
+}
+function computeCacheHitPct(backend, usage) {
+  if (!usage) return null;
+  const cacheRead = finiteNumber(usage.cache_read_tokens);
+  if (cacheRead === void 0 || cacheRead <= 0) return null;
+  const denominator = computePromptTokens(backend, usage);
+  if (denominator === null || denominator <= 0) return null;
+  const pct = cacheRead / denominator * 100;
+  return round1(Math.min(100, Math.max(0, pct)));
+}
+function isHeadTruncatedEvents(events, eventCount) {
+  if (!Array.isArray(events) || events.length === 0) return false;
+  if (eventCount !== void 0 && Number.isFinite(eventCount) && eventCount > events.length) {
+    return true;
+  }
+  const firstSeq = finiteNumber(events[0]?.seq);
+  if (firstSeq !== void 0 && firstSeq > 2) {
+    return true;
+  }
+  return false;
+}
+function findFirstSubstantiveEvent(events) {
+  if (!Array.isArray(events)) return null;
+  for (const event of events) {
+    if (!event || typeof event !== "object") continue;
+    if (!isSubstantiveEventKind(event.kind)) continue;
+    if (finiteNumber(event.ts_ms) === void 0) continue;
+    return event;
+  }
+  return null;
+}
+function computeJobTelemetry(input, nowMs) {
+  const startedAt = finiteNumber(input.started_at_ms) ?? 0;
+  const runStarted = finiteNumber(input.run_started_at_ms);
+  const rawFirstToken = finiteNumber(input.first_token_at_ms);
+  const finishedAt = finiteNumber(input.finished_at_ms);
+  let effectiveFirstToken = rawFirstToken ?? null;
+  let ttftMs = null;
+  if (rawFirstToken !== void 0) {
+    const base = runStarted ?? startedAt;
+    ttftMs = Math.max(0, Math.round(rawFirstToken - base));
+  } else if (!isHeadTruncatedEvents(input.events, input.event_count)) {
+    const event = findFirstSubstantiveEvent(input.events);
+    if (event) {
+      const eventTs = event.ts_ms;
+      const candidate = eventTs - startedAt;
+      const reasonable = candidate >= 0 && candidate <= MAX_LEGACY_TTFT_MS && (finishedAt === void 0 || eventTs <= finishedAt + LEGACY_FINISH_SKEW_MS);
+      if (reasonable) {
+        ttftMs = Math.round(candidate);
+        effectiveFirstToken = eventTs;
+      }
+    }
+  }
+  const resolvedNow = finiteNumber(nowMs) ?? finiteNumber(input.now_ms) ?? finiteNumber(input.now);
+  const endMs = finishedAt ?? resolvedNow ?? startedAt;
+  const outputTokens = finiteNumber(input.usage?.output_tokens);
+  const rawGenMs = finiteNumber(input.generation_ms);
+  const effectiveEventCount = Math.max(
+    finiteNumber(input.event_count) ?? 0,
+    Array.isArray(input.events) ? input.events.length : 0
+  );
+  const isLegacyMultiTurnPi = typeof input.backend === "string" && input.backend.toLowerCase() === "pi" && runStarted === void 0 && rawGenMs === void 0 && effectiveEventCount > 6;
+  let outputTps = null;
+  let outputWindowSeconds = null;
+  if (!isLegacyMultiTurnPi && outputTokens !== void 0 && outputTokens > 0) {
+    let windowSeconds;
+    if (rawGenMs !== void 0 && rawGenMs >= MIN_TPS_WINDOW_SECONDS * 1e3) {
+      windowSeconds = rawGenMs / 1e3;
+    } else {
+      const generationStart = effectiveFirstToken ?? runStarted ?? startedAt;
+      windowSeconds = (endMs - generationStart) / 1e3;
+    }
+    if (windowSeconds >= MIN_TPS_WINDOW_SECONDS) {
+      outputTps = round1(outputTokens / windowSeconds);
+      outputWindowSeconds = windowSeconds;
+    }
+  }
+  const cacheHitPct = computeCacheHitPct(input.backend, input.usage);
+  return {
+    ttft_ms: ttftMs,
+    output_tps: outputTps,
+    output_window_seconds: outputWindowSeconds,
+    cache_hit_pct: cacheHitPct
+  };
+}
+function createAggregate() {
+  return {
+    job_count: 0,
+    input_tokens: 0,
+    uncached_input_tokens: 0,
+    prompt_tokens: 0,
+    output_tokens: 0,
+    cache_read_tokens: 0,
+    reasoning_tokens: 0,
+    total_tokens: 0,
+    cache_numerator: 0,
+    prompt_denominator: 0,
+    ttft_sum: 0,
+    ttft_count: 0,
+    ttft_values: [],
+    tps_sum: 0,
+    tps_output_tokens_sum: 0,
+    tps_window_seconds_sum: 0,
+    tps_count: 0,
+    total_elapsed_seconds: 0
+  };
+}
+function median(values) {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return round1(sorted[mid]);
+  return round1((sorted[mid - 1] + sorted[mid]) / 2);
+}
+function aggregateCacheHitPct(agg) {
+  if (agg.cache_numerator <= 0 || agg.prompt_denominator <= 0) return null;
+  const pct = agg.cache_numerator / agg.prompt_denominator * 100;
+  return round1(Math.min(100, Math.max(0, pct)));
+}
+function normalizeRange(range) {
+  if (typeof range === "string" && VALID_RANGES.has(range)) {
+    return range;
+  }
+  return "all";
+}
+function rangeCutoff(range, now) {
+  switch (range) {
+    case "24h":
+      return now - 24 * 60 * 60 * 1e3;
+    case "7d":
+      return now - 7 * 24 * 60 * 60 * 1e3;
+    case "30d":
+      return now - 30 * 24 * 60 * 60 * 1e3;
+    case "all":
+    default:
+      return null;
+  }
+}
+function normalizeWorkdirForGroup(workdir) {
+  if (!workdir) return null;
+  const cleaned = workdir.trim();
+  if (!cleaned) return null;
+  return cleaned.replace(/\\/g, "/").toLowerCase();
+}
+function buildJobRollup(job, now) {
+  const usage = job.usage ?? null;
+  const effectiveEventCount = Math.max(
+    finiteNumber(job.event_count) ?? 0,
+    finiteNumber(job.lastSeq) ?? 0,
+    Array.isArray(job.events) ? job.events.length : 0
+  );
+  const liveGenMs = typeof job.effectiveGenerationMs === "function" ? job.effectiveGenerationMs(now) : job.generation_ms;
+  const telemetry = computeJobTelemetry(
+    {
+      backend: job.backend,
+      started_at_ms: job.started_at_ms,
+      run_started_at_ms: job.run_started_at_ms,
+      first_token_at_ms: job.first_token_at_ms,
+      generation_ms: liveGenMs,
+      finished_at_ms: job.finished_at_ms,
+      last_event_at_ms: job.last_event_at_ms,
+      event_count: effectiveEventCount > 0 ? effectiveEventCount : void 0,
+      events: job.events,
+      usage
+    },
+    now
+  );
+  const ttftMs = telemetry.ttft_ms ?? (finiteNumber(job.ttft_ms) !== void 0 ? job.ttft_ms : null);
+  const outputTps = telemetry.output_tps ?? (finiteNumber(job.output_tps) !== void 0 ? job.output_tps : null);
+  const cacheHitPct = telemetry.cache_hit_pct ?? (finiteNumber(job.cache_hit_pct) !== void 0 ? job.cache_hit_pct : null);
+  const startedAt = finiteNumber(job.started_at_ms) ?? 0;
+  const finishedAt = finiteNumber(job.finished_at_ms) ?? null;
+  const status = typeof job.status === "string" ? job.status : "queued";
+  let endForElapsed;
+  if (finishedAt !== null) {
+    endForElapsed = finishedAt;
+  } else if ((status === "done" || status === "error" || status === "cancelled") && finiteNumber(job.elapsed_seconds) !== void 0) {
+    endForElapsed = startedAt + job.elapsed_seconds * 1e3;
+  } else {
+    endForElapsed = now;
+  }
+  const elapsedSeconds = round2(
+    Math.max(0, (endForElapsed - startedAt) / 1e3)
+  );
+  const inputTokens = nonNegative(usage?.input_tokens);
+  const outputTokens = nonNegative(usage?.output_tokens);
+  const rawCacheReadTokens = nonNegative(usage?.cache_read_tokens);
+  const reasoningTokens = nonNegative(usage?.reasoning_tokens);
+  const promptTokens = computePromptTokens(job.backend, usage) ?? 0;
+  const cacheReadTokens = Math.min(promptTokens, rawCacheReadTokens);
+  const uncachedInputTokens = Math.max(0, promptTokens - cacheReadTokens);
+  const totalTokens = computeJobTotalTokens(job.backend, usage);
+  const eventLastTs = Array.isArray(job.events) && job.events.length > 0 ? finiteNumber(job.events[job.events.length - 1]?.ts_ms) : void 0;
+  const lastActivityMs = Math.max(
+    startedAt,
+    finishedAt ?? 0,
+    finiteNumber(job.last_event_at_ms) ?? 0,
+    eventLastTs ?? 0
+  );
+  const harnessId = typeof job.harness_id === "string" && job.harness_id.trim() ? job.harness_id.trim() : String(job.backend);
+  const model = typeof job.model === "string" ? job.model : "";
+  return {
+    job,
+    jobId: job.job_id,
+    label: typeof job.label === "string" ? job.label : null,
+    agentName: typeof job.agent_name === "string" ? job.agent_name : null,
+    role: job.role === "advisor" || job.role === "execution" ? job.role : null,
+    backend: String(job.backend),
+    harnessId,
+    model,
+    status,
+    startedAt,
+    finishedAt,
+    workdir: typeof job.workdir === "string" ? job.workdir : null,
+    conversationId: typeof job.conversation_id === "string" && job.conversation_id.trim() ? job.conversation_id.trim() : null,
+    conversationTitle: typeof job.conversation_title === "string" && job.conversation_title.trim() ? job.conversation_title.trim() : null,
+    lastActivityMs,
+    elapsedSeconds,
+    usage: usage ? { ...usage } : null,
+    ttftMs,
+    outputTps,
+    outputWindowSeconds: telemetry.output_window_seconds ?? null,
+    cacheHitPct,
+    inputTokens,
+    uncachedInputTokens,
+    outputTokens,
+    cacheReadTokens,
+    reasoningTokens,
+    totalTokens,
+    promptTokens
+  };
+}
+function addToAggregate(agg, rollup) {
+  agg.job_count += 1;
+  agg.input_tokens += rollup.inputTokens;
+  agg.uncached_input_tokens += rollup.uncachedInputTokens;
+  agg.prompt_tokens += rollup.promptTokens;
+  agg.output_tokens += rollup.outputTokens;
+  agg.cache_read_tokens += rollup.cacheReadTokens;
+  agg.reasoning_tokens += rollup.reasoningTokens;
+  agg.total_tokens += rollup.totalTokens;
+  agg.prompt_denominator += rollup.promptTokens;
+  agg.cache_numerator += rollup.cacheReadTokens;
+  if (rollup.ttftMs !== null) {
+    agg.ttft_sum += rollup.ttftMs;
+    agg.ttft_count += 1;
+    agg.ttft_values.push(rollup.ttftMs);
+  }
+  if (rollup.outputTps !== null) {
+    agg.tps_sum += rollup.outputTps;
+    agg.tps_count += 1;
+    if (rollup.outputWindowSeconds !== null && rollup.outputWindowSeconds >= MIN_TPS_WINDOW_SECONDS && rollup.outputTokens > 0) {
+      agg.tps_output_tokens_sum += rollup.outputTokens;
+      agg.tps_window_seconds_sum += rollup.outputWindowSeconds;
+    }
+  }
+  agg.total_elapsed_seconds += rollup.elapsedSeconds;
+}
+function aggregateThroughput(agg) {
+  if (agg.tps_window_seconds_sum >= MIN_TPS_WINDOW_SECONDS && agg.tps_output_tokens_sum > 0) {
+    return round1(agg.tps_output_tokens_sum / agg.tps_window_seconds_sum);
+  }
+  return average(agg.tps_sum, agg.tps_count);
+}
+function average(sum, count) {
+  if (count <= 0) return null;
+  return round1(sum / count);
+}
+function computeUsageAnalytics(jobs, options = {}) {
+  const now = finiteNumber(options.now_ms) ?? finiteNumber(options.now) ?? Date.now();
+  const range = normalizeRange(options.range);
+  const cutoff = rangeCutoff(range, now);
+  const conversationFilter = typeof options.conversation_id === "string" && options.conversation_id.trim() ? options.conversation_id.trim() : null;
+  const rollups = [];
+  for (const job of jobs) {
+    if (!job || typeof job !== "object") continue;
+    if (typeof job.job_id !== "string" || !job.job_id) continue;
+    const startedAt = finiteNumber(job.started_at_ms);
+    if (startedAt === void 0) continue;
+    if (cutoff !== null && startedAt < cutoff) continue;
+    if (conversationFilter !== null) {
+      const convId = typeof job.conversation_id === "string" ? job.conversation_id.trim() : null;
+      if (convId !== conversationFilter) continue;
+    }
+    rollups.push(buildJobRollup(job, now));
+  }
+  const totalsAgg = createAggregate();
+  let activeCount = 0;
+  let doneCount = 0;
+  let errorCount = 0;
+  let cancelledCount = 0;
+  for (const rollup of rollups) {
+    addToAggregate(totalsAgg, rollup);
+    if (rollup.status === "queued" || rollup.status === "running") {
+      activeCount += 1;
+    } else if (rollup.status === "done") {
+      doneCount += 1;
+    } else if (rollup.status === "error") {
+      errorCount += 1;
+    } else if (rollup.status === "cancelled") {
+      cancelledCount += 1;
+    }
+  }
+  const totals = {
+    job_count: totalsAgg.job_count,
+    active_count: activeCount,
+    done_count: doneCount,
+    error_count: errorCount,
+    cancelled_count: cancelledCount,
+    input_tokens: totalsAgg.input_tokens,
+    uncached_input_tokens: totalsAgg.uncached_input_tokens,
+    prompt_tokens: totalsAgg.prompt_tokens,
+    output_tokens: totalsAgg.output_tokens,
+    cache_read_tokens: totalsAgg.cache_read_tokens,
+    reasoning_tokens: totalsAgg.reasoning_tokens,
+    total_tokens: totalsAgg.total_tokens,
+    cache_hit_pct: aggregateCacheHitPct(totalsAgg),
+    avg_ttft_ms: average(totalsAgg.ttft_sum, totalsAgg.ttft_count),
+    median_ttft_ms: median(totalsAgg.ttft_values),
+    avg_tps: aggregateThroughput(totalsAgg),
+    tps_sample_count: totalsAgg.tps_count,
+    ttft_sample_count: totalsAgg.ttft_count,
+    total_elapsed_seconds: round2(totalsAgg.total_elapsed_seconds)
+  };
+  const modelBuckets = /* @__PURE__ */ new Map();
+  for (const rollup of rollups) {
+    const key = `${rollup.harnessId}:${rollup.model}`;
+    let bucket = modelBuckets.get(key);
+    if (!bucket) {
+      bucket = {
+        key,
+        harness_id: rollup.harnessId,
+        backend: rollup.backend,
+        model: rollup.model,
+        agg: createAggregate()
+      };
+      modelBuckets.set(key, bucket);
+    }
+    addToAggregate(bucket.agg, rollup);
+  }
+  const by_model = [...modelBuckets.values()].map((bucket) => ({
+    key: bucket.key,
+    harness_id: bucket.harness_id,
+    backend: bucket.backend,
+    model: bucket.model,
+    job_count: bucket.agg.job_count,
+    input_tokens: bucket.agg.input_tokens,
+    uncached_input_tokens: bucket.agg.uncached_input_tokens,
+    prompt_tokens: bucket.agg.prompt_tokens,
+    output_tokens: bucket.agg.output_tokens,
+    cache_read_tokens: bucket.agg.cache_read_tokens,
+    reasoning_tokens: bucket.agg.reasoning_tokens,
+    total_tokens: bucket.agg.total_tokens,
+    cache_hit_pct: aggregateCacheHitPct(bucket.agg),
+    avg_ttft_ms: average(bucket.agg.ttft_sum, bucket.agg.ttft_count),
+    avg_tps: aggregateThroughput(bucket.agg),
+    total_elapsed_seconds: round2(bucket.agg.total_elapsed_seconds)
+  })).sort((a, b) => {
+    if (b.total_tokens !== a.total_tokens) {
+      return b.total_tokens - a.total_tokens;
+    }
+    return b.job_count - a.job_count;
+  });
+  const conversationBuckets = /* @__PURE__ */ new Map();
+  for (const rollup of rollups) {
+    const normalizedWorkdir = normalizeWorkdirForGroup(rollup.workdir);
+    const groupKey = rollup.conversationId ? `conv:${rollup.conversationId}` : normalizedWorkdir ? `ws:${normalizedWorkdir}` : "unlinked";
+    let bucket = conversationBuckets.get(groupKey);
+    if (!bucket) {
+      bucket = {
+        group_key: groupKey,
+        conversation_id: rollup.conversationId,
+        conversation_title: rollup.conversationTitle,
+        workdir: rollup.workdir,
+        agg: createAggregate(),
+        exec_count: 0,
+        advisor_count: 0,
+        last_activity_ms: rollup.lastActivityMs,
+        workers: []
+      };
+      conversationBuckets.set(groupKey, bucket);
+    } else {
+      if (!bucket.conversation_id && rollup.conversationId) {
+        bucket.conversation_id = rollup.conversationId;
+      }
+      if (!bucket.conversation_title && rollup.conversationTitle) {
+        bucket.conversation_title = rollup.conversationTitle;
+      }
+      if (!bucket.workdir && rollup.workdir) {
+        bucket.workdir = rollup.workdir;
+      }
+      if (rollup.lastActivityMs > bucket.last_activity_ms) {
+        bucket.last_activity_ms = rollup.lastActivityMs;
+      }
+    }
+    if (rollup.role === "advisor") {
+      bucket.advisor_count += 1;
+    } else {
+      bucket.exec_count += 1;
+    }
+    bucket.workers.push(rollup);
+    addToAggregate(bucket.agg, rollup);
+  }
+  const by_conversation = [...conversationBuckets.values()].map((bucket) => {
+    const workers = [...bucket.workers].sort((a, b) => b.startedAt - a.startedAt).map((rollup) => ({
+      job_id: rollup.jobId,
+      agent_name: rollup.agentName,
+      label: rollup.label,
+      role: rollup.role,
+      harness_id: rollup.harnessId,
+      backend: rollup.backend,
+      model: rollup.model,
+      status: rollup.status,
+      started_at_ms: rollup.startedAt,
+      elapsed_seconds: rollup.elapsedSeconds,
+      ttft_ms: rollup.ttftMs,
+      output_tps: rollup.outputTps,
+      cache_hit_pct: rollup.cacheHitPct,
+      total_tokens: rollup.totalTokens,
+      usage: rollup.usage
+    }));
+    return {
+      group_key: bucket.group_key,
+      conversation_id: bucket.conversation_id,
+      conversation_title: bucket.conversation_title,
+      workdir: bucket.workdir,
+      job_count: bucket.agg.job_count,
+      exec_count: bucket.exec_count,
+      advisor_count: bucket.advisor_count,
+      input_tokens: bucket.agg.input_tokens,
+      uncached_input_tokens: bucket.agg.uncached_input_tokens,
+      prompt_tokens: bucket.agg.prompt_tokens,
+      output_tokens: bucket.agg.output_tokens,
+      cache_read_tokens: bucket.agg.cache_read_tokens,
+      total_tokens: bucket.agg.total_tokens,
+      cache_hit_pct: aggregateCacheHitPct(bucket.agg),
+      avg_ttft_ms: average(bucket.agg.ttft_sum, bucket.agg.ttft_count),
+      avg_tps: aggregateThroughput(bucket.agg),
+      total_elapsed_seconds: round2(bucket.agg.total_elapsed_seconds),
+      last_activity_ms: bucket.last_activity_ms,
+      workers
+    };
+  }).sort((a, b) => b.last_activity_ms - a.last_activity_ms);
+  const recent_runs = [...rollups].sort((a, b) => {
+    if (b.startedAt !== a.startedAt) return b.startedAt - a.startedAt;
+    return b.lastActivityMs - a.lastActivityMs;
+  }).slice(0, RECENT_RUNS_LIMIT).map((rollup) => ({
+    job_id: rollup.jobId,
+    agent_name: rollup.agentName,
+    label: rollup.label,
+    role: rollup.role,
+    harness_id: rollup.harnessId,
+    backend: rollup.backend,
+    model: rollup.model,
+    status: rollup.status,
+    started_at_ms: rollup.startedAt,
+    elapsed_seconds: rollup.elapsedSeconds,
+    ttft_ms: rollup.ttftMs,
+    output_tps: rollup.outputTps,
+    cache_hit_pct: rollup.cacheHitPct,
+    total_tokens: rollup.totalTokens,
+    usage: rollup.usage,
+    conversation_id: rollup.conversationId,
+    conversation_title: rollup.conversationTitle
+  }));
+  return {
+    range,
+    generated_at_ms: now,
+    totals,
+    by_model,
+    by_conversation,
+    recent_runs
+  };
+}
+
+// mcp-server/src/jobs.ts
+var MAX_PENDING_FOLLOWUPS = 10;
+function isTerminalStatus(status) {
+  return status === "done" || status === "error" || status === "cancelled";
+}
+var USAGE_TOKEN_KEYS = [
+  "input_tokens",
+  "output_tokens",
+  "cache_read_tokens",
+  "reasoning_tokens"
+];
+function usageComponentsTotal(usage) {
+  if (!usage) return 0;
+  return Math.max(0, usage.input_tokens ?? 0) + Math.max(0, usage.cache_read_tokens ?? 0) + Math.max(0, usage.output_tokens ?? 0);
+}
+function addUsageTotals(base, extra) {
+  if (!base && !extra) return null;
+  const result = { ...base ?? {} };
+  for (const key of USAGE_TOKEN_KEYS) {
+    const extraValue = extra?.[key];
+    if (typeof extraValue === "number" && Number.isFinite(extraValue)) {
+      result[key] = Math.max(0, result[key] ?? 0) + Math.max(0, extraValue);
+    }
+  }
+  const baseTotal = base?.total_tokens;
+  const extraTotal = extra?.total_tokens;
+  if (baseTotal !== void 0 || extraTotal !== void 0) {
+    const baseEffective = baseTotal !== void 0 ? Math.max(0, baseTotal) : usageComponentsTotal(base);
+    const extraEffective = extraTotal !== void 0 ? Math.max(0, extraTotal) : usageComponentsTotal(extra);
+    result.total_tokens = baseEffective + extraEffective;
+  }
+  return result;
+}
+function makeActivity(title, text) {
+  const cleanTitle = singleLine(title) || "event";
+  const cleanText = singleLine(text);
+  const combined = cleanText ? `${cleanTitle}: ${cleanText}` : cleanTitle;
+  if (combined.length <= MAX_ACTIVITY_CHARS) return combined;
+  return `${combined.slice(0, MAX_ACTIVITY_CHARS - 1)}\u2026`;
+}
+var Job = class {
+  job_id;
+  prompt;
+  label;
+  backend;
+  harness_id;
+  model;
+  reasoning_effort;
+  workdir;
+  order;
+  worktree;
+  _status = "queued";
+  session_id = null;
+  started_at_ms;
+  finished_at_ms = null;
+  run_started_at_ms = null;
+  first_token_at_ms = null;
+  generation_ms = null;
+  genSpanStartMs = null;
+  final_output = null;
+  error = null;
+  exit_code = null;
+  usage = null;
+  committedUsage = null;
+  currentAttemptUsage = null;
+  from_history = false;
+  events = [];
+  lastSeq = 0;
+  last_activity = "queued";
+  last_event_at_ms;
+  fallback_used = false;
+  fallback_from = null;
+  context_files;
+  conversation_id = null;
+  conversation_title = null;
+  role = null;
+  agent_name = null;
+  child = null;
+  cancelled = false;
+  pendingFollowups = [];
+  steered_to_job_id = null;
+  steered_from_job_id = null;
+  originSandbox;
+  originWorktreeFlag;
+  done;
+  resolveDoneFn;
+  now;
+  onSession;
+  cancelController = new AbortController();
+  constructor(params) {
+    this.job_id = params.job_id;
+    this.prompt = params.prompt;
+    this.label = params.label;
+    this.backend = params.backend;
+    this.harness_id = params.harness_id ?? params.backend;
+    this.model = params.model;
+    this.reasoning_effort = params.reasoning_effort;
+    this.workdir = params.workdir;
+    this.worktree = params.worktree;
+    this.order = params.order;
+    this.now = params.now;
+    this.onSession = params.onSession;
+    this.started_at_ms = params.started_at_ms ?? params.now();
+    this.last_event_at_ms = this.started_at_ms;
+    if (params.context_files !== void 0) {
+      this.context_files = [...params.context_files];
+    }
+    this.conversation_id = params.conversation_id?.trim() || null;
+    this.conversation_title = params.conversation_title?.trim() || null;
+    this.role = params.role ?? null;
+    this.agent_name = params.agent_name?.trim() || null;
+    this.from_history = params.from_history === true;
+    this.originSandbox = params.originSandbox;
+    this.originWorktreeFlag = params.originWorktreeFlag;
+    this.done = new Promise((resolve) => {
+      this.resolveDoneFn = resolve;
+    });
+  }
+  get status() {
+    return this._status;
+  }
+  set status(value) {
+    if (value === "running" && this.run_started_at_ms === null && !this.from_history) {
+      this.run_started_at_ms = this.now();
+    }
+    if (isTerminalStatus(value)) {
+      this.markGenerationEnd();
+    }
+    this._status = value;
+  }
+  resolveDone() {
+    this.resolveDoneFn();
+  }
+  get cancelSignal() {
+    return this.cancelController.signal;
+  }
+  abort() {
+    if (!this.cancelController.signal.aborted) {
+      this.cancelController.abort();
+    }
+  }
+  addEvent(kind, title, text) {
+    const safeTitle = title || kind;
+    const clipped = clipText(text ?? "", MAX_EVENT_TEXT_CHARS);
+    this.lastSeq += 1;
+    const now = this.now();
+    const event = {
+      seq: this.lastSeq,
+      ts_ms: now,
+      kind,
+      title: safeTitle,
+      text: clipped
+    };
+    this.events.push(event);
+    if (this.events.length > MAX_EVENTS_PER_JOB) {
+      this.events.splice(0, this.events.length - MAX_EVENTS_PER_JOB);
+    }
+    if (this.status === "running" && this.first_token_at_ms === null && isSubstantiveEventKind(kind)) {
+      this.first_token_at_ms = now;
+    }
+    this.last_activity = makeActivity(safeTitle, clipped);
+    this.last_event_at_ms = now;
+  }
+  updateActivity(text) {
+    this.last_event_at_ms = this.now();
+    const clean = singleLine(text);
+    if (!clean) return;
+    this.last_activity = clean.length <= MAX_ACTIVITY_CHARS ? clean : `${clean.slice(0, MAX_ACTIVITY_CHARS - 1)}\u2026`;
+  }
+  setSessionId(sessionId) {
+    const id = sessionId.trim();
+    if (!id || id === this.session_id) return;
+    this.session_id = id;
+    this.onSession?.(id);
+  }
+  setUsage(usage) {
+    if (!usage) return;
+    this.currentAttemptUsage = { ...usage };
+    this.usage = addUsageTotals(this.committedUsage, this.currentAttemptUsage);
+  }
+  beginNewAttempt(now) {
+    this.markGenerationEnd();
+    if (this.usage) {
+      this.committedUsage = { ...this.usage };
+    }
+    this.currentAttemptUsage = null;
+    this.first_token_at_ms = null;
+    this.generation_ms = null;
+    this.genSpanStartMs = null;
+    this.run_started_at_ms = now;
+  }
+  markFirstToken() {
+    if (this._status !== "running") return;
+    if (this.first_token_at_ms === null) {
+      this.first_token_at_ms = this.now();
+    }
+    this.markGenerationStart();
+  }
+  markGenerationStart() {
+    if (this._status !== "running") return;
+    if (this.genSpanStartMs === null) {
+      this.genSpanStartMs = this.now();
+    }
+  }
+  markGenerationEnd() {
+    if (this.genSpanStartMs === null) return;
+    const elapsed = Math.max(0, this.now() - this.genSpanStartMs);
+    this.generation_ms = (this.generation_ms ?? 0) + elapsed;
+    this.genSpanStartMs = null;
+  }
+  effectiveGenerationMs(now = this.now()) {
+    const active = this.genSpanStartMs !== null && !isTerminalStatus(this._status) ? Math.max(0, now - this.genSpanStartMs) : 0;
+    const total = (this.generation_ms ?? 0) + active;
+    return total > 0 ? Math.round(total) : null;
+  }
+  setChild(child) {
+    this.child = child;
+  }
+  queueFollowup(followup) {
+    if (this.pendingFollowups.length >= MAX_PENDING_FOLLOWUPS) {
+      throw new Error(
+        `Job ${this.job_id} already has ${MAX_PENDING_FOLLOWUPS} queued follow-ups. Wait for the current turn to finish before queueing more.`
+      );
+    }
+    this.pendingFollowups.push(followup);
+    const preview = singleLine(followup.prompt).slice(0, PROMPT_PREVIEW_CHARS);
+    this.addEvent(
+      "status",
+      "Follow-up queued",
+      `Queued follow-up: ${preview}`
+    );
+  }
+  summary(now = this.now()) {
+    const endMs = this.finished_at_ms ?? now;
+    const elapsedSeconds = Math.max(0, (endMs - this.started_at_ms) / 1e3);
+    const genMs = this.effectiveGenerationMs(now);
+    const telemetry = computeJobTelemetry(
+      {
+        backend: this.backend,
+        started_at_ms: this.started_at_ms,
+        run_started_at_ms: this.run_started_at_ms,
+        first_token_at_ms: this.first_token_at_ms,
+        generation_ms: genMs,
+        finished_at_ms: this.finished_at_ms,
+        event_count: Math.max(this.lastSeq, this.events.length),
+        events: this.events,
+        usage: this.usage
+      },
+      now
+    );
+    return {
+      job_id: this.job_id,
+      label: this.label,
+      backend: this.backend,
+      harness_id: this.harness_id,
+      model: this.model,
+      reasoning_effort: this.reasoning_effort,
+      status: this.status,
+      workdir: this.workdir,
+      worktree: this.worktree,
+      session_id: this.session_id,
+      prompt_preview: this.prompt.slice(0, PROMPT_PREVIEW_CHARS),
+      started_at_ms: this.started_at_ms,
+      finished_at_ms: this.finished_at_ms,
+      elapsed_seconds: Math.round(elapsedSeconds * 100) / 100,
+      event_count: this.events.length,
+      last_activity: this.last_activity,
+      last_event_at_ms: this.last_event_at_ms,
+      idle_seconds: isTerminalStatus(this.status) ? 0 : Math.max(0, Math.round((now - this.last_event_at_ms) / 1e3)),
+      usage: this.usage ? { ...this.usage } : null,
+      from_history: this.from_history,
+      pending_followups: this.pendingFollowups.length,
+      steered_to_job_id: this.steered_to_job_id,
+      steered_from_job_id: this.steered_from_job_id,
+      fallback_used: this.fallback_used,
+      fallback_from: this.fallback_from,
+      conversation_id: this.conversation_id,
+      conversation_title: this.conversation_title,
+      role: this.role,
+      agent_name: this.agent_name,
+      run_started_at_ms: this.run_started_at_ms,
+      first_token_at_ms: this.first_token_at_ms,
+      generation_ms: genMs,
+      ttft_ms: telemetry.ttft_ms,
+      output_tps: telemetry.output_tps,
+      cache_hit_pct: telemetry.cache_hit_pct
+    };
+  }
+  detail(now = this.now()) {
+    const detail = {
+      ...this.summary(now),
+      prompt: this.prompt,
+      final_output: this.final_output,
+      error: this.error
+    };
+    if (this.context_files !== void 0) {
+      detail.context_files = [...this.context_files];
+    }
+    return detail;
+  }
+  historySnapshot() {
+    return {
+      job_id: this.job_id,
+      label: this.label,
+      backend: this.backend,
+      harness_id: this.harness_id,
+      model: this.model,
+      reasoning_effort: this.reasoning_effort,
+      status: this.status,
+      workdir: this.workdir,
+      worktree: this.worktree,
+      session_id: this.session_id,
+      prompt_preview: this.prompt.slice(0, PROMPT_PREVIEW_CHARS),
+      started_at_ms: this.started_at_ms,
+      finished_at_ms: this.finished_at_ms,
+      elapsed_seconds: this.summary().elapsed_seconds,
+      event_count: this.events.length,
+      last_activity: this.last_activity,
+      usage: this.usage ? { ...this.usage } : null,
+      prompt: this.prompt,
+      final_output: this.final_output,
+      error: this.error,
+      events: this.events.map((event) => ({ ...event })),
+      pending_followups: this.pendingFollowups.length,
+      steered_to_job_id: this.steered_to_job_id,
+      steered_from_job_id: this.steered_from_job_id,
+      last_event_at_ms: this.last_event_at_ms,
+      fallback_used: this.fallback_used,
+      fallback_from: this.fallback_from,
+      ...this.context_files !== void 0 ? { context_files: [...this.context_files] } : {},
+      ...this.conversation_id !== null ? { conversation_id: this.conversation_id } : {},
+      ...this.conversation_title !== null ? { conversation_title: this.conversation_title } : {},
+      ...this.role !== null ? { role: this.role } : {},
+      ...this.agent_name !== null ? { agent_name: this.agent_name } : {},
+      ...this.originSandbox !== void 0 ? { origin_sandbox: this.originSandbox } : {},
+      run_started_at_ms: this.run_started_at_ms,
+      first_token_at_ms: this.first_token_at_ms,
+      ...this.effectiveGenerationMs() !== null ? { generation_ms: this.effectiveGenerationMs() } : {}
+    };
+  }
+};
+function hydrateHistoryJob(job, snapshot) {
+  job.status = snapshot.status;
+  job.finished_at_ms = snapshot.finished_at_ms ?? null;
+  job.final_output = snapshot.final_output ?? null;
+  job.error = snapshot.error ?? null;
+  job.session_id = snapshot.session_id ?? null;
+  job.usage = snapshot.usage ? { ...snapshot.usage } : null;
+  job.steered_to_job_id = snapshot.steered_to_job_id ?? null;
+  job.steered_from_job_id = snapshot.steered_from_job_id ?? null;
+  job.last_activity = snapshot.last_activity ?? "Restored from history";
+  job.last_event_at_ms = typeof snapshot.last_event_at_ms === "number" ? snapshot.last_event_at_ms : snapshot.finished_at_ms ?? snapshot.started_at_ms;
+  job.fallback_used = snapshot.fallback_used === true;
+  job.fallback_from = typeof snapshot.fallback_from === "string" ? snapshot.fallback_from : null;
+  job.run_started_at_ms = typeof snapshot.run_started_at_ms === "number" ? snapshot.run_started_at_ms : null;
+  job.first_token_at_ms = typeof snapshot.first_token_at_ms === "number" ? snapshot.first_token_at_ms : null;
+  job.generation_ms = typeof snapshot.generation_ms === "number" && snapshot.generation_ms > 0 ? snapshot.generation_ms : null;
+  if (Array.isArray(snapshot.events)) {
+    job.events = snapshot.events.map((event) => ({ ...event }));
+    job.lastSeq = job.events.reduce(
+      (max, event) => Math.max(max, event.seq ?? 0),
+      0
+    );
+  }
+}
+var JobManager = class {
+  jobs = /* @__PURE__ */ new Map();
+  semaphore;
+  sessions;
+  maxWorkers;
+  maxStoredJobs;
+  history;
+  maxHistoryJobs;
+  now;
+  env;
+  isHistoryEnabled;
+  redactSecrets;
+  activeRuns = /* @__PURE__ */ new Map();
+  orderCounter = 0;
+  onJobTerminal;
+  shuttingDown = false;
+  constructor(options = {}) {
+    this.env = options.env ?? process.env;
+    this.maxWorkers = options.maxWorkers ?? getMaxWorkers(this.env);
+    this.semaphore = new Semaphore(this.maxWorkers);
+    this.sessions = options.sessions ?? new SessionStore();
+    this.maxStoredJobs = Math.max(1, options.maxStoredJobs ?? MAX_STORED_JOBS);
+    this.now = options.now ?? (() => Date.now());
+    this.history = options.history;
+    this.isHistoryEnabled = options.isHistoryEnabled;
+    this.redactSecrets = options.redactSecrets;
+    if (this.history && this.isHistoryEnabled) {
+      this.history.setEnabledPredicate(this.isHistoryEnabled);
+    }
+    this.maxHistoryJobs = Math.max(1, options.maxHistoryJobs ?? MAX_HISTORY_JOBS);
+    this.onJobTerminal = options.onJobTerminal;
+  }
+  setJobTerminalHandler(fn) {
+    this.onJobTerminal = fn;
+  }
+  isShuttingDown() {
+    return this.shuttingDown;
+  }
+  queueFollowup(job, followup) {
+    job.queueFollowup(followup);
+  }
+  attachHistory(history, isEnabled) {
+    this.history = history;
+    this.isHistoryEnabled = isEnabled;
+    if (isEnabled) {
+      history.setEnabledPredicate(isEnabled);
+    }
+  }
+  setRedactionSecretsProvider(fn) {
+    this.redactSecrets = fn;
+  }
+  get size() {
+    return this.jobs.size;
+  }
+  nowMs() {
+    return this.now();
+  }
+  get(jobId) {
+    return this.jobs.get(jobId);
+  }
+  isJobActive(jobId) {
+    return this.activeRuns.has(jobId);
+  }
+  listSummaries(now = this.now()) {
+    return [...this.jobs.values()].sort((a, b) => b.order - a.order).map((job) => job.summary(now));
+  }
+  createJob(params, options) {
+    const protectedSet = options?.protectJobIds ? new Set(options.protectJobIds) : void 0;
+    this.pruneForNewJob(protectedSet);
+    const jobId = randomBytes2(6).toString("hex");
+    const order = ++this.orderCounter;
+    const job = new Job({
+      job_id: jobId,
+      prompt: params.prompt,
+      label: params.label,
+      backend: params.backend,
+      harness_id: params.harness_id ?? params.backend,
+      model: params.model,
+      reasoning_effort: params.reasoning_effort,
+      workdir: params.workdir,
+      worktree: params.worktree ?? null,
+      order,
+      now: this.now,
+      originSandbox: params.originSandbox,
+      originWorktreeFlag: params.originWorktreeFlag,
+      context_files: params.context_files,
+      conversation_id: params.conversation_id ?? null,
+      conversation_title: params.conversation_title ?? null,
+      role: params.role ?? null,
+      agent_name: params.agent_name ?? null,
+      onSession: (sessionId) => {
+        this.sessions.set(sessionId, {
+          backend: job.backend,
+          model: job.model,
+          harness_id: job.harness_id,
+          sandbox: job.originSandbox,
+          role: job.role,
+          worktree: job.worktree,
+          agent_name: job.agent_name
+        });
+      }
+    });
+    const effortNote = job.reasoning_effort ? ` \xB7 ${job.reasoning_effort}` : "";
+    job.addEvent(
+      "status",
+      "Queued",
+      `Waiting for a worker slot (${job.backend} \xB7 ${job.model}${effortNote}).`
+    );
+    this.jobs.set(jobId, job);
+    return job;
+  }
+  loadHistory(snapshots) {
+    if (snapshots.length === 0) return 0;
+    const ordered = [...snapshots].sort((a, b) => {
+      const aTime = a.finished_at_ms ?? a.started_at_ms;
+      const bTime = b.finished_at_ms ?? b.started_at_ms;
+      return aTime - bTime;
+    });
+    let loaded = 0;
+    for (const snapshot of ordered) {
+      if (this.jobs.has(snapshot.job_id)) continue;
+      if (this.jobs.size >= this.maxStoredJobs) break;
+      const job = new Job({
+        job_id: snapshot.job_id,
+        prompt: snapshot.prompt ?? "",
+        label: snapshot.label ?? null,
+        backend: snapshot.backend,
+        harness_id: snapshot.harness_id ?? snapshot.backend,
+        model: snapshot.model,
+        reasoning_effort: snapshot.reasoning_effort ?? null,
+        workdir: snapshot.workdir ?? null,
+        worktree: snapshot.worktree ?? null,
+        order: ++this.orderCounter,
+        now: this.now,
+        started_at_ms: snapshot.started_at_ms,
+        from_history: true,
+        context_files: Array.isArray(snapshot.context_files) ? snapshot.context_files.filter(
+          (entry) => typeof entry === "string"
+        ) : void 0,
+        conversation_id: typeof snapshot.conversation_id === "string" ? snapshot.conversation_id : null,
+        conversation_title: typeof snapshot.conversation_title === "string" ? snapshot.conversation_title : null,
+        role: snapshot.role === "execution" || snapshot.role === "advisor" ? snapshot.role : null,
+        agent_name: typeof snapshot.agent_name === "string" ? snapshot.agent_name : null,
+        originSandbox: snapshot.origin_sandbox
+      });
+      hydrateHistoryJob(job, snapshot);
+      job.resolveDone();
+      this.jobs.set(job.job_id, job);
+      if (job.session_id) {
+        this.sessions.set(job.session_id, {
+          backend: job.backend,
+          model: job.model,
+          harness_id: job.harness_id,
+          sandbox: job.originSandbox,
+          role: job.role,
+          worktree: job.worktree,
+          agent_name: job.agent_name
+        });
+      }
+      loaded += 1;
+    }
+    return loaded;
+  }
+  exportHistorySnapshots(limit = this.maxHistoryJobs) {
+    const secrets = this.redactSecrets?.() ?? [];
+    return [...this.jobs.values()].filter((job) => isTerminalStatus(job.status)).sort((a, b) => {
+      const aFinished = a.finished_at_ms ?? a.started_at_ms;
+      const bFinished = b.finished_at_ms ?? b.started_at_ms;
+      return bFinished - aFinished;
+    }).slice(0, this.maxHistoryJobs).map((job) => redactSnapshotSecrets(job.historySnapshot(), secrets)).slice(0, Math.max(1, limit));
+  }
+  persistHistorySoon(removedJobIds = []) {
+    if (!this.history) return;
+    if (this.isHistoryEnabled && !this.isHistoryEnabled()) return;
+    this.history.schedule(
+      this.exportHistorySnapshots(),
+      removedJobIds
+    );
+  }
+  flushHistory() {
+    this.history?.flush();
+  }
+  startJob(job, prep) {
+    const shutdownReason = "Interrupted by server shutdown / reload.";
+    if (this.shuttingDown) {
+      this.cancelForShutdown(job, shutdownReason);
+      return Promise.resolve();
+    }
+    const run = (async () => {
+      let release = null;
+      try {
+        release = await this.semaphore.acquire(job.cancelSignal);
+        if (this.shuttingDown) {
+          this.cancelForShutdown(job, shutdownReason);
+          return;
+        }
+        if (job.status !== "queued" || job.cancelled) return;
+        if (prep.prepareWorkspace) {
+          const workspace = prep.prepareWorkspace();
+          prep.worktree = workspace.worktree;
+          prep.cwd = workspace.cwd;
+          job.worktree = workspace.worktree;
+          if (job.cancelled || job.status === "cancelled" || this.shuttingDown) {
+            if (workspace.worktree) {
+              removeTempWorktree(workspace.worktree);
+              job.worktree = null;
+            }
+            return;
+          }
+        }
+        job.status = "running";
+        const effortNote = prep.reasoning_effort ? ` \xB7 effort ${prep.reasoning_effort}` : "";
+        job.addEvent(
+          "status",
+          "Started",
+          `Running ${prep.backend} worker (${prep.model}${effortNote}).`
+        );
+        let activePrep = prep;
+        let outcome = await runPreparedJob(job, activePrep, this.env);
+        const maxRetries = Math.max(
+          0,
+          Math.min(3, prep.maxRetries ?? (prep.fallbackPrep ? 1 : 0))
+        );
+        for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
+          if (outcome.isError !== true || job.cancelled || this.shuttingDown) {
+            break;
+          }
+          if (job.child) {
+            await waitForChildExit(job.child, 3e3);
+          }
+          if (job.cancelled || this.shuttingDown) return;
+          if (!job.fallback_used && prep.fallbackPrep) {
+            let nextPrep = null;
+            try {
+              nextPrep = prep.fallbackPrep(job.worktree);
+            } catch {
+              nextPrep = null;
+            }
+            if (nextPrep) {
+              if (job.worktree) {
+                nextPrep.worktree = job.worktree;
+                nextPrep.cwd = job.worktree;
+              }
+              const fallbackFrom = `${job.harness_id} \xB7 ${job.model}`;
+              job.fallback_used = true;
+              job.fallback_from = fallbackFrom;
+              job.backend = nextPrep.backend;
+              job.harness_id = nextPrep.harness_id;
+              job.model = nextPrep.model;
+              job.reasoning_effort = nextPrep.reasoning_effort;
+              job.session_id = null;
+              job.addEvent(
+                "status",
+                "Fallback triggered",
+                `Primary worker (${fallbackFrom}) failed: ${outcome.error ?? "Worker failed."}. Falling back to ${nextPrep.harness_id} \xB7 ${nextPrep.model}.`
+              );
+              job.beginNewAttempt(this.now());
+              activePrep = nextPrep;
+              outcome = await runPreparedJob(job, activePrep, this.env);
+              if (job.status === "cancelled") return;
+              continue;
+            }
+          }
+          if (prep.useWorktree && !job.worktree) {
+            break;
+          }
+          job.session_id = null;
+          job.addEvent(
+            "status",
+            `Retry ${attempt}/${maxRetries}`,
+            `Worker (${job.harness_id} \xB7 ${job.model}) failed: ${outcome.error ?? "Worker failed."}. Retrying (${attempt}/${maxRetries})\u2026`
+          );
+          job.beginNewAttempt(this.now());
+          outcome = await runPreparedJob(job, activePrep, this.env);
+          if (job.status === "cancelled") return;
+        }
+        if (job.status === "cancelled") return;
+        this.finishJob(job, outcome);
+        this.notifyJobTerminal(job);
+      } catch (error) {
+        if (job.status === "cancelled" || job.cancelled) return;
+        const message = errorMessage(error);
+        job.addEvent("error", "Worker error", message);
+        this.finishJob(job, {
+          finalOutput: job.final_output,
+          error: message,
+          isError: true,
+          exitCode: null
+        });
+        this.notifyJobTerminal(job);
+      } finally {
+        release?.();
+        job.resolveDone();
+      }
+    })();
+    this.activeRuns.set(job.job_id, run);
+    void run.then(
+      () => {
+        if (this.activeRuns.get(job.job_id) === run) {
+          this.activeRuns.delete(job.job_id);
+        }
+      },
+      () => {
+        if (this.activeRuns.get(job.job_id) === run) {
+          this.activeRuns.delete(job.job_id);
+        }
+      }
+    );
+    return run;
+  }
+  cancelJob(job, reason) {
+    if (isTerminalStatus(job.status)) {
+      return { cancelled: false, status: job.status };
+    }
+    const normalizedReason = reason?.trim() || "Cancelled by user.";
+    job.cancelled = true;
+    job.pendingFollowups = [];
+    job.abort();
+    job.status = "cancelled";
+    job.finished_at_ms = this.now();
+    job.error = job.error ?? normalizedReason;
+    job.addEvent("status", "Cancelled", normalizedReason);
+    const child = job.child;
+    if (child) terminateChild(child);
+    this.persistHistorySoon();
+    const hasLiveChild = Boolean(child) && child.exitCode === null && child.signalCode === null;
+    if (!this.activeRuns.has(job.job_id) || !hasLiveChild) {
+      job.resolveDone();
+    }
+    return { cancelled: true, status: "cancelled" };
+  }
+  isWorktreeReferencedByAnyJob(worktreePath) {
+    const needle = worktreePath.toLowerCase();
+    for (const job of this.jobs.values()) {
+      if (job.worktree && job.worktree.toLowerCase() === needle) {
+        return true;
+      }
+    }
+    return false;
+  }
+  clearFinished() {
+    let removed = 0;
+    const removedIds = [];
+    const candidateWorktrees = [];
+    for (const [jobId, job] of this.jobs) {
+      if (isTerminalStatus(job.status) && !this.activeRuns.has(jobId)) {
+        if (job.worktree) candidateWorktrees.push(job.worktree);
+        this.jobs.delete(jobId);
+        removedIds.push(jobId);
+        removed += 1;
+      }
+    }
+    for (const wt of candidateWorktrees) {
+      if (!this.isWorktreeReferencedByAnyJob(wt)) {
+        removeTempWorktree(wt);
+      }
+    }
+    if (removed > 0) this.persistHistorySoon(removedIds);
+    return removed;
+  }
+  async awaitJobSettled(jobId, timeoutMs = 4e3) {
+    const boundedMs = Math.max(0, timeoutMs);
+    const job = this.jobs.get(jobId);
+    const active = this.activeRuns.get(jobId);
+    const initialChild = job?.child ?? null;
+    const tasks = [];
+    if (active) {
+      tasks.push(active.then(() => void 0, () => void 0));
+    }
+    if (initialChild) {
+      tasks.push(waitForChildExit(initialChild, boundedMs));
+    }
+    if (tasks.length > 0) {
+      let timedOut = false;
+      await new Promise((resolve) => {
+        let settled = false;
+        const finish = (didTimeout) => {
+          if (settled) return;
+          settled = true;
+          timedOut = didTimeout;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => finish(true), boundedMs);
+        timer.unref?.();
+        void Promise.all(tasks).then(
+          () => finish(false),
+          () => finish(false)
+        );
+      });
+      if (timedOut) return false;
+    }
+    const child = job?.child ?? initialChild;
+    if (!child) return true;
+    return child.exitCode !== null || child.signalCode !== null;
+  }
+  cancelForShutdown(job, reason) {
+    if (isTerminalStatus(job.status)) return;
+    job.cancelled = true;
+    job.pendingFollowups = [];
+    job.abort();
+    job.status = "cancelled";
+    job.finished_at_ms = this.now();
+    job.error = job.error ?? reason;
+    job.addEvent("status", "Shutdown", reason);
+    job.resolveDone();
+    if (job.child) terminateChild(job.child);
+  }
+  shutdown() {
+    const reason = "Interrupted by server shutdown / reload.";
+    this.shuttingDown = true;
+    for (const job of this.jobs.values()) {
+      job.pendingFollowups = [];
+    }
+    for (const job of this.jobs.values()) {
+      this.cancelForShutdown(job, reason);
+    }
+  }
+  async shutdownAndWait(timeoutMs = 2500) {
+    const activeRuns = [...this.activeRuns.values()];
+    const children = [];
+    for (const job of this.jobs.values()) {
+      if (job.child) children.push(job.child);
+    }
+    this.shutdown();
+    this.flushHistory();
+    const live = children.filter(
+      (child) => child.exitCode === null && child.signalCode === null
+    );
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    const tasks = [
+      ...activeRuns.map((run) => run.then(() => void 0, () => void 0)),
+      ...live.map(
+        (child) => waitForChildExit(child, Math.max(0, deadline - Date.now()))
+      )
+    ];
+    if (tasks.length === 0) return;
+    const boundedMs = Math.max(0, timeoutMs);
+    await new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, boundedMs);
+      timer.unref?.();
+      void Promise.all(tasks).then(finish, finish);
+    });
+  }
+  notifyJobTerminal(job) {
+    if (this.shuttingDown) return;
+    if (job.status !== "done" && job.status !== "error") return;
+    if (job.pendingFollowups.length === 0) return;
+    try {
+      this.onJobTerminal?.(job);
+    } catch (error) {
+      job.pendingFollowups = [];
+      job.addEvent(
+        "error",
+        "Follow-up skipped",
+        `Queued follow-up skipped: ${errorMessage(error)}`
+      );
+    }
+  }
+  finishJob(job, outcome) {
+    if (job.status === "cancelled") return;
+    job.finished_at_ms = this.now();
+    job.final_output = outcome.finalOutput;
+    job.exit_code = outcome.exitCode;
+    if (outcome.isError) {
+      job.status = "error";
+      job.error = outcome.error || outcome.finalOutput || "Worker failed.";
+      job.addEvent("status", "Failed", job.error);
+    } else {
+      job.status = "done";
+      job.error = null;
+      const elapsed = job.summary().elapsed_seconds;
+      job.addEvent("status", "Completed", `Completed in ${elapsed}s.`);
+    }
+    this.persistHistorySoon();
+  }
+  collectProtectedChainIds(extra) {
+    const protectedIds = new Set(extra);
+    for (const job of this.jobs.values()) {
+      if (!isTerminalStatus(job.status) || this.activeRuns.has(job.job_id)) {
+        let cursor = job;
+        let hops = 0;
+        while (cursor && hops < 64) {
+          protectedIds.add(cursor.job_id);
+          cursor = cursor.steered_from_job_id ? this.jobs.get(cursor.steered_from_job_id) : void 0;
+          hops += 1;
+        }
+      }
+    }
+    return protectedIds;
+  }
+  pruneForNewJob(extraProtected) {
+    if (this.jobs.size < this.maxStoredJobs) return;
+    const protectedIds = this.collectProtectedChainIds(extraProtected);
+    const finished = [...this.jobs.values()].filter(
+      (job) => isTerminalStatus(job.status) && !this.activeRuns.has(job.job_id) && !protectedIds.has(job.job_id)
+    ).sort((a, b) => {
+      const aFinished = a.finished_at_ms ?? a.started_at_ms;
+      const bFinished = b.finished_at_ms ?? b.started_at_ms;
+      return aFinished - bFinished;
+    });
+    const prunedWorktrees = [];
+    for (const job of finished) {
+      if (this.jobs.size < this.maxStoredJobs) break;
+      if (job.worktree) prunedWorktrees.push(job.worktree);
+      this.jobs.delete(job.job_id);
+    }
+    for (const wt of prunedWorktrees) {
+      if (!this.isWorktreeReferencedByAnyJob(wt)) {
+        removeTempWorktree(wt);
+      }
+    }
+    if (this.jobs.size >= this.maxStoredJobs) {
+      throw new Error(
+        "Job queue is full. Wait for a job to finish before retrying."
+      );
+    }
+  }
+};
+
+// mcp-server/src/exec.ts
+import fs10 from "node:fs";
+import path11 from "node:path";
+function optionString(args, key) {
+  const value = args[key];
+  return typeof value === "string" ? value.trim() : "";
+}
+var MAX_CONTEXT_FILES = 32;
+function normalizeForPathCompare(value) {
+  const normalized = path11.normalize(value);
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+function isStrictlyInsidePath(root, target) {
+  const rel = path11.relative(
+    normalizeForPathCompare(root),
+    normalizeForPathCompare(target)
+  );
+  if (!rel || rel === ".") return false;
+  if (rel === ".." || rel.startsWith(`..${path11.sep}`) || path11.isAbsolute(rel)) {
+    return false;
+  }
+  return true;
+}
+function formatContextFileSize(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  return `${(mb / 1024).toFixed(1)} GB`;
+}
+function resolveContextFiles(workdir, rawFiles) {
+  if (rawFiles === void 0 || rawFiles === null) {
+    return { relativePaths: [], header: "" };
+  }
+  if (!Array.isArray(rawFiles)) {
+    throw new Error("'context_files' must be an array of file paths.");
+  }
+  const candidates = [];
+  for (const entry of rawFiles) {
+    if (typeof entry !== "string") {
+      throw new Error("'context_files' entries must be strings.");
+    }
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    candidates.push(trimmed);
+  }
+  if (candidates.length > MAX_CONTEXT_FILES) {
+    throw new Error(
+      `Too many context_files: ${candidates.length} provided (maximum ${MAX_CONTEXT_FILES}).`
+    );
+  }
+  if (candidates.length === 0) {
+    return { relativePaths: [], header: "" };
+  }
+  const resolvedWorkdir = path11.resolve(workdir);
+  let realRoot;
+  try {
+    realRoot = fs10.realpathSync(resolvedWorkdir);
+  } catch {
+    throw new Error(`Working directory cannot be resolved: ${workdir}`);
+  }
+  const seen = /* @__PURE__ */ new Set();
+  const relativePaths = [];
+  const lines = [];
+  for (const candidate of candidates) {
+    const target = path11.resolve(resolvedWorkdir, candidate);
+    let stat;
+    try {
+      stat = fs10.statSync(target);
+    } catch {
+      throw new Error(`Context file does not exist: ${candidate}`);
+    }
+    if (!stat.isFile()) {
+      throw new Error(`Context file is not a regular file: ${candidate}`);
+    }
+    let realTarget;
+    try {
+      realTarget = fs10.realpathSync(target);
+    } catch {
+      throw new Error(`Context file cannot be resolved: ${candidate}`);
+    }
+    if (!isStrictlyInsidePath(realRoot, realTarget)) {
+      throw new Error(`Refusing context file outside workdir: ${candidate}`);
+    }
+    const relRaw = path11.relative(resolvedWorkdir, target);
+    const rel = relRaw.split(/[\\/]+/).join("/");
+    if (!rel || rel === "." || rel === ".." || rel.startsWith("../") || path11.isAbsolute(rel)) {
+      throw new Error(`Refusing context file outside workdir: ${candidate}`);
+    }
+    if (seen.has(rel)) continue;
+    seen.add(rel);
+    relativePaths.push(rel);
+    lines.push(`- ${rel} (${formatContextFileSize(stat.size)})`);
+  }
+  const header = relativePaths.length > 0 ? `[Attached Context Files \u2014 inspect these first]
+${lines.join("\n")}` : "";
+  return { relativePaths, header };
+}
+function resolveIdleTimeoutSeconds(args, config) {
+  const raw = args.idle_timeout_seconds;
+  if (raw !== void 0 && raw !== null) {
+    if (typeof raw !== "number" || !Number.isInteger(raw) || !Number.isSafeInteger(raw) || raw < 0 || raw > MAX_TIMEOUT_SECONDS) {
+      throw new Error(
+        `Invalid idle_timeout_seconds '${String(raw)}': expected an integer between 0 and ${MAX_TIMEOUT_SECONDS}.`
+      );
+    }
+    return raw;
+  }
+  const configured = config.defaultIdleTimeoutSeconds;
+  if (typeof configured === "number" && Number.isInteger(configured) && configured >= 0 && configured <= MAX_TIMEOUT_SECONDS) {
+    return configured;
+  }
+  return 0;
+}
+function buildFallbackPrep(params) {
+  const {
+    config,
+    env,
+    args,
+    role,
+    currentHarness,
+    currentModel,
+    workdir,
+    prompt,
+    contextFiles
+  } = params;
+  const rawFallbackId = role === "advisor" ? config.fallbackAdvisorProfile : config.fallbackExecutionProfile;
+  const maxRetriesForRole = role === "advisor" ? config.policy?.advisorMaxRetries ?? 1 : config.policy?.executionMaxRetries ?? 1;
+  if (maxRetriesForRole <= 0) {
+    return void 0;
+  }
+  const fallbackId = rawFallbackId?.trim();
+  if (!fallbackId) return void 0;
+  const fbProfile = config.models.find((profile) => profile.id === fallbackId);
+  if (!fbProfile) return void 0;
+  const fbHarness = config.harnesses[fbProfile.harness];
+  if (!fbHarness || !fbHarness.enabled) return void 0;
+  if (fbHarness.id === currentHarness.id && fbProfile.model === currentModel) {
+    return void 0;
+  }
+  const requestedWorktree = args.worktree === true;
+  return (existingWorktree) => {
+    if (requestedWorktree && !existingWorktree) {
+      return null;
+    }
+    return prepareExec(
+      {
+        ...args,
+        harness: fbProfile.harness,
+        model: fbProfile.id,
+        role: void 0,
+        reasoning_effort: void 0,
+        worktree: false,
+        workdir,
+        prompt,
+        context_files: void 0
+      },
+      env,
+      config,
+      {
+        fromFallback: true,
+        existingWorktree: existingWorktree ?? null,
+        fallbackContextFiles: contextFiles
+      }
+    );
+  };
+}
+function resolveWorkdir(rawArgs) {
+  const raw = optionString(rawArgs, "workdir");
+  if (!raw) {
+    return { workdir: process.cwd(), explicit: false };
+  }
+  const resolved = path11.resolve(raw);
+  if (!isDirectory(resolved)) {
+    throw new Error(`Working directory does not exist: ${raw}`);
+  }
+  return { workdir: resolved, explicit: true };
+}
+function resolveTimeout(args, effort, config) {
+  const raw = args.timeout_seconds;
+  if (raw !== void 0 && raw !== null) {
+    if (typeof raw !== "number" || !Number.isInteger(raw) || !Number.isSafeInteger(raw) || raw < 1 || raw > MAX_TIMEOUT_SECONDS) {
+      throw new Error(
+        `Invalid timeout_seconds '${String(raw)}': expected an integer between 1 and ${MAX_TIMEOUT_SECONDS}.`
+      );
+    }
+    return raw;
+  }
+  const fallback = effort === "persistent" ? config.persistentTimeoutSeconds || PERSISTENT_TIMEOUT_SECONDS : config.defaultTimeoutSeconds || DEFAULT_TIMEOUT_SECONDS;
+  return Math.min(MAX_TIMEOUT_SECONDS, Math.max(1, fallback));
+}
+function resolveLabel(args) {
+  const value = optionString(args, "label");
+  return value || null;
+}
+function resolveRequestedAgentName(args) {
+  const value = optionString(args, "agent_name");
+  return value || null;
+}
+function resolveConfigContext(env, input) {
+  if (input instanceof ConfigStore) {
+    return { config: input.getConfig(), hasFile: input.hasConfigFile() };
+  }
+  if (input && typeof input === "object" && "version" in input) {
+    return { config: input, hasFile: true };
+  }
+  const store = new ConfigStore({ env });
+  return { config: store.getConfig(), hasFile: store.hasConfigFile() };
+}
+function disabledHarnessError(harness) {
+  return new Error(
+    `Harness '${harness.id}' (${harness.displayName}) is disabled. Enable it in Workers Monitor Settings or in config.json by setting harnesses.${harness.id}.enabled = true.`
+  );
+}
+function requireHarness(config, harnessId) {
+  const harness = config.harnesses[harnessId];
+  if (!harness) {
+    const available = Object.keys(config.harnesses).join(", ");
+    throw new Error(
+      `Unknown harness '${harnessId}'. Configured harnesses: ${available || "(none)"}.`
+    );
+  }
+  if (!harness.enabled) throw disabledHarnessError(harness);
+  return harness;
+}
+function findProfile(config, raw) {
+  const needle = raw.trim();
+  if (!needle) return void 0;
+  const lower = needle.toLowerCase();
+  return config.models.find((profile) => {
+    if (profile.id === needle || profile.id.toLowerCase() === lower) return true;
+    if (profile.model === needle || profile.model.toLowerCase() === lower) {
+      return true;
+    }
+    if (profile.aliases) {
+      for (const alias of profile.aliases) {
+        if (alias === needle || alias.toLowerCase() === lower) return true;
+      }
+    }
+    return false;
+  });
+}
+function defaultProfileForHarness(config, harnessId) {
+  return config.models.find((profile) => profile.harness === harnessId);
+}
+function resolveDefaultProfileTarget(config, role) {
+  const isHarnessEnabled = (entry) => Boolean(config.harnesses[entry.harness]?.enabled);
+  const defaultId = role === "advisor" ? config.defaultAdvisorProfile : config.defaultExecutionProfile;
+  let profile = config.models.find((entry) => entry.id === defaultId);
+  if (!profile && role === "advisor") {
+    profile = config.models.find(
+      (entry) => isHarnessEnabled(entry) && (entry.role === "advisor" || entry.role === "both")
+    ) ?? config.models.find(
+      (entry) => entry.id === config.defaultExecutionProfile && isHarnessEnabled(entry)
+    );
+  }
+  profile ??= config.models.find(
+    (entry) => entry.id === config.defaultExecutionProfile && isHarnessEnabled(entry)
+  ) ?? config.models.find(isHarnessEnabled) ?? config.models[0];
+  if (!profile) {
+    throw new Error(
+      "No model profiles are configured. Add a ModelProfile in config.json."
+    );
+  }
+  const harness = requireHarness(config, profile.harness);
+  return { harness, model: profile.model, profile };
+}
+function resolveHarnessTarget(config, explicitHarnessRaw, rawModelRaw, options = {}) {
+  const env = options.env ?? process.env;
+  const explicitHarness = explicitHarnessRaw.trim();
+  let rawModel = rawModelRaw.trim();
+  const role = options.role;
+  if (role !== void 0 && role !== "execution" && role !== "advisor") {
+    throw new Error(
+      `Invalid role '${String(role)}'. Expected 'execution' or 'advisor'.`
+    );
+  }
+  if (explicitHarness) {
+    const harness2 = requireHarness(config, explicitHarness);
+    if (rawModel.startsWith(`${explicitHarness}:`)) {
+      rawModel = rawModel.slice(explicitHarness.length + 1).trim();
+    }
+    if (!rawModel) {
+      const profile2 = defaultProfileForHarness(config, harness2.id);
+      if (profile2) {
+        return { harness: harness2, model: profile2.model, profile: profile2 };
+      }
+      return { harness: harness2, model: "", profile: void 0 };
+    }
+    const profile = findProfile(config, rawModel);
+    if (profile && profile.harness === harness2.id) {
+      return { harness: harness2, model: profile.model, profile };
+    }
+    const model = harness2.type === "pi" ? canonicalPiModel(rawModel) : rawModel;
+    return { harness: harness2, model, profile };
+  }
+  if (!rawModel) {
+    if (role === "advisor") {
+      return resolveDefaultProfileTarget(config, "advisor");
+    }
+    if (role === "execution") {
+      return resolveDefaultProfileTarget(config, "execution");
+    }
+    if (options.hasFile === false || !options.hasFile) {
+      rawModel = getDefaultModel(env);
+    }
+    if (!rawModel) {
+      return resolveDefaultProfileTarget(config, "execution");
+    }
+  }
+  const colonIndex = rawModel.indexOf(":");
+  if (colonIndex > 0) {
+    const prefix = rawModel.slice(0, colonIndex).trim();
+    const rest = rawModel.slice(colonIndex + 1).trim();
+    if (Object.prototype.hasOwnProperty.call(config.harnesses, prefix)) {
+      const harness2 = requireHarness(config, prefix);
+      if (!rest) {
+        const profile2 = defaultProfileForHarness(config, harness2.id);
+        if (!profile2) {
+          throw new Error(
+            `No model configured for harness '${harness2.id}'. Add a ModelProfile in config.json.`
+          );
+        }
+        return { harness: harness2, model: profile2.model, profile: profile2 };
+      }
+      const profile = findProfile(config, rest);
+      if (profile && profile.harness === harness2.id) {
+        return { harness: harness2, model: profile.model, profile };
+      }
+      const model = harness2.type === "pi" ? canonicalPiModel(rest) : rest;
+      return { harness: harness2, model, profile };
+    }
+  }
+  const matched = findProfile(config, rawModel);
+  if (matched) {
+    const harness2 = requireHarness(config, matched.harness);
+    return { harness: harness2, model: matched.model, profile: matched };
+  }
+  const codexHarness = (config.harnesses.codex && config.harnesses.codex.enabled ? config.harnesses.codex : Object.values(config.harnesses).find(
+    (entry) => entry.type === "codex" && entry.enabled
+  )) ?? null;
+  if (codexHarness && rawModel) {
+    return { harness: codexHarness, model: rawModel };
+  }
+  const fallback = config.models.find((entry) => entry.id === config.defaultExecutionProfile) ?? config.models[0];
+  if (!fallback) {
+    throw new Error(
+      "No model profiles are configured. Add a ModelProfile in config.json."
+    );
+  }
+  const harness = requireHarness(config, fallback.harness);
+  return { harness, model: fallback.model, profile: fallback };
+}
+function resolveEffortForTarget(model, profile, requestedRaw) {
+  const explicit = typeof requestedRaw === "string" ? requestedRaw.trim() : "";
+  const defaultEffort = profile?.defaultEffort ?? MODEL_DEFAULT_EFFORT[model] ?? "";
+  const resolved = explicit || defaultEffort;
+  if (!resolved) return { effort: null };
+  if (!VALID_REASONING_EFFORTS.includes(resolved)) {
+    return {
+      effort: null,
+      error: `Error: invalid reasoning_effort '${resolved}'. Expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`
+    };
+  }
+  const profileSupported = profile?.supportedEfforts && profile.supportedEfforts.length > 0 ? profile.supportedEfforts : void 0;
+  const supported = profileSupported ?? MODEL_SUPPORTED_EFFORTS[model];
+  if (supported) {
+    if (!supported.includes(resolved)) {
+      return {
+        effort: null,
+        error: `Error: reasoning_effort '${resolved}' is not supported on '${model}' (supported: ${supported.join(", ")}).`
+      };
+    }
+    return { effort: resolved };
+  }
+  if (resolved === "persistent") {
+    return {
+      effort: null,
+      error: `Error: reasoning_effort 'persistent' is only supported on 'gpt-6.3-astra' (got '${model}').`
+    };
+  }
+  return { effort: resolved };
+}
+function resolveSandbox(args, profile) {
+  const fromArgs = optionString(args, "sandbox");
+  if (fromArgs) return fromArgs;
+  if (profile?.defaultSandbox) return profile.defaultSandbox;
+  return "danger-full-access";
+}
+function makePreparedRun(params, createCommand) {
+  const prepared = {
+    ...params,
+    createCommand: (outFile) => createCommand(prepared, outFile)
+  };
+  if (params.useWorktree && !params.worktree) {
+    prepared.prepareWorkspace = () => {
+      const worktreePath = createTempWorktree(prepared.workdir);
+      return { worktree: worktreePath, cwd: worktreePath };
+    };
+  }
+  return prepared;
+}
+function harnessModes(harness) {
+  const promptMode = harness.promptMode ?? "stdin";
+  let outputMode;
+  if (harness.type === "custom") {
+    outputMode = harness.outputMode ?? "text";
+  } else {
+    outputMode = "jsonl";
+  }
+  return { promptMode, outputMode };
+}
+function envOverridesFor(harness) {
+  if (!harness.env) return void 0;
+  return { ...harness.env };
+}
+function mergeResolvedEnv(resolvedEnv, harnessEnv) {
+  if (!resolvedEnv && !harnessEnv) return void 0;
+  return { ...resolvedEnv ?? {}, ...harnessEnv ?? {} };
+}
+function prepareExec(args, env = process.env, configInput, internal = {}) {
+  const rawPrompt = optionString(args, "prompt");
+  if (!rawPrompt) {
+    throw new Error("'prompt' is required.");
+  }
+  const { config, hasFile } = resolveConfigContext(env, configInput);
+  const explicitHarness = optionString(args, "harness");
+  const requestedModel = optionString(args, "model");
+  const roleArg = optionString(args, "role");
+  const role = roleArg || void 0;
+  const target = resolveHarnessTarget(config, explicitHarness, requestedModel, {
+    env,
+    hasFile,
+    role
+  });
+  const { harness, profile } = target;
+  const model = harness.type === "pi" ? canonicalPiModel(target.model) : target.model;
+  const requestedEffort = optionString(args, "reasoning_effort");
+  const usesAdvisorRoleDefault = roleArg === "advisor" && !explicitHarness && !requestedModel;
+  let effortResult;
+  if (!requestedEffort && usesAdvisorRoleDefault) {
+    const advisorEffort = config.policy?.advisorDefaultEffort?.trim() || null;
+    effortResult = resolveEffortForTarget(model, profile, advisorEffort);
+    if (effortResult.error) {
+      const profileFallback = resolveEffortForTarget(model, profile, null);
+      if (!profileFallback.error) effortResult = profileFallback;
+    }
+  } else {
+    effortResult = resolveEffortForTarget(model, profile, requestedEffort || null);
+  }
+  if (effortResult.error) throw new Error(effortResult.error);
+  const effort = effortResult.effort;
+  const allowUserGatedEffort = args.allow_user_gated_effort === true;
+  if (role === "advisor" && effort && !allowUserGatedEffort) {
+    const policy = config.policy;
+    const gatedSet = /* @__PURE__ */ new Set([
+      ...policy?.advisorUserGatedEfforts ?? [],
+      ...profile?.userGatedEfforts ?? []
+    ]);
+    if (gatedSet.has(effort)) {
+      throw new Error(
+        `Advisor reasoning_effort '${effort}' is user-gated by policy (advisorUserGatedEfforts). Only use it when explicitly requested by the user with allow_user_gated_effort: true.`
+      );
+    }
+    const maxProactive = policy?.advisorMaxProactiveEffort?.trim();
+    if (maxProactive && compareEffort(effort, maxProactive) > 0) {
+      throw new Error(
+        `Advisor reasoning_effort '${effort}' exceeds policy.advisorMaxProactiveEffort ('${maxProactive}'). Lower reasoning_effort or set allow_user_gated_effort: true only when explicitly requested by the user.`
+      );
+    }
+  }
+  const { workdir, explicit: explicitWorkdir } = resolveWorkdir(args);
+  const sandbox = resolveSandbox(args, profile);
+  const useWorktree = args.worktree === true;
+  const skipGitRepoCheck = args.skip_git_repo_check === void 0 ? true : args.skip_git_repo_check === true;
+  const timeoutSeconds = resolveTimeout(args, effort, config);
+  const idleTimeoutSeconds = resolveIdleTimeoutSeconds(args, config);
+  let context;
+  let prompt;
+  if (internal.fromFallback && internal.fallbackContextFiles !== void 0) {
+    context = {
+      relativePaths: [...internal.fallbackContextFiles],
+      header: ""
+    };
+    prompt = rawPrompt;
+  } else {
+    context = resolveContextFiles(workdir, args.context_files);
+    prompt = context.header ? `${context.header}
+
+${rawPrompt}` : rawPrompt;
+  }
+  const existingWorktree = internal.existingWorktree?.trim() || null;
+  const configuredMaxRetries = internal.fromFallback ? 0 : Math.max(
+    0,
+    Math.min(
+      3,
+      role === "advisor" ? config.policy?.advisorMaxRetries ?? 1 : config.policy?.executionMaxRetries ?? 1
+    )
+  );
+  const fallbackPrep = internal.fromFallback ? void 0 : buildFallbackPrep({
+    config,
+    env,
+    args,
+    role,
+    currentHarness: harness,
+    currentModel: model,
+    workdir,
+    prompt,
+    contextFiles: context.relativePaths
+  });
+  const { promptMode, outputMode } = harnessModes(harness);
+  const extraArgs = harness.extraArgs;
+  const envOverrides = envOverridesFor(harness);
+  const base = {
+    backend: harness.type,
+    harness_id: harness.id,
+    harness_name: harness.displayName,
+    model,
+    reasoning_effort: effort,
+    prompt,
+    label: resolveLabel(args),
+    agent_name: resolveRequestedAgentName(args),
+    workdir,
+    worktree: existingWorktree,
+    cwd: existingWorktree ?? workdir,
+    timeoutSeconds,
+    idleTimeoutSeconds,
+    maxRetries: configuredMaxRetries,
+    sandbox,
+    resumeSessionId: null,
+    promptMode,
+    outputMode,
+    envOverrides,
+    useWorktree,
+    ...context.relativePaths.length > 0 ? { contextFiles: context.relativePaths } : {},
+    ...fallbackPrep ? { fallbackPrep } : {}
+  };
+  switch (harness.type) {
+    case "pi": {
+      if (sandbox === "workspace-write") {
+        throw new Error(PI_WORKSPACE_WRITE_ERROR);
+      }
+      const piCommand = findPiCommand(env, harness.command);
+      const piArgs = buildPiArgs({
+        model,
+        effort,
+        sandbox,
+        extraArgs
+      });
+      return makePreparedRun(base, () => [...piCommand, ...piArgs]);
+    }
+    case "codex": {
+      const codexCommand = findCodexCommand(env, harness.command);
+      return makePreparedRun(base, (self, outFile) => {
+        if (!outFile) {
+          throw new Error("Codex execution requires a temporary output file.");
+        }
+        return [
+          ...codexCommand,
+          ...buildCodexExecArgs({
+            model,
+            sandbox,
+            effort,
+            workdir: explicitWorkdir || Boolean(self.worktree) ? self.cwd : null,
+            worktree: false,
+            skipGitRepoCheck,
+            outFile,
+            extraArgs
+          })
+        ];
+      });
+    }
+    case "claude": {
+      const claudeCommand = findClaudeCommand(env, harness);
+      const claudeArgs = buildClaudeArgs({
+        model,
+        effort,
+        sandbox,
+        extraArgs
+      });
+      return makePreparedRun(base, () => [...claudeCommand, ...claudeArgs]);
+    }
+    case "gemini": {
+      assertGeminiSandbox(sandbox);
+      const geminiCommand = findGeminiCommand(env, harness);
+      const geminiArgs = buildGeminiArgs({
+        model,
+        effort,
+        sandbox,
+        extraArgs,
+        prompt: promptMode === "arg" ? prompt : void 0
+      });
+      return makePreparedRun(base, () => [...geminiCommand, ...geminiArgs]);
+    }
+    case "opencode": {
+      assertOpencodeSandbox(sandbox);
+      const opencodeCommand = findOpencodeCommand(env, harness);
+      const opencodeArgs = buildOpencodeArgs({
+        model,
+        effort,
+        sandbox,
+        extraArgs
+      });
+      return makePreparedRun(base, () => [
+        ...opencodeCommand,
+        ...opencodeArgs
+      ]);
+    }
+    case "dsh": {
+      const resolved = findDshCommand(env, harness.command);
+      const dshBase = {
+        ...base,
+        envOverrides: mergeResolvedEnv(resolved.env, harness.env)
+      };
+      return makePreparedRun(dshBase, (self, patchFile) => {
+        if (!patchFile) {
+          throw new Error(
+            "DeepSeek Harness (dsh) execution requires a temporary patch overlay file."
+          );
+        }
+        const addDirs = [];
+        if ((useWorktree || Boolean(self.worktree)) && sandbox !== "read-only") {
+          const commonGitDir = resolveDshWorktreeAddDir(self.cwd);
+          if (commonGitDir) addDirs.push(commonGitDir);
+        }
+        return [
+          ...resolved.command,
+          ...buildDshArgs({
+            patchFile,
+            sandbox,
+            addDirs,
+            extraArgs
+          })
+        ];
+      });
+    }
+    case "copilot": {
+      assertCopilotSandbox(sandbox);
+      const copilotCommand = findCopilotCommand(env, harness.command);
+      const copilotArgs = buildCopilotArgs({
+        model,
+        effort,
+        sandbox,
+        prompt,
+        extraArgs
+      });
+      return makePreparedRun(
+        { ...base, promptMode: "arg" },
+        () => [...copilotCommand, ...copilotArgs]
+      );
+    }
+    case "cursor": {
+      const cursorCommand = findCursorCommand(env, harness.command);
+      const cursorArgs = buildCursorArgs({
+        model,
+        effort,
+        sandbox,
+        extraArgs
+      });
+      return makePreparedRun(base, () => [...cursorCommand, ...cursorArgs]);
+    }
+    case "qwen": {
+      const qwenCommand = findQwenCommand(env, harness.command);
+      const qwenArgs = buildQwenArgs({
+        model,
+        effort,
+        sandbox,
+        extraArgs,
+        prompt: promptMode === "arg" ? prompt : void 0
+      });
+      return makePreparedRun(base, () => [...qwenCommand, ...qwenArgs]);
+    }
+    case "kimi": {
+      assertKimiSandbox(sandbox);
+      const kimiCommand = findKimiCommand(env, harness.command);
+      const kimiArgs = buildKimiArgs({
+        model,
+        effort,
+        sandbox,
+        prompt,
+        extraArgs
+      });
+      return makePreparedRun(
+        { ...base, promptMode: "arg" },
+        () => [...kimiCommand, ...kimiArgs]
+      );
+    }
+    case "droid": {
+      const droidCommand = findDroidCommand(env, harness.command);
+      const droidArgs = buildDroidArgs({
+        model,
+        effort,
+        sandbox,
+        extraArgs
+      });
+      return makePreparedRun(base, () => [...droidCommand, ...droidArgs]);
+    }
+    case "amp": {
+      assertAmpSandbox(sandbox);
+      const ampCommand = findAmpCommand(env, harness.command);
+      const ampArgs = buildAmpArgs({
+        model,
+        effort,
+        sandbox,
+        extraArgs
+      });
+      return makePreparedRun(base, () => [...ampCommand, ...ampArgs]);
+    }
+    case "goose": {
+      assertGooseSandbox(sandbox);
+      const gooseCommand = findGooseCommand(env, harness.command);
+      const gooseArgs = buildGooseArgs({
+        model,
+        effort,
+        sandbox,
+        extraArgs
+      });
+      const gooseBase = {
+        ...base,
+        envOverrides: mergeResolvedEnv({ GOOSE_MODE: "auto" }, harness.env)
+      };
+      return makePreparedRun(gooseBase, () => [
+        ...gooseCommand,
+        ...gooseArgs
+      ]);
+    }
+    case "acp": {
+      const acpCommand = findAcpCommand(harness, env);
+      return makePreparedRun(base, () => [
+        ...acpCommand,
+        ...extraArgs ?? []
+      ]);
+    }
+    case "custom": {
+      const customCommand = findCustomCommand(harness, env);
+      return makePreparedRun(base, (self) => {
+        const values = resolveCustomTemplateValues({
+          prompt: self.prompt,
+          model: self.model,
+          effort: self.reasoning_effort,
+          workdir: self.cwd,
+          sessionId: self.resumeSessionId,
+          sandbox: self.sandbox
+        });
+        const customArgs = buildCustomArgs(harness, values, { resume: false });
+        return [...customCommand, ...customArgs];
+      });
+    }
+    default:
+      throw new Error(`Unsupported harness type: ${String(harness.type)}`);
+  }
+}
+function prepareResume(args, env = process.env, sessions, configInput) {
+  const prompt = optionString(args, "prompt");
+  if (!prompt) {
+    throw new Error("'prompt' is required.");
+  }
+  const rawSessionId = optionString(args, "session_id");
+  if (rawSessionId.startsWith("-")) {
+    throw new Error(
+      "Invalid session_id: must not start with '-'. Expected a session UUID or name."
+    );
+  }
+  const sessionId = rawSessionId || null;
+  const { config, hasFile } = resolveConfigContext(env, configInput);
+  const explicitHarness = optionString(args, "harness");
+  const explicitModel = optionString(args, "model");
+  let target;
+  if (explicitHarness || explicitModel) {
+    target = resolveHarnessTarget(config, explicitHarness, explicitModel, {
+      env,
+      hasFile
+    });
+  } else {
+    const recorded2 = sessionId ? sessions?.get(sessionId) : void 0;
+    if (recorded2) {
+      const harnessId = recorded2.harness_id ?? recorded2.backend;
+      const harness2 = requireHarness(config, harnessId);
+      const profile2 = findProfile(config, recorded2.model);
+      target = {
+        harness: harness2,
+        model: recorded2.model,
+        profile: profile2 && profile2.harness === harness2.id ? profile2 : profile2
+      };
+    } else {
+      target = resolveHarnessTarget(config, "", "", { env, hasFile });
+    }
+  }
+  const { harness, profile } = target;
+  const model = harness.type === "pi" ? canonicalPiModel(target.model) : target.model;
+  const effortResult = resolveEffortForTarget(
+    model,
+    profile,
+    optionString(args, "reasoning_effort") || null
+  );
+  if (effortResult.error) throw new Error(effortResult.error);
+  const effort = effortResult.effort;
+  const { workdir } = resolveWorkdir(args);
+  const recorded = sessionId ? sessions?.get(sessionId) : void 0;
+  const allowUserGatedEffort = args.allow_user_gated_effort === true;
+  if (recorded?.role === "advisor" && optionString(args, "reasoning_effort") && effort && !allowUserGatedEffort) {
+    const policy = config.policy;
+    const gatedSet = /* @__PURE__ */ new Set([
+      ...policy?.advisorUserGatedEfforts ?? [],
+      ...profile?.userGatedEfforts ?? []
+    ]);
+    if (gatedSet.has(effort)) {
+      throw new Error(
+        `Advisor reasoning_effort '${effort}' is user-gated by policy (advisorUserGatedEfforts). Only use it when explicitly requested by the user with allow_user_gated_effort: true.`
+      );
+    }
+    const maxProactive = policy?.advisorMaxProactiveEffort?.trim();
+    if (maxProactive && compareEffort(effort, maxProactive) > 0) {
+      throw new Error(
+        `Advisor reasoning_effort '${effort}' exceeds policy.advisorMaxProactiveEffort ('${maxProactive}'). Lower reasoning_effort or set allow_user_gated_effort: true only when explicitly requested by the user.`
+      );
+    }
+  }
+  const requestedSandbox = optionString(args, "sandbox");
+  const sandbox = requestedSandbox || recorded?.sandbox || profile?.defaultSandbox || "danger-full-access";
+  const timeoutSeconds = resolveTimeout(args, effort, config);
+  const idleTimeoutSeconds = resolveIdleTimeoutSeconds(args, config);
+  const { promptMode, outputMode } = harnessModes(harness);
+  const extraArgs = harness.extraArgs;
+  const envOverrides = envOverridesFor(harness);
+  const base = {
+    backend: harness.type,
+    harness_id: harness.id,
+    harness_name: harness.displayName,
+    model,
+    reasoning_effort: effort,
+    prompt,
+    label: resolveLabel(args),
+    agent_name: resolveRequestedAgentName(args) ?? recorded?.agent_name ?? null,
+    workdir,
+    worktree: recorded?.worktree ?? null,
+    cwd: workdir,
+    timeoutSeconds,
+    idleTimeoutSeconds,
+    sandbox,
+    resumeSessionId: sessionId,
+    promptMode,
+    outputMode,
+    envOverrides
+  };
+  switch (harness.type) {
+    case "pi": {
+      if (sandbox === "workspace-write") {
+        throw new Error(PI_WORKSPACE_WRITE_ERROR);
+      }
+      const piCommand = findPiCommand(env, harness.command);
+      const piArgs = buildPiArgs({
+        model,
+        effort,
+        sandbox,
+        resume: true,
+        sessionId,
+        extraArgs
+      });
+      return makePreparedRun(base, () => [...piCommand, ...piArgs]);
+    }
+    case "codex": {
+      const codexCommand = findCodexCommand(env, harness.command);
+      return makePreparedRun(base, (_self, outFile) => {
+        if (!outFile) {
+          throw new Error("Codex resume requires a temporary output file.");
+        }
+        return [
+          ...codexCommand,
+          ...buildCodexResumeArgs({
+            model,
+            effort,
+            sessionId,
+            skipGitRepoCheck: true,
+            outFile,
+            extraArgs
+          })
+        ];
+      });
+    }
+    case "claude": {
+      const claudeCommand = findClaudeCommand(env, harness);
+      const claudeArgs = buildClaudeArgs({
+        model,
+        effort,
+        sandbox,
+        resume: true,
+        sessionId,
+        extraArgs
+      });
+      return makePreparedRun(base, () => [...claudeCommand, ...claudeArgs]);
+    }
+    case "gemini": {
+      assertGeminiSandbox(sandbox);
+      const geminiCommand = findGeminiCommand(env, harness);
+      const geminiArgs = buildGeminiArgs({
+        model,
+        effort,
+        sandbox,
+        resume: true,
+        sessionId,
+        extraArgs,
+        prompt: promptMode === "arg" ? prompt : void 0
+      });
+      return makePreparedRun(base, () => [...geminiCommand, ...geminiArgs]);
+    }
+    case "opencode": {
+      assertOpencodeSandbox(sandbox);
+      const opencodeCommand = findOpencodeCommand(env, harness);
+      const opencodeArgs = buildOpencodeArgs({
+        model,
+        effort,
+        sandbox,
+        resume: true,
+        sessionId,
+        extraArgs
+      });
+      return makePreparedRun(base, () => [
+        ...opencodeCommand,
+        ...opencodeArgs
+      ]);
+    }
+    case "dsh": {
+      if (!sessionId) {
+        throw new Error(DSH_RESUME_SESSION_REQUIRED_ERROR);
+      }
+      const resolved = findDshCommand(env, harness.command);
+      const dshBase = {
+        ...base,
+        envOverrides: mergeResolvedEnv(resolved.env, harness.env)
+      };
+      return makePreparedRun(dshBase, (self, patchFile) => {
+        if (!patchFile) {
+          throw new Error(
+            "DeepSeek Harness (dsh) resume requires a temporary patch overlay file."
+          );
+        }
+        const addDirs = [];
+        if (Boolean(self.worktree) && sandbox !== "read-only") {
+          const commonGitDir = resolveDshWorktreeAddDir(self.cwd);
+          if (commonGitDir) addDirs.push(commonGitDir);
+        }
+        return [
+          ...resolved.command,
+          ...buildDshArgs({
+            patchFile,
+            sandbox,
+            addDirs,
+            resume: true,
+            sessionId,
+            extraArgs
+          })
+        ];
+      });
+    }
+    case "copilot": {
+      assertCopilotSandbox(sandbox);
+      const copilotCommand = findCopilotCommand(env, harness.command);
+      const copilotArgs = buildCopilotArgs({
+        model,
+        effort,
+        sandbox,
+        resume: true,
+        sessionId,
+        prompt,
+        extraArgs
+      });
+      return makePreparedRun(
+        { ...base, promptMode: "arg" },
+        () => [...copilotCommand, ...copilotArgs]
+      );
+    }
+    case "cursor": {
+      const cursorCommand = findCursorCommand(env, harness.command);
+      const cursorArgs = buildCursorArgs({
+        model,
+        effort,
+        sandbox,
+        resume: true,
+        sessionId,
+        extraArgs
+      });
+      return makePreparedRun(base, () => [...cursorCommand, ...cursorArgs]);
+    }
+    case "qwen": {
+      const qwenCommand = findQwenCommand(env, harness.command);
+      const qwenArgs = buildQwenArgs({
+        model,
+        effort,
+        sandbox,
+        resume: true,
+        sessionId,
+        extraArgs,
+        prompt: promptMode === "arg" ? prompt : void 0
+      });
+      return makePreparedRun(base, () => [...qwenCommand, ...qwenArgs]);
+    }
+    case "kimi": {
+      assertKimiSandbox(sandbox);
+      const kimiCommand = findKimiCommand(env, harness.command);
+      const kimiArgs = buildKimiArgs({
+        model,
+        effort,
+        sandbox,
+        resume: true,
+        sessionId,
+        prompt,
+        extraArgs
+      });
+      return makePreparedRun(
+        { ...base, promptMode: "arg" },
+        () => [...kimiCommand, ...kimiArgs]
+      );
+    }
+    case "droid": {
+      if (!sessionId) {
+        throw new Error(DROID_RESUME_SESSION_REQUIRED_ERROR);
+      }
+      const droidCommand = findDroidCommand(env, harness.command);
+      const droidArgs = buildDroidArgs({
+        model,
+        effort,
+        sandbox,
+        resume: true,
+        sessionId,
+        extraArgs
+      });
+      return makePreparedRun(base, () => [...droidCommand, ...droidArgs]);
+    }
+    case "amp": {
+      assertAmpSandbox(sandbox);
+      const ampCommand = findAmpCommand(env, harness.command);
+      const ampArgs = buildAmpArgs({
+        model,
+        effort,
+        sandbox,
+        resume: true,
+        sessionId,
+        extraArgs
+      });
+      return makePreparedRun(base, () => [...ampCommand, ...ampArgs]);
+    }
+    case "goose": {
+      assertGooseSandbox(sandbox);
+      const gooseCommand = findGooseCommand(env, harness.command);
+      const gooseArgs = buildGooseArgs({
+        model,
+        effort,
+        sandbox,
+        resume: true,
+        sessionId,
+        extraArgs
+      });
+      const gooseBase = {
+        ...base,
+        envOverrides: mergeResolvedEnv({ GOOSE_MODE: "auto" }, harness.env)
+      };
+      return makePreparedRun(gooseBase, () => [
+        ...gooseCommand,
+        ...gooseArgs
+      ]);
+    }
+    case "acp": {
+      const acpCommand = findAcpCommand(harness, env);
+      return makePreparedRun(base, () => [
+        ...acpCommand,
+        ...extraArgs ?? []
+      ]);
+    }
+    case "custom": {
+      const customCommand = findCustomCommand(harness, env);
+      return makePreparedRun(base, (self) => {
+        const values = resolveCustomTemplateValues({
+          prompt: self.prompt,
+          model: self.model,
+          effort: self.reasoning_effort,
+          workdir: self.cwd,
+          sessionId: self.resumeSessionId,
+          sandbox: self.sandbox
+        });
+        const customArgs = buildCustomArgs(harness, values, { resume: true });
+        return [...customCommand, ...customArgs];
+      });
+    }
+    default:
+      throw new Error(`Unsupported harness type: ${String(harness.type)}`);
+  }
+}
+
+// mcp-server/src/html.ts
+import fs11 from "node:fs";
+import path12 from "node:path";
+import { fileURLToPath } from "node:url";
+var FALLBACK_MONITOR_HTML = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Workers Monitor | Harnesses Orchestrator</title>
+    <style>
+      body {
+        font-family: system-ui, -apple-system, Segoe UI, sans-serif;
+        margin: 0;
+        padding: 24px;
+        background: #14161a;
+        color: #eef1f6;
+      }
+      main {
+        max-width: 640px;
+        margin: 0 auto;
+      }
+      code {
+        background: #232730;
+        padding: 2px 6px;
+        border-radius: 4px;
+      }
+      p {
+        line-height: 1.5;
+        color: #a6b0c3;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Workers Monitor</h1>
+      <p>The full Workers Monitor UI asset was not found on this machine.</p>
+      <p>
+        Build the UI so <code>ui/monitor.html</code> exists beside this server,
+        or set <code>HARNESSES_APP_HTML</code> to a custom monitor HTML file.
+      </p>
+      <p>Worker jobs are still available through the MCP tools.</p>
+    </main>
+  </body>
+</html>
+`;
+function defaultScriptDir() {
+  return path12.dirname(fileURLToPath(import.meta.url));
+}
+function resolveMonitorHtml(options = {}) {
+  const env = options.env ?? process.env;
+  const envPath = env.HARNESSES_APP_HTML?.trim();
+  if (envPath) {
+    try {
+      return fs11.readFileSync(envPath, "utf8");
+    } catch {
+    }
+  }
+  const scriptDir = options.scriptDir ?? defaultScriptDir();
+  const candidate = path12.resolve(scriptDir, "..", "ui", "monitor.html");
+  try {
+    return fs11.readFileSync(candidate, "utf8");
+  } catch {
+  }
+  return FALLBACK_MONITOR_HTML;
+}
+function monitorResourceDescriptor() {
+  return {
+    uri: MONITOR_URI,
+    name: MONITOR_NAME,
+    description: MONITOR_DESCRIPTION,
+    mimeType: MONITOR_MIME,
+    _meta: {
+      ui: {
+        prefersBorder: false
+      }
+    }
+  };
+}
+var MONITOR_RESOURCE_META = {
+  ui: {
+    prefersBorder: false
+  }
+};
+var CARD_RESOURCE_META = {
+  ui: {
+    prefersBorder: false
+  },
+  "com.google.antigravity/ui": {
+    scrollable: false
+  }
+};
+var FALLBACK_WORKER_CARD_HTML = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Worker Card | Harnesses Orchestrator</title>
+    <style>
+      body {
+        font-family: system-ui, -apple-system, Segoe UI, sans-serif;
+        margin: 0;
+        padding: 8px 12px;
+        background: transparent;
+        color: #98a0ae;
+        font-size: 13px;
+      }
+    </style>
+  </head>
+  <body>Worker Card asset (<code>ui/worker-card.html</code>) not found.</body>
+</html>
+`;
+function resolveWorkerCardHtml(options = {}) {
+  const env = options.env ?? process.env;
+  const envPath = env.HARNESSES_CARD_HTML?.trim();
+  if (envPath) {
+    try {
+      return fs11.readFileSync(envPath, "utf8");
+    } catch {
+    }
+  }
+  const scriptDir = options.scriptDir ?? defaultScriptDir();
+  const candidate = path12.resolve(scriptDir, "..", "ui", "worker-card.html");
+  try {
+    return fs11.readFileSync(candidate, "utf8");
+  } catch {
+  }
+  return FALLBACK_WORKER_CARD_HTML;
+}
+function workerCardResourceDescriptor() {
+  return {
+    uri: WORKER_CARD_URI,
+    name: WORKER_CARD_NAME,
+    description: WORKER_CARD_DESCRIPTION,
+    mimeType: MONITOR_MIME,
+    _meta: CARD_RESOURCE_META
+  };
+}
+
+// mcp-server/src/backends/registry.ts
+function resolveHarnessCommand(harness, env = process.env) {
+  switch (harness.type) {
+    case "pi": {
+      const command = findPiCommand(env, harness.command);
+      const resolvedPath = command.length > 1 ? command[command.length - 1] : command[0];
+      return { command, resolvedPath };
+    }
+    case "codex": {
+      const exe = findCodexExe(env, harness.command);
+      const command = findCodexCommand(env, harness.command);
+      return { command, resolvedPath: exe };
+    }
+    case "claude": {
+      const command = findClaudeCommand(env, harness);
+      return {
+        command,
+        resolvedPath: command.length > 1 ? command[command.length - 1] : command[0]
+      };
+    }
+    case "gemini": {
+      const command = findGeminiCommand(env, harness);
+      return {
+        command,
+        resolvedPath: command.length > 1 ? command[command.length - 1] : command[0]
+      };
+    }
+    case "opencode": {
+      const command = findOpencodeCommand(env, harness);
+      return {
+        command,
+        resolvedPath: command.length > 1 ? command[command.length - 1] : command[0]
+      };
+    }
+    case "dsh": {
+      return findDshCommand(env, harness.command);
+    }
+    case "copilot": {
+      const command = findCopilotCommand(env, harness.command);
+      return {
+        command,
+        resolvedPath: command.length > 1 ? command[command.length - 1] : command[0]
+      };
+    }
+    case "cursor": {
+      const command = findCursorCommand(env, harness.command);
+      return {
+        command,
+        resolvedPath: command.length > 1 ? command[command.length - 1] : command[0]
+      };
+    }
+    case "qwen": {
+      const command = findQwenCommand(env, harness.command);
+      return {
+        command,
+        resolvedPath: command.length > 1 ? command[command.length - 1] : command[0]
+      };
+    }
+    case "kimi": {
+      const command = findKimiCommand(env, harness.command);
+      return {
+        command,
+        resolvedPath: command.length > 1 ? command[command.length - 1] : command[0]
+      };
+    }
+    case "droid": {
+      const command = findDroidCommand(env, harness.command);
+      return {
+        command,
+        resolvedPath: command.length > 1 ? command[command.length - 1] : command[0]
+      };
+    }
+    case "amp": {
+      const command = findAmpCommand(env, harness.command);
+      return {
+        command,
+        resolvedPath: command.length > 1 ? command[command.length - 1] : command[0]
+      };
+    }
+    case "goose": {
+      const command = findGooseCommand(env, harness.command);
+      return {
+        command,
+        resolvedPath: command.length > 1 ? command[command.length - 1] : command[0]
+      };
+    }
+    case "acp": {
+      const command = findAcpCommand(harness, env);
+      return {
+        command,
+        resolvedPath: command.length > 1 ? command[command.length - 1] : command[0]
+      };
+    }
+    case "custom": {
+      const command = findCustomCommand(harness, env);
+      return {
+        command,
+        resolvedPath: command.length > 1 ? command[command.length - 1] : command[0]
+      };
+    }
+    default:
+      throw new Error(`Unsupported harness type: ${String(harness.type)}`);
+  }
+}
+
+// mcp-server/src/probe.ts
+var PROBE_TIMEOUT_MS = 5e3;
+var STUB_SHIM_VERSION_RE = /was not found|run copilot in a terminal to install/i;
+function runVersionCommand(command, env, timeoutMs = PROBE_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    let child = null;
+    let timer = null;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      try {
+        child?.stdout?.destroy();
+        child?.stderr?.destroy();
+      } catch {
+      }
+      resolve({
+        version: result.version,
+        error: result.error,
+        stubShim: result.stubShim === true
+      });
+    };
+    try {
+      child = spawnProcess([...command, "--version"], {
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true
+      });
+    } catch (error) {
+      finish({ version: null, error: errorMessage(error) });
+      return;
+    }
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk) => {
+      if (stdout.length < 65536) stdout += chunk.slice(0, 65536 - stdout.length);
+    });
+    child.stderr?.on("data", (chunk) => {
+      if (stderr.length < 65536) stderr += chunk.slice(0, 65536 - stderr.length);
+    });
+    child.once("error", (error) => {
+      finish({ version: null, error: errorMessage(error) });
+    });
+    child.once("close", (code) => {
+      const combined = `${stdout}
+${stderr}`.trim();
+      if (code === 0) {
+        const firstLine = combined.split(/\r?\n/).map((line) => line.trim()).find((line) => line.length > 0);
+        finish({
+          version: firstLine ?? null,
+          error: firstLine ? null : "Command produced no version output."
+        });
+        return;
+      }
+      finish({
+        version: null,
+        error: combined.slice(0, 500) || `--version exited with code ${code ?? "unknown"}.`,
+        stubShim: code !== 0 && STUB_SHIM_VERSION_RE.test(combined)
+      });
+    });
+    timer = setTimeout(() => {
+      if (child) terminateChild(child);
+      finish({
+        version: null,
+        error: `Timed out after ${Math.round(timeoutMs / 1e3)}s.`
+      });
+    }, timeoutMs);
+    timer.unref?.();
+  });
+}
+async function probeHarness(harness, env = process.env) {
+  const base = {
+    id: harness.id,
+    type: harness.type,
+    displayName: harness.displayName,
+    enabled: harness.enabled
+  };
+  let resolved;
+  try {
+    resolved = resolveHarnessCommand(harness, env);
+  } catch (error) {
+    return {
+      ...base,
+      installed: false,
+      resolvedPath: null,
+      version: null,
+      error: errorMessage(error)
+    };
+  }
+  const spawnEnv = {
+    ...env,
+    ...resolved.env ?? {},
+    ...harness.env ?? {}
+  };
+  const versionResult = await runVersionCommand(resolved.command, spawnEnv);
+  return {
+    ...base,
+    installed: !versionResult.stubShim,
+    resolvedPath: resolved.resolvedPath,
+    version: versionResult.version,
+    error: versionResult.error
+  };
+}
+async function probeHarnesses(config, options = {}) {
+  const env = options.env ?? process.env;
+  const requested = options.harnessIds;
+  if (requested && requested.length > 0) {
+    return Promise.all(
+      requested.map(async (id) => {
+        const harness = config.harnesses[id];
+        if (!harness) {
+          return {
+            id,
+            type: "custom",
+            displayName: id,
+            enabled: false,
+            installed: false,
+            resolvedPath: null,
+            version: null,
+            error: `Unknown harness id '${id}'.`
+          };
+        }
+        return probeHarness(harness, env);
+      })
+    );
+  }
+  return Promise.all(
+    Object.values(config.harnesses).map((harness) => probeHarness(harness, env))
+  );
+}
+
+// mcp-server/src/model-discovery.ts
+import fs12 from "node:fs";
+import path13 from "node:path";
+var DISCOVERY_COMMAND_TIMEOUT_MS = 5e3;
+var DISCOVERY_STDOUT_LIMIT_CHARS = 256 * 1024;
+var DISCOVERY_STDERR_LIMIT_CHARS = 32 * 1024;
+function isPlainObject3(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function isReasoningEffort(value) {
+  return typeof value === "string" && VALID_REASONING_EFFORTS.includes(value);
+}
+function filterReasoningEfforts(values) {
+  const result = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (!isReasoningEffort(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+function normalizeDefaultEffort(candidate, supportedEfforts) {
+  const supported = filterReasoningEfforts(supportedEfforts);
+  const validCandidate = typeof candidate === "string" && isReasoningEffort(candidate.trim()) ? candidate.trim() : null;
+  if (supported.length > 0) {
+    if (validCandidate && supported.includes(validCandidate)) {
+      return validCandidate;
+    }
+    const preferred = ["medium", "high", "low", "xhigh", "max", "ultra", "persistent"];
+    for (const effort of preferred) {
+      if (supported.includes(effort)) return effort;
+    }
+    return supported[0] ?? null;
+  }
+  return validCandidate;
+}
+function slugifyModelIdPart(value) {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+function sourceFromOption(options, fallback) {
+  if (typeof options === "string") return options.trim() || fallback;
+  return options?.source?.trim() || fallback;
+}
+var SECRET_LIKE_TOKEN_RE = /^(?:sk-|pk-|rk-|ghp_|gho_|ghu_|github_pat_|glpat-|xox[baprs]-|AIza|AKIA|ASIA|eyJ[A-Za-z0-9_-]{8,}\.|bearer\b)/i;
+var SAFE_PROVIDER_TOKEN_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+var SAFE_MODEL_TOKEN_RE = /^[a-z0-9][a-z0-9._:@/-]{0,160}$/i;
+function isSafeProviderToken(value) {
+  if (!SAFE_PROVIDER_TOKEN_RE.test(value)) return false;
+  if (SECRET_LIKE_TOKEN_RE.test(value)) return false;
+  return true;
+}
+function isSafeModelToken(value) {
+  if (!SAFE_MODEL_TOKEN_RE.test(value)) return false;
+  if (value.includes("://") || value.includes("..")) return false;
+  if (SECRET_LIKE_TOKEN_RE.test(value)) return false;
+  return true;
+}
+function containsAnySecret(candidate, secrets) {
+  if (secrets.length === 0) return false;
+  const hay = `${candidate.model}
+${candidate.label}`;
+  for (const secret of secrets) {
+    if (secret.length >= 6 && hay.includes(secret)) return true;
+  }
+  return false;
+}
+function displayPath(filePath, home) {
+  const resolvedFile = path13.resolve(filePath);
+  const resolvedHome = path13.resolve(home);
+  const relative = path13.relative(resolvedHome, resolvedFile);
+  if (relative && !relative.startsWith("..") && !path13.isAbsolute(relative)) {
+    return `~/${relative.split(path13.sep).join("/")}`;
+  }
+  if (!relative) return "~";
+  return path13.basename(resolvedFile) || "config";
+}
+function expandHomePath(raw, home) {
+  const value = raw.trim();
+  if (value === "~") return home;
+  if (value.startsWith("~/") || value.startsWith("~\\")) {
+    return path13.join(home, value.slice(2));
+  }
+  return value;
+}
+function resolveDirectorySetting(raw, home, fallback) {
+  const value = raw?.trim();
+  if (!value) return fallback;
+  return path13.resolve(expandHomePath(value, home));
+}
+function readTextFile(filePath) {
+  try {
+    if (!fs12.statSync(filePath).isFile()) {
+      return { text: null, exists: false, error: null };
+    }
+  } catch {
+    return { text: null, exists: false, error: null };
+  }
+  try {
+    return { text: fs12.readFileSync(filePath, "utf8"), exists: true, error: null };
+  } catch (error) {
+    const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "read_error";
+    return { text: null, exists: true, error: code };
+  }
+}
+function runDiscoveryCommand(command, env, timeoutMs = DISCOVERY_COMMAND_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let stdout = "";
+    let stderr = "";
+    let child = null;
+    let timer = null;
+    let timedOut = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      try {
+        child?.stdout?.destroy();
+        child?.stderr?.destroy();
+      } catch {
+      }
+      resolve(result);
+    };
+    try {
+      child = spawnProcess(command, {
+        env,
+        shell: false,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true
+      });
+    } catch (error) {
+      finish({
+        stdout: "",
+        stderr: "",
+        code: null,
+        error: errorMessage(error),
+        timedOut: false
+      });
+      return;
+    }
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk) => {
+      if (stdout.length >= DISCOVERY_STDOUT_LIMIT_CHARS) return;
+      const remaining = DISCOVERY_STDOUT_LIMIT_CHARS - stdout.length;
+      stdout += chunk.slice(0, remaining);
+    });
+    child.stderr?.on("data", (chunk) => {
+      if (stderr.length >= DISCOVERY_STDERR_LIMIT_CHARS) return;
+      const remaining = DISCOVERY_STDERR_LIMIT_CHARS - stderr.length;
+      stderr += chunk.slice(0, remaining);
+    });
+    child.once("error", (error) => {
+      finish({
+        stdout,
+        stderr,
+        code: null,
+        error: errorMessage(error),
+        timedOut
+      });
+    });
+    child.once("close", (code) => {
+      finish({
+        stdout,
+        stderr,
+        code,
+        error: null,
+        timedOut
+      });
+    });
+    timer = setTimeout(() => {
+      timedOut = true;
+      if (child) terminateChild(child);
+      finish({
+        stdout,
+        stderr,
+        code: null,
+        error: `Timed out after ${Math.round(timeoutMs / 1e3)}s.`,
+        timedOut: true
+      });
+    }, timeoutMs);
+    timer.unref?.();
+  });
+}
+function spawnEnvFor(harness, env, resolvedEnv) {
+  return {
+    ...env,
+    ...resolvedEnv ?? {},
+    ...harness.env ?? {}
+  };
+}
+function harnessCommand(harness, env) {
+  try {
+    const resolved = resolveHarnessCommand(harness, env);
+    return { command: resolved.command, resolvedEnv: resolved.env };
+  } catch {
+    return null;
+  }
+}
+var STUB_SHIM_CONTENT_RE = /github copilot cli was not found|run copilot in a terminal to install/i;
+function pathLooksLikeStubShim(resolvedPath) {
+  const normalized = resolvedPath.replace(/\\/g, "/").toLowerCase();
+  const segments = normalized.split("/").filter(Boolean);
+  return segments.some(
+    (segment) => /(?:^|[-_.])copilot-shim(?:$|[-_.])/.test(segment)
+  );
+}
+function fileLooksLikeStubShim(filePath) {
+  try {
+    const stat = fs12.statSync(filePath);
+    if (!stat.isFile() || stat.size > 512 * 1024) return false;
+    const text = fs12.readFileSync(filePath, "utf8");
+    return STUB_SHIM_CONTENT_RE.test(text);
+  } catch {
+    return false;
+  }
+}
+function harnessInstallState(harness, env) {
+  let resolved;
+  try {
+    resolved = resolveHarnessCommand(harness, env);
+  } catch {
+    return "missing";
+  }
+  for (const entry of [resolved.resolvedPath, ...resolved.command]) {
+    if (entry && pathLooksLikeStubShim(entry)) return "stub";
+  }
+  if (fileLooksLikeStubShim(resolved.resolvedPath)) return "stub";
+  for (const entry of resolved.command) {
+    if (entry !== resolved.resolvedPath && fileLooksLikeStubShim(entry)) {
+      return "stub";
+    }
+  }
+  return "installed";
+}
+function isHarnessInstalled(harness, env) {
+  return harnessInstallState(harness, env) === "installed";
+}
+function parsePiModelEfforts(model) {
+  const map = model.thinkingLevelMap;
+  if (isPlainObject3(map)) {
+    const keys = Object.keys(map).filter(
+      (key) => map[key] !== null && map[key] !== false && map[key] !== void 0
+    );
+    return filterReasoningEfforts(keys);
+  }
+  if (model.reasoning === true) {
+    return ["low", "medium", "high"];
+  }
+  return [];
+}
+function parsePiModelsJson(text, options = {}) {
+  const source = sourceFromOption(options, "models.json");
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  if (!isPlainObject3(data) || !isPlainObject3(data.providers)) return [];
+  const results = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const [providerName, providerValue] of Object.entries(data.providers)) {
+    if (!isPlainObject3(providerValue)) continue;
+    const models = providerValue.models;
+    if (!Array.isArray(models)) continue;
+    for (const rawModel of models) {
+      if (!isPlainObject3(rawModel)) continue;
+      const id = typeof rawModel.id === "string" ? rawModel.id.trim() : typeof rawModel.model === "string" ? rawModel.model.trim() : "";
+      if (!id) continue;
+      const slug = `${providerName.trim()}/${id}`;
+      const key = slug.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const name = typeof rawModel.name === "string" && rawModel.name.trim() ? rawModel.name.trim() : id;
+      const supportedEfforts = parsePiModelEfforts(rawModel);
+      const defaultCandidate = typeof rawModel.defaultThinkingLevel === "string" ? rawModel.defaultThinkingLevel : typeof rawModel.defaultReasoningEffort === "string" ? rawModel.defaultReasoningEffort : typeof rawModel.defaultEffort === "string" ? rawModel.defaultEffort : null;
+      results.push({
+        model: slug,
+        label: `Pi \xB7 ${name}`,
+        supportedEfforts,
+        defaultEffort: normalizeDefaultEffort(defaultCandidate, supportedEfforts),
+        source
+      });
+    }
+  }
+  return results;
+}
+var ANSI_ESCAPE_PATTERN = /\u001b\[[0-?]*[ -/]*[@-~]/g;
+function stripAnsi(text) {
+  return text.replace(ANSI_ESCAPE_PATTERN, "");
+}
+function parsePiListModelsOutput(output, options = {}) {
+  const source = sourceFromOption(options, "pi --list-models");
+  const results = [];
+  const seen = /* @__PURE__ */ new Set();
+  const lines = stripAnsi(output).replace(/\r\n?/g, "\n").split("\n");
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^[-=_\s]+$/.test(line)) continue;
+    if (/^provider\s+model\b/i.test(line)) continue;
+    if (/^provider\b/i.test(line) && /\bmodel\b/i.test(line)) continue;
+    let columns = line.split(/\t+|\s{2,}/).map((part) => part.trim()).filter(Boolean);
+    if (columns.length < 2) {
+      columns = line.split(/\s+/).filter(Boolean);
+    }
+    if (columns.length < 2 || columns.length > 6) continue;
+    const provider = columns[0] ?? "";
+    const model = columns[1] ?? "";
+    if (!provider || !model) continue;
+    if (/^(provider|model)$/i.test(provider) || /^model$/i.test(model)) continue;
+    if (!isSafeProviderToken(provider) || !isSafeModelToken(model)) continue;
+    const rawThinking = (columns[4] ?? "").trim().toLowerCase();
+    if (rawThinking && !/^(yes|no|-|true|false)$/.test(rawThinking)) continue;
+    const slug = `${provider}/${model}`;
+    const key = slug.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const thinking = rawThinking;
+    const supportedEfforts = thinking === "yes" || thinking === "true" ? ["low", "medium", "high"] : [];
+    results.push({
+      model: slug,
+      label: `Pi \xB7 ${model}`,
+      supportedEfforts,
+      defaultEffort: normalizeDefaultEffort(null, supportedEfforts),
+      source
+    });
+  }
+  return results;
+}
+async function discoverPi(harness, env, home) {
+  const sources = [];
+  const errors = [];
+  const modelsByKey = /* @__PURE__ */ new Map();
+  const agentDir = resolveDirectorySetting(
+    env.PI_CODING_AGENT_DIR,
+    home,
+    path13.join(home, ".pi", "agent")
+  );
+  const modelsPath = path13.join(agentDir, "models.json");
+  const modelsSource = displayPath(modelsPath, home);
+  const file = readTextFile(modelsPath);
+  if (file.exists && file.text !== null) {
+    sources.push(modelsSource);
+    try {
+      JSON.parse(file.text);
+    } catch (error) {
+      errors.push(`Failed to parse ${modelsSource}: ${errorMessage(error)}`);
+    }
+    for (const candidate of parsePiModelsJson(file.text, { source: modelsSource })) {
+      const key = candidate.model.toLowerCase();
+      if (!modelsByKey.has(key)) modelsByKey.set(key, candidate);
+    }
+  } else if (file.error) {
+    errors.push(`Failed to read ${modelsSource}: ${file.error}`);
+  }
+  const resolved = harnessCommand(harness, env);
+  if (resolved) {
+    const capture = await runDiscoveryCommand(
+      [...resolved.command, "--list-models"],
+      spawnEnvFor(harness, env, resolved.resolvedEnv)
+    );
+    if (capture.error) {
+      errors.push(`pi --list-models failed: ${capture.error}`);
+    } else if (capture.code !== 0) {
+      errors.push(`pi --list-models exited with code ${capture.code ?? "unknown"}.`);
+    }
+    if (capture.stdout.trim()) {
+      const secrets = Object.values(harness.env ?? {}).filter(Boolean);
+      sources.push("pi --list-models");
+      for (const candidate of parsePiListModelsOutput(capture.stdout, {
+        source: "pi --list-models"
+      })) {
+        if (containsAnySecret(candidate, secrets)) continue;
+        const key = candidate.model.toLowerCase();
+        if (!modelsByKey.has(key)) modelsByKey.set(key, candidate);
+      }
+    }
+  }
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+function parseTomlStringValue(raw) {
+  const value = raw.trim();
+  if (!value) return null;
+  const quote = value[0];
+  if (quote === '"') {
+    let out = "";
+    for (let i = 1; i < value.length; i += 1) {
+      const ch = value[i];
+      if (ch === '"') return out;
+      if (ch === "\\") {
+        const next = value[i + 1];
+        if (next === void 0) break;
+        if (next === "n") out += "\n";
+        else if (next === "t") out += "	";
+        else if (next === "r") out += "\r";
+        else out += next;
+        i += 1;
+        continue;
+      }
+      out += ch;
+    }
+    return out.trim() || null;
+  }
+  if (quote === "'") {
+    const end = value.indexOf("'", 1);
+    if (end === -1) return value.slice(1).trim() || null;
+    return value.slice(1, end).trim() || null;
+  }
+  const comment = value.indexOf("#");
+  const scalar = (comment === -1 ? value : value.slice(0, comment)).trim();
+  return scalar || null;
+}
+function parseCodexConfigToml(text) {
+  const summary = {
+    model: null,
+    modelReasoningEffort: null,
+    modelCatalogJson: null
+  };
+  const lines = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n");
+  let inTable = false;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (line.startsWith("[")) {
+      inTable = true;
+      continue;
+    }
+    if (inTable) continue;
+    const match = /^(model|model_reasoning_effort|model_catalog_json)\s*=\s*(.*)$/.exec(
+      line
+    );
+    if (!match) continue;
+    const key = match[1];
+    const value = parseTomlStringValue(match[2] ?? "");
+    if (!value) continue;
+    if (key === "model") summary.model = value;
+    else if (key === "model_reasoning_effort") summary.modelReasoningEffort = value;
+    else if (key === "model_catalog_json") summary.modelCatalogJson = value;
+  }
+  return summary;
+}
+function parseCodexModelCatalog(input, options = {}) {
+  const source = sourceFromOption(options, "codex models catalog");
+  let data = input;
+  if (typeof input === "string") {
+    try {
+      data = JSON.parse(input);
+    } catch {
+      return [];
+    }
+  }
+  const entries = isPlainObject3(data) && Array.isArray(data.models) ? data.models : Array.isArray(data) ? data : [];
+  const results = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const rawEntry of entries) {
+    if (!isPlainObject3(rawEntry)) continue;
+    const visibility = typeof rawEntry.visibility === "string" ? rawEntry.visibility.trim().toLowerCase() : "";
+    if (visibility === "hide" || visibility === "hidden") continue;
+    const slug = typeof rawEntry.slug === "string" && rawEntry.slug.trim() ? rawEntry.slug.trim() : typeof rawEntry.id === "string" && rawEntry.id.trim() ? rawEntry.id.trim() : "";
+    if (!slug) continue;
+    const key = slug.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const displayName = typeof rawEntry.display_name === "string" && rawEntry.display_name.trim() ? rawEntry.display_name.trim() : typeof rawEntry.name === "string" && rawEntry.name.trim() ? rawEntry.name.trim() : slug;
+    const defaultCandidate = typeof rawEntry.default_reasoning_level === "string" ? rawEntry.default_reasoning_level.trim() : typeof rawEntry.default_effort === "string" ? rawEntry.default_effort.trim() : null;
+    const rawLevels = rawEntry.supported_reasoning_levels;
+    const effortValues = [];
+    if (Array.isArray(rawLevels)) {
+      for (const level of rawLevels) {
+        if (typeof level === "string") {
+          effortValues.push(level);
+        } else if (isPlainObject3(level)) {
+          effortValues.push(level.effort ?? level.level ?? level.name);
+        }
+      }
+    }
+    const supportedEfforts = filterReasoningEfforts(effortValues);
+    results.push({
+      model: slug,
+      label: `Codex \xB7 ${displayName}`,
+      supportedEfforts,
+      defaultEffort: normalizeDefaultEffort(defaultCandidate, supportedEfforts),
+      source
+    });
+  }
+  return results;
+}
+async function discoverCodex(harness, env, home) {
+  void harness;
+  const sources = [];
+  const errors = [];
+  const modelsByKey = /* @__PURE__ */ new Map();
+  const codexHome = resolveDirectorySetting(
+    env.CODEX_HOME,
+    home,
+    path13.join(home, ".codex")
+  );
+  const configPath = path13.join(codexHome, "config.toml");
+  const configSource = displayPath(configPath, home);
+  let configSummary = {
+    model: null,
+    modelReasoningEffort: null,
+    modelCatalogJson: null
+  };
+  const configFile = readTextFile(configPath);
+  if (configFile.exists && configFile.text !== null) {
+    sources.push(configSource);
+    configSummary = parseCodexConfigToml(configFile.text);
+  } else if (configFile.error) {
+    errors.push(`Failed to read ${configSource}: ${configFile.error}`);
+  }
+  const catalogPaths = [];
+  const addCatalogPath = (candidate) => {
+    if (!candidate) return;
+    const resolved = path13.resolve(candidate);
+    if (catalogPaths.some((existing) => path13.resolve(existing) === resolved)) return;
+    catalogPaths.push(resolved);
+  };
+  if (configSummary.modelCatalogJson) {
+    const expanded = expandHomePath(configSummary.modelCatalogJson, home);
+    const resolved = path13.isAbsolute(expanded) ? path13.resolve(expanded) : path13.resolve(codexHome, expanded);
+    if (fs12.existsSync(resolved) && fs12.statSync(resolved).isFile()) {
+      addCatalogPath(resolved);
+    }
+  }
+  addCatalogPath(path13.join(codexHome, "models_cache.json"));
+  addCatalogPath(path13.join(codexHome, "models.json"));
+  const mergeCandidate = (candidate) => {
+    const key = candidate.model.toLowerCase();
+    const existing = modelsByKey.get(key);
+    if (!existing) {
+      modelsByKey.set(key, candidate);
+      return;
+    }
+    const mergedEfforts = filterReasoningEfforts([
+      ...existing.supportedEfforts,
+      ...candidate.supportedEfforts
+    ]);
+    existing.supportedEfforts = mergedEfforts;
+    existing.defaultEffort = normalizeDefaultEffort(
+      existing.defaultEffort ?? candidate.defaultEffort,
+      mergedEfforts
+    );
+    if (!existing.label || existing.label === `Codex \xB7 ${existing.model}`) {
+      if (candidate.label) existing.label = candidate.label;
+    }
+  };
+  for (const catalogPath of catalogPaths) {
+    const catalogSource = displayPath(catalogPath, home);
+    const file = readTextFile(catalogPath);
+    if (!file.exists || file.text === null) {
+      if (file.error) errors.push(`Failed to read ${catalogSource}: ${file.error}`);
+      continue;
+    }
+    sources.push(catalogSource);
+    try {
+      JSON.parse(file.text);
+    } catch (error) {
+      errors.push(`Failed to parse ${catalogSource}: ${errorMessage(error)}`);
+    }
+    for (const candidate of parseCodexModelCatalog(file.text, {
+      source: catalogSource
+    })) {
+      mergeCandidate(candidate);
+    }
+  }
+  const activeModel = configSummary.model?.trim() ?? "";
+  if (activeModel && !modelsByKey.has(activeModel.toLowerCase())) {
+    const supportedEfforts = [];
+    const defaultEffort = normalizeDefaultEffort(
+      configSummary.modelReasoningEffort,
+      supportedEfforts
+    );
+    modelsByKey.set(activeModel.toLowerCase(), {
+      model: activeModel,
+      label: `Codex \xB7 ${activeModel}`,
+      supportedEfforts,
+      defaultEffort,
+      source: configFile.exists ? configSource : "codex config.toml"
+    });
+  }
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+function leadingIndent2(raw) {
+  let count = 0;
+  while (count < raw.length && (raw[count] === " " || raw[count] === "	")) {
+    count += 1;
+  }
+  return count;
+}
+function sanitizeYamlLines(text) {
+  const rawLines = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split("\n");
+  const lines = [];
+  let skipIndent = null;
+  for (const raw of rawLines) {
+    const indent = leadingIndent2(raw);
+    const trimmed = raw.trim();
+    if (skipIndent !== null) {
+      if (!trimmed || indent > skipIndent) continue;
+      skipIndent = null;
+    }
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (trimmed.includes("!!js")) {
+      skipIndent = indent;
+      continue;
+    }
+    lines.push({ indent, content: trimmed, raw });
+  }
+  return lines;
+}
+function stripYamlComment(value) {
+  let quote = null;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i] ?? "";
+    if (quote) {
+      if (quote === '"' && ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        if (quote === "'" && value[i + 1] === "'") {
+          i += 1;
+          continue;
+        }
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(value[i - 1] ?? ""))) {
+      return value.slice(0, i).trimEnd();
+    }
+  }
+  return value.trimEnd();
+}
+function parseYamlScalar(raw) {
+  const value = stripYamlComment(raw.trim()).trim();
+  if (!value) return "";
+  if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+    try {
+      const parsed = JSON.parse(value);
+      if (typeof parsed === "string") return parsed;
+    } catch {
+    }
+    return value.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+  }
+  if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) {
+    return value.slice(1, -1).replace(/''/g, "'");
+  }
+  return value;
+}
+function parseYamlKey(content) {
+  const colon = content.indexOf(":");
+  if (colon === -1) return parseYamlScalar(content);
+  return parseYamlScalar(content.slice(0, colon));
+}
+function extractItemBlocks(lines, targetId) {
+  const blocks = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line) continue;
+    const match = /^-\s+id:\s*(.+)$/.exec(line.content);
+    if (!match) continue;
+    if (parseYamlScalar(match[1] ?? "") !== targetId) continue;
+    const itemIndent = line.indent;
+    const prefixMatch = /^(\s*)-\s+/.exec(line.raw);
+    const fieldIndent = prefixMatch ? prefixMatch[0].length : itemIndent + 2;
+    const block = [
+      {
+        indent: fieldIndent,
+        content: line.content.replace(/^-\s+/, ""),
+        raw: line.raw
+      }
+    ];
+    let j = i + 1;
+    for (; j < lines.length; j += 1) {
+      const next = lines[j];
+      if (!next || next.indent <= itemIndent) break;
+      block.push(next);
+    }
+    blocks.push(block);
+    i = j - 1;
+  }
+  return blocks;
+}
+function childrenAfter(lines, index, parentIndent) {
+  const result = [];
+  for (let i = index + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line || line.indent <= parentIndent) break;
+    result.push(line);
+  }
+  return result;
+}
+function minIndent(lines) {
+  let min = Number.POSITIVE_INFINITY;
+  for (const line of lines) {
+    if (line.indent < min) min = line.indent;
+  }
+  return min;
+}
+function findDirectField(lines, fieldName) {
+  if (lines.length === 0) return null;
+  const baseIndent = minIndent(lines);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line || line.indent !== baseIndent) continue;
+    if (line.content.startsWith("- ")) continue;
+    const match = new RegExp(`^${fieldName}\\s*:(.*)$`).exec(line.content);
+    if (!match) continue;
+    return { index: i, line, value: parseYamlScalar(match[1] ?? "") };
+  }
+  return null;
+}
+function findAnyField(lines, fieldName) {
+  let best = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line || line.content.startsWith("- ")) continue;
+    const match = new RegExp(`^${fieldName}\\s*:(.*)$`).exec(line.content);
+    if (!match) continue;
+    const candidate = { index: i, line, value: parseYamlScalar(match[1] ?? "") };
+    if (!best || candidate.line.indent < best.line.indent) best = candidate;
+  }
+  return best;
+}
+function splitYamlSequenceItems(lines) {
+  if (lines.length === 0) return [];
+  let listIndent = Number.POSITIVE_INFINITY;
+  for (const line of lines) {
+    if (line.content === "-" || line.content.startsWith("- ")) {
+      if (line.indent < listIndent) listIndent = line.indent;
+    }
+  }
+  if (!Number.isFinite(listIndent)) return [];
+  const items = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line) {
+      i += 1;
+      continue;
+    }
+    if (line.indent < listIndent) break;
+    if (line.indent !== listIndent || !(line.content === "-" || line.content.startsWith("- "))) {
+      i += 1;
+      continue;
+    }
+    const item = [];
+    const afterDash = line.content.replace(/^-\s*/, "");
+    if (afterDash) {
+      const prefixMatch = /^(\s*)-\s+/.exec(line.raw);
+      const fieldIndent = prefixMatch ? prefixMatch[0].length : listIndent + 2;
+      item.push({ indent: fieldIndent, content: afterDash, raw: line.raw });
+    }
+    let j = i + 1;
+    for (; j < lines.length; j += 1) {
+      const next = lines[j];
+      if (!next) break;
+      if (next.indent < listIndent) break;
+      if (next.indent === listIndent && (next.content === "-" || next.content.startsWith("- "))) {
+        break;
+      }
+      item.push(next);
+    }
+    if (item.length > 0) items.push(item);
+    i = j;
+  }
+  return items;
+}
+function parseEffortKeysAfter(itemLines, effortLineIndex, effortLine) {
+  const inline = stripYamlComment(
+    effortLine.content.slice(effortLine.content.indexOf(":") + 1)
+  ).trim();
+  if (inline) {
+    if (inline.startsWith("{")) {
+      const end = inline.lastIndexOf("}");
+      const inner = end > 0 ? inline.slice(1, end) : inline.slice(1);
+      const keys2 = [];
+      let depth = 0;
+      let current = "";
+      const parts = [];
+      for (const ch of inner) {
+        if (ch === "{" || ch === "[") depth += 1;
+        else if (ch === "}" || ch === "]") depth -= 1;
+        if (ch === "," && depth === 0) {
+          parts.push(current);
+          current = "";
+        } else {
+          current += ch;
+        }
+      }
+      if (current.trim()) parts.push(current);
+      for (const part of parts) {
+        const colon = part.indexOf(":");
+        const rawKey = colon === -1 ? part : part.slice(0, colon);
+        const key = parseYamlScalar(rawKey);
+        if (key) keys2.push(key);
+      }
+      return keys2;
+    }
+    if (inline.startsWith("[")) {
+      const end = inline.lastIndexOf("]");
+      const inner = end > 0 ? inline.slice(1, end) : inline.slice(1);
+      return inner.split(",").map((part) => parseYamlScalar(part)).filter((part) => part.length > 0);
+    }
+    return [];
+  }
+  const descendants = [];
+  for (let i = effortLineIndex + 1; i < itemLines.length; i += 1) {
+    const line = itemLines[i];
+    if (!line) break;
+    if (line.indent <= effortLine.indent) break;
+    descendants.push(line);
+  }
+  if (descendants.length === 0) return [];
+  const childIndent = minIndent(descendants);
+  const keys = [];
+  for (const line of descendants) {
+    if (line.indent !== childIndent) continue;
+    if (line.content.startsWith("- ")) {
+      const key2 = parseYamlScalar(line.content.replace(/^-\s+/, ""));
+      if (key2) keys.push(key2);
+      continue;
+    }
+    const key = parseYamlKey(line.content);
+    if (key) keys.push(key);
+  }
+  return keys;
+}
+function parseDshModelItem(itemLines) {
+  if (itemLines.length === 0) return null;
+  const fieldIndent = minIndent(itemLines);
+  let id = "";
+  let name = "";
+  let effortLine = null;
+  for (let i = 0; i < itemLines.length; i += 1) {
+    const line = itemLines[i];
+    if (!line || line.indent !== fieldIndent) continue;
+    if (!id) {
+      const idMatch = /^(?:id|model)\s*:(.*)$/.exec(line.content);
+      if (idMatch) {
+        id = parseYamlScalar(idMatch[1] ?? "");
+        continue;
+      }
+    }
+    if (!name) {
+      const nameMatch = /^(?:name|displayName)\s*:(.*)$/.exec(line.content);
+      if (nameMatch) {
+        name = parseYamlScalar(nameMatch[1] ?? "");
+        continue;
+      }
+    }
+    const effortMatch = /^reasoningEfforts\s*:(.*)$/.exec(line.content);
+    if (effortMatch && !effortLine) {
+      effortLine = { index: i, line };
+    }
+  }
+  if (!id) return null;
+  const rawEfforts = effortLine ? parseEffortKeysAfter(itemLines, effortLine.index, effortLine.line) : [];
+  return {
+    id,
+    name,
+    efforts: filterReasoningEfforts(rawEfforts)
+  };
+}
+function parseDshModelsInSequence(lines) {
+  const models = [];
+  for (const item of splitYamlSequenceItems(lines)) {
+    const parsed = parseDshModelItem(item);
+    if (parsed) models.push(parsed);
+  }
+  return models;
+}
+function parseDshModelsFromProviderLines(providerLines) {
+  let modelsLineIndex = -1;
+  for (let i = 0; i < providerLines.length; i += 1) {
+    const line = providerLines[i];
+    if (!line || line.content.startsWith("- ")) continue;
+    if (/^models\s*:/.test(line.content)) {
+      modelsLineIndex = i;
+      break;
+    }
+  }
+  if (modelsLineIndex === -1) return [];
+  const modelsLine = providerLines[modelsLineIndex];
+  if (!modelsLine) return [];
+  const inline = stripYamlComment(
+    modelsLine.content.slice(modelsLine.content.indexOf(":") + 1)
+  ).trim();
+  if (inline && !inline.startsWith("[")) return [];
+  const region = childrenAfter(providerLines, modelsLineIndex, modelsLine.indent);
+  return parseDshModelsInSequence(region);
+}
+function parseDshProviderBlocks(block) {
+  const configField = findDirectField(block, "config");
+  if (!configField) return [];
+  const configChildren = childrenAfter(block, configField.index, configField.line.indent);
+  if (configChildren.length === 0) return [];
+  const configChildIndent = minIndent(configChildren);
+  let providersIndex = -1;
+  for (let i = 0; i < configChildren.length; i += 1) {
+    const line = configChildren[i];
+    if (!line || line.indent !== configChildIndent) continue;
+    if (/^providers\s*:/.test(line.content)) {
+      providersIndex = i;
+      break;
+    }
+  }
+  if (providersIndex === -1) return [];
+  const providersLine = configChildren[providersIndex];
+  if (!providersLine) return [];
+  const providerRegion = childrenAfter(
+    configChildren,
+    providersIndex,
+    providersLine.indent
+  );
+  if (providerRegion.length === 0) return [];
+  const rawModels = [];
+  const firstLine = providerRegion[0];
+  if (firstLine && (firstLine.content === "-" || firstLine.content.startsWith("- "))) {
+    for (const item of splitYamlSequenceItems(providerRegion)) {
+      const idField = findAnyField(item, "id");
+      const providerId = idField?.value.trim() ?? "";
+      if (!providerId) continue;
+      rawModels.push({
+        providerId,
+        models: parseDshModelsFromProviderLines(item)
+      });
+    }
+  } else {
+    const keyIndent = minIndent(providerRegion);
+    for (let i = 0; i < providerRegion.length; i += 1) {
+      const line = providerRegion[i];
+      if (!line || line.indent !== keyIndent) continue;
+      if (line.content.startsWith("- ")) continue;
+      const providerId = parseYamlKey(line.content);
+      if (!providerId) continue;
+      const providerLines = [];
+      for (let j = i + 1; j < providerRegion.length; j += 1) {
+        const next = providerRegion[j];
+        if (!next || next.indent <= keyIndent) break;
+        providerLines.push(next);
+      }
+      rawModels.push({
+        providerId,
+        models: parseDshModelsFromProviderLines(providerLines)
+      });
+    }
+  }
+  const candidates = [];
+  for (const provider of rawModels) {
+    for (const model of provider.models) {
+      const supportedEfforts = filterReasoningEfforts(model.efforts);
+      candidates.push({
+        model: `${provider.providerId}/${model.id}`,
+        label: `DSH \xB7 ${model.name || model.id}`,
+        supportedEfforts,
+        defaultEffort: normalizeDefaultEffort(null, supportedEfforts),
+        source: "",
+        reasoningEffort: null
+      });
+    }
+  }
+  return candidates;
+}
+function parseDshAgentDefaultBlock(block) {
+  const configField = findDirectField(block, "config");
+  if (!configField) return null;
+  const configChildren = childrenAfter(block, configField.index, configField.line.indent);
+  const provider = findDirectField(configChildren, "provider")?.value.trim() ?? "";
+  const model = findDirectField(configChildren, "model")?.value.trim() ?? "";
+  if (!provider || !model) return null;
+  const reasoningEffort = findDirectField(configChildren, "reasoningEffort")?.value.trim() ?? "";
+  return { provider, model, reasoningEffort };
+}
+function parseDshPatchYaml(text, options = {}) {
+  const source = sourceFromOption(options, "cordis.patch.yml");
+  const lines = sanitizeYamlLines(text);
+  const modelsByKey = /* @__PURE__ */ new Map();
+  for (const block of extractItemBlocks(lines, "llm-pi-ai")) {
+    for (const candidate of parseDshProviderBlocks(block)) {
+      candidate.source = source;
+      const key = candidate.model.toLowerCase();
+      if (!modelsByKey.has(key)) {
+        modelsByKey.set(key, {
+          model: candidate.model,
+          label: candidate.label,
+          supportedEfforts: candidate.supportedEfforts,
+          defaultEffort: candidate.defaultEffort,
+          source
+        });
+      }
+    }
+  }
+  for (const block of extractItemBlocks(lines, "agent-default-model")) {
+    const fallback = parseDshAgentDefaultBlock(block);
+    if (!fallback) continue;
+    const slug = `${fallback.provider}/${fallback.model}`;
+    const key = slug.toLowerCase();
+    const validEffort = isReasoningEffort(fallback.reasoningEffort) ? fallback.reasoningEffort : null;
+    const existing = modelsByKey.get(key);
+    if (existing) {
+      if (validEffort) {
+        existing.defaultEffort = normalizeDefaultEffort(
+          validEffort,
+          existing.supportedEfforts
+        );
+      }
+      continue;
+    }
+    const supportedEfforts = [];
+    modelsByKey.set(key, {
+      model: slug,
+      label: `DSH \xB7 ${fallback.model}`,
+      supportedEfforts,
+      defaultEffort: normalizeDefaultEffort(validEffort, supportedEfforts),
+      source
+    });
+  }
+  return [...modelsByKey.values()];
+}
+function mergeParsedModels(target, incoming) {
+  for (const candidate of incoming) {
+    const key = candidate.model.toLowerCase();
+    const existing = target.get(key);
+    if (!existing) {
+      target.set(key, candidate);
+      continue;
+    }
+    const mergedEfforts = filterReasoningEfforts([
+      ...existing.supportedEfforts,
+      ...candidate.supportedEfforts
+    ]);
+    existing.supportedEfforts = mergedEfforts;
+    existing.defaultEffort = normalizeDefaultEffort(
+      existing.defaultEffort ?? candidate.defaultEffort,
+      mergedEfforts
+    );
+  }
+}
+async function discoverDsh(harness, env, home) {
+  void harness;
+  const sources = [];
+  const errors = [];
+  const modelsByKey = /* @__PURE__ */ new Map();
+  const dshHome = resolveDirectorySetting(
+    env.DSH_HOME,
+    home,
+    path13.join(home, ".dsh")
+  );
+  const patchFiles = [
+    path13.join(dshHome, "profiles", "desktop", "cordis.patch.yml"),
+    path13.join(dshHome, "profiles", "headless", "cordis.patch.yml")
+  ];
+  for (const patchFile of patchFiles) {
+    const source = displayPath(patchFile, home);
+    const file = readTextFile(patchFile);
+    if (!file.exists || file.text === null) {
+      if (file.error) errors.push(`Failed to read ${source}: ${file.error}`);
+      continue;
+    }
+    sources.push(source);
+    mergeParsedModels(
+      modelsByKey,
+      parseDshPatchYaml(file.text, { source })
+    );
+  }
+  if (modelsByKey.size === 0) {
+    modelsByKey.set("deepseek-official/deepseek-flash", {
+      model: "deepseek-official/deepseek-flash",
+      label: "DSH \xB7 DeepSeek Flash",
+      supportedEfforts: ["low", "high", "max"],
+      defaultEffort: "high",
+      source: "dsh default"
+    });
+    sources.push("dsh default");
+  }
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+var CLAUDE_STANDARD_EFFORTS = ["low", "medium", "high", "max"];
+var CLAUDE_ALIASES = ["opus", "sonnet", "haiku"];
+var CLAUDE_ALIAS_LABELS = {
+  opus: "Opus",
+  sonnet: "Sonnet",
+  haiku: "Haiku"
+};
+function claudeLabel(model) {
+  const friendly = CLAUDE_ALIAS_LABELS[model.toLowerCase()];
+  return `Claude \xB7 ${friendly ?? model}`;
+}
+function claudeCandidate(model, source, defaultCandidate = "medium") {
+  const supportedEfforts = [...CLAUDE_STANDARD_EFFORTS];
+  return {
+    model,
+    label: claudeLabel(model),
+    supportedEfforts,
+    defaultEffort: normalizeDefaultEffort(defaultCandidate, supportedEfforts),
+    source
+  };
+}
+function parseClaudeSettingsJson(text, options = {}) {
+  const source = sourceFromOption(options, "~/.claude/settings.json");
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  if (!isPlainObject3(data)) return [];
+  const names = [];
+  const addName = (value) => {
+    if (typeof value !== "string") return;
+    const trimmed = value.trim();
+    if (trimmed) names.push(trimmed);
+  };
+  addName(data.model);
+  if (Array.isArray(data.availableModels)) {
+    for (const item of data.availableModels) addName(item);
+  }
+  if (isPlainObject3(data.env)) {
+    addName(data.env.ANTHROPIC_MODEL);
+  }
+  const results = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const name of names) {
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    results.push(claudeCandidate(name, source));
+  }
+  return results;
+}
+function claudeAliasModels(source = "claude aliases") {
+  return CLAUDE_ALIASES.map((alias) => claudeCandidate(alias, source));
+}
+async function discoverClaude(harness, env, home) {
+  const sources = [];
+  const errors = [];
+  const modelsByKey = /* @__PURE__ */ new Map();
+  const settingsPath = path13.join(home, ".claude", "settings.json");
+  const settingsSource = displayPath(settingsPath, home);
+  const settingsFile = readTextFile(settingsPath);
+  const settingsExists = settingsFile.exists;
+  if (settingsFile.exists && settingsFile.text !== null) {
+    sources.push(settingsSource);
+    try {
+      JSON.parse(settingsFile.text);
+    } catch (error) {
+      errors.push(`Failed to parse ${settingsSource}: ${errorMessage(error)}`);
+    }
+    mergeParsedModels(
+      modelsByKey,
+      parseClaudeSettingsJson(settingsFile.text, { source: settingsSource })
+    );
+  } else if (settingsFile.error) {
+    errors.push(`Failed to read ${settingsSource}: ${settingsFile.error}`);
+  }
+  if (settingsExists || isHarnessInstalled(harness, env)) {
+    const aliasSource = "claude aliases";
+    const aliases = claudeAliasModels(aliasSource);
+    for (const alias of aliases) {
+      if (!modelsByKey.has(alias.model.toLowerCase())) {
+        modelsByKey.set(alias.model.toLowerCase(), alias);
+      }
+    }
+    if (aliases.length > 0) sources.push(aliasSource);
+  }
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+var GEMINI_STANDARD_EFFORTS = ["low", "medium", "high"];
+var GEMINI_PRESETS = [
+  { model: "gemini-2.5-pro", label: "Gemini \xB7 Pro", defaultEffort: "high" },
+  { model: "gemini-2.5-flash", label: "Gemini \xB7 Flash", defaultEffort: "medium" }
+];
+function geminiLabel(model) {
+  const preset = GEMINI_PRESETS.find((entry) => entry.model === model);
+  return preset ? preset.label : `Gemini \xB7 ${model}`;
+}
+function geminiCandidate(model, source, defaultCandidate = "high") {
+  const supportedEfforts = [...GEMINI_STANDARD_EFFORTS];
+  return {
+    model,
+    label: geminiLabel(model),
+    supportedEfforts,
+    defaultEffort: normalizeDefaultEffort(defaultCandidate, supportedEfforts),
+    source
+  };
+}
+function parseGeminiSettingsJson(text, options = {}) {
+  const source = sourceFromOption(options, "~/.gemini/settings.json");
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  if (!isPlainObject3(data)) return [];
+  let modelName = "";
+  if (typeof data.model === "string" && data.model.trim()) {
+    modelName = data.model.trim();
+  } else if (isPlainObject3(data.model)) {
+    const nested = typeof data.model.name === "string" ? data.model.name : typeof data.model.model === "string" ? data.model.model : "";
+    modelName = nested.trim();
+  }
+  if (!modelName) return [];
+  return [geminiCandidate(modelName, source)];
+}
+function geminiPresetModels(source = "gemini presets") {
+  return GEMINI_PRESETS.map(
+    (preset) => geminiCandidate(preset.model, source, preset.defaultEffort)
+  );
+}
+async function discoverGemini(harness, env, home) {
+  const sources = [];
+  const errors = [];
+  const modelsByKey = /* @__PURE__ */ new Map();
+  const settingsPath = path13.join(home, ".gemini", "settings.json");
+  const settingsSource = displayPath(settingsPath, home);
+  const settingsFile = readTextFile(settingsPath);
+  const settingsExists = settingsFile.exists;
+  if (settingsFile.exists && settingsFile.text !== null) {
+    sources.push(settingsSource);
+    try {
+      JSON.parse(settingsFile.text);
+    } catch (error) {
+      errors.push(`Failed to parse ${settingsSource}: ${errorMessage(error)}`);
+    }
+    mergeParsedModels(
+      modelsByKey,
+      parseGeminiSettingsJson(settingsFile.text, { source: settingsSource })
+    );
+  } else if (settingsFile.error) {
+    errors.push(`Failed to read ${settingsSource}: ${settingsFile.error}`);
+  }
+  if (settingsExists || isHarnessInstalled(harness, env)) {
+    const presetSource = "gemini presets";
+    const presets = geminiPresetModels(presetSource);
+    for (const preset of presets) {
+      if (!modelsByKey.has(preset.model.toLowerCase())) {
+        modelsByKey.set(preset.model.toLowerCase(), preset);
+      }
+    }
+    if (presets.length > 0) sources.push(presetSource);
+  }
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+var OPENCODE_STANDARD_EFFORTS = [];
+function opencodeCandidate(model, source) {
+  return {
+    model,
+    label: `OpenCode \xB7 ${model}`,
+    supportedEfforts: [...OPENCODE_STANDARD_EFFORTS],
+    defaultEffort: null,
+    source
+  };
+}
+function parseOpenCodeConfigJson(text, options = {}) {
+  const source = sourceFromOption(options, "~/.config/opencode/opencode.json");
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  if (!isPlainObject3(data)) return [];
+  const slugs = [];
+  const addSlug = (value) => {
+    if (typeof value !== "string") return;
+    const trimmed = value.trim();
+    if (trimmed) slugs.push(trimmed);
+  };
+  addSlug(data.model);
+  addSlug(data.small_model);
+  if (isPlainObject3(data.provider)) {
+    for (const [providerId, providerValue] of Object.entries(data.provider)) {
+      if (!isPlainObject3(providerValue)) continue;
+      const provider = providerId.trim();
+      if (!provider) continue;
+      const models = providerValue.models;
+      if (isPlainObject3(models)) {
+        for (const modelKey of Object.keys(models)) {
+          const id = modelKey.trim();
+          if (id) slugs.push(`${provider}/${id}`);
+        }
+      } else if (Array.isArray(models)) {
+        for (const item of models) {
+          if (typeof item === "string" && item.trim()) {
+            slugs.push(`${provider}/${item.trim()}`);
+          } else if (isPlainObject3(item)) {
+            const id = typeof item.id === "string" ? item.id.trim() : typeof item.name === "string" ? item.name.trim() : "";
+            if (id) slugs.push(`${provider}/${id}`);
+          }
+        }
+      }
+    }
+  }
+  const results = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const slug of slugs) {
+    const key = slug.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    results.push(opencodeCandidate(slug, source));
+  }
+  return results;
+}
+function parseOpenCodeModelsOutput(output, options = {}) {
+  const source = sourceFromOption(options, "opencode models");
+  const results = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const rawLine of stripAnsi(output).replace(/\r\n?/g, "\n").split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/\s/.test(line)) continue;
+    if (line.startsWith("#") || line.startsWith("-")) continue;
+    if (line.includes("://") || line.includes("=")) continue;
+    const slash = line.indexOf("/");
+    if (slash <= 0 || slash >= line.length - 1) continue;
+    const provider = line.slice(0, slash);
+    const model = line.slice(slash + 1);
+    if (!isSafeProviderToken(provider) || !isSafeModelToken(model)) continue;
+    const key = line.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    results.push(opencodeCandidate(line, source));
+  }
+  return results;
+}
+async function discoverOpencode(harness, env, home) {
+  const sources = [];
+  const errors = [];
+  const modelsByKey = /* @__PURE__ */ new Map();
+  const configPaths = [path13.join(home, ".config", "opencode", "opencode.json")];
+  if (process.platform === "win32" && env.APPDATA?.trim()) {
+    const appDataConfig = path13.join(env.APPDATA.trim(), "opencode", "opencode.json");
+    if (!configPaths.some((existing) => path13.resolve(existing) === path13.resolve(appDataConfig))) {
+      configPaths.push(appDataConfig);
+    }
+  }
+  for (const configPath of configPaths) {
+    const source = displayPath(configPath, home);
+    const file = readTextFile(configPath);
+    if (!file.exists || file.text === null) {
+      if (file.error) errors.push(`Failed to read ${source}: ${file.error}`);
+      continue;
+    }
+    sources.push(source);
+    try {
+      JSON.parse(file.text);
+    } catch (error) {
+      errors.push(`Failed to parse ${source}: ${errorMessage(error)}`);
+    }
+    mergeParsedModels(
+      modelsByKey,
+      parseOpenCodeConfigJson(file.text, { source })
+    );
+  }
+  const resolved = harnessCommand(harness, env);
+  if (resolved) {
+    const capture = await runDiscoveryCommand(
+      [...resolved.command, "models"],
+      spawnEnvFor(harness, env, resolved.resolvedEnv)
+    );
+    if (capture.error) {
+      errors.push(`opencode models failed: ${capture.error}`);
+    } else if (capture.code !== 0) {
+      errors.push(`opencode models exited with code ${capture.code ?? "unknown"}.`);
+    }
+    if (capture.stdout.trim()) {
+      const secrets = Object.values(harness.env ?? {}).filter(Boolean);
+      sources.push("opencode models");
+      for (const candidate of parseOpenCodeModelsOutput(capture.stdout, {
+        source: "opencode models"
+      })) {
+        if (containsAnySecret(candidate, secrets)) continue;
+        const key = candidate.model.toLowerCase();
+        if (!modelsByKey.has(key)) modelsByKey.set(key, candidate);
+      }
+    }
+  }
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+var JSON_MODEL_KEYS = [
+  "model",
+  "defaultModel",
+  "default_model",
+  "modelName",
+  "model_name",
+  "modelId",
+  "model_id",
+  "selectedModel",
+  "selected_model",
+  "GOOSE_MODEL",
+  "amp.model",
+  "amp.mode",
+  "amp.defaultMode"
+];
+var JSON_MODEL_ARRAY_KEYS = [
+  "models",
+  "availableModels",
+  "available_models",
+  "customModels",
+  "custom_models"
+];
+function modelNameFromValue(value) {
+  if (typeof value === "string") return value.trim();
+  if (!isPlainObject3(value)) return "";
+  for (const key of ["name", "model", "modelId", "model_id", "id"]) {
+    const inner = value[key];
+    if (typeof inner === "string" && inner.trim()) return inner.trim();
+  }
+  return "";
+}
+function collectJsonModelNames(data) {
+  if (!isPlainObject3(data)) return [];
+  const names = [];
+  const add = (value) => {
+    const name = modelNameFromValue(value);
+    if (name) names.push(name);
+  };
+  for (const key of JSON_MODEL_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(data, key)) add(data[key]);
+  }
+  for (const key of JSON_MODEL_ARRAY_KEYS) {
+    const value = data[key];
+    if (!Array.isArray(value)) continue;
+    for (const entry of value) add(entry);
+  }
+  if (isPlainObject3(data.llm)) {
+    for (const key of ["model", "defaultModel", "modelName"]) {
+      if (Object.prototype.hasOwnProperty.call(data.llm, key)) {
+        add(data.llm[key]);
+      }
+    }
+  }
+  return names;
+}
+function simpleModelCandidate(harnessLabel, model, source, supportedEfforts = [], defaultEffort = null) {
+  const efforts = filterReasoningEfforts(supportedEfforts);
+  return {
+    model,
+    label: `${harnessLabel} \xB7 ${model}`,
+    supportedEfforts: efforts,
+    defaultEffort: normalizeDefaultEffort(defaultEffort, efforts),
+    source
+  };
+}
+function presetCandidate(label, model, source, supportedEfforts = [], defaultEffort = null) {
+  const efforts = filterReasoningEfforts(supportedEfforts);
+  return {
+    model,
+    label,
+    supportedEfforts: efforts,
+    defaultEffort: normalizeDefaultEffort(defaultEffort, efforts),
+    source
+  };
+}
+function modelsFromJsonText(text, source, harnessLabel, supportedEfforts = [], defaultEffort = null) {
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  const names = collectJsonModelNames(data);
+  const results = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const name of names) {
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    results.push(
+      simpleModelCandidate(
+        harnessLabel,
+        name,
+        source,
+        supportedEfforts,
+        defaultEffort
+      )
+    );
+  }
+  return results;
+}
+function readLocalConfigModels(specs, home, sources, errors, modelsByKey) {
+  let foundAny = false;
+  for (const spec of specs) {
+    const source = displayPath(spec.filePath, home);
+    const file = readTextFile(spec.filePath);
+    if (!file.exists || file.text === null) {
+      if (file.error) errors.push(`Failed to read ${source}: ${file.error}`);
+      continue;
+    }
+    foundAny = true;
+    sources.push(source);
+    try {
+      JSON.parse(file.text);
+    } catch (error) {
+      if (spec.filePath.toLowerCase().endsWith(".json")) {
+        errors.push(`Failed to parse ${source}: ${errorMessage(error)}`);
+      }
+    }
+    mergeParsedModels(modelsByKey, spec.parse(file.text, source));
+  }
+  return foundAny;
+}
+function addDefaultPresets(harness, env, configFound, presetSource, presets, sources, modelsByKey) {
+  const installState = harnessInstallState(harness, env);
+  if (installState === "stub") return;
+  if (installState === "missing") {
+    if (!configFound || modelsByKey.size === 0) return;
+  }
+  for (const preset of presets) {
+    const key = preset.model.toLowerCase();
+    if (!modelsByKey.has(key)) modelsByKey.set(key, preset);
+  }
+  if (presets.length > 0) sources.push(presetSource);
+}
+function parseCopilotConfigJson(text, options = {}) {
+  const source = sourceFromOption(options, "~/.copilot/config.json");
+  return modelsFromJsonText(text, source, "Copilot");
+}
+function parseCursorConfigJson(text, options = {}) {
+  const source = sourceFromOption(options, "~/.cursor/cli-config.json");
+  return modelsFromJsonText(text, source, "Cursor");
+}
+function parseQwenSettingsJson(text, options = {}) {
+  const source = sourceFromOption(options, "~/.qwen/settings.json");
+  return modelsFromJsonText(text, source, "Qwen");
+}
+function parseKimiConfigJson(text, options = {}) {
+  const source = sourceFromOption(options, "~/.kimi/config.json");
+  return modelsFromJsonText(text, source, "Kimi");
+}
+function parseKimiConfigToml(text, options = {}) {
+  const source = sourceFromOption(options, "~/.kimi/config.toml");
+  const results = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    if (!line) continue;
+    const match = /^(?:model|default_model|model_name|defaultModel|modelName)\s*=\s*["']([^"']+)["']/.exec(
+      line
+    );
+    const model = match?.[1]?.trim() ?? "";
+    if (!model) continue;
+    const key = model.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    results.push(simpleModelCandidate("Kimi", model, source));
+  }
+  return results;
+}
+function parseDroidConfigJson(text, options = {}) {
+  const source = sourceFromOption(options, "~/.factory/config.json");
+  return modelsFromJsonText(
+    text,
+    source,
+    "Droid",
+    ["low", "medium", "high"],
+    "medium"
+  );
+}
+function parseAmpConfigJson(text, options = {}) {
+  const source = sourceFromOption(options, "~/.amp/config.json");
+  return modelsFromJsonText(text, source, "Amp");
+}
+function parseGooseConfigJson(text, options = {}) {
+  const source = sourceFromOption(options, "~/.config/goose/config.json");
+  return modelsFromJsonText(text, source, "Goose");
+}
+function parseGooseConfigYaml(text, options = {}) {
+  const source = sourceFromOption(options, "~/.config/goose/config.yaml");
+  const results = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const rawLine of text.split(/\r?\n/)) {
+    const match = /^\s*(?:GOOSE_MODEL|model|default_model|model_name)\s*:\s*(.*)$/.exec(
+      rawLine
+    );
+    if (!match) continue;
+    let value = (match[1] ?? "").replace(/\s+#.*$/, "").trim();
+    if (!value || value.startsWith("!")) continue;
+    if (value.startsWith('"') && value.endsWith('"') || value.startsWith("'") && value.endsWith("'")) {
+      value = value.slice(1, -1).trim();
+    }
+    if (!value) continue;
+    const key = value.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    results.push(simpleModelCandidate("Goose", value, source));
+  }
+  return results;
+}
+async function discoverCopilot(harness, env, home) {
+  const sources = [];
+  const errors = [];
+  const modelsByKey = /* @__PURE__ */ new Map();
+  const configFound = readLocalConfigModels(
+    [
+      {
+        filePath: path13.join(home, ".copilot", "config.json"),
+        parse: parseCopilotConfigJson
+      },
+      {
+        filePath: path13.join(home, ".copilot", "settings.json"),
+        parse: parseCopilotConfigJson
+      }
+    ],
+    home,
+    sources,
+    errors,
+    modelsByKey
+  );
+  addDefaultPresets(
+    harness,
+    env,
+    configFound,
+    "copilot presets",
+    [presetCandidate("Copilot \xB7 Default", "default", "copilot presets")],
+    sources,
+    modelsByKey
+  );
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+async function discoverCursor(harness, env, home) {
+  const sources = [];
+  const errors = [];
+  const modelsByKey = /* @__PURE__ */ new Map();
+  const configFound = readLocalConfigModels(
+    [
+      {
+        filePath: path13.join(home, ".cursor", "cli-config.json"),
+        parse: parseCursorConfigJson
+      },
+      {
+        filePath: path13.join(home, ".cursor", "config.json"),
+        parse: parseCursorConfigJson
+      },
+      {
+        filePath: path13.join(home, ".cursor", "agent", "config.json"),
+        parse: parseCursorConfigJson
+      }
+    ],
+    home,
+    sources,
+    errors,
+    modelsByKey
+  );
+  addDefaultPresets(
+    harness,
+    env,
+    configFound,
+    "cursor presets",
+    [presetCandidate("Cursor \xB7 Auto", "auto", "cursor presets")],
+    sources,
+    modelsByKey
+  );
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+async function discoverQwen(harness, env, home) {
+  const sources = [];
+  const errors = [];
+  const modelsByKey = /* @__PURE__ */ new Map();
+  const configFound = readLocalConfigModels(
+    [
+      {
+        filePath: path13.join(home, ".qwen", "settings.json"),
+        parse: parseQwenSettingsJson
+      },
+      {
+        filePath: path13.join(home, ".qwen", "config.json"),
+        parse: parseQwenSettingsJson
+      }
+    ],
+    home,
+    sources,
+    errors,
+    modelsByKey
+  );
+  addDefaultPresets(
+    harness,
+    env,
+    configFound,
+    "qwen presets",
+    [presetCandidate("Qwen \xB7 Coder", "default", "qwen presets")],
+    sources,
+    modelsByKey
+  );
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+async function discoverKimi(harness, env, home) {
+  const sources = [];
+  const errors = [];
+  const modelsByKey = /* @__PURE__ */ new Map();
+  const configFound = readLocalConfigModels(
+    [
+      {
+        filePath: path13.join(home, ".kimi", "config.json"),
+        parse: parseKimiConfigJson
+      },
+      {
+        filePath: path13.join(home, ".kimi", "config.toml"),
+        parse: (text, source) => parseKimiConfigToml(text, { source })
+      }
+    ],
+    home,
+    sources,
+    errors,
+    modelsByKey
+  );
+  addDefaultPresets(
+    harness,
+    env,
+    configFound,
+    "kimi presets",
+    [presetCandidate("Kimi \xB7 Default", "default", "kimi presets")],
+    sources,
+    modelsByKey
+  );
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+async function discoverDroid(harness, env, home) {
+  const sources = [];
+  const errors = [];
+  const modelsByKey = /* @__PURE__ */ new Map();
+  const configFound = readLocalConfigModels(
+    [
+      {
+        filePath: path13.join(home, ".factory", "config.json"),
+        parse: parseDroidConfigJson
+      },
+      {
+        filePath: path13.join(home, ".factory", "settings.json"),
+        parse: parseDroidConfigJson
+      }
+    ],
+    home,
+    sources,
+    errors,
+    modelsByKey
+  );
+  addDefaultPresets(
+    harness,
+    env,
+    configFound,
+    "droid presets",
+    [
+      presetCandidate(
+        "Droid \xB7 Default",
+        "default",
+        "droid presets",
+        ["low", "medium", "high"],
+        "medium"
+      )
+    ],
+    sources,
+    modelsByKey
+  );
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+async function discoverAmp(harness, env, home) {
+  const sources = [];
+  const errors = [];
+  const modelsByKey = /* @__PURE__ */ new Map();
+  const configFound = readLocalConfigModels(
+    [
+      {
+        filePath: path13.join(home, ".amp", "config.json"),
+        parse: parseAmpConfigJson
+      },
+      {
+        filePath: path13.join(home, ".amp", "settings.json"),
+        parse: parseAmpConfigJson
+      },
+      {
+        filePath: path13.join(home, ".config", "amp", "settings.json"),
+        parse: parseAmpConfigJson
+      },
+      {
+        filePath: path13.join(home, ".config", "amp", "config.json"),
+        parse: parseAmpConfigJson
+      }
+    ],
+    home,
+    sources,
+    errors,
+    modelsByKey
+  );
+  addDefaultPresets(
+    harness,
+    env,
+    configFound,
+    "amp presets",
+    [presetCandidate("Amp \xB7 Smart", "smart", "amp presets")],
+    sources,
+    modelsByKey
+  );
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+async function discoverGoose(harness, env, home) {
+  const sources = [];
+  const errors = [];
+  const modelsByKey = /* @__PURE__ */ new Map();
+  const specs = [
+    {
+      filePath: path13.join(home, ".config", "goose", "config.yaml"),
+      parse: (text, source) => parseGooseConfigYaml(text, { source })
+    },
+    {
+      filePath: path13.join(home, ".config", "goose", "config.json"),
+      parse: parseGooseConfigJson
+    }
+  ];
+  if (env.APPDATA?.trim()) {
+    specs.push({
+      filePath: path13.join(
+        env.APPDATA.trim(),
+        "Block",
+        "goose",
+        "config",
+        "config.yaml"
+      ),
+      parse: (text, source) => parseGooseConfigYaml(text, { source })
+    });
+  }
+  const configFound = readLocalConfigModels(
+    specs,
+    home,
+    sources,
+    errors,
+    modelsByKey
+  );
+  addDefaultPresets(
+    harness,
+    env,
+    configFound,
+    "goose presets",
+    [presetCandidate("Goose \xB7 Default", "default", "goose presets")],
+    sources,
+    modelsByKey
+  );
+  return { models: [...modelsByKey.values()], sources, errors };
+}
+function isAlreadyConfigured(config, harnessId, model) {
+  const target = model.trim().toLowerCase();
+  const harnessTarget = harnessId.trim().toLowerCase();
+  return config.models.some((profile) => {
+    if (profile.harness.trim().toLowerCase() !== harnessTarget) return false;
+    if (profile.model.trim().toLowerCase() === target) return true;
+    return (profile.aliases ?? []).some(
+      (alias) => alias.trim().toLowerCase() === target
+    );
+  });
+}
+function uniqueSources(sources) {
+  const result = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const source of sources) {
+    const trimmed = source.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+async function discoverHarness(harness, env, home) {
+  const errors = [];
+  try {
+    switch (harness.type) {
+      case "pi": {
+        const result = await discoverPi(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null
+        };
+      }
+      case "codex": {
+        const result = await discoverCodex(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null
+        };
+      }
+      case "dsh": {
+        const result = await discoverDsh(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null
+        };
+      }
+      case "claude": {
+        const result = await discoverClaude(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null
+        };
+      }
+      case "gemini": {
+        const result = await discoverGemini(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null
+        };
+      }
+      case "opencode": {
+        const result = await discoverOpencode(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null
+        };
+      }
+      case "copilot": {
+        const result = await discoverCopilot(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null
+        };
+      }
+      case "cursor": {
+        const result = await discoverCursor(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null
+        };
+      }
+      case "qwen": {
+        const result = await discoverQwen(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null
+        };
+      }
+      case "kimi": {
+        const result = await discoverKimi(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null
+        };
+      }
+      case "droid": {
+        const result = await discoverDroid(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null
+        };
+      }
+      case "amp": {
+        const result = await discoverAmp(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null
+        };
+      }
+      case "goose": {
+        const result = await discoverGoose(harness, env, home);
+        errors.push(...result.errors);
+        return {
+          rawModels: result.models,
+          sources: result.sources,
+          error: errors.length > 0 ? errors.join("; ") : null
+        };
+      }
+      case "acp":
+        return { rawModels: [], sources: [], error: null };
+      case "custom":
+        return { rawModels: [], sources: [], error: null };
+      default:
+        return {
+          rawModels: [],
+          sources: [],
+          error: `Unsupported harness type '${String(harness.type)}'.`
+        };
+    }
+  } catch (error) {
+    return {
+      rawModels: [],
+      sources: [],
+      error: errorMessage(error)
+    };
+  }
+}
+function makeSuggestedId(harnessId, model, usedIds) {
+  const base = slugifyModelIdPart(`${harnessId}-${model}`) || slugifyModelIdPart(model) || slugifyModelIdPart(harnessId) || "model";
+  let candidate = base;
+  let counter = 2;
+  while (usedIds.has(candidate.toLowerCase())) {
+    candidate = `${base}-${counter}`;
+    counter += 1;
+  }
+  usedIds.add(candidate.toLowerCase());
+  return candidate;
+}
+async function discoverModels(config, options = {}) {
+  const env = options.env ?? process.env;
+  const home = getEffectiveHomeDir(env);
+  const requested = options.harnessIds && options.harnessIds.length > 0 ? options.harnessIds : null;
+  const harnessList = [];
+  if (requested) {
+    for (const id of requested) {
+      harnessList.push({ id, harness: config.harnesses[id] ?? null });
+    }
+  } else {
+    for (const harness of Object.values(config.harnesses)) {
+      harnessList.push({ id: harness.id, harness });
+    }
+  }
+  const discovered = await Promise.all(
+    harnessList.map(async (entry) => {
+      if (!entry.harness) {
+        return {
+          entry,
+          internal: {
+            rawModels: [],
+            sources: [],
+            error: `Unknown harness id '${entry.id}'.`
+          }
+        };
+      }
+      const internal = await discoverHarness(entry.harness, env, home);
+      return { entry, internal };
+    })
+  );
+  const usedIds = /* @__PURE__ */ new Set();
+  for (const profile of config.models) {
+    const id = profile.id.trim().toLowerCase();
+    if (id) usedIds.add(id);
+  }
+  const models = [];
+  const summaries = [];
+  for (const { entry, internal } of discovered) {
+    const harness = entry.harness;
+    const harnessId = harness?.id ?? entry.id;
+    const harnessType = harness?.type ?? "custom";
+    const displayName = harness?.displayName ?? entry.id;
+    const enabled = harness?.enabled ?? false;
+    const cleanedModels = [];
+    const seenModelKeys = /* @__PURE__ */ new Set();
+    for (const raw of internal.rawModels) {
+      const model = raw.model.trim();
+      if (!model) continue;
+      const modelKey = model.toLowerCase();
+      if (seenModelKeys.has(modelKey)) continue;
+      seenModelKeys.add(modelKey);
+      const supportedEfforts = filterReasoningEfforts(raw.supportedEfforts ?? []);
+      const defaultEffort = normalizeDefaultEffort(
+        raw.defaultEffort,
+        supportedEfforts
+      );
+      const label = raw.label.trim() || `${harnessType} \xB7 ${model}`;
+      const source = raw.source.trim() || "unknown";
+      cleanedModels.push({
+        model,
+        label,
+        supportedEfforts,
+        defaultEffort,
+        source
+      });
+    }
+    for (const candidate of cleanedModels) {
+      const suggestedId = makeSuggestedId(harnessId, candidate.model, usedIds);
+      models.push({
+        harness: harnessId,
+        harnessType,
+        model: candidate.model,
+        label: candidate.label,
+        suggestedId,
+        supportedEfforts: candidate.supportedEfforts,
+        defaultEffort: candidate.defaultEffort,
+        source: candidate.source,
+        alreadyConfigured: isAlreadyConfigured(
+          config,
+          harnessId,
+          candidate.model
+        )
+      });
+    }
+    const sources = uniqueSources([
+      ...internal.sources,
+      ...cleanedModels.map((candidate) => candidate.source)
+    ]);
+    summaries.push({
+      harness: harnessId,
+      harnessType,
+      displayName,
+      enabled,
+      count: cleanedModels.length,
+      sources,
+      error: internal.error
+    });
+  }
+  return { models, harnesses: summaries };
+}
+
+// mcp-server/src/server.ts
+var RpcError = class extends Error {
+  code;
+  data;
+  constructor(code, message, data) {
+    super(message);
+    this.name = "RpcError";
+    this.code = code;
+    this.data = data;
+  }
+};
+function textResult(text, structuredContent) {
+  const result = {
+    content: [{ type: "text", text }]
+  };
+  if (structuredContent !== void 0) {
+    result.structuredContent = structuredContent;
+  }
+  return result;
+}
+function errorResult(text) {
+  return {
+    content: [{ type: "text", text }],
+    isError: true
+  };
+}
+function displayJobTitle(job) {
+  return job.agent_name || job.label || job.job_id;
+}
+function summarizeTargetJob(job) {
+  return {
+    job_id: job.job_id,
+    agent_name: job.agent_name ?? job.label ?? job.job_id,
+    label: job.label,
+    status: job.status,
+    backend: job.backend,
+    model: job.model,
+    elapsed_seconds: job.summary().elapsed_seconds
+  };
+}
+function formatJobBlock(job) {
+  const name = displayJobTitle(job);
+  const title = name !== job.job_id ? `${name} (${job.job_id})` : job.job_id;
+  const effort = job.reasoning_effort ? ` \xB7 effort: ${job.reasoning_effort}` : "";
+  const lines = [
+    `Job ${title} [${job.status}]`,
+    `Backend: ${job.backend} \xB7 model: ${job.model}${effort}`
+  ];
+  if (job.final_output !== null && job.final_output !== void 0) {
+    lines.push(job.final_output);
+  } else if (job.status === "running" || job.status === "queued") {
+    lines.push("Worker is still running.");
+  }
+  if (job.status === "error" || job.status === "cancelled") {
+    if (job.error) lines.push(`Error: ${job.error}`);
+  }
+  if (job.session_id) lines.push(`[session_id: ${job.session_id}]`);
+  if (job.worktree) lines.push(`[worktree: ${job.worktree}]`);
+  return lines.join("\n");
+}
+function clipWithEllipsis(text, maxChars) {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, Math.max(0, maxChars - 1))}\u2026`;
+}
+function waitForJobsDone(jobs, timeoutMs, signal, mode = "all") {
+  const active = jobs.filter((job) => !isTerminalStatus(job.status));
+  if (active.length === 0) return Promise.resolve("done");
+  if (mode === "any" && jobs.some((job) => isTerminalStatus(job.status))) {
+    return Promise.resolve("done");
+  }
+  if (signal?.aborted) return Promise.resolve("cancelled");
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer;
+    let onAbort;
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== void 0) {
+        clearTimeout(timer);
+        timer = void 0;
+      }
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      resolve(outcome);
+    };
+    const checkDone = () => {
+      if (mode === "any") {
+        if (jobs.some((job) => isTerminalStatus(job.status))) {
+          finish("done");
+        }
+        return;
+      }
+      if (jobs.every((job) => isTerminalStatus(job.status))) {
+        finish("done");
+      }
+    };
+    for (const job of active) {
+      void job.done.then(checkDone);
+    }
+    checkDone();
+    if (settled) return;
+    timer = setTimeout(() => finish("timeout"), Math.max(1, timeoutMs));
+    if (signal) {
+      onAbort = () => finish("cancelled");
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    }
+  });
+}
+function negotiateProtocolVersion(requested) {
+  if (typeof requested === "string") {
+    const version = requested.trim();
+    if (SUPPORTED_PROTOCOL_VERSIONS.includes(version)) {
+      return version;
+    }
+  }
+  return PROTOCOL_VERSION;
+}
+function extractProgressToken(meta) {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return void 0;
+  const raw = meta.progressToken;
+  if (typeof raw === "string") return raw;
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  return void 0;
+}
+function extractMetaConversation(meta) {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return {};
+  const rec = meta;
+  const pickStr = (obj, keys) => {
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+    return void 0;
+  };
+  let conversationId = pickStr(rec, ["conversationId", "conversation_id", "cascadeId"]);
+  let conversationTitle = pickStr(rec, ["conversationTitle", "conversation_title"]);
+  const agy = rec["com.google.antigravity/conversation"] ?? rec["com.google.antigravity/context"];
+  if (agy && typeof agy === "object" && !Array.isArray(agy)) {
+    const agyRec = agy;
+    conversationId ??= pickStr(agyRec, ["conversationId", "conversation_id", "cascadeId", "id"]);
+    conversationTitle ??= pickStr(agyRec, ["title", "conversationTitle", "summary"]);
+  }
+  return { conversationId, conversationTitle };
+}
+var WORKTREE_DIFF_LIMIT = 16 * 1024;
+function shouldSuppressDefaultTestHistory(env, dataDir) {
+  if (!process.env.NODE_TEST_CONTEXT) return false;
+  if (env.HARNESSES_DATA_DIR?.trim() || env.HARNESSES_CONFIG_PATH?.trim()) {
+    return false;
+  }
+  const realHome = process.env.USERPROFILE?.trim() || process.env.HOME?.trim() || os7.homedir();
+  const defaultDir = path14.resolve(
+    path14.join(realHome, ".gemini", "harnesses-orchestrator")
+  );
+  return path14.resolve(dataDir) === defaultDir;
+}
+function getWorktreeRoot() {
+  return path14.resolve(os7.tmpdir(), "harnesses-worktrees");
+}
+function resolveContainedWorktreePath(worktreePath, root = getWorktreeRoot()) {
+  const normalize = (value) => process.platform === "win32" ? value.toLowerCase() : value;
+  let realRoot;
+  let realTarget;
+  try {
+    realRoot = fs13.realpathSync(path14.resolve(root));
+    realTarget = fs13.realpathSync(path14.resolve(worktreePath));
+  } catch {
+    return null;
+  }
+  const rel = path14.relative(normalize(realRoot), normalize(realTarget));
+  if (!rel || rel === "." || rel === "..") return null;
+  if (rel.startsWith(`..${path14.sep}`) || path14.isAbsolute(rel)) return null;
+  return realTarget;
+}
+function runGit(args, options = {}) {
+  const result = spawnSync4("git", args, {
+    cwd: options.cwd,
+    encoding: "utf8",
+    timeout: options.timeoutMs ?? 15e3,
+    windowsHide: true,
+    maxBuffer: 32 * 1024 * 1024
+  });
+  if (result.error) {
+    return {
+      status: result.status,
+      stdout: result.stdout ?? "",
+      stderr: result.stderr ?? "",
+      error: result.error.message
+    };
+  }
+  return {
+    status: result.status,
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? ""
+  };
+}
+function runGitBuffer(args, options = {}) {
+  const result = spawnSync4("git", args, {
+    cwd: options.cwd,
+    timeout: options.timeoutMs ?? 15e3,
+    windowsHide: true,
+    maxBuffer: 64 * 1024 * 1024
+  });
+  const stdout = Buffer.isBuffer(result.stdout) ? result.stdout : Buffer.from(result.stdout ?? "");
+  const stderr = result.stderr ? Buffer.isBuffer(result.stderr) ? result.stderr.toString("utf8") : String(result.stderr) : "";
+  if (result.error) {
+    return {
+      status: result.status,
+      stdout,
+      stderr,
+      error: result.error.message
+    };
+  }
+  return { status: result.status, stdout, stderr };
+}
+function normalizeContainmentPath(value) {
+  const resolved = path14.resolve(value);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+function isContainedPath(root, candidate, allowEqual) {
+  const rel = path14.relative(
+    normalizeContainmentPath(root),
+    normalizeContainmentPath(candidate)
+  );
+  if (!rel || rel === ".") return allowEqual;
+  if (rel === ".." || rel.startsWith(`..${path14.sep}`) || path14.isAbsolute(rel)) {
+    return false;
+  }
+  return true;
+}
+function findMainWorktree(worktreePath) {
+  const listed = runGit(["-C", worktreePath, "worktree", "list", "--porcelain"]);
+  if (listed.status !== 0 || listed.error) return null;
+  for (const line of listed.stdout.split(/\r?\n/)) {
+    if (line.startsWith("worktree ")) {
+      const candidate = line.slice("worktree ".length).trim();
+      if (candidate) return candidate;
+    }
+  }
+  return null;
+}
+var OrchestratorServer = class _OrchestratorServer {
+  manager;
+  env;
+  configStore;
+  historyStore;
+  scriptDir;
+  inflight = /* @__PURE__ */ new Map();
+  steeringJobs = /* @__PURE__ */ new Set();
+  steeringSessions = /* @__PURE__ */ new Set();
+  notificationSink = null;
+  focusJobId = null;
+  focusSeq = 0;
+  conversationTitles = /* @__PURE__ */ new Map();
+  resolvingConversationTitles = /* @__PURE__ */ new Set();
+  pinnedMaxWorkers;
+  constructor(options = {}) {
+    this.env = options.env ?? process.env;
+    this.scriptDir = options.scriptDir;
+    this.configStore = options.configStore ?? new ConfigStore({ env: this.env });
+    const config = this.configStore.getConfig();
+    this.pinnedMaxWorkers = options.manager !== void 0 || options.maxWorkers !== void 0;
+    const isHistoryEnabled = () => this.configStore.getConfig().persistHistory;
+    const historySecrets = () => collectHarnessEnvSecrets(this.configStore.getConfig());
+    const suppressHistory = options.disableHistory === true || shouldSuppressDefaultTestHistory(this.env, this.configStore.dataDir);
+    const historyStore = options.historyStore ?? (suppressHistory ? void 0 : new HistoryStore({
+      path: path14.join(this.configStore.dataDir, HISTORY_FILENAME),
+      isEnabled: isHistoryEnabled,
+      redactSecrets: historySecrets
+    }));
+    this.historyStore = historyStore;
+    if (historyStore) {
+      historyStore.setEnabledPredicate(isHistoryEnabled);
+      historyStore.setRedactionSecretsProvider(historySecrets);
+    }
+    if (options.manager) {
+      this.manager = options.manager;
+      this.manager.setRedactionSecretsProvider(historySecrets);
+      if (options.historyStore) {
+        this.manager.attachHistory(options.historyStore, isHistoryEnabled);
+        if (config.persistHistory) {
+          this.manager.loadHistory(options.historyStore.load());
+        }
+      }
+    } else {
+      this.manager = new JobManager({
+        env: this.env,
+        maxWorkers: options.maxWorkers ?? config.maxWorkers,
+        maxStoredJobs: options.maxStoredJobs,
+        history: historyStore,
+        isHistoryEnabled,
+        redactSecrets: historySecrets
+      });
+      if (historyStore && config.persistHistory) {
+        this.manager.loadHistory(historyStore.load());
+      }
+    }
+    this.manager.setJobTerminalHandler((job) => this.handleJobTerminal(job));
+    if (!this.pinnedMaxWorkers) {
+      this.syncSemaphore(config.maxWorkers);
+    }
+  }
+  setNotificationSink(sink) {
+    this.notificationSink = sink;
+  }
+  emitProgressNotification(progressToken, progress, message, total) {
+    const sink = this.notificationSink;
+    if (!sink) return;
+    const secrets = collectHarnessEnvSecrets(this.configStore.getConfig());
+    const safeMessage = redactTextSecrets(message, secrets);
+    const params = {
+      progressToken,
+      progress,
+      message: safeMessage
+    };
+    if (total !== void 0) params.total = total;
+    try {
+      sink({
+        jsonrpc: "2.0",
+        method: "notifications/progress",
+        params
+      });
+    } catch {
+    }
+  }
+  syncSemaphore(maxWorkers) {
+    const config = this.configStore.getConfig();
+    const base = maxWorkers ?? config.maxWorkers;
+    const effective = config.policy?.enableParallel === false ? 1 : base;
+    if (this.manager.semaphore.max !== effective) {
+      this.manager.semaphore.setMax(effective);
+    }
+  }
+  currentConfig() {
+    const config = this.configStore.getConfig();
+    if (!this.pinnedMaxWorkers) {
+      this.syncSemaphore(config.maxWorkers);
+    }
+    return config;
+  }
+  requestKey(id) {
+    return `${typeof id}:${String(id)}`;
+  }
+  trackRequest(id) {
+    const key = this.requestKey(id);
+    const controller = new AbortController();
+    const jobs = /* @__PURE__ */ new Set();
+    const entry = {
+      key,
+      controller,
+      jobs,
+      cancelled: false,
+      detached: false,
+      cancel: (reason) => {
+        if (entry.cancelled) return;
+        entry.cancelled = true;
+        const normalizedReason = typeof reason === "string" && reason.trim() ? reason.trim() : void 0;
+        const isTimeoutReason = normalizedReason !== void 0 && /timeout|deadline/i.test(normalizedReason);
+        if (isTimeoutReason) entry.detached = true;
+        controller.abort();
+        for (const job of [...jobs]) {
+          if (isTerminalStatus(job.status)) continue;
+          if (job.child && job.child.exitCode === 0) continue;
+          if (isTimeoutReason) {
+            job.addEvent(
+              "status",
+              "Detached",
+              "Host call timed out; worker continues running in background."
+            );
+            continue;
+          }
+          this.manager.cancelJob(
+            job,
+            normalizedReason ? `Cancelled by host: ${normalizedReason}` : "Cancelled by host (request cancelled)."
+          );
+        }
+      }
+    };
+    this.inflight.set(key, entry);
+    return entry;
+  }
+  endRequest(entry) {
+    if (this.inflight.get(entry.key) === entry) {
+      this.inflight.delete(entry.key);
+    }
+  }
+  handleCancelled(rawParams) {
+    if (!rawParams || typeof rawParams !== "object" || Array.isArray(rawParams)) {
+      return;
+    }
+    const raw = rawParams;
+    const requestId = raw.requestId;
+    if (typeof requestId !== "string" && typeof requestId !== "number") return;
+    const entry = this.inflight.get(this.requestKey(requestId));
+    if (!entry) return;
+    const reason = typeof raw.reason === "string" ? raw.reason : void 0;
+    entry.cancel(reason);
+  }
+  shutdown() {
+    this.manager.shutdown();
+    this.manager.flushHistory();
+    for (const entry of [...this.inflight.values()]) {
+      entry.cancel();
+    }
+  }
+  async shutdownAndWait(timeoutMs = 2500) {
+    const managerShutdown = this.manager.shutdownAndWait(timeoutMs);
+    for (const entry of [...this.inflight.values()]) {
+      entry.cancel();
+    }
+    await managerShutdown;
+  }
+  /**
+   * Handle a single parsed JSON-RPC payload (object or batch array).
+   */
+  async handleMessage(message) {
+    if (Array.isArray(message)) {
+      if (message.length === 0) {
+        return this.errorResponse(null, -32600, "Invalid Request");
+      }
+      const responses = await Promise.all(
+        message.map((entry2) => this.handleMessage(entry2))
+      );
+      const flat = [];
+      for (const response of responses) {
+        if (response === null) continue;
+        if (Array.isArray(response)) flat.push(...response);
+        else flat.push(response);
+      }
+      return flat.length > 0 ? flat : null;
+    }
+    if (!message || typeof message !== "object") {
+      return this.errorResponse(null, -32600, "Invalid Request");
+    }
+    const request = message;
+    const hasId = Object.prototype.hasOwnProperty.call(request, "id");
+    const rawId = request.id;
+    const idValid = rawId === null || typeof rawId === "string" || typeof rawId === "number";
+    if (request.jsonrpc !== "2.0") {
+      return this.errorResponse(
+        hasId && idValid ? rawId : null,
+        -32600,
+        "Invalid Request"
+      );
+    }
+    if (hasId && !idValid) {
+      return this.errorResponse(null, -32600, "Invalid Request");
+    }
+    const id = idValid ? rawId : null;
+    if (typeof request.method !== "string" || !request.method) {
+      if (!hasId) return this.errorResponse(null, -32600, "Invalid Request");
+      return this.errorResponse(id, -32600, "Invalid Request");
+    }
+    if (!hasId || request.method.startsWith("notifications/")) {
+      if (request.method === "notifications/cancelled") {
+        this.handleCancelled(request.params);
+      } else if (request.method === "notifications/initialized") {
+      } else if (!hasId) {
+        try {
+          await this.dispatch(request.method, request.params);
+        } catch {
+        }
+      }
+      return null;
+    }
+    const entry = this.trackRequest(id);
+    try {
+      const result = await this.dispatch(request.method, request.params, entry);
+      return {
+        jsonrpc: "2.0",
+        id,
+        result
+      };
+    } catch (error) {
+      if (error instanceof RpcError) {
+        return this.errorResponse(id, error.code, error.message, error.data);
+      }
+      return this.errorResponse(id, -32603, errorMessage(error));
+    } finally {
+      this.endRequest(entry);
+    }
+  }
+  errorResponse(id, code, message, data) {
+    const error = {
+      code,
+      message
+    };
+    if (data !== void 0) error.data = data;
+    return { jsonrpc: "2.0", id, error };
+  }
+  async dispatch(method, rawParams, inflight) {
+    const params = rawParams && typeof rawParams === "object" && !Array.isArray(rawParams) ? rawParams : {};
+    switch (method) {
+      case "initialize": {
+        return {
+          protocolVersion: negotiateProtocolVersion(params.protocolVersion),
+          capabilities: {
+            tools: { listChanged: false },
+            resources: { subscribe: false, listChanged: false }
+          },
+          serverInfo: { ...SERVER_INFO }
+        };
+      }
+      case "notifications/initialized":
+      case "notifications/cancelled":
+      case "ping":
+        return {};
+      case "tools/list":
+        return { tools: TOOL_DEFINITIONS };
+      case "tools/call":
+        return this.handleToolsCall(params, inflight);
+      case "resources/list":
+        return {
+          resources: [
+            monitorResourceDescriptor(),
+            workerCardResourceDescriptor()
+          ]
+        };
+      case "resources/templates/list":
+        return { resourceTemplates: [] };
+      case "resources/read": {
+        const uri = params.uri;
+        if (typeof uri !== "string" || !uri.trim()) {
+          throw new RpcError(-32602, "Invalid params: 'uri' must be a string.");
+        }
+        return this.readResource(uri);
+      }
+      case "logging/setLevel":
+        return {};
+      case "shutdown":
+        return {};
+      default:
+        throw new RpcError(-32601, `Method not found: ${method}`);
+    }
+  }
+  async handleToolsCall(params, inflight) {
+    const name = params.name;
+    if (typeof name !== "string" || !name.trim()) {
+      throw new RpcError(-32602, "Invalid params: 'name' must be a string.");
+    }
+    const progressToken = extractProgressToken(params._meta);
+    const metaConv = extractMetaConversation(params._meta);
+    if (inflight) {
+      if (progressToken !== void 0) inflight.progressToken = progressToken;
+      if (metaConv.conversationId) inflight.conversationId = metaConv.conversationId;
+      if (metaConv.conversationTitle) inflight.conversationTitle = metaConv.conversationTitle;
+    }
+    return this.callTool(name, params.arguments, inflight);
+  }
+  readResource(uri) {
+    if (uri === MONITOR_URI) {
+      const html = resolveMonitorHtml({
+        env: this.env,
+        scriptDir: this.scriptDir
+      });
+      return {
+        contents: [
+          {
+            uri: MONITOR_URI,
+            mimeType: monitorResourceDescriptor().mimeType,
+            text: html,
+            _meta: MONITOR_RESOURCE_META
+          }
+        ],
+        _meta: MONITOR_RESOURCE_META
+      };
+    }
+    if (uri === WORKER_CARD_URI) {
+      const html = resolveWorkerCardHtml({
+        env: this.env,
+        scriptDir: this.scriptDir
+      });
+      return {
+        contents: [
+          {
+            uri: WORKER_CARD_URI,
+            mimeType: workerCardResourceDescriptor().mimeType,
+            text: html,
+            _meta: CARD_RESOURCE_META
+          }
+        ],
+        _meta: CARD_RESOURCE_META
+      };
+    }
+    throw new RpcError(-32002, `Resource not found: ${uri}`, { uri });
+  }
+  findLatestJobForSession(sessionId) {
+    const trimmed = sessionId?.trim();
+    if (!trimmed) return void 0;
+    let best;
+    for (const job of this.manager.jobs.values()) {
+      if (job.session_id !== trimmed) continue;
+      if (!best || job.started_at_ms > best.started_at_ms) best = job;
+    }
+    return best;
+  }
+  findActiveJobForSession(sessionId, excludeJobId) {
+    const trimmed = sessionId?.trim();
+    if (!trimmed) return void 0;
+    for (const job of this.manager.jobs.values()) {
+      if (excludeJobId && job.job_id === excludeJobId) continue;
+      if (job.session_id !== trimmed) continue;
+      if (!isTerminalStatus(job.status) || this.manager.isJobActive(job.job_id)) {
+        return job;
+      }
+    }
+    return void 0;
+  }
+  findActiveJobsUsingWorktree(worktreePath) {
+    const target = normalizeContainmentPath(worktreePath);
+    const active = [];
+    for (const job of this.manager.jobs.values()) {
+      if (!job.worktree) continue;
+      if (normalizeContainmentPath(job.worktree) !== target) continue;
+      if (!isTerminalStatus(job.status) || this.manager.isJobActive(job.job_id)) {
+        active.push(job);
+      }
+    }
+    return active;
+  }
+  resolveAgentNameForNewJob(prep, meta, inherited) {
+    const explicit = prep.agent_name?.trim() || meta.agent_name?.trim() || "";
+    if (!explicit && inherited?.agent_name?.trim()) {
+      return inherited.agent_name.trim();
+    }
+    const existingNames = [];
+    for (const existing of this.manager.jobs.values()) {
+      if (!existing.agent_name) continue;
+      if (inherited && existing.job_id === inherited.job_id) continue;
+      if (prep.resumeSessionId && existing.session_id && existing.session_id === prep.resumeSessionId) {
+        continue;
+      }
+      const sameConv = meta.conversation_id && existing.conversation_id === meta.conversation_id;
+      const bothUnlinked = !meta.conversation_id && !existing.conversation_id;
+      if (sameConv || bothUnlinked || !isTerminalStatus(existing.status)) {
+        existingNames.push(existing.agent_name);
+      }
+    }
+    return assignAgentName({
+      explicitName: explicit || null,
+      label: prep.label,
+      prompt: prep.prompt,
+      role: meta.role ?? null,
+      existingNames
+    });
+  }
+  rememberConversationTitle(conversationId, title) {
+    const cleanId = conversationId.trim();
+    const cleanTitle = title.trim();
+    if (!cleanId || !cleanTitle) return;
+    if (this.conversationTitles.size >= 200 && !this.conversationTitles.has(cleanId)) {
+      const oldest = this.conversationTitles.keys().next().value;
+      if (oldest !== void 0) this.conversationTitles.delete(oldest);
+    }
+    this.conversationTitles.set(cleanId, cleanTitle);
+    for (const job of this.manager.jobs.values()) {
+      if (job.conversation_id === cleanId && !job.conversation_title) {
+        job.conversation_title = cleanTitle;
+      }
+    }
+  }
+  maybeResolveConversationTitleFromHost(conversationId) {
+    const cleanId = conversationId.trim();
+    if (!cleanId) return;
+    if (this.conversationTitles.has(cleanId) || this.resolvingConversationTitles.has(cleanId)) {
+      return;
+    }
+    const lsAddress = this.env.ANTIGRAVITY_LS_ADDRESS?.trim();
+    const csrfToken = this.env.ANTIGRAVITY_CSRF_TOKEN?.trim();
+    if (!lsAddress || !csrfToken || typeof fetch !== "function") return;
+    this.resolvingConversationTitles.add(cleanId);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1500);
+    timer.unref?.();
+    void fetch(`http://${lsAddress}/product.v1.ConversationService/GetConversation`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": csrfToken
+      },
+      body: JSON.stringify({ conversationId: cleanId }),
+      signal: controller.signal
+    }).then((res) => res.ok ? res.json() : null).then((data) => {
+      if (!data || typeof data !== "object") return;
+      const conv = data.conversation;
+      if (!conv || typeof conv !== "object") return;
+      const rec = conv;
+      const state = rec.state && typeof rec.state === "object" ? rec.state : void 0;
+      const title = typeof rec.title === "string" && rec.title.trim() || typeof state?.summary === "string" && state.summary.trim() || "";
+      if (title) {
+        this.rememberConversationTitle(cleanId, title);
+      }
+    }).catch(() => {
+    }).finally(() => {
+      clearTimeout(timer);
+      this.resolvingConversationTitles.delete(cleanId);
+    });
+  }
+  resolveJobConversationAndRole(args, inflight, inherited) {
+    const argConvId = typeof args.conversation_id === "string" && args.conversation_id.trim() ? args.conversation_id.trim() : null;
+    const argConvTitle = typeof args.conversation_title === "string" && args.conversation_title.trim() ? args.conversation_title.trim() : null;
+    const envConvId = this.env.ANTIGRAVITY_CONVERSATION_ID?.trim() || null;
+    const conversation_id = argConvId ?? inflight?.conversationId ?? inherited?.conversation_id ?? envConvId ?? null;
+    let conversation_title = argConvTitle ?? inflight?.conversationTitle ?? inherited?.conversation_title ?? (conversation_id ? this.conversationTitles.get(conversation_id) ?? null : null);
+    if (conversation_id && conversation_title) {
+      this.rememberConversationTitle(conversation_id, conversation_title);
+    } else if (conversation_id && !conversation_title) {
+      for (const existing of this.manager.jobs.values()) {
+        if (existing.conversation_id === conversation_id && existing.conversation_title) {
+          conversation_title = existing.conversation_title;
+          this.conversationTitles.set(conversation_id, conversation_title);
+          break;
+        }
+      }
+      if (!conversation_title) {
+        this.maybeResolveConversationTitleFromHost(conversation_id);
+      }
+    }
+    const role = args.role === "execution" || args.role === "advisor" ? args.role : inherited?.role ?? null;
+    return { conversation_id, conversation_title, role };
+  }
+  createJobFromPrep(prep, meta = {}, options) {
+    const agentName = this.resolveAgentNameForNewJob(
+      prep,
+      meta,
+      options?.inherited
+    );
+    return this.manager.createJob(
+      {
+        prompt: prep.prompt,
+        label: prep.label,
+        backend: prep.backend,
+        harness_id: prep.harness_id,
+        model: prep.model,
+        reasoning_effort: prep.reasoning_effort,
+        workdir: prep.workdir,
+        worktree: prep.worktree,
+        originSandbox: prep.sandbox,
+        originWorktreeFlag: prep.useWorktree === true,
+        context_files: prep.contextFiles,
+        conversation_id: meta.conversation_id ?? null,
+        conversation_title: meta.conversation_title ?? null,
+        role: meta.role ?? null,
+        agent_name: agentName
+      },
+      options?.protectJobIds ? { protectJobIds: options.protectJobIds } : void 0
+    );
+  }
+  resumeFromJob(parent, args) {
+    const sessionId = parent.session_id;
+    if (!sessionId) {
+      throw new Error(`Job ${parent.job_id} has no session_id to resume.`);
+    }
+    const activeForSession = this.findActiveJobForSession(
+      sessionId,
+      parent.job_id
+    );
+    if (activeForSession) {
+      throw new Error(
+        `Session ${sessionId} already has an active job (${activeForSession.job_id}); wait for it to finish before resuming.`
+      );
+    }
+    const prep = prepareResume(
+      {
+        prompt: args.prompt,
+        session_id: sessionId,
+        harness: parent.harness_id,
+        model: parent.model,
+        sandbox: parent.originSandbox ?? "danger-full-access",
+        workdir: parent.worktree ?? parent.workdir ?? void 0,
+        reasoning_effort: args.reasoning_effort ?? void 0,
+        label: args.label ?? void 0
+      },
+      this.env,
+      this.manager.sessions,
+      this.configStore
+    );
+    if (parent.worktree) {
+      prep.worktree = parent.worktree;
+    }
+    const nextJob = this.createJobFromPrep(
+      prep,
+      {
+        conversation_id: parent.conversation_id,
+        conversation_title: parent.conversation_title,
+        role: parent.role,
+        agent_name: parent.agent_name
+      },
+      { inherited: parent, protectJobIds: [parent.job_id] }
+    );
+    if (parent.worktree) {
+      nextJob.worktree = parent.worktree;
+    }
+    parent.steered_to_job_id = nextJob.job_id;
+    nextJob.steered_from_job_id = parent.job_id;
+    return { job: nextJob, prep };
+  }
+  startInBackground(job, prep) {
+    void this.manager.startJob(job, prep).catch(() => {
+    });
+  }
+  handleJobTerminal(job) {
+    if (job.pendingFollowups.length === 0) return;
+    const first = job.pendingFollowups.shift();
+    if (!first) return;
+    const remaining = job.pendingFollowups.splice(0);
+    if (!job.session_id) {
+      job.pendingFollowups = [];
+      job.addEvent(
+        "status",
+        "Follow-up skipped",
+        `Queued follow-up skipped: job ${job.job_id} has no session_id to resume.`
+      );
+      this.manager.persistHistorySoon();
+      return;
+    }
+    try {
+      const { job: nextJob, prep } = this.resumeFromJob(job, {
+        prompt: first.prompt,
+        reasoning_effort: first.reasoning_effort,
+        label: first.label
+      });
+      nextJob.pendingFollowups = remaining;
+      job.addEvent(
+        "status",
+        "Follow-up started",
+        `Automatically resumed session in job ${nextJob.job_id}.`
+      );
+      this.manager.persistHistorySoon();
+      this.startInBackground(nextJob, prep);
+    } catch (error) {
+      job.pendingFollowups = [];
+      job.addEvent(
+        "status",
+        "Follow-up skipped",
+        `Queued follow-up skipped: ${errorMessage(error)}`
+      );
+      this.manager.persistHistorySoon();
+    }
+  }
+  async steerJob(args) {
+    const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
+    if (!jobId) return errorResult("'job_id' is required.");
+    if (this.manager.isShuttingDown()) {
+      return errorResult("Server is shutting down.");
+    }
+    const job = this.manager.get(jobId);
+    if (!job) return errorResult(`Job not found: ${jobId}`);
+    const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
+    if (!prompt) return errorResult("'prompt' is required.");
+    const mode = args.mode === "interrupt" ? "interrupt" : "followup";
+    const reasoningEffort = typeof args.reasoning_effort === "string" && args.reasoning_effort.trim() ? args.reasoning_effort.trim() : null;
+    const label = typeof args.label === "string" && args.label.trim() ? args.label.trim() : null;
+    if (this.steeringJobs.has(jobId)) {
+      return errorResult(
+        `Job ${jobId} is already being steered; wait for steering to complete.`
+      );
+    }
+    const sessionLockKey = job.session_id?.trim() || null;
+    if (sessionLockKey && this.steeringSessions.has(sessionLockKey)) {
+      return errorResult(
+        `Session ${sessionLockKey} is already being steered; wait for steering to complete.`
+      );
+    }
+    this.steeringJobs.add(jobId);
+    if (sessionLockKey) this.steeringSessions.add(sessionLockKey);
+    try {
+      if (mode === "followup") {
+        if (job.status === "queued" || job.status === "running") {
+          try {
+            this.manager.queueFollowup(job, {
+              prompt,
+              reasoning_effort: reasoningEffort,
+              label,
+              requested_at_ms: Date.now()
+            });
+          } catch (error) {
+            return errorResult(errorMessage(error));
+          }
+          this.manager.persistHistorySoon();
+          const structured = {
+            action: "steer",
+            status: "queued_followup",
+            mode: "followup",
+            job_id: job.job_id,
+            agent_names: [displayJobTitle(job)],
+            target_jobs: [summarizeTargetJob(job)],
+            queued_count: job.pendingFollowups.length,
+            job: job.summary()
+          };
+          return textResult(formatJsonText(structured), structured);
+        }
+        if (!job.session_id) {
+          return errorResult(`Job ${job.job_id} has no session_id to resume.`);
+        }
+        return this.startSteeredResume(job, {
+          status: "started",
+          mode: "followup",
+          parent_job_id: job.job_id,
+          prompt,
+          reasoning_effort: reasoningEffort,
+          label
+        });
+      }
+      if (job.status === "queued") {
+        const existing = [...job.pendingFollowups];
+        this.manager.cancelJob(job, "Interrupted for steering.");
+        try {
+          const prep = prepareExec(
+            {
+              prompt: `${job.prompt}
+
+[Updated Steering Instruction]
+${prompt}`,
+              harness: job.harness_id,
+              model: job.model,
+              workdir: job.worktree ?? job.workdir ?? void 0,
+              reasoning_effort: reasoningEffort ?? job.reasoning_effort ?? void 0,
+              sandbox: job.originSandbox ?? "danger-full-access",
+              ...job.originWorktreeFlag ? { worktree: true } : {},
+              label: label ?? job.label ?? void 0,
+              agent_name: job.agent_name ?? void 0
+            },
+            this.env,
+            this.configStore
+          );
+          const nextJob = this.createJobFromPrep(
+            prep,
+            {
+              conversation_id: job.conversation_id,
+              conversation_title: job.conversation_title,
+              role: job.role,
+              agent_name: job.agent_name
+            },
+            { inherited: job, protectJobIds: [job.job_id] }
+          );
+          nextJob.pendingFollowups = existing;
+          job.steered_to_job_id = nextJob.job_id;
+          nextJob.steered_from_job_id = job.job_id;
+          this.manager.persistHistorySoon();
+          this.startInBackground(nextJob, prep);
+          const structured = {
+            action: "steer",
+            status: "started",
+            mode: "interrupt",
+            interrupted_job_id: job.job_id,
+            job_id: nextJob.job_id,
+            job_ids: [nextJob.job_id],
+            agent_names: [displayJobTitle(nextJob)],
+            target_jobs: [summarizeTargetJob(nextJob)],
+            job: nextJob.summary()
+          };
+          return textResult(formatJsonText(structured), structured);
+        } catch (error) {
+          return errorResult(errorMessage(error));
+        }
+      }
+      if (job.status === "running") {
+        if (!job.session_id) {
+          return errorResult(
+            `Job ${job.job_id} has not reported a session_id yet; wait briefly for session initialization or use mode='followup' to queue your instruction.`
+          );
+        }
+        const existing = [...job.pendingFollowups];
+        this.manager.cancelJob(job, "Interrupted for steering.");
+        const settled = await this.manager.awaitJobSettled(job.job_id);
+        if (this.manager.isShuttingDown()) {
+          return errorResult("Server is shutting down.");
+        }
+        if (!settled) {
+          return errorResult(
+            `Job ${job.job_id} did not exit cleanly in time; refusing to resume the session while the previous process may still be running.`
+          );
+        }
+        return this.startSteeredResume(job, {
+          status: "started",
+          mode: "interrupt",
+          parent_job_id: job.job_id,
+          interrupted_job_id: job.job_id,
+          prompt,
+          reasoning_effort: reasoningEffort,
+          label,
+          pendingFollowups: existing
+        });
+      }
+      if (!job.session_id) {
+        return errorResult(`Job ${job.job_id} has no session_id to resume.`);
+      }
+      return this.startSteeredResume(job, {
+        status: "started",
+        mode: "interrupt",
+        parent_job_id: job.job_id,
+        prompt,
+        reasoning_effort: reasoningEffort,
+        label
+      });
+    } finally {
+      this.steeringJobs.delete(jobId);
+      if (sessionLockKey) this.steeringSessions.delete(sessionLockKey);
+    }
+  }
+  startSteeredResume(parent, options) {
+    let nextJob;
+    let prep;
+    try {
+      const resumed = this.resumeFromJob(parent, {
+        prompt: options.prompt,
+        reasoning_effort: options.reasoning_effort,
+        label: options.label
+      });
+      nextJob = resumed.job;
+      prep = resumed.prep;
+    } catch (error) {
+      return errorResult(errorMessage(error));
+    }
+    if (options.pendingFollowups && options.pendingFollowups.length > 0) {
+      nextJob.pendingFollowups = options.pendingFollowups;
+    }
+    this.manager.persistHistorySoon();
+    this.startInBackground(nextJob, prep);
+    const structured = {
+      action: "steer",
+      status: options.status,
+      mode: options.mode,
+      parent_job_id: options.parent_job_id,
+      job_id: nextJob.job_id,
+      job_ids: [nextJob.job_id],
+      agent_names: [displayJobTitle(nextJob)],
+      target_jobs: [summarizeTargetJob(nextJob)],
+      job: nextJob.summary()
+    };
+    if (options.interrupted_job_id) {
+      structured.interrupted_job_id = options.interrupted_job_id;
+    }
+    return textResult(formatJsonText(structured), structured);
+  }
+  async waitForSyncJob(job, runPromise, inflight) {
+    const signal = inflight?.controller.signal;
+    if (!signal) {
+      await Promise.race([runPromise, job.done]);
+      return;
+    }
+    if (signal.aborted) return;
+    let onAbort;
+    const aborted = new Promise((resolve) => {
+      onAbort = () => resolve();
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      await Promise.race([runPromise, job.done, aborted]);
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  }
+  formatSyncJobResult(job) {
+    const detail = job.detail();
+    if (!isTerminalStatus(job.status)) {
+      const text = `${formatJobBlock(job)}
+Detached from host wait; worker continues running in the background (job_id: ${job.job_id}).`;
+      return textResult(text, {
+        job: detail,
+        job_id: job.job_id,
+        status: job.status,
+        detached: true
+      });
+    }
+    const result = textResult(formatJobBlock(job), {
+      job: detail,
+      job_id: job.job_id,
+      status: job.status
+    });
+    if (job.status === "error" || job.status === "cancelled") {
+      result.isError = true;
+    }
+    return result;
+  }
+  describeJobProgress(job) {
+    const config = this.configStore.getConfig();
+    const harness = config.harnesses[job.harness_id] ?? config.harnesses[job.backend];
+    const backendName = (harness?.displayName ?? job.backend).replace(/\s+CLI$/i, "").trim();
+    const profile = config.models.find(
+      (candidate) => candidate.harness === job.harness_id && candidate.model.trim().toLowerCase() === job.model.trim().toLowerCase()
+    );
+    const modelLabel = profile?.label?.trim() || job.model;
+    const prefix = backendName || job.backend;
+    const workerLabel = job.agent_name ? `${job.agent_name} (${modelLabel})` : modelLabel.toLowerCase().startsWith(prefix.toLowerCase()) && modelLabel.includes("\xB7") ? modelLabel : `${prefix} \xB7 ${modelLabel}`;
+    return `${workerLabel} \u2014 ${job.last_activity}`;
+  }
+  monitorJobProgress(job, progressToken) {
+    let progress = 0;
+    const emit = () => {
+      this.emitProgressNotification(
+        progressToken,
+        progress,
+        this.describeJobProgress(job)
+      );
+      progress += 1;
+    };
+    emit();
+    const timer = setInterval(emit, 500);
+    timer.unref?.();
+    return () => {
+      clearInterval(timer);
+      emit();
+    };
+  }
+  async runJobSync(args, inflight) {
+    const prep = prepareExec(args, this.env, this.configStore);
+    const meta = this.resolveJobConversationAndRole(args, inflight);
+    const job = this.createJobFromPrep(prep, meta);
+    inflight?.jobs.add(job);
+    const progressToken = inflight?.progressToken;
+    const stopProgress = progressToken !== void 0 ? this.monitorJobProgress(job, progressToken) : void 0;
+    try {
+      const runPromise = this.manager.startJob(job, prep);
+      await this.waitForSyncJob(job, runPromise, inflight);
+      return this.formatSyncJobResult(job);
+    } finally {
+      stopProgress?.();
+    }
+  }
+  startJobAsync(args, inflight) {
+    const prep = prepareExec(args, this.env, this.configStore);
+    const meta = this.resolveJobConversationAndRole(args, inflight);
+    const job = this.createJobFromPrep(prep, meta);
+    const summary = job.summary();
+    const summaryRecord = summary;
+    void this.manager.startJob(job, prep).catch(() => {
+    });
+    const text = `Started job ${job.job_id} (${job.backend} \xB7 ${job.model}).
+${formatJsonText(summary)}`;
+    return textResult(text, {
+      job: summaryRecord,
+      job_id: job.job_id,
+      job_ids: [job.job_id]
+    });
+  }
+  buildResumePrepAndMeta(args, inflight) {
+    const rawSessionId = typeof args.session_id === "string" && args.session_id.trim() ? args.session_id.trim() : null;
+    if (rawSessionId) {
+      if (this.steeringSessions.has(rawSessionId)) {
+        throw new Error(
+          `Session ${rawSessionId} is currently being steered; wait for steering to complete.`
+        );
+      }
+      const active = this.findActiveJobForSession(rawSessionId);
+      if (active) {
+        throw new Error(
+          `Session ${rawSessionId} already has an active job (${active.job_id}); wait for it to finish or use SteerTask.`
+        );
+      }
+    }
+    const prior = this.findLatestJobForSession(rawSessionId);
+    const enrichedArgs = { ...args };
+    if (prior) {
+      if ((!enrichedArgs.harness || typeof enrichedArgs.harness !== "string" || !enrichedArgs.harness.trim()) && (!enrichedArgs.model || typeof enrichedArgs.model !== "string" || !enrichedArgs.model.trim())) {
+        enrichedArgs.harness = prior.harness_id;
+        enrichedArgs.model = prior.model;
+      }
+      if ((!enrichedArgs.sandbox || typeof enrichedArgs.sandbox !== "string" || !enrichedArgs.sandbox.trim()) && prior.originSandbox) {
+        enrichedArgs.sandbox = prior.originSandbox;
+      }
+      if ((!enrichedArgs.workdir || typeof enrichedArgs.workdir !== "string" || !enrichedArgs.workdir.trim()) && (prior.worktree || prior.workdir)) {
+        enrichedArgs.workdir = prior.worktree ?? prior.workdir ?? void 0;
+      }
+    }
+    const prep = prepareResume(
+      enrichedArgs,
+      this.env,
+      this.manager.sessions,
+      this.configStore
+    );
+    if (prior?.worktree && !args.workdir) {
+      prep.worktree = prior.worktree;
+    }
+    const meta = this.resolveJobConversationAndRole(args, inflight, prior);
+    return { prep, meta, prior };
+  }
+  startResumeAsync(args, inflight) {
+    const { prep, meta, prior } = this.buildResumePrepAndMeta(args, inflight);
+    const job = this.createJobFromPrep(prep, meta, {
+      inherited: prior,
+      protectJobIds: prior ? [prior.job_id] : void 0
+    });
+    if (prior?.worktree && !args.workdir) {
+      job.worktree = prior.worktree;
+    }
+    const summary = job.summary();
+    const summaryRecord = summary;
+    void this.manager.startJob(job, prep).catch(() => {
+    });
+    const text = `Started resumed job ${displayJobTitle(job)} (${job.job_id} \xB7 ${job.backend} \xB7 ${job.model}).
+${formatJsonText(summary)}`;
+    return textResult(text, {
+      job: summaryRecord,
+      job_id: job.job_id,
+      job_ids: [job.job_id]
+    });
+  }
+  async resumeJobSync(args, inflight) {
+    const { prep, meta, prior } = this.buildResumePrepAndMeta(args, inflight);
+    const job = this.createJobFromPrep(prep, meta, {
+      inherited: prior,
+      protectJobIds: prior ? [prior.job_id] : void 0
+    });
+    if (prior?.worktree && !args.workdir) {
+      job.worktree = prior.worktree;
+    }
+    inflight?.jobs.add(job);
+    const progressToken = inflight?.progressToken;
+    const stopProgress = progressToken !== void 0 ? this.monitorJobProgress(job, progressToken) : void 0;
+    try {
+      const runPromise = this.manager.startJob(job, prep);
+      await this.waitForSyncJob(job, runPromise, inflight);
+      return this.formatSyncJobResult(job);
+    } finally {
+      stopProgress?.();
+    }
+  }
+  monitorWaitProgress(jobs, progressToken, missingCount = 0) {
+    const total = jobs.length;
+    let lastEmitAt = 0;
+    let lastSignature = "";
+    const missingSuffix = missingCount > 0 ? ` (${missingCount} not found)` : "";
+    const snapshot = () => {
+      const doneCount = jobs.filter((job) => isTerminalStatus(job.status)).length;
+      const active = jobs.filter((job) => !isTerminalStatus(job.status));
+      const latest = active.slice().sort((a, b) => b.last_event_at_ms - a.last_event_at_ms)[0];
+      const names = jobs.map((job) => displayJobTitle(job));
+      const targetLabel = names.length === 1 ? names[0] : names.length <= 3 ? names.join(", ") : `${names.slice(0, 2).join(", ")} +${names.length - 2}`;
+      const base = `Waiting for ${targetLabel} (${doneCount}/${total} done)${missingSuffix}`;
+      const message = latest ? `${base} \u2014 ${latest.last_activity}` : base;
+      const signature = jobs.map(
+        (job) => `${job.job_id}:${job.status}:${job.last_event_at_ms}:${job.lastSeq}:${job.last_activity}`
+      ).join("|");
+      return { doneCount, message, signature };
+    };
+    const emit = (force) => {
+      const state = snapshot();
+      const now = Date.now();
+      if (!force && state.signature === lastSignature) return;
+      if (!force && now - lastEmitAt < 500) return;
+      this.emitProgressNotification(
+        progressToken,
+        state.doneCount,
+        state.message,
+        total
+      );
+      lastSignature = state.signature;
+      lastEmitAt = now;
+    };
+    emit(true);
+    const timer = setInterval(() => emit(false), 250);
+    timer.unref?.();
+    return () => {
+      clearInterval(timer);
+      emit(true);
+    };
+  }
+  async waitForJobs(args, signal, progressToken) {
+    const jobIds = Array.isArray(args.job_ids) ? args.job_ids : [];
+    const rawTimeout = typeof args.timeout_seconds === "number" ? args.timeout_seconds : 600;
+    const timeoutSeconds = Math.min(
+      MAX_TIMEOUT_SECONDS,
+      Math.max(1, Math.floor(rawTimeout))
+    );
+    const mode = args.mode === "any" ? "any" : "all";
+    const found = [];
+    const missingIds = [];
+    const blocks = [];
+    for (const id of jobIds) {
+      const job = this.manager.get(id);
+      if (job) {
+        found.push(job);
+      } else {
+        missingIds.push(id);
+        blocks.push(`Job ${id}: not found.`);
+      }
+    }
+    if (jobIds.length > 0 && found.length === 0) {
+      const structured2 = {
+        action: "wait",
+        jobs: [],
+        agent_names: [],
+        target_jobs: [],
+        timed_out: false,
+        no_matches: true,
+        missing_ids: missingIds,
+        mode,
+        completed_ids: [],
+        active_ids: []
+      };
+      const res = textResult(blocks.join("\n\n"), structured2);
+      res.isError = true;
+      return res;
+    }
+    const missingCount = jobIds.length - found.length;
+    const stopProgress = progressToken !== void 0 && found.length > 0 ? this.monitorWaitProgress(found, progressToken, missingCount) : void 0;
+    let outcome;
+    try {
+      outcome = await waitForJobsDone(
+        found,
+        timeoutSeconds * 1e3,
+        signal,
+        mode
+      );
+    } finally {
+      stopProgress?.();
+    }
+    const timedOut = outcome === "timeout";
+    const cancelled = outcome === "cancelled";
+    const completedIds = found.filter((job) => isTerminalStatus(job.status)).map((job) => job.job_id);
+    const activeIds = found.filter((job) => !isTerminalStatus(job.status)).map((job) => job.job_id);
+    const summaries = [];
+    for (const job of found) {
+      if (mode === "any" && !timedOut && !cancelled && !isTerminalStatus(job.status)) {
+        const title = job.label ? `${job.label} (${job.job_id})` : job.job_id;
+        blocks.push(
+          `Job ${title} [${job.status}] is still active \u2014 ${job.last_activity}`
+        );
+      } else {
+        blocks.push(formatJobBlock(job));
+      }
+      summaries.push(job.summary());
+    }
+    if (timedOut) {
+      const stillActive = found.filter((job) => !isTerminalStatus(job.status));
+      if (stillActive.length > 0) {
+        blocks.push(
+          `Timed out after ${timeoutSeconds}s; still running: ${stillActive.map((job) => job.job_id).join(", ")}`
+        );
+      }
+    } else if (cancelled) {
+      blocks.push("Wait cancelled by client.");
+    }
+    if (blocks.length === 0) blocks.push("No jobs matched.");
+    const structured = {
+      action: "wait",
+      jobs: summaries,
+      agent_names: found.map((job) => displayJobTitle(job)),
+      target_jobs: found.map((job) => summarizeTargetJob(job)),
+      timed_out: timedOut,
+      mode,
+      completed_ids: completedIds,
+      active_ids: activeIds
+    };
+    if (missingIds.length > 0) structured.missing_ids = missingIds;
+    if (cancelled) structured.cancelled = true;
+    return textResult(blocks.join("\n\n"), structured);
+  }
+  jobStatus(args) {
+    const ids = Array.isArray(args.job_ids) ? args.job_ids : null;
+    const rawTail = typeof args.tail_events === "number" && Number.isInteger(args.tail_events) ? args.tail_events : 0;
+    const tailEvents = rawTail > 0 ? Math.min(50, Math.max(1, rawTail)) : 0;
+    const secrets = tailEvents > 0 ? collectHarnessEnvSecrets(this.currentConfig()) : [];
+    const withRecentEvents = (job, summary) => {
+      if (tailEvents <= 0) return summary;
+      const redactedSummary = { ...summary };
+      for (const [key, value] of Object.entries(redactedSummary)) {
+        if (typeof value === "string") {
+          redactedSummary[key] = redactTextSecrets(value, secrets);
+        }
+      }
+      const recent = job.events.slice(-tailEvents).map((event) => ({
+        seq: event.seq,
+        ts_ms: event.ts_ms,
+        kind: event.kind,
+        title: redactTextSecrets(event.title, secrets),
+        text: clipWithEllipsis(
+          redactTextSecrets(event.text ?? "", secrets),
+          400
+        )
+      }));
+      return {
+        ...redactedSummary,
+        recent_events: recent
+      };
+    };
+    if (!ids) {
+      const summaries = this.manager.listSummaries();
+      const matchedJobs2 = [];
+      const jobs2 = summaries.map((summary) => {
+        const job = this.manager.get(summary.job_id);
+        if (job) matchedJobs2.push(job);
+        return job ? withRecentEvents(job, summary) : summary;
+      });
+      return textResult(formatJsonText(jobs2), {
+        action: "check",
+        jobs: jobs2,
+        agent_names: matchedJobs2.slice(0, 6).map((job) => displayJobTitle(job)),
+        target_jobs: matchedJobs2.slice(0, 6).map((job) => summarizeTargetJob(job))
+      });
+    }
+    const jobs = [];
+    const matchedJobs = [];
+    const missing = [];
+    for (const id of ids) {
+      const job = this.manager.get(id);
+      if (job) {
+        matchedJobs.push(job);
+        jobs.push(withRecentEvents(job, job.summary()));
+      } else {
+        missing.push(id);
+      }
+    }
+    const structured = {
+      action: "check",
+      jobs,
+      agent_names: matchedJobs.map((job) => displayJobTitle(job)),
+      target_jobs: matchedJobs.map((job) => summarizeTargetJob(job))
+    };
+    if (missing.length > 0) structured.missing = missing;
+    const text = missing.length > 0 ? `${formatJsonText(jobs)}
+Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
+    return textResult(text, structured);
+  }
+  cancelJobs(args) {
+    const rawIds = [];
+    if (typeof args.job_id === "string") rawIds.push(args.job_id);
+    if (Array.isArray(args.job_ids)) {
+      for (const entry of args.job_ids) {
+        if (typeof entry === "string") rawIds.push(entry);
+      }
+    }
+    const jobIds = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const raw of rawIds) {
+      const id = raw.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      jobIds.push(id);
+    }
+    if (jobIds.length === 0) {
+      return errorResult("Provide 'job_id' or a non-empty 'job_ids' array.");
+    }
+    const rawReason = typeof args.reason === "string" ? args.reason.trim() : "";
+    const reason = rawReason ? rawReason.slice(0, 200) : "Cancelled by orchestrator.";
+    const results = [];
+    const matchedJobs = [];
+    const missing = [];
+    const lines = [];
+    for (const id of jobIds) {
+      const job = this.manager.get(id);
+      if (!job) {
+        missing.push(id);
+        continue;
+      }
+      matchedJobs.push(job);
+      const outcome = this.manager.cancelJob(job, reason);
+      const name = displayJobTitle(job);
+      results.push({
+        job_id: id,
+        agent_name: name,
+        cancelled: outcome.cancelled,
+        status: outcome.status
+      });
+      lines.push(
+        outcome.cancelled ? `Cancelled ${name} (${id}).` : `${name} (${id}) is already ${outcome.status}.`
+      );
+    }
+    if (missing.length > 0) {
+      lines.push(`Missing job ids: ${missing.join(", ")}`);
+    }
+    const cancelledCount = results.filter((entry) => entry.cancelled).length;
+    const structured = {
+      action: "cancel",
+      results,
+      agent_names: matchedJobs.map((job) => displayJobTitle(job)),
+      target_jobs: matchedJobs.map((job) => summarizeTargetJob(job)),
+      cancelled_count: cancelledCount
+    };
+    if (missing.length > 0) structured.missing = missing;
+    return textResult(lines.join("\n"), structured);
+  }
+  appGetJob(args) {
+    const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
+    if (!jobId) return errorResult("'job_id' is required.");
+    const job = this.manager.get(jobId);
+    if (!job) return errorResult(`Job not found: ${jobId}`);
+    const sinceSeq = typeof args.since_seq === "number" ? args.since_seq : 0;
+    const events = job.events.filter((event) => event.seq > sinceSeq);
+    const structured = {
+      job: job.detail(),
+      events,
+      next_seq: job.lastSeq
+    };
+    return textResult(formatJsonText(structured), structured);
+  }
+  appCancelJob(args) {
+    const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
+    if (!jobId) return errorResult("'job_id' is required.");
+    const job = this.manager.get(jobId);
+    if (!job) return errorResult(`Job not found: ${jobId}`);
+    const outcome = this.manager.cancelJob(job);
+    const structured = {
+      job_id: jobId,
+      cancelled: outcome.cancelled,
+      status: outcome.status
+    };
+    const text = outcome.cancelled ? `Cancelled job ${jobId}.` : `Job ${jobId} is already ${outcome.status}.`;
+    return textResult(text, structured);
+  }
+  appClearFinished() {
+    const removed = this.manager.clearFinished();
+    const structured = { removed };
+    return textResult(`Cleared ${removed} finished job(s).`, structured);
+  }
+  openMonitor() {
+    const jobs = this.manager.listSummaries();
+    const structured = {
+      jobs,
+      focus_job_id: this.focusJobId,
+      focus_seq: this.focusSeq
+    };
+    return textResult(formatJsonText(structured), structured);
+  }
+  appListJobs() {
+    const jobs = this.manager.listSummaries();
+    const structured = {
+      jobs,
+      focus_job_id: this.focusJobId,
+      focus_seq: this.focusSeq
+    };
+    return textResult(formatJsonText(structured), structured);
+  }
+  appUsageAnalytics(args) {
+    const range = typeof args.range === "string" && args.range.trim() ? args.range.trim() : "all";
+    const conversationId = typeof args.conversation_id === "string" && args.conversation_id.trim() ? args.conversation_id.trim() : void 0;
+    const analytics = computeUsageAnalytics(
+      [...this.manager.jobs.values()],
+      {
+        range,
+        conversation_id: conversationId,
+        now_ms: this.manager.nowMs()
+      }
+    );
+    return textResult(formatJsonText(analytics), analytics);
+  }
+  appSelectJob(args) {
+    const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
+    if (!jobId) {
+      return errorResult("'job_id' is required.");
+    }
+    this.focusJobId = jobId;
+    this.focusSeq += 1;
+    const structured = {
+      ok: true,
+      focus_job_id: this.focusJobId,
+      focus_seq: this.focusSeq
+    };
+    return textResult(formatJsonText(structured), structured);
+  }
+  workerListHarnesses() {
+    const config = this.currentConfig();
+    const enabledHarnessIds = new Set(
+      Object.values(config.harnesses).filter((harness) => harness.enabled).map((harness) => harness.id)
+    );
+    const harnesses = Object.values(config.harnesses).filter((harness) => harness.enabled).map((harness) => ({
+      id: harness.id,
+      type: harness.type,
+      displayName: harness.displayName,
+      enabled: harness.enabled
+    }));
+    const models = config.models.filter((profile) => enabledHarnessIds.has(profile.harness)).map((profile) => ({
+      id: profile.id,
+      label: profile.label,
+      harness: profile.harness,
+      model: profile.model,
+      aliases: profile.aliases ?? [],
+      role: profile.role,
+      supportedEfforts: profile.supportedEfforts ?? [],
+      defaultEffort: profile.defaultEffort ?? null,
+      userGatedEfforts: profile.userGatedEfforts ?? []
+    }));
+    const activeFallback = (profileId) => {
+      const id = profileId?.trim();
+      if (!id) return null;
+      const profile = config.models.find((entry) => entry.id === id);
+      if (!profile || !enabledHarnessIds.has(profile.harness)) return null;
+      return id;
+    };
+    const structured = {
+      harnesses,
+      models,
+      defaultExecutionProfile: config.defaultExecutionProfile,
+      defaultAdvisorProfile: config.defaultAdvisorProfile,
+      defaultIdleTimeoutSeconds: config.defaultIdleTimeoutSeconds ?? 0,
+      fallbackExecutionProfile: activeFallback(config.fallbackExecutionProfile),
+      fallbackAdvisorProfile: activeFallback(config.fallbackAdvisorProfile),
+      policy: config.policy,
+      maxWorkers: config.maxWorkers
+    };
+    return textResult(formatJsonText(structured), structured);
+  }
+  appGetConfig(args = {}) {
+    const config = this.currentConfig();
+    if (args.prewarm === true) {
+      this.prewarmSettingsCaches();
+    }
+    const structured = {
+      config,
+      config_path: this.configStore.configPath,
+      data_dir: this.configStore.dataDir
+    };
+    return textResult(formatJsonText(structured), structured);
+  }
+  appSaveConfig(args) {
+    const config = this.configStore.save(args.config);
+    this.pinnedMaxWorkers = false;
+    this.syncSemaphore(config.maxWorkers);
+    this.probeCache = null;
+    this.discoveryCache = null;
+    const structured = {
+      ok: true,
+      config,
+      config_path: this.configStore.configPath
+    };
+    return textResult(formatJsonText(structured), structured);
+  }
+  appResetConfig() {
+    const config = this.configStore.reset();
+    this.pinnedMaxWorkers = false;
+    this.syncSemaphore(config.maxWorkers);
+    this.probeCache = null;
+    this.discoveryCache = null;
+    const structured = {
+      ok: true,
+      config,
+      config_path: this.configStore.configPath
+    };
+    return textResult(formatJsonText(structured), structured);
+  }
+  static SETTINGS_CACHE_TTL_MS = 10 * 60 * 1e3;
+  probeCache = null;
+  discoveryCache = null;
+  prewarmSettingsCaches() {
+    void this.cachedProbes(false).catch(() => void 0);
+    void this.cachedDiscovery(false).catch(() => void 0);
+  }
+  settingsPathFingerprint() {
+    return JSON.stringify({
+      PATH: this.env.PATH ?? "",
+      Path: this.env.Path ?? "",
+      path: this.env.path ?? ""
+    });
+  }
+  cachedProbes(force) {
+    const config = this.currentConfig();
+    const key = JSON.stringify({
+      harnesses: config.harnesses,
+      path: this.settingsPathFingerprint()
+    });
+    const now = Date.now();
+    const hit = this.probeCache;
+    if (!force && hit && hit.key === key && now - hit.at < _OrchestratorServer.SETTINGS_CACHE_TTL_MS) {
+      return hit.promise;
+    }
+    const promise = probeHarnesses(config, { env: this.env }).then(
+      (p) => p
+    );
+    const entry = { key, at: now, promise };
+    this.probeCache = entry;
+    promise.catch(() => {
+      if (this.probeCache === entry) this.probeCache = null;
+    });
+    return promise;
+  }
+  cachedDiscovery(force) {
+    const config = this.configStore.getConfig();
+    const key = JSON.stringify({
+      h: config.harnesses,
+      m: config.models,
+      path: this.settingsPathFingerprint()
+    });
+    const now = Date.now();
+    const hit = this.discoveryCache;
+    if (!force && hit && hit.key === key && now - hit.at < _OrchestratorServer.SETTINGS_CACHE_TTL_MS) {
+      return hit.promise;
+    }
+    const promise = discoverModels(config, { env: this.env });
+    const entry = { key, at: now, promise };
+    this.discoveryCache = entry;
+    promise.catch(() => {
+      if (this.discoveryCache === entry) this.discoveryCache = null;
+    });
+    return promise;
+  }
+  async appProbeHarnesses(args) {
+    const config = this.currentConfig();
+    const harnessIds = Array.isArray(args.harness_ids) ? args.harness_ids : void 0;
+    const probes = harnessIds ? await probeHarnesses(config, { harnessIds, env: this.env }) : await this.cachedProbes(args.force === true);
+    const structured = {
+      probes
+    };
+    return textResult(formatJsonText(structured), structured);
+  }
+  async appDiscoverModels(args) {
+    const harnessIds = Array.isArray(args.harness_ids) ? args.harness_ids : void 0;
+    const result = harnessIds ? await discoverModels(this.configStore.getConfig(), {
+      harnessIds,
+      env: this.env
+    }) : await this.cachedDiscovery(args.force === true);
+    return textResult(
+      formatJsonText(result),
+      result
+    );
+  }
+  appWorktreeAction(args) {
+    const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
+    if (!jobId) return errorResult("'job_id' is required.");
+    const action = args.action;
+    if (action !== "diff" && action !== "apply" && action !== "remove") {
+      return errorResult("'action' must be 'diff', 'apply', or 'remove'.");
+    }
+    const job = this.manager.get(jobId);
+    if (!job) return errorResult(`Job not found: ${jobId}`);
+    if (!job.worktree) {
+      return errorResult(`Job ${jobId} has no tracked worktree.`);
+    }
+    const root = getWorktreeRoot();
+    const worktreePath = resolveContainedWorktreePath(job.worktree, root);
+    if (!worktreePath) {
+      return errorResult(
+        `Refusing worktree action: path is outside or cannot be resolved within ${root} (${job.worktree}).`
+      );
+    }
+    if (!fs13.existsSync(worktreePath)) {
+      return errorResult(`Tracked worktree no longer exists: ${worktreePath}`);
+    }
+    if (action === "apply") {
+      return this.applyWorktreeAction(job, jobId, worktreePath);
+    }
+    if (action === "remove") {
+      const activeUsingWorktree = this.findActiveJobsUsingWorktree(worktreePath);
+      if (activeUsingWorktree.length > 0) {
+        const ids = activeUsingWorktree.map((entry) => entry.job_id).join(", ");
+        return errorResult(
+          `Cannot remove worktree while job(s) are still active or settling: ${ids}.`
+        );
+      }
+    }
+    if (action === "diff") {
+      const status = runGit(["-C", worktreePath, "status", "--short"]);
+      const diffStat = runGit(["-C", worktreePath, "diff", "--stat"]);
+      const diff = runGit(["-C", worktreePath, "diff"]);
+      for (const result of [status, diffStat, diff]) {
+        if (result.error) {
+          return errorResult(`Failed to inspect worktree: ${result.error}`);
+        }
+        if (result.status !== 0) {
+          return errorResult(
+            `git failed in worktree: ${result.stderr.trim() || `exit ${result.status}`}`
+          );
+        }
+      }
+      const fullDiff = diff.stdout;
+      const truncated = fullDiff.length > WORKTREE_DIFF_LIMIT;
+      const clipped = fullDiff.slice(0, WORKTREE_DIFF_LIMIT);
+      const structured2 = {
+        job_id: jobId,
+        action: "diff",
+        worktree: worktreePath,
+        status: status.stdout,
+        diff_stat: diffStat.stdout,
+        diff: clipped,
+        truncated
+      };
+      return textResult(formatJsonText(structured2), structured2);
+    }
+    const mainWorktree = findMainWorktree(worktreePath) ?? worktreePath;
+    let removed = runGit([
+      "-C",
+      mainWorktree,
+      "worktree",
+      "remove",
+      "--force",
+      worktreePath
+    ]);
+    if (removed.status !== 0 && mainWorktree !== worktreePath) {
+      removed = runGit([
+        "-C",
+        worktreePath,
+        "worktree",
+        "remove",
+        "--force",
+        worktreePath
+      ]);
+    }
+    if (removed.error) {
+      return errorResult(`Failed to remove worktree: ${removed.error}`);
+    }
+    if (removed.status !== 0) {
+      return errorResult(
+        `git worktree remove failed: ${removed.stderr.trim() || removed.stdout.trim() || `exit ${removed.status}`}`
+      );
+    }
+    job.worktree = null;
+    job.addEvent("status", "Worktree removed", `Removed worktree ${worktreePath}`);
+    job.updateActivity("Worktree removed");
+    this.manager.persistHistorySoon();
+    const structured = {
+      job_id: jobId,
+      action: "remove",
+      worktree: worktreePath,
+      removed: true
+    };
+    return textResult(formatJsonText(structured), structured);
+  }
+  applyWorktreeAction(job, jobId, worktreePath) {
+    if (!isTerminalStatus(job.status) || this.manager.isJobActive(job.job_id)) {
+      return errorResult(
+        "Cannot apply worktree while job is still running; wait or cancel first."
+      );
+    }
+    const activeUsingWorktree = this.findActiveJobsUsingWorktree(worktreePath);
+    if (activeUsingWorktree.length > 0) {
+      const ids = activeUsingWorktree.map((entry) => entry.job_id).join(", ");
+      return errorResult(
+        `Cannot apply worktree while another job sharing it is still active: ${ids}.`
+      );
+    }
+    const rawMain = findMainWorktree(worktreePath);
+    if (!rawMain) {
+      return errorResult(
+        `Refusing worktree apply: cannot resolve main worktree for ${worktreePath}.`
+      );
+    }
+    const mainWorktree = path14.resolve(rawMain);
+    if (!fs13.existsSync(mainWorktree)) {
+      return errorResult(
+        `Refusing worktree apply: main worktree does not exist (${mainWorktree}).`
+      );
+    }
+    if (normalizeContainmentPath(mainWorktree) === normalizeContainmentPath(worktreePath)) {
+      return errorResult(
+        `Refusing worktree apply: main worktree equals tracked worktree (${worktreePath}).`
+      );
+    }
+    let diffBase = "HEAD";
+    const mainHeadRes = runGit(["-C", mainWorktree, "rev-parse", "HEAD"]);
+    const worktreeHeadRes = runGit([
+      "-C",
+      worktreePath,
+      "rev-parse",
+      "HEAD"
+    ]);
+    const mainHead = !mainHeadRes.error && mainHeadRes.status === 0 ? mainHeadRes.stdout.trim() : "";
+    const worktreeHead = !worktreeHeadRes.error && worktreeHeadRes.status === 0 ? worktreeHeadRes.stdout.trim() : "";
+    if (mainHead && worktreeHead && worktreeHead !== mainHead) {
+      const ancestor = runGit([
+        "-C",
+        worktreePath,
+        "merge-base",
+        "--is-ancestor",
+        mainHead,
+        "HEAD"
+      ]);
+      if (!ancestor.error && ancestor.status === 0) {
+        diffBase = mainHead;
+      }
+    }
+    const trackedDiff = runGitBuffer([
+      "-C",
+      worktreePath,
+      "diff",
+      "--binary",
+      diffBase
+    ]);
+    if (trackedDiff.error) {
+      return errorResult(
+        `Failed to inspect worktree diff: ${trackedDiff.error}`
+      );
+    }
+    if (trackedDiff.status !== 0) {
+      return errorResult(
+        `git diff failed in worktree: ${trackedDiff.stderr.trim() || `exit ${trackedDiff.status}`}`
+      );
+    }
+    const trackedPatch = trackedDiff.stdout;
+    const diffNameArgs = [
+      "-C",
+      worktreePath,
+      "diff",
+      "--name-only",
+      diffBase
+    ];
+    const untrackedResult = runGitBuffer([
+      "-C",
+      worktreePath,
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z"
+    ]);
+    if (untrackedResult.error) {
+      return errorResult(
+        `Failed to inspect worktree untracked files: ${untrackedResult.error}`
+      );
+    }
+    if (untrackedResult.status !== 0) {
+      return errorResult(
+        `git ls-files failed in worktree: ${untrackedResult.stderr.trim() || `exit ${untrackedResult.status}`}`
+      );
+    }
+    const untracked = untrackedResult.stdout.toString("utf8").split("\0").filter((entry) => entry.length > 0);
+    if (trackedPatch.length === 0 && untracked.length === 0) {
+      const structured = {
+        ok: true,
+        applied: false,
+        action: "apply",
+        job_id: jobId,
+        target: mainWorktree,
+        files_changed: [],
+        untracked_copied: [],
+        message: "Worktree has no changes to apply."
+      };
+      return textResult(formatJsonText(structured), structured);
+    }
+    let tempDir = null;
+    try {
+      const conflicts = [];
+      let patchFile = null;
+      if (trackedPatch.length > 0) {
+        tempDir = fs13.mkdtempSync(path14.join(os7.tmpdir(), "harnesses-apply-"));
+        patchFile = path14.join(tempDir, "tracked.patch");
+        const fd = fs13.openSync(patchFile, "wx", 384);
+        try {
+          fs13.writeFileSync(fd, trackedPatch);
+        } finally {
+          fs13.closeSync(fd);
+        }
+        try {
+          fs13.chmodSync(patchFile, 384);
+        } catch {
+        }
+        const check = spawnSync4(
+          "git",
+          ["-C", mainWorktree, "apply", "--check", patchFile],
+          {
+            encoding: "utf8",
+            timeout: 15e3,
+            windowsHide: true,
+            maxBuffer: 64 * 1024 * 1024
+          }
+        );
+        if (check.error) {
+          conflicts.push(
+            `Tracked changes conflict with workspace: ${check.error.message}`
+          );
+        } else if (check.status !== 0) {
+          const detail = (check.stderr || "").trim() || (check.stdout || "").trim() || `git apply --check exited with code ${check.status}`;
+          conflicts.push(
+            `Tracked changes conflict with workspace: ${detail}`
+          );
+        }
+      }
+      let realMain;
+      let realWorktree;
+      try {
+        realMain = fs13.realpathSync(mainWorktree);
+        realWorktree = fs13.realpathSync(worktreePath);
+      } catch (error) {
+        return errorResult(
+          `Failed to resolve worktree paths: ${errorMessage(error)}`
+        );
+      }
+      const validatedUntracked = [];
+      for (const rel of untracked) {
+        if (path14.isAbsolute(rel)) {
+          conflicts.push(`Untracked file path is unsafe: ${rel}`);
+          continue;
+        }
+        const segments = rel.split(/[\\/]+/);
+        if (segments.some((segment) => segment === "..")) {
+          conflicts.push(`Untracked file path is unsafe: ${rel}`);
+          continue;
+        }
+        const src = path14.resolve(worktreePath, rel);
+        if (!isContainedPath(worktreePath, src, false)) {
+          conflicts.push(`Untracked file path escapes worktree: ${rel}`);
+          continue;
+        }
+        let srcStat;
+        try {
+          srcStat = fs13.lstatSync(src);
+        } catch {
+          conflicts.push(`Untracked file cannot be read: ${rel}`);
+          continue;
+        }
+        if (!srcStat.isFile() || srcStat.isSymbolicLink()) {
+          conflicts.push(`Untracked file is not a regular file: ${rel}`);
+          continue;
+        }
+        let realSrc;
+        try {
+          realSrc = fs13.realpathSync(src);
+        } catch {
+          conflicts.push(`Untracked file cannot be resolved: ${rel}`);
+          continue;
+        }
+        if (!isContainedPath(realWorktree, realSrc, false)) {
+          conflicts.push(`Untracked file escapes worktree via symlink: ${rel}`);
+          continue;
+        }
+        const dest = path14.resolve(mainWorktree, rel);
+        if (!isContainedPath(mainWorktree, dest, false)) {
+          conflicts.push(`Untracked file path escapes workspace: ${rel}`);
+          continue;
+        }
+        let ancestor = dest;
+        while (!fs13.existsSync(ancestor)) {
+          const parent = path14.dirname(ancestor);
+          if (parent === ancestor) break;
+          ancestor = parent;
+        }
+        let realAncestor;
+        try {
+          realAncestor = fs13.realpathSync(ancestor);
+        } catch {
+          conflicts.push(`Untracked file ancestor cannot be resolved: ${rel}`);
+          continue;
+        }
+        if (!isContainedPath(realMain, realAncestor, true)) {
+          conflicts.push(`Untracked file path escapes workspace: ${rel}`);
+          continue;
+        }
+        let needsCopy = true;
+        if (fs13.existsSync(dest)) {
+          let destStat;
+          try {
+            destStat = fs13.lstatSync(dest);
+          } catch {
+            conflicts.push(
+              `Untracked file already exists in workspace: ${rel}`
+            );
+            continue;
+          }
+          if (!destStat.isFile() || destStat.isSymbolicLink()) {
+            conflicts.push(
+              `Untracked file already exists in workspace: ${rel}`
+            );
+            continue;
+          }
+          let realDest;
+          try {
+            realDest = fs13.realpathSync(dest);
+          } catch {
+            conflicts.push(
+              `Untracked file already exists in workspace: ${rel}`
+            );
+            continue;
+          }
+          if (!isContainedPath(realMain, realDest, false)) {
+            conflicts.push(`Untracked file path escapes workspace: ${rel}`);
+            continue;
+          }
+          let identical = false;
+          try {
+            identical = fs13.readFileSync(src).equals(fs13.readFileSync(dest));
+          } catch {
+            identical = false;
+          }
+          if (!identical) {
+            conflicts.push(
+              `Untracked file already exists in workspace: ${rel}`
+            );
+            continue;
+          }
+          needsCopy = false;
+        }
+        validatedUntracked.push({ rel, src, dest, needsCopy });
+      }
+      if (conflicts.length > 0) {
+        return errorResult(
+          `Cannot apply worktree cleanly:
+- ${conflicts.join("\n- ")}`
+        );
+      }
+      if (trackedPatch.length > 0 && patchFile) {
+        const applied = spawnSync4(
+          "git",
+          ["-C", mainWorktree, "apply", patchFile],
+          {
+            encoding: "utf8",
+            timeout: 15e3,
+            windowsHide: true,
+            maxBuffer: 64 * 1024 * 1024
+          }
+        );
+        if (applied.error) {
+          return errorResult(
+            `Failed to apply tracked changes: ${applied.error.message}`
+          );
+        }
+        if (applied.status !== 0) {
+          return errorResult(
+            `Failed to apply tracked changes: ${(applied.stderr || applied.stdout || "").trim() || `git apply exited with code ${applied.status}`}`
+          );
+        }
+      }
+      const untrackedCopied = [];
+      for (const entry of validatedUntracked) {
+        if (!entry.needsCopy) continue;
+        fs13.mkdirSync(path14.dirname(entry.dest), { recursive: true });
+        fs13.copyFileSync(entry.src, entry.dest);
+        untrackedCopied.push(entry.rel);
+      }
+      const names = runGit(diffNameArgs);
+      const filesChanged = names.error || names.status !== 0 ? [] : names.stdout.split(/\r?\n/).map((entry) => entry.trim()).filter((entry) => entry.length > 0);
+      job.addEvent(
+        "status",
+        "Worktree applied",
+        `Applied changes cleanly to ${mainWorktree}.`
+      );
+      job.updateActivity("Worktree applied");
+      this.manager.persistHistorySoon();
+      const structured = {
+        ok: true,
+        applied: true,
+        action: "apply",
+        job_id: jobId,
+        worktree: worktreePath,
+        target: mainWorktree,
+        files_changed: filesChanged,
+        untracked_copied: untrackedCopied
+      };
+      return textResult(formatJsonText(structured), structured);
+    } finally {
+      if (tempDir) {
+        try {
+          fs13.rmSync(tempDir, { recursive: true, force: true });
+        } catch {
+        }
+      }
+    }
+  }
+  async callTool(name, rawArgs, inflight) {
+    const definition = getToolDefinition(name);
+    if (!definition) {
+      throw new RpcError(-32602, `Unknown tool: ${name}`);
+    }
+    if ((name === "SteerTask" || name === "app_steer_job") && rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+      const rawPrompt = rawArgs.prompt;
+      if (typeof rawPrompt === "string" && !rawPrompt.trim()) {
+        return errorResult("'prompt' is required.");
+      }
+    }
+    let args;
+    try {
+      args = validateToolArguments(name, rawArgs);
+    } catch (error) {
+      return errorResult(errorMessage(error));
+    }
+    try {
+      this.currentConfig();
+      switch (name) {
+        case "RunTask":
+          return await this.runJobSync(args, inflight);
+        case "StartTask":
+          return this.startJobAsync(args, inflight);
+        case "CheckTasks":
+          return this.jobStatus(args);
+        case "WaitTasks":
+          return await this.waitForJobs(
+            args,
+            inflight?.controller.signal,
+            inflight?.progressToken
+          );
+        case "CancelTask":
+          return this.cancelJobs(args);
+        case "ResumeTask":
+          return args.async === true ? this.startResumeAsync(args, inflight) : await this.resumeJobSync(args, inflight);
+        case "SteerTask":
+        case "app_steer_job":
+          return await this.steerJob(args);
+        case "ListHarnesses":
+          return this.workerListHarnesses();
+        case "OpenMonitor":
+          return this.openMonitor();
+        case "app_list_jobs":
+          return this.appListJobs();
+        case "app_usage_analytics":
+          return this.appUsageAnalytics(args);
+        case "app_get_job":
+          return this.appGetJob(args);
+        case "app_cancel_job":
+          return this.appCancelJob(args);
+        case "app_clear_finished":
+          return this.appClearFinished();
+        case "app_get_config":
+          return this.appGetConfig(args);
+        case "app_save_config":
+          return this.appSaveConfig(args);
+        case "app_reset_config":
+          return this.appResetConfig();
+        case "app_probe_harnesses":
+          return await this.appProbeHarnesses(args);
+        case "app_discover_models":
+          return await this.appDiscoverModels(args);
+        case "app_worktree_action":
+          return this.appWorktreeAction(args);
+        case "app_select_job":
+          return this.appSelectJob(args);
+        default:
+          throw new RpcError(-32602, `Unknown tool: ${name}`);
+      }
+    } catch (error) {
+      if (error instanceof RpcError) throw error;
+      return errorResult(errorMessage(error));
+    }
+  }
+};
+function attachStdio(server2, input, output, options = {}) {
+  let buffer = "";
+  let atStart = true;
+  let writeChain = Promise.resolve();
+  const inflight = /* @__PURE__ */ new Set();
+  const enqueueWrite = (payload) => {
+    writeChain = writeChain.then(
+      () => new Promise((resolve) => {
+        try {
+          output.write(payload, () => resolve());
+        } catch {
+          resolve();
+        }
+      })
+    ).catch(() => {
+    });
+  };
+  const send = (response) => {
+    if (response === null) return;
+    try {
+      enqueueWrite(`${JSON.stringify(response)}
+`);
+    } catch {
+    }
+  };
+  server2.setNotificationSink((notification) => {
+    try {
+      enqueueWrite(`${JSON.stringify(notification)}
+`);
+    } catch {
+    }
+  });
+  const processParsed = (parsed) => {
+    let promise;
+    promise = server2.handleMessage(parsed).then((response) => {
+      send(response);
+    }).catch((error) => {
+      send({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32603, message: errorMessage(error) }
+      });
+    }).finally(() => {
+      inflight.delete(promise);
+    });
+    inflight.add(promise);
+  };
+  const processLine = (rawLine) => {
+    let line = rawLine;
+    if (line.length > 0 && line.charCodeAt(0) === 65279) {
+      line = line.slice(1);
+    }
+    if (line.endsWith("\r")) line = line.slice(0, -1);
+    if (!line.trim()) return;
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      send({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error" }
+      });
+      return;
+    }
+    processParsed(parsed);
+  };
+  const onData = (rawChunk) => {
+    let chunk = typeof rawChunk === "string" ? rawChunk : String(rawChunk);
+    if (atStart && chunk.length > 0) {
+      if (chunk.charCodeAt(0) === 65279) chunk = chunk.slice(1);
+      atStart = false;
+    }
+    buffer += chunk;
+    let index = buffer.indexOf("\n");
+    while (index !== -1) {
+      const line = buffer.slice(0, index);
+      buffer = buffer.slice(index + 1);
+      processLine(line);
+      index = buffer.indexOf("\n");
+    }
+  };
+  const drain = async () => {
+    while (inflight.size > 0) {
+      await Promise.allSettled([...inflight]);
+    }
+    await writeChain;
+  };
+  const onEnd = () => {
+    if (buffer.length > 0) {
+      processLine(buffer);
+      buffer = "";
+    }
+    try {
+      server2.shutdown();
+    } catch {
+    }
+    void drain().then(() => {
+      options.onEnd?.();
+    });
+  };
+  if (typeof input.setEncoding === "function") {
+    input.setEncoding("utf8");
+  }
+  input.on("data", onData);
+  input.on("end", onEnd);
+  input.on("error", () => {
+  });
+  if (typeof output.on === "function") {
+    output.on("error", () => {
+    });
+  }
+}
+
+// mcp-server/src/main.ts
+var SHUTDOWN_TIMEOUT_MS = 2500;
+var server = new OrchestratorServer();
+var exiting = false;
+var shutdownAndExit = async () => {
+  if (exiting) return;
+  exiting = true;
+  try {
+    await server.shutdownAndWait(SHUTDOWN_TIMEOUT_MS);
+  } catch {
+  } finally {
+    process.exit(0);
+  }
+};
+attachStdio(server, process.stdin, process.stdout, {
+  onEnd: () => {
+    void shutdownAndExit();
+  }
+});
+var handleSignal = () => {
+  void shutdownAndExit();
+};
+process.on("SIGINT", handleSignal);
+process.on("SIGTERM", handleSignal);

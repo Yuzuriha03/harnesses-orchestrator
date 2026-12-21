@@ -6,6 +6,7 @@ import esbuild from 'esbuild';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const srcDir = path.join(__dirname, 'src');
 const outDir = path.join(__dirname, 'dist');
+const repoPluginUiDir = path.resolve(__dirname, '..', 'plugin', 'ui');
 const pluginUiDir = path.join(
   process.env.USERPROFILE || process.env.HOME || '',
   '.gemini',
@@ -21,6 +22,7 @@ const bundles = [
 ];
 
 fs.mkdirSync(outDir, { recursive: true });
+fs.mkdirSync(repoPluginUiDir, { recursive: true });
 const shouldCopyToPlugin = Boolean(pluginUiDir && fs.existsSync(path.dirname(pluginUiDir)));
 if (shouldCopyToPlugin) {
   fs.mkdirSync(pluginUiDir, { recursive: true });
@@ -47,6 +49,7 @@ for (const item of bundles) {
 
   const distFile = path.join(outDir, item.output);
   fs.writeFileSync(distFile, html, 'utf8');
+  fs.writeFileSync(path.join(repoPluginUiDir, item.output), html, 'utf8');
 
   if (shouldCopyToPlugin) {
     fs.writeFileSync(path.join(pluginUiDir, item.output), html, 'utf8');

@@ -40,7 +40,7 @@ await esbuild.build({
   bundle: true,
   platform: 'node',
   format: 'esm',
-  target: ['node24'],
+  target: ['node20'],
   packages: 'external',
   banner: {
     js: '#!/usr/bin/env node',
@@ -54,6 +54,10 @@ if (!bundle.includes('harnesses-orchestrator')) {
   throw new Error('Unexpected bundle output: server identity missing.');
 }
 
+const repoPluginBinDir = path.resolve(__dirname, '..', 'plugin', 'bin');
+fs.mkdirSync(repoPluginBinDir, { recursive: true });
+fs.copyFileSync(outFile, path.join(repoPluginBinDir, 'server.mjs'));
+
 const homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir();
 const pluginBinDir = path.join(
   homeDir,
@@ -64,9 +68,15 @@ const pluginBinDir = path.join(
   'bin',
 );
 const pluginBinFile = path.join(pluginBinDir, 'server.mjs');
+const shouldCopyToInstalled = fs.existsSync(path.dirname(pluginBinDir));
 
-fs.mkdirSync(pluginBinDir, { recursive: true });
-fs.copyFileSync(outFile, pluginBinFile);
+if (shouldCopyToInstalled) {
+  fs.mkdirSync(pluginBinDir, { recursive: true });
+  fs.copyFileSync(outFile, pluginBinFile);
+}
 
 console.log(`Built ${outFile} (${Buffer.byteLength(bundle, 'utf8')} bytes)`);
-console.log(`Copied to ${pluginBinFile}`);
+console.log(`Synced to ${path.join(repoPluginBinDir, 'server.mjs')}`);
+if (shouldCopyToInstalled) {
+  console.log(`Copied to ${pluginBinFile}`);
+}

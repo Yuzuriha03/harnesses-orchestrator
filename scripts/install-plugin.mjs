@@ -28,6 +28,13 @@ fs.mkdirSync(path.join(targetRoot, 'assets'), { recursive: true });
 
 fs.copyFileSync(path.join(pluginSrc, 'plugin.json'), path.join(targetRoot, 'plugin.json'));
 fs.copyFileSync(path.join(pluginSrc, 'mcp_config.json'), path.join(targetRoot, 'mcp_config.json'));
+if (fs.existsSync(path.join(pluginSrc, 'README.md'))) {
+  fs.copyFileSync(path.join(pluginSrc, 'README.md'), path.join(targetRoot, 'README.md'));
+}
+if (fs.existsSync(path.join(repoRoot, 'LICENSE'))) {
+  fs.copyFileSync(path.join(repoRoot, 'LICENSE'), path.join(pluginSrc, 'LICENSE'));
+  fs.copyFileSync(path.join(repoRoot, 'LICENSE'), path.join(targetRoot, 'LICENSE'));
+}
 fs.copyFileSync(
   path.join(pluginSrc, 'rules', 'AGENTS.md'),
   path.join(targetRoot, 'rules', 'AGENTS.md'),

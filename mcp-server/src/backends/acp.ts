@@ -392,7 +392,7 @@ export class AcpSessionDriver {
         protocolVersion: 1,
         clientInfo: {
           name: "harnesses-orchestrator",
-          version: "0.7.0",
+          version: "0.8.0",
         },
         clientCapabilities: {},
       },
