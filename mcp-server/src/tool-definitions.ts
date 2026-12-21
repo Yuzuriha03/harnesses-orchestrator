@@ -250,7 +250,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           type: "integer",
           minimum: 1,
           maximum: MAX_TIMEOUT_SECONDS,
-          description: "Maximum seconds to wait (1-86400). Defaults to 600.",
+          description:
+            "Maximum seconds to wait (1-86400). Defaults to 150 (safely below 3-minute MCP tool-call limits).",
         },
         mode: {
           type: "string",

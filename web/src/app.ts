@@ -2458,9 +2458,24 @@ function scrollToBottom(smooth = false): void {
   updateFadeMasks(el.timelinePane);
 }
 
+const LONG_RPC_TOOLS = new Set([
+  'app_probe_harnesses',
+  'app_discover_models',
+  'app_worktree_action',
+]);
+
 async function callAppTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T | null> {
+  const timeoutMs = LONG_RPC_TOOLS.has(name) ? 35000 : 10000;
+  let timer: number | null = null;
   try {
-    const result = await app.callServerTool({ name, arguments: args });
+    const result = await Promise.race([
+      app.callServerTool({ name, arguments: args }),
+      new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => {
+          reject(new Error(`${name} timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }),
+    ]);
     if (result?.isError) {
       const errText = result.content?.find((b) => b.type === 'text');
       const msg = errText && 'text' in errText ? String(errText.text) : `${name} failed`;
@@ -2478,6 +2493,8 @@ async function callAppTool<T>(name: string, args: Record<string, unknown> = {}):
   } catch (err) {
     if (activeTab === 'settings') showBanner(String(err), 'error');
     return null;
+  } finally {
+    if (timer !== null) window.clearTimeout(timer);
   }
 }
 

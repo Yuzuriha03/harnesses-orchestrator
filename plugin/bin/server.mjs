@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 
 // mcp-server/src/server.ts
-import fs13 from "node:fs";
+import fs14 from "node:fs";
 import os7 from "node:os";
-import path14 from "node:path";
+import path15 from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { spawnSync as spawnSync4 } from "node:child_process";
 
 // mcp-server/src/config.ts
@@ -545,7 +546,7 @@ var TOOL_DEFINITIONS = [
           type: "integer",
           minimum: 1,
           maximum: MAX_TIMEOUT_SECONDS,
-          description: "Maximum seconds to wait (1-86400). Defaults to 600."
+          description: "Maximum seconds to wait (1-86400). Defaults to 150 (safely below 3-minute MCP tool-call limits)."
         },
         mode: {
           type: "string",
@@ -10883,6 +10884,7 @@ var JobManager = class {
   activeRuns = /* @__PURE__ */ new Map();
   orderCounter = 0;
   onJobTerminal;
+  onJobStateChange;
   shuttingDown = false;
   constructor(options = {}) {
     this.env = options.env ?? process.env;
@@ -10900,9 +10902,19 @@ var JobManager = class {
     }
     this.maxHistoryJobs = Math.max(1, options.maxHistoryJobs ?? MAX_HISTORY_JOBS);
     this.onJobTerminal = options.onJobTerminal;
+    this.onJobStateChange = options.onJobStateChange;
   }
   setJobTerminalHandler(fn) {
     this.onJobTerminal = fn;
+  }
+  setJobStateChangeHandler(fn) {
+    this.onJobStateChange = fn;
+  }
+  emitJobStateChange(job) {
+    try {
+      this.onJobStateChange?.(job);
+    } catch {
+    }
   }
   isShuttingDown() {
     return this.shuttingDown;
@@ -10982,6 +10994,7 @@ var JobManager = class {
       `Waiting for a worker slot (${job.backend} \xB7 ${job.model}${effortNote}).`
     );
     this.jobs.set(jobId, job);
+    this.emitJobStateChange(job);
     return job;
   }
   loadHistory(snapshots) {
@@ -11102,6 +11115,7 @@ var JobManager = class {
           "Started",
           `Running ${prep.backend} worker (${prep.model}${effortNote}).`
         );
+        this.emitJobStateChange(job);
         let activePrep = prep;
         let outcome = await runPreparedJob(job, activePrep, this.env);
         const maxRetries = Math.max(
@@ -11207,6 +11221,7 @@ var JobManager = class {
     job.finished_at_ms = this.now();
     job.error = job.error ?? normalizedReason;
     job.addEvent("status", "Cancelled", normalizedReason);
+    this.emitJobStateChange(job);
     const child = job.child;
     if (child) terminateChild(child);
     this.persistHistorySoon();
@@ -11290,6 +11305,7 @@ var JobManager = class {
     job.finished_at_ms = this.now();
     job.error = job.error ?? reason;
     job.addEvent("status", "Shutdown", reason);
+    this.emitJobStateChange(job);
     job.resolveDone();
     if (job.child) terminateChild(job.child);
   }
@@ -11366,6 +11382,7 @@ var JobManager = class {
       const elapsed = job.summary().elapsed_seconds;
       job.addEvent("status", "Completed", `Completed in ${elapsed}s.`);
     }
+    this.emitJobStateChange(job);
     this.persistHistorySoon();
   }
   collectProtectedChainIds(extra) {
@@ -12612,6 +12629,107 @@ function workerCardResourceDescriptor() {
   };
 }
 
+// mcp-server/src/live-signals.ts
+import fs12 from "node:fs";
+import path13 from "node:path";
+function isTerminalJobStatus(status) {
+  return status === "done" || status === "error" || status === "cancelled";
+}
+var LIVE_SIGNALS_DIRNAME = "live";
+var SAFE_JOB_ID_RE = /^[A-Za-z0-9_-]{4,64}$/;
+var MAX_SIGNAL_FILES = 200;
+var SIGNAL_TTL_MS = 24 * 60 * 60 * 1e3;
+function isSafeJobId(jobId) {
+  return SAFE_JOB_ID_RE.test(jobId);
+}
+var LiveSignalStore = class {
+  dir;
+  redactSecrets;
+  now;
+  writesSincePrune = 0;
+  constructor(options) {
+    this.dir = path13.resolve(options.dir);
+    this.redactSecrets = options.redactSecrets;
+    this.now = options.now ?? (() => Date.now());
+  }
+  setRedactionSecretsProvider(fn) {
+    this.redactSecrets = fn;
+  }
+  signalPath(jobId) {
+    if (!isSafeJobId(jobId)) return null;
+    return path13.join(this.dir, `${jobId}.json`);
+  }
+  writeJob(job) {
+    const filePath = this.signalPath(job.job_id);
+    if (!filePath) return;
+    try {
+      const secrets = this.redactSecrets?.() ?? [];
+      const safeActivity = clipText(
+        redactTextSecrets(job.last_activity || "", secrets),
+        240
+      );
+      const safeError = job.error ? clipText(redactTextSecrets(job.error, secrets), 400) : null;
+      const payload = {
+        job_id: job.job_id,
+        status: job.status,
+        terminal: isTerminalJobStatus(job.status),
+        agent_name: job.agent_name ?? null,
+        label: job.label ?? null,
+        backend: job.backend,
+        model: job.model,
+        session_id: job.session_id ?? null,
+        worktree: job.worktree ?? null,
+        elapsed_seconds: job.summary().elapsed_seconds,
+        started_at_ms: job.started_at_ms,
+        finished_at_ms: job.finished_at_ms ?? null,
+        updated_at_ms: this.now(),
+        last_activity: safeActivity,
+        error: safeError
+      };
+      atomicWriteFileSync(filePath, `${JSON.stringify(payload)}
+`);
+      this.writesSincePrune += 1;
+      if (this.writesSincePrune >= 25) {
+        this.writesSincePrune = 0;
+        this.pruneStale();
+      }
+    } catch {
+    }
+  }
+  pruneStale() {
+    try {
+      if (!fs12.existsSync(this.dir)) return;
+      const entries = fs12.readdirSync(this.dir, { withFileTypes: true }).filter((d) => d.isFile() && d.name.endsWith(".json"));
+      if (entries.length === 0) return;
+      const cutoff = this.now() - SIGNAL_TTL_MS;
+      const dated = [];
+      for (const entry of entries) {
+        const filePath = path13.join(this.dir, entry.name);
+        try {
+          const stat = fs12.statSync(filePath);
+          if (stat.mtimeMs < cutoff) {
+            fs12.rmSync(filePath, { force: true });
+          } else {
+            dated.push({ filePath, mtimeMs: stat.mtimeMs });
+          }
+        } catch {
+        }
+      }
+      if (dated.length > MAX_SIGNAL_FILES) {
+        dated.sort((a, b) => a.mtimeMs - b.mtimeMs);
+        const excess = dated.length - MAX_SIGNAL_FILES;
+        for (let i = 0; i < excess; i += 1) {
+          try {
+            fs12.rmSync(dated[i].filePath, { force: true });
+          } catch {
+          }
+        }
+      }
+    } catch {
+    }
+  }
+};
+
 // mcp-server/src/backends/registry.ts
 function resolveHarnessCommand(harness, env = process.env) {
   switch (harness.type) {
@@ -12855,8 +12973,8 @@ async function probeHarnesses(config, options = {}) {
 }
 
 // mcp-server/src/model-discovery.ts
-import fs12 from "node:fs";
-import path13 from "node:path";
+import fs13 from "node:fs";
+import path14 from "node:path";
 var DISCOVERY_COMMAND_TIMEOUT_MS = 5e3;
 var DISCOVERY_STDOUT_LIMIT_CHARS = 256 * 1024;
 var DISCOVERY_STDERR_LIMIT_CHARS = 32 * 1024;
@@ -12924,38 +13042,38 @@ ${candidate.label}`;
   return false;
 }
 function displayPath(filePath, home) {
-  const resolvedFile = path13.resolve(filePath);
-  const resolvedHome = path13.resolve(home);
-  const relative = path13.relative(resolvedHome, resolvedFile);
-  if (relative && !relative.startsWith("..") && !path13.isAbsolute(relative)) {
-    return `~/${relative.split(path13.sep).join("/")}`;
+  const resolvedFile = path14.resolve(filePath);
+  const resolvedHome = path14.resolve(home);
+  const relative = path14.relative(resolvedHome, resolvedFile);
+  if (relative && !relative.startsWith("..") && !path14.isAbsolute(relative)) {
+    return `~/${relative.split(path14.sep).join("/")}`;
   }
   if (!relative) return "~";
-  return path13.basename(resolvedFile) || "config";
+  return path14.basename(resolvedFile) || "config";
 }
 function expandHomePath(raw, home) {
   const value = raw.trim();
   if (value === "~") return home;
   if (value.startsWith("~/") || value.startsWith("~\\")) {
-    return path13.join(home, value.slice(2));
+    return path14.join(home, value.slice(2));
   }
   return value;
 }
 function resolveDirectorySetting(raw, home, fallback) {
   const value = raw?.trim();
   if (!value) return fallback;
-  return path13.resolve(expandHomePath(value, home));
+  return path14.resolve(expandHomePath(value, home));
 }
 function readTextFile(filePath) {
   try {
-    if (!fs12.statSync(filePath).isFile()) {
+    if (!fs13.statSync(filePath).isFile()) {
       return { text: null, exists: false, error: null };
     }
   } catch {
     return { text: null, exists: false, error: null };
   }
   try {
-    return { text: fs12.readFileSync(filePath, "utf8"), exists: true, error: null };
+    return { text: fs13.readFileSync(filePath, "utf8"), exists: true, error: null };
   } catch (error) {
     const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "read_error";
     return { text: null, exists: true, error: code };
@@ -13069,9 +13187,9 @@ function pathLooksLikeStubShim(resolvedPath) {
 }
 function fileLooksLikeStubShim(filePath) {
   try {
-    const stat = fs12.statSync(filePath);
+    const stat = fs13.statSync(filePath);
     if (!stat.isFile() || stat.size > 512 * 1024) return false;
-    const text = fs12.readFileSync(filePath, "utf8");
+    const text = fs13.readFileSync(filePath, "utf8");
     return STUB_SHIM_CONTENT_RE.test(text);
   } catch {
     return false;
@@ -13198,9 +13316,9 @@ async function discoverPi(harness, env, home) {
   const agentDir = resolveDirectorySetting(
     env.PI_CODING_AGENT_DIR,
     home,
-    path13.join(home, ".pi", "agent")
+    path14.join(home, ".pi", "agent")
   );
-  const modelsPath = path13.join(agentDir, "models.json");
+  const modelsPath = path14.join(agentDir, "models.json");
   const modelsSource = displayPath(modelsPath, home);
   const file = readTextFile(modelsPath);
   if (file.exists && file.text !== null) {
@@ -13357,9 +13475,9 @@ async function discoverCodex(harness, env, home) {
   const codexHome = resolveDirectorySetting(
     env.CODEX_HOME,
     home,
-    path13.join(home, ".codex")
+    path14.join(home, ".codex")
   );
-  const configPath = path13.join(codexHome, "config.toml");
+  const configPath = path14.join(codexHome, "config.toml");
   const configSource = displayPath(configPath, home);
   let configSummary = {
     model: null,
@@ -13376,19 +13494,19 @@ async function discoverCodex(harness, env, home) {
   const catalogPaths = [];
   const addCatalogPath = (candidate) => {
     if (!candidate) return;
-    const resolved = path13.resolve(candidate);
-    if (catalogPaths.some((existing) => path13.resolve(existing) === resolved)) return;
+    const resolved = path14.resolve(candidate);
+    if (catalogPaths.some((existing) => path14.resolve(existing) === resolved)) return;
     catalogPaths.push(resolved);
   };
   if (configSummary.modelCatalogJson) {
     const expanded = expandHomePath(configSummary.modelCatalogJson, home);
-    const resolved = path13.isAbsolute(expanded) ? path13.resolve(expanded) : path13.resolve(codexHome, expanded);
-    if (fs12.existsSync(resolved) && fs12.statSync(resolved).isFile()) {
+    const resolved = path14.isAbsolute(expanded) ? path14.resolve(expanded) : path14.resolve(codexHome, expanded);
+    if (fs13.existsSync(resolved) && fs13.statSync(resolved).isFile()) {
       addCatalogPath(resolved);
     }
   }
-  addCatalogPath(path13.join(codexHome, "models_cache.json"));
-  addCatalogPath(path13.join(codexHome, "models.json"));
+  addCatalogPath(path14.join(codexHome, "models_cache.json"));
+  addCatalogPath(path14.join(codexHome, "models.json"));
   const mergeCandidate = (candidate) => {
     const key = candidate.model.toLowerCase();
     const existing = modelsByKey.get(key);
@@ -13914,11 +14032,11 @@ async function discoverDsh(harness, env, home) {
   const dshHome = resolveDirectorySetting(
     env.DSH_HOME,
     home,
-    path13.join(home, ".dsh")
+    path14.join(home, ".dsh")
   );
   const patchFiles = [
-    path13.join(dshHome, "profiles", "desktop", "cordis.patch.yml"),
-    path13.join(dshHome, "profiles", "headless", "cordis.patch.yml")
+    path14.join(dshHome, "profiles", "desktop", "cordis.patch.yml"),
+    path14.join(dshHome, "profiles", "headless", "cordis.patch.yml")
   ];
   for (const patchFile of patchFiles) {
     const source = displayPath(patchFile, home);
@@ -14005,7 +14123,7 @@ async function discoverClaude(harness, env, home) {
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
-  const settingsPath = path13.join(home, ".claude", "settings.json");
+  const settingsPath = path14.join(home, ".claude", "settings.json");
   const settingsSource = displayPath(settingsPath, home);
   const settingsFile = readTextFile(settingsPath);
   const settingsExists = settingsFile.exists;
@@ -14082,7 +14200,7 @@ async function discoverGemini(harness, env, home) {
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
-  const settingsPath = path13.join(home, ".gemini", "settings.json");
+  const settingsPath = path14.join(home, ".gemini", "settings.json");
   const settingsSource = displayPath(settingsPath, home);
   const settingsFile = readTextFile(settingsPath);
   const settingsExists = settingsFile.exists;
@@ -14198,10 +14316,10 @@ async function discoverOpencode(harness, env, home) {
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
-  const configPaths = [path13.join(home, ".config", "opencode", "opencode.json")];
+  const configPaths = [path14.join(home, ".config", "opencode", "opencode.json")];
   if (process.platform === "win32" && env.APPDATA?.trim()) {
-    const appDataConfig = path13.join(env.APPDATA.trim(), "opencode", "opencode.json");
-    if (!configPaths.some((existing) => path13.resolve(existing) === path13.resolve(appDataConfig))) {
+    const appDataConfig = path14.join(env.APPDATA.trim(), "opencode", "opencode.json");
+    if (!configPaths.some((existing) => path14.resolve(existing) === path14.resolve(appDataConfig))) {
       configPaths.push(appDataConfig);
     }
   }
@@ -14465,11 +14583,11 @@ async function discoverCopilot(harness, env, home) {
   const configFound = readLocalConfigModels(
     [
       {
-        filePath: path13.join(home, ".copilot", "config.json"),
+        filePath: path14.join(home, ".copilot", "config.json"),
         parse: parseCopilotConfigJson
       },
       {
-        filePath: path13.join(home, ".copilot", "settings.json"),
+        filePath: path14.join(home, ".copilot", "settings.json"),
         parse: parseCopilotConfigJson
       }
     ],
@@ -14496,15 +14614,15 @@ async function discoverCursor(harness, env, home) {
   const configFound = readLocalConfigModels(
     [
       {
-        filePath: path13.join(home, ".cursor", "cli-config.json"),
+        filePath: path14.join(home, ".cursor", "cli-config.json"),
         parse: parseCursorConfigJson
       },
       {
-        filePath: path13.join(home, ".cursor", "config.json"),
+        filePath: path14.join(home, ".cursor", "config.json"),
         parse: parseCursorConfigJson
       },
       {
-        filePath: path13.join(home, ".cursor", "agent", "config.json"),
+        filePath: path14.join(home, ".cursor", "agent", "config.json"),
         parse: parseCursorConfigJson
       }
     ],
@@ -14531,11 +14649,11 @@ async function discoverQwen(harness, env, home) {
   const configFound = readLocalConfigModels(
     [
       {
-        filePath: path13.join(home, ".qwen", "settings.json"),
+        filePath: path14.join(home, ".qwen", "settings.json"),
         parse: parseQwenSettingsJson
       },
       {
-        filePath: path13.join(home, ".qwen", "config.json"),
+        filePath: path14.join(home, ".qwen", "config.json"),
         parse: parseQwenSettingsJson
       }
     ],
@@ -14562,11 +14680,11 @@ async function discoverKimi(harness, env, home) {
   const configFound = readLocalConfigModels(
     [
       {
-        filePath: path13.join(home, ".kimi", "config.json"),
+        filePath: path14.join(home, ".kimi", "config.json"),
         parse: parseKimiConfigJson
       },
       {
-        filePath: path13.join(home, ".kimi", "config.toml"),
+        filePath: path14.join(home, ".kimi", "config.toml"),
         parse: (text, source) => parseKimiConfigToml(text, { source })
       }
     ],
@@ -14593,11 +14711,11 @@ async function discoverDroid(harness, env, home) {
   const configFound = readLocalConfigModels(
     [
       {
-        filePath: path13.join(home, ".factory", "config.json"),
+        filePath: path14.join(home, ".factory", "config.json"),
         parse: parseDroidConfigJson
       },
       {
-        filePath: path13.join(home, ".factory", "settings.json"),
+        filePath: path14.join(home, ".factory", "settings.json"),
         parse: parseDroidConfigJson
       }
     ],
@@ -14632,19 +14750,19 @@ async function discoverAmp(harness, env, home) {
   const configFound = readLocalConfigModels(
     [
       {
-        filePath: path13.join(home, ".amp", "config.json"),
+        filePath: path14.join(home, ".amp", "config.json"),
         parse: parseAmpConfigJson
       },
       {
-        filePath: path13.join(home, ".amp", "settings.json"),
+        filePath: path14.join(home, ".amp", "settings.json"),
         parse: parseAmpConfigJson
       },
       {
-        filePath: path13.join(home, ".config", "amp", "settings.json"),
+        filePath: path14.join(home, ".config", "amp", "settings.json"),
         parse: parseAmpConfigJson
       },
       {
-        filePath: path13.join(home, ".config", "amp", "config.json"),
+        filePath: path14.join(home, ".config", "amp", "config.json"),
         parse: parseAmpConfigJson
       }
     ],
@@ -14670,17 +14788,17 @@ async function discoverGoose(harness, env, home) {
   const modelsByKey = /* @__PURE__ */ new Map();
   const specs = [
     {
-      filePath: path13.join(home, ".config", "goose", "config.yaml"),
+      filePath: path14.join(home, ".config", "goose", "config.yaml"),
       parse: (text, source) => parseGooseConfigYaml(text, { source })
     },
     {
-      filePath: path13.join(home, ".config", "goose", "config.json"),
+      filePath: path14.join(home, ".config", "goose", "config.json"),
       parse: parseGooseConfigJson
     }
   ];
   if (env.APPDATA?.trim()) {
     specs.push({
-      filePath: path13.join(
+      filePath: path14.join(
         env.APPDATA.trim(),
         "Block",
         "goose",
@@ -15173,27 +15291,27 @@ function shouldSuppressDefaultTestHistory(env, dataDir) {
     return false;
   }
   const realHome = process.env.USERPROFILE?.trim() || process.env.HOME?.trim() || os7.homedir();
-  const defaultDir = path14.resolve(
-    path14.join(realHome, ".gemini", "harnesses-orchestrator")
+  const defaultDir = path15.resolve(
+    path15.join(realHome, ".gemini", "harnesses-orchestrator")
   );
-  return path14.resolve(dataDir) === defaultDir;
+  return path15.resolve(dataDir) === defaultDir;
 }
 function getWorktreeRoot() {
-  return path14.resolve(os7.tmpdir(), "harnesses-worktrees");
+  return path15.resolve(os7.tmpdir(), "harnesses-worktrees");
 }
 function resolveContainedWorktreePath(worktreePath, root = getWorktreeRoot()) {
   const normalize = (value) => process.platform === "win32" ? value.toLowerCase() : value;
   let realRoot;
   let realTarget;
   try {
-    realRoot = fs13.realpathSync(path14.resolve(root));
-    realTarget = fs13.realpathSync(path14.resolve(worktreePath));
+    realRoot = fs14.realpathSync(path15.resolve(root));
+    realTarget = fs14.realpathSync(path15.resolve(worktreePath));
   } catch {
     return null;
   }
-  const rel = path14.relative(normalize(realRoot), normalize(realTarget));
+  const rel = path15.relative(normalize(realRoot), normalize(realTarget));
   if (!rel || rel === "." || rel === "..") return null;
-  if (rel.startsWith(`..${path14.sep}`) || path14.isAbsolute(rel)) return null;
+  if (rel.startsWith(`..${path15.sep}`) || path15.isAbsolute(rel)) return null;
   return realTarget;
 }
 function runGit(args, options = {}) {
@@ -15238,16 +15356,16 @@ function runGitBuffer(args, options = {}) {
   return { status: result.status, stdout, stderr };
 }
 function normalizeContainmentPath(value) {
-  const resolved = path14.resolve(value);
+  const resolved = path15.resolve(value);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 function isContainedPath(root, candidate, allowEqual) {
-  const rel = path14.relative(
+  const rel = path15.relative(
     normalizeContainmentPath(root),
     normalizeContainmentPath(candidate)
   );
   if (!rel || rel === ".") return allowEqual;
-  if (rel === ".." || rel.startsWith(`..${path14.sep}`) || path14.isAbsolute(rel)) {
+  if (rel === ".." || rel.startsWith(`..${path15.sep}`) || path15.isAbsolute(rel)) {
     return false;
   }
   return true;
@@ -15268,6 +15386,7 @@ var OrchestratorServer = class _OrchestratorServer {
   env;
   configStore;
   historyStore;
+  liveSignals;
   scriptDir;
   inflight = /* @__PURE__ */ new Map();
   steeringJobs = /* @__PURE__ */ new Set();
@@ -15289,9 +15408,13 @@ var OrchestratorServer = class _OrchestratorServer {
     const isHistoryEnabled = () => this.configStore.getConfig().persistHistory;
     const persistThinking = () => this.configStore.getConfig().persistThinking === true;
     const historySecrets = () => collectHarnessEnvSecrets(this.configStore.getConfig(), this.env);
-    const suppressHistory = options.disableHistory === true || shouldSuppressDefaultTestHistory(this.env, this.configStore.dataDir);
+    const suppressDefaultFiles = shouldSuppressDefaultTestHistory(
+      this.env,
+      this.configStore.dataDir
+    );
+    const suppressHistory = options.disableHistory === true || suppressDefaultFiles;
     const historyStore = options.historyStore ?? (suppressHistory ? void 0 : new HistoryStore({
-      path: path14.join(this.configStore.dataDir, HISTORY_FILENAME),
+      path: path15.join(this.configStore.dataDir, HISTORY_FILENAME),
       isEnabled: isHistoryEnabled,
       redactSecrets: historySecrets
     }));
@@ -15300,6 +15423,12 @@ var OrchestratorServer = class _OrchestratorServer {
       historyStore.setEnabledPredicate(isHistoryEnabled);
       historyStore.setRedactionSecretsProvider(historySecrets);
     }
+    const suppressLive = options.disableLiveSignals === true || !options.liveDir && suppressDefaultFiles;
+    this.liveSignals = suppressLive ? void 0 : new LiveSignalStore({
+      dir: options.liveDir ?? path15.join(this.configStore.dataDir, LIVE_SIGNALS_DIRNAME),
+      redactSecrets: historySecrets
+    });
+    this.liveSignals?.pruneStale();
     if (options.manager) {
       this.manager = options.manager;
       this.manager.setRedactionSecretsProvider(historySecrets);
@@ -15325,6 +15454,9 @@ var OrchestratorServer = class _OrchestratorServer {
       }
     }
     this.manager.setJobTerminalHandler((job) => this.handleJobTerminal(job));
+    this.manager.setJobStateChangeHandler((job) => {
+      this.liveSignals?.writeJob(job);
+    });
     if (!this.pinnedMaxWorkers) {
       this.syncSemaphore(config.maxWorkers);
     }
@@ -16179,6 +16311,27 @@ Detached from host wait; worker continues running in the background (job_id: ${j
       stopProgress?.();
     }
   }
+  resolveWaitScriptPath() {
+    const moduleDir = path15.dirname(fileURLToPath2(import.meta.url));
+    const candidates = [
+      ...this.scriptDir ? [path15.join(this.scriptDir, "wait.mjs")] : [],
+      path15.join(moduleDir, "wait.mjs"),
+      path15.resolve(moduleDir, "..", "dist", "wait.mjs"),
+      path15.resolve(moduleDir, "..", "..", "plugin", "bin", "wait.mjs")
+    ];
+    for (const candidate of candidates) {
+      if (fs14.existsSync(candidate)) return candidate;
+    }
+    return null;
+  }
+  buildWaitCommand(jobIds, mode = "all") {
+    if (!this.liveSignals || jobIds.length === 0) return null;
+    const waitScript = this.resolveWaitScriptPath();
+    if (!waitScript) return null;
+    const safeScript = waitScript.replace(/"/g, '\\"');
+    const safeDir = this.liveSignals.dir.replace(/"/g, '\\"');
+    return `node "${safeScript}" --dir "${safeDir}" --mode ${mode} ${jobIds.join(" ")}`;
+  }
   startJobAsync(args, inflight) {
     const prep = prepareExec(args, this.env, this.configStore);
     const meta = this.resolveJobConversationAndRole(args, inflight);
@@ -16187,13 +16340,16 @@ Detached from host wait; worker continues running in the background (job_id: ${j
     const summaryRecord = summary;
     void this.manager.startJob(job, prep).catch(() => {
     });
+    const waitCommand = this.buildWaitCommand([job.job_id], "all");
     const text = `Started job ${job.job_id} (${job.backend} \xB7 ${job.model}).
 ${formatJsonText(summary)}`;
-    return textResult(text, {
+    const structured = {
       job: summaryRecord,
       job_id: job.job_id,
       job_ids: [job.job_id]
-    });
+    };
+    if (waitCommand) structured.wait_command = waitCommand;
+    return textResult(text, structured);
   }
   buildResumePrepAndMeta(args, inflight) {
     const rawSessionId = typeof args.session_id === "string" && args.session_id.trim() ? args.session_id.trim() : null;
@@ -16249,13 +16405,16 @@ ${formatJsonText(summary)}`;
     const summaryRecord = summary;
     void this.manager.startJob(job, prep).catch(() => {
     });
+    const waitCommand = this.buildWaitCommand([job.job_id], "all");
     const text = `Started resumed job ${displayJobTitle(job)} (${job.job_id} \xB7 ${job.backend} \xB7 ${job.model}).
 ${formatJsonText(summary)}`;
-    return textResult(text, {
+    const structured = {
       job: summaryRecord,
       job_id: job.job_id,
       job_ids: [job.job_id]
-    });
+    };
+    if (waitCommand) structured.wait_command = waitCommand;
+    return textResult(text, structured);
   }
   async resumeJobSync(args, inflight) {
     const { prep, meta, prior } = this.buildResumePrepAndMeta(args, inflight);
@@ -16319,7 +16478,7 @@ ${formatJsonText(summary)}`;
   }
   async waitForJobs(args, signal, progressToken) {
     const jobIds = Array.isArray(args.job_ids) ? args.job_ids : [];
-    const rawTimeout = typeof args.timeout_seconds === "number" ? args.timeout_seconds : 600;
+    const rawTimeout = typeof args.timeout_seconds === "number" ? args.timeout_seconds : 150;
     const timeoutSeconds = Math.min(
       MAX_TIMEOUT_SECONDS,
       Math.max(1, Math.floor(rawTimeout))
@@ -16406,6 +16565,10 @@ ${formatJsonText(summary)}`;
     };
     if (missingIds.length > 0) structured.missing_ids = missingIds;
     if (cancelled) structured.cancelled = true;
+    if (timedOut && activeIds.length > 0) {
+      const waitCommand = this.buildWaitCommand(activeIds, mode);
+      if (waitCommand) structured.wait_command = waitCommand;
+    }
     return textResult(blocks.join("\n\n"), structured);
   }
   jobStatus(args) {
@@ -16648,7 +16811,9 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       fallbackExecutionProfile: activeFallback(config.fallbackExecutionProfile),
       fallbackAdvisorProfile: activeFallback(config.fallbackAdvisorProfile),
       policy: config.policy,
-      maxWorkers: config.maxWorkers
+      maxWorkers: config.maxWorkers,
+      ...this.resolveWaitScriptPath() ? { wait_script: this.resolveWaitScriptPath() } : {},
+      ...this.liveSignals ? { live_dir: this.liveSignals.dir } : {}
     };
     return textResult(formatJsonText(structured), structured);
   }
@@ -16805,7 +16970,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
         `Refusing worktree action: path is outside or cannot be resolved within ${root} (${job.worktree}).`
       );
     }
-    if (!fs13.existsSync(worktreePath)) {
+    if (!fs14.existsSync(worktreePath)) {
       return errorResult(`Tracked worktree no longer exists: ${worktreePath}`);
     }
     if (action === "apply") {
@@ -16906,8 +17071,8 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
         `Refusing worktree apply: cannot resolve main worktree for ${worktreePath}.`
       );
     }
-    const mainWorktree = path14.resolve(rawMain);
-    if (!fs13.existsSync(mainWorktree)) {
+    const mainWorktree = path15.resolve(rawMain);
+    if (!fs14.existsSync(mainWorktree)) {
       return errorResult(
         `Refusing worktree apply: main worktree does not exist (${mainWorktree}).`
       );
@@ -17002,16 +17167,16 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       const conflicts = [];
       let patchFile = null;
       if (trackedPatch.length > 0) {
-        tempDir = fs13.mkdtempSync(path14.join(os7.tmpdir(), "harnesses-apply-"));
-        patchFile = path14.join(tempDir, "tracked.patch");
-        const fd = fs13.openSync(patchFile, "wx", 384);
+        tempDir = fs14.mkdtempSync(path15.join(os7.tmpdir(), "harnesses-apply-"));
+        patchFile = path15.join(tempDir, "tracked.patch");
+        const fd = fs14.openSync(patchFile, "wx", 384);
         try {
-          fs13.writeFileSync(fd, trackedPatch);
+          fs14.writeFileSync(fd, trackedPatch);
         } finally {
-          fs13.closeSync(fd);
+          fs14.closeSync(fd);
         }
         try {
-          fs13.chmodSync(patchFile, 384);
+          fs14.chmodSync(patchFile, 384);
         } catch {
         }
         const check = spawnSync4(
@@ -17038,8 +17203,8 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       let realMain;
       let realWorktree;
       try {
-        realMain = fs13.realpathSync(mainWorktree);
-        realWorktree = fs13.realpathSync(worktreePath);
+        realMain = fs14.realpathSync(mainWorktree);
+        realWorktree = fs14.realpathSync(worktreePath);
       } catch (error) {
         return errorResult(
           `Failed to resolve worktree paths: ${errorMessage(error)}`
@@ -17047,7 +17212,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       }
       const validatedUntracked = [];
       for (const rel of untracked) {
-        if (path14.isAbsolute(rel)) {
+        if (path15.isAbsolute(rel)) {
           conflicts.push(`Untracked file path is unsafe: ${rel}`);
           continue;
         }
@@ -17056,14 +17221,14 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
           conflicts.push(`Untracked file path is unsafe: ${rel}`);
           continue;
         }
-        const src = path14.resolve(worktreePath, rel);
+        const src = path15.resolve(worktreePath, rel);
         if (!isContainedPath(worktreePath, src, false)) {
           conflicts.push(`Untracked file path escapes worktree: ${rel}`);
           continue;
         }
         let srcStat;
         try {
-          srcStat = fs13.lstatSync(src);
+          srcStat = fs14.lstatSync(src);
         } catch {
           conflicts.push(`Untracked file cannot be read: ${rel}`);
           continue;
@@ -17074,7 +17239,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
         }
         let realSrc;
         try {
-          realSrc = fs13.realpathSync(src);
+          realSrc = fs14.realpathSync(src);
         } catch {
           conflicts.push(`Untracked file cannot be resolved: ${rel}`);
           continue;
@@ -17083,20 +17248,20 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
           conflicts.push(`Untracked file escapes worktree via symlink: ${rel}`);
           continue;
         }
-        const dest = path14.resolve(mainWorktree, rel);
+        const dest = path15.resolve(mainWorktree, rel);
         if (!isContainedPath(mainWorktree, dest, false)) {
           conflicts.push(`Untracked file path escapes workspace: ${rel}`);
           continue;
         }
         let ancestor = dest;
-        while (!fs13.existsSync(ancestor)) {
-          const parent = path14.dirname(ancestor);
+        while (!fs14.existsSync(ancestor)) {
+          const parent = path15.dirname(ancestor);
           if (parent === ancestor) break;
           ancestor = parent;
         }
         let realAncestor;
         try {
-          realAncestor = fs13.realpathSync(ancestor);
+          realAncestor = fs14.realpathSync(ancestor);
         } catch {
           conflicts.push(`Untracked file ancestor cannot be resolved: ${rel}`);
           continue;
@@ -17106,10 +17271,10 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
           continue;
         }
         let needsCopy = true;
-        if (fs13.existsSync(dest)) {
+        if (fs14.existsSync(dest)) {
           let destStat;
           try {
-            destStat = fs13.lstatSync(dest);
+            destStat = fs14.lstatSync(dest);
           } catch {
             conflicts.push(
               `Untracked file already exists in workspace: ${rel}`
@@ -17124,7 +17289,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
           }
           let realDest;
           try {
-            realDest = fs13.realpathSync(dest);
+            realDest = fs14.realpathSync(dest);
           } catch {
             conflicts.push(
               `Untracked file already exists in workspace: ${rel}`
@@ -17137,7 +17302,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
           }
           let identical = false;
           try {
-            identical = fs13.readFileSync(src).equals(fs13.readFileSync(dest));
+            identical = fs14.readFileSync(src).equals(fs14.readFileSync(dest));
           } catch {
             identical = false;
           }
@@ -17182,8 +17347,8 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       const untrackedCopied = [];
       for (const entry of validatedUntracked) {
         if (!entry.needsCopy) continue;
-        fs13.mkdirSync(path14.dirname(entry.dest), { recursive: true });
-        fs13.copyFileSync(entry.src, entry.dest);
+        fs14.mkdirSync(path15.dirname(entry.dest), { recursive: true });
+        fs14.copyFileSync(entry.src, entry.dest);
         untrackedCopied.push(entry.rel);
       }
       const names = runGit(diffNameArgs);
@@ -17209,7 +17374,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
     } finally {
       if (tempDir) {
         try {
-          fs13.rmSync(tempDir, { recursive: true, force: true });
+          fs14.rmSync(tempDir, { recursive: true, force: true });
         } catch {
         }
       }

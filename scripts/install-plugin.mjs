@@ -7,6 +7,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const pluginSrc = path.join(repoRoot, 'plugin');
 const serverBundle = path.join(repoRoot, 'mcp-server', 'dist', 'server.mjs');
+const waitBundle = path.join(repoRoot, 'mcp-server', 'dist', 'wait.mjs');
 const uiBundle = path.join(repoRoot, 'web', 'dist', 'monitor.html');
 const cardBundle = path.join(repoRoot, 'web', 'dist', 'worker-card.html');
 
@@ -15,7 +16,7 @@ const targetRoot =
   process.env.AGY_PLUGIN_DIR ||
   path.join(homeDir, '.gemini', 'config', 'plugins', 'harnesses-orchestrator');
 
-for (const required of [serverBundle, uiBundle, cardBundle]) {
+for (const required of [serverBundle, waitBundle, uiBundle, cardBundle]) {
   if (!fs.existsSync(required)) {
     throw new Error(`Missing build artifact: ${required}. Run "npm run build" first.`);
   }
@@ -48,6 +49,7 @@ fs.copyFileSync(
   path.join(targetRoot, 'assets', 'logo-color.svg'),
 );
 fs.copyFileSync(serverBundle, path.join(targetRoot, 'bin', 'server.mjs'));
+fs.copyFileSync(waitBundle, path.join(targetRoot, 'bin', 'wait.mjs'));
 fs.copyFileSync(uiBundle, path.join(targetRoot, 'ui', 'monitor.html'));
 fs.copyFileSync(cardBundle, path.join(targetRoot, 'ui', 'worker-card.html'));
 

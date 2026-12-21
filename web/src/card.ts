@@ -58,7 +58,8 @@ interface ActionRowState {
 }
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
-const POLL_MS = 850;
+const POLL_MS = 1500;
+const RPC_TIMEOUT_MS = 8000;
 
 const PASSTHROUGH_SCHEMA = {
   safeParse: (data: unknown) => ({ success: true as const, data }),
@@ -93,6 +94,7 @@ let inputHint: { agent_name?: string; label?: string; prompt?: string; model?: s
 let events: StreamEvent[] = [];
 let nextSeq = 0;
 let pollTimer: number | null = null;
+let pollInFlight = false;
 let elapsedTimer: number | null = null;
 let trackingGen = 0;
 let lastStatusIconState = '';
@@ -345,11 +347,11 @@ function summarizeToolEvent(ev: StreamEvent, live: boolean): string | null {
   return rawTitle ? `${live ? 'Running' : 'Ran'} ${rawTitle}` : null;
 }
 
-function cleanFallbackActivity(raw?: string): string {
+function cleanFallbackActivity(raw?: string, status?: JobStatus): string {
   const text = (raw || '').trim();
   if (!text) return 'Working…';
   if (/^Thinking:/i.test(text)) return 'Working…';
-  if (/^Queued:/i.test(text)) return 'Queued…';
+  if (/^Queued:/i.test(text)) return status === 'running' ? 'Working…' : 'Queued…';
   if (/^Tool call:\s*/i.test(text)) return text.replace(/^Tool call:\s*/i, 'Running ');
   return text.length > 90 ? `${text.slice(0, 89)}…` : text;
 }
@@ -366,7 +368,7 @@ function computeLatestActivity(): string {
       if (firstLine) return firstLine.length > 84 ? `${firstLine.slice(0, 83)}…` : firstLine;
     }
   }
-  return cleanFallbackActivity(currentJob?.last_activity);
+  return cleanFallbackActivity(currentJob?.last_activity, currentJob?.status);
 }
 
 function countToolSteps(): number {
@@ -543,17 +545,73 @@ function renderActionRow(): void {
   reportSize();
 }
 
+async function callServerToolWithTimeout(
+  params: { name: string; arguments: Record<string, unknown> },
+  timeoutMs = RPC_TIMEOUT_MS,
+): Promise<{
+  isError?: boolean;
+  structuredContent?: unknown;
+  content?: Array<{ type?: string; text?: string }>;
+} | null> {
+  let timer: number | null = null;
+  try {
+    const res = await Promise.race([
+      app.callServerTool(params),
+      new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => {
+          reject(new Error(`RPC timeout after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }),
+    ]);
+    return res as {
+      isError?: boolean;
+      structuredContent?: unknown;
+      content?: Array<{ type?: string; text?: string }>;
+    };
+  } finally {
+    if (timer !== null) window.clearTimeout(timer);
+  }
+}
+
+function extractToolPayload<T>(
+  res:
+    | {
+        isError?: boolean;
+        structuredContent?: unknown;
+        content?: Array<{ type?: string; text?: string }>;
+      }
+    | null
+    | undefined,
+): T | null {
+  if (!res || res.isError) return null;
+  if (res.structuredContent && typeof res.structuredContent === 'object') {
+    return res.structuredContent as T;
+  }
+  const textBlock = Array.isArray(res.content)
+    ? res.content.find((b) => b && b.type === 'text' && typeof b.text === 'string')
+    : undefined;
+  if (textBlock?.text) {
+    try {
+      const parsed = JSON.parse(textBlock.text);
+      if (parsed && typeof parsed === 'object') return parsed as T;
+    } catch {
+      // Non-JSON text payload.
+    }
+  }
+  return null;
+}
+
 async function resolveActionNamesFromServer(jobIds: string[], gen: number): Promise<void> {
   if (jobIds.length === 0) return;
   const resolved: string[] = [];
   for (const id of jobIds.slice(0, 6)) {
     if (gen !== actionLookupGen || viewMode !== 'action' || !actionState) return;
     try {
-      const res = await app.callServerTool({
+      const res = await callServerToolWithTimeout({
         name: 'app_get_job',
         arguments: { job_id: id, since_seq: 999999 },
       });
-      const sc = res?.structuredContent as { job?: JobData } | undefined;
+      const sc = extractToolPayload<{ job?: JobData }>(res);
       const name = sc?.job?.agent_name || sc?.job?.label || id;
       resolved.push(name);
     } catch {
@@ -616,6 +674,7 @@ function renderCard(): void {
 
 function stopPolling(): void {
   trackingGen += 1;
+  pollInFlight = false;
   if (pollTimer !== null) {
     clearTimeout(pollTimer);
     pollTimer = null;
@@ -624,6 +683,23 @@ function stopPolling(): void {
     clearInterval(elapsedTimer);
     elapsedTimer = null;
   }
+}
+
+function scheduleNextPoll(gen: number): void {
+  if (gen !== trackingGen || !currentJobId) return;
+  if (currentJob && !isActive(currentJob.status)) {
+    stopPolling();
+    return;
+  }
+  if (document.hidden) return;
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  pollTimer = window.setTimeout(() => {
+    pollTimer = null;
+    void pollJobOnce(gen);
+  }, POLL_MS);
 }
 
 function ensureElapsedTicker(): void {
@@ -643,44 +719,67 @@ function ensureElapsedTicker(): void {
 async function pollJobOnce(gen: number): Promise<void> {
   const jobId = currentJobId;
   if (!jobId || gen !== trackingGen) return;
+  if (pollInFlight) return;
+  pollInFlight = true;
   try {
-    const res = await app.callServerTool({
+    const res = await callServerToolWithTimeout({
       name: 'app_get_job',
       arguments: { job_id: jobId, since_seq: nextSeq },
     });
     if (gen !== trackingGen || currentJobId !== jobId) return;
-    const sc = res?.structuredContent as
-      | { job?: JobData; events?: StreamEvent[]; next_seq?: number }
-      | undefined;
+    const sc = extractToolPayload<{
+      job?: JobData;
+      events?: StreamEvent[];
+      next_seq?: number;
+    }>(res);
     if (sc?.job) {
       currentJob = sc.job;
     }
     if (Array.isArray(sc?.events) && sc.events.length > 0) {
-      events.push(...sc.events);
+      const seenSeqs = new Set(events.map((e) => e.seq));
+      for (const ev of sc.events) {
+        if (!seenSeqs.has(ev.seq)) {
+          seenSeqs.add(ev.seq);
+          events.push(ev);
+        }
+      }
       if (events.length > 400) events = events.slice(-400);
     }
     if (typeof sc?.next_seq === 'number' && sc.next_seq >= nextSeq) {
       nextSeq = sc.next_seq;
     }
-    renderCard();
+    if (sc?.job || (Array.isArray(sc?.events) && sc.events.length > 0)) {
+      renderCard();
+    }
   } catch {
     if (gen !== trackingGen || currentJobId !== jobId) return;
-    // Keep last known state on transient poll error.
+    // Keep last known state on transient poll/timeout error and retry next tick.
+  } finally {
+    if (gen === trackingGen) {
+      pollInFlight = false;
+      scheduleNextPoll(gen);
+    }
   }
-
-  if (gen !== trackingGen || currentJobId !== jobId) return;
-  if (currentJob && !isActive(currentJob.status)) {
-    stopPolling();
-    return;
-  }
-  pollTimer = window.setTimeout(() => {
-    void pollJobOnce(gen);
-  }, POLL_MS);
 }
+
+function resumePollingIfActive(): void {
+  if (document.hidden) return;
+  if (viewMode !== 'card' || !currentJobId) return;
+  if (currentJob && !isActive(currentJob.status)) return;
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  void pollJobOnce(trackingGen);
+}
+
+document.addEventListener('visibilitychange', resumePollingIfActive);
+window.addEventListener('focus', resumePollingIfActive);
 
 function startTrackingJob(jobId: string, initialJob?: JobData): void {
   const isNewJob = currentJobId !== jobId;
   trackingGen += 1;
+  pollInFlight = false;
   const gen = trackingGen;
   currentJobId = jobId;
   if (isNewJob) {
@@ -705,10 +804,13 @@ function startTrackingJob(jobId: string, initialJob?: JobData): void {
 async function openInMonitorOrExpand(): Promise<void> {
   if (!currentJobId) return;
   try {
-    await app.callServerTool({
-      name: 'app_select_job',
-      arguments: { job_id: currentJobId },
-    });
+    await callServerToolWithTimeout(
+      {
+        name: 'app_select_job',
+        arguments: { job_id: currentJobId },
+      },
+      3000,
+    );
   } catch {
     // Best effort; still try to open monitor.
   }

@@ -4,8 +4,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const srcEntry = path.join(__dirname, 'src', 'main.ts');
+const waitEntry = path.join(__dirname, 'src', 'wait-cli.ts');
 const outDir = path.join(__dirname, 'dist');
 const outFile = path.join(outDir, 'server.mjs');
+const waitOutFile = path.join(outDir, 'wait.mjs');
 
 async function loadEsbuild() {
   const candidates = [
@@ -57,5 +59,22 @@ const repoPluginBinDir = path.resolve(__dirname, '..', 'plugin', 'bin');
 fs.mkdirSync(repoPluginBinDir, { recursive: true });
 fs.copyFileSync(outFile, path.join(repoPluginBinDir, 'server.mjs'));
 
+await esbuild.build({
+  entryPoints: [waitEntry],
+  outfile: waitOutFile,
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: ['node20'],
+  packages: 'external',
+  banner: {
+    js: '#!/usr/bin/env node',
+  },
+  legalComments: 'none',
+  logLevel: 'info',
+});
+fs.copyFileSync(waitOutFile, path.join(repoPluginBinDir, 'wait.mjs'));
+
 console.log(`Built ${outFile} (${Buffer.byteLength(bundle, 'utf8')} bytes)`);
-console.log(`Synced to ${path.join(repoPluginBinDir, 'server.mjs')}`);
+console.log(`Built ${waitOutFile} (${fs.statSync(waitOutFile).size} bytes)`);
+console.log(`Synced to ${repoPluginBinDir}`);

@@ -537,6 +537,7 @@ export interface JobManagerOptions {
   persistThinking?: () => boolean;
   maxHistoryJobs?: number;
   onJobTerminal?: (job: Job) => void;
+  onJobStateChange?: (job: Job) => void;
 }
 
 export interface CreateJobParams {
@@ -574,6 +575,7 @@ export class JobManager {
   private readonly activeRuns = new Map<string, Promise<void>>();
   private orderCounter = 0;
   private onJobTerminal: ((job: Job) => void) | undefined;
+  private onJobStateChange: ((job: Job) => void) | undefined;
   private shuttingDown = false;
 
   constructor(options: JobManagerOptions = {}) {
@@ -592,10 +594,23 @@ export class JobManager {
     }
     this.maxHistoryJobs = Math.max(1, options.maxHistoryJobs ?? MAX_HISTORY_JOBS);
     this.onJobTerminal = options.onJobTerminal;
+    this.onJobStateChange = options.onJobStateChange;
   }
 
   setJobTerminalHandler(fn: ((job: Job) => void) | undefined): void {
     this.onJobTerminal = fn;
+  }
+
+  setJobStateChangeHandler(fn: ((job: Job) => void) | undefined): void {
+    this.onJobStateChange = fn;
+  }
+
+  private emitJobStateChange(job: Job): void {
+    try {
+      this.onJobStateChange?.(job);
+    } catch {
+      // Never let external state observers disrupt job lifecycle.
+    }
   }
 
   isShuttingDown(): boolean {
@@ -696,6 +711,7 @@ export class JobManager {
       `Waiting for a worker slot (${job.backend} · ${job.model}${effortNote}).`,
     );
     this.jobs.set(jobId, job);
+    this.emitJobStateChange(job);
     return job;
   }
 
@@ -842,6 +858,7 @@ export class JobManager {
           "Started",
           `Running ${prep.backend} worker (${prep.model}${effortNote}).`,
         );
+        this.emitJobStateChange(job);
         let activePrep = prep;
         let outcome = await runPreparedJob(job, activePrep, this.env);
         const maxRetries = Math.max(
@@ -960,6 +977,7 @@ export class JobManager {
     job.finished_at_ms = this.now();
     job.error = job.error ?? normalizedReason;
     job.addEvent("status", "Cancelled", normalizedReason);
+    this.emitJobStateChange(job);
     const child = job.child;
     if (child) terminateChild(child);
     this.persistHistorySoon();
@@ -1049,6 +1067,7 @@ export class JobManager {
     job.finished_at_ms = this.now();
     job.error = job.error ?? reason;
     job.addEvent("status", "Shutdown", reason);
+    this.emitJobStateChange(job);
     job.resolveDone();
     if (job.child) terminateChild(job.child);
   }
@@ -1129,6 +1148,7 @@ export class JobManager {
       const elapsed = job.summary().elapsed_seconds;
       job.addEvent("status", "Completed", `Completed in ${elapsed}s.`);
     }
+    this.emitJobStateChange(job);
     this.persistHistorySoon();
   }
 

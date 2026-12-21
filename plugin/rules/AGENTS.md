@@ -13,7 +13,10 @@ When the user asks to delegate work to external coding CLIs, run parallel worker
 
 3. **Execution & Parallel Delegation (`role: "execution"`)**:
    - Frame clear goals, file scope, constraints, and acceptance criteria; pass `workdir`, a concise 2–4 word `agent_name`, and `context_files` when relevant.
-   - For independent parallel subtasks (when `policy.enableParallel` is `true`), emit `StartTask` calls together (using `worktree: true` when parallel workers modify overlapping files in the same Git repository) and collect results with `WaitTasks` (`mode: "any"` or `"all"`).
+   - For independent parallel subtasks (when `policy.enableParallel` is `true`), emit `StartTask` calls together (using `worktree: true` when parallel workers modify overlapping files in the same Git repository).
+   - **Instant Completion Wakeup (Zero-Poll Waiting)**:
+     - For short tasks (< 2.5 minutes), call `WaitTasks` (`mode: "any"` or `"all"`, defaults to `150s` so it stays safely under Antigravity's 3-minute MCP tool-call limit) — it returns immediately as soon as the worker finishes.
+     - For long-running tasks (such as deep `high`/`xhigh`/`max`/`ultra` audits, large refactors, full test runs, or whenever `WaitTasks` returns `timed_out: true`), run the `wait_command` returned by `StartTask` / `WaitTasks` (or `node "<wait_script>" --dir "<live_dir>" --mode all|any <job_ids...>`) as a background shell command (`WaitMsBeforeAsync: 500`) and stop calling tools. That background waiter uses zero tokens while sleeping, never hits the 3-minute MCP timeout, and wakes you immediately the millisecond the target worker finishes; once woken, call `WaitTasks` or `CheckTasks` to read the final output. (If shell commands are unavailable, fall back to `WaitTasks`.)
    - Use `CheckTasks(..., tail_events: 8)` before deciding to `SteerTask` (`mode: "followup"` or `"interrupt"`) or `CancelTask`.
    - Use `OpenMonitor` when the user wants to inspect live worker streams, usage analytics, or Settings.
 

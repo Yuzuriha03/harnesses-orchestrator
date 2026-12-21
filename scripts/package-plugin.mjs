@@ -7,11 +7,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const pluginSrc = path.join(repoRoot, 'plugin');
 const serverBundle = path.join(repoRoot, 'mcp-server', 'dist', 'server.mjs');
+const waitBundle = path.join(repoRoot, 'mcp-server', 'dist', 'wait.mjs');
 const uiBundle = path.join(repoRoot, 'web', 'dist', 'monitor.html');
 const cardBundle = path.join(repoRoot, 'web', 'dist', 'worker-card.html');
 const licenseSrc = path.join(repoRoot, 'LICENSE');
 
-for (const required of [serverBundle, uiBundle, cardBundle]) {
+for (const required of [serverBundle, waitBundle, uiBundle, cardBundle]) {
   if (!fs.existsSync(required)) {
     throw new Error(`Missing build artifact: ${required}. Run "npm run build" first.`);
   }
@@ -24,6 +25,7 @@ const version = String(manifest.version || '0.0.0');
 fs.mkdirSync(path.join(pluginSrc, 'bin'), { recursive: true });
 fs.mkdirSync(path.join(pluginSrc, 'ui'), { recursive: true });
 fs.copyFileSync(serverBundle, path.join(pluginSrc, 'bin', 'server.mjs'));
+fs.copyFileSync(waitBundle, path.join(pluginSrc, 'bin', 'wait.mjs'));
 fs.copyFileSync(uiBundle, path.join(pluginSrc, 'ui', 'monitor.html'));
 fs.copyFileSync(cardBundle, path.join(pluginSrc, 'ui', 'worker-card.html'));
 if (fs.existsSync(licenseSrc)) {
@@ -48,6 +50,7 @@ const filesToCopy = [
   ['assets/logo.svg', 'assets/logo.svg'],
   ['assets/logo-color.svg', 'assets/logo-color.svg'],
   ['bin/server.mjs', 'bin/server.mjs'],
+  ['bin/wait.mjs', 'bin/wait.mjs'],
   ['ui/monitor.html', 'ui/monitor.html'],
   ['ui/worker-card.html', 'ui/worker-card.html'],
 ];

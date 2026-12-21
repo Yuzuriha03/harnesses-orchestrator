@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import {
   MAX_TIMEOUT_SECONDS,
@@ -42,6 +43,7 @@ import {
   redactTextSecrets,
   redactValueSecrets,
 } from "./history.ts";
+import { LIVE_SIGNALS_DIRNAME, LiveSignalStore } from "./live-signals.ts";
 import { probeHarnesses } from "./probe.ts";
 import { computeUsageAnalytics } from "./usage-analytics.ts";
 import { discoverModels, type ModelDiscoveryResult } from "./model-discovery.ts";
@@ -77,6 +79,8 @@ export interface McpServerOptions {
   configStore?: ConfigStore;
   historyStore?: HistoryStore;
   disableHistory?: boolean;
+  liveDir?: string;
+  disableLiveSignals?: boolean;
 }
 
 interface JsonRpcRequestShape {
@@ -451,6 +455,7 @@ export class OrchestratorServer {
   readonly env: NodeJS.ProcessEnv;
   readonly configStore: ConfigStore;
   readonly historyStore: HistoryStore | undefined;
+  readonly liveSignals: LiveSignalStore | undefined;
   private readonly scriptDir: string | undefined;
   private readonly inflight = new Map<string, InflightRequest>();
   private readonly steeringJobs = new Set<string>();
@@ -478,9 +483,12 @@ export class OrchestratorServer {
       this.configStore.getConfig().persistThinking === true;
     const historySecrets = () =>
       collectHarnessEnvSecrets(this.configStore.getConfig(), this.env);
+    const suppressDefaultFiles = shouldSuppressDefaultTestHistory(
+      this.env,
+      this.configStore.dataDir,
+    );
     const suppressHistory =
-      options.disableHistory === true ||
-      shouldSuppressDefaultTestHistory(this.env, this.configStore.dataDir);
+      options.disableHistory === true || suppressDefaultFiles;
     const historyStore =
       options.historyStore ??
       (suppressHistory
@@ -495,6 +503,19 @@ export class OrchestratorServer {
       historyStore.setEnabledPredicate(isHistoryEnabled);
       historyStore.setRedactionSecretsProvider(historySecrets);
     }
+
+    const suppressLive =
+      options.disableLiveSignals === true ||
+      (!options.liveDir && suppressDefaultFiles);
+    this.liveSignals = suppressLive
+      ? undefined
+      : new LiveSignalStore({
+          dir:
+            options.liveDir ??
+            path.join(this.configStore.dataDir, LIVE_SIGNALS_DIRNAME),
+          redactSecrets: historySecrets,
+        });
+    this.liveSignals?.pruneStale();
 
     if (options.manager) {
       this.manager = options.manager;
@@ -521,6 +542,9 @@ export class OrchestratorServer {
       }
     }
     this.manager.setJobTerminalHandler((job) => this.handleJobTerminal(job));
+    this.manager.setJobStateChangeHandler((job) => {
+      this.liveSignals?.writeJob(job);
+    });
     if (!this.pinnedMaxWorkers) {
       this.syncSemaphore(config.maxWorkers);
     }
@@ -1594,6 +1618,32 @@ export class OrchestratorServer {
     }
   }
 
+  private resolveWaitScriptPath(): string | null {
+    const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+      ...(this.scriptDir ? [path.join(this.scriptDir, "wait.mjs")] : []),
+      path.join(moduleDir, "wait.mjs"),
+      path.resolve(moduleDir, "..", "dist", "wait.mjs"),
+      path.resolve(moduleDir, "..", "..", "plugin", "bin", "wait.mjs"),
+    ];
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  private buildWaitCommand(
+    jobIds: string[],
+    mode: "all" | "any" = "all",
+  ): string | null {
+    if (!this.liveSignals || jobIds.length === 0) return null;
+    const waitScript = this.resolveWaitScriptPath();
+    if (!waitScript) return null;
+    const safeScript = waitScript.replace(/"/g, '\\"');
+    const safeDir = this.liveSignals.dir.replace(/"/g, '\\"');
+    return `node "${safeScript}" --dir "${safeDir}" --mode ${mode} ${jobIds.join(" ")}`;
+  }
+
   private startJobAsync(
     args: Record<string, unknown>,
     inflight?: InflightRequest,
@@ -1606,12 +1656,15 @@ export class OrchestratorServer {
     void this.manager.startJob(job, prep).catch(() => {
       // startJob already records errors on the job.
     });
+    const waitCommand = this.buildWaitCommand([job.job_id], "all");
     const text = `Started job ${job.job_id} (${job.backend} · ${job.model}).\n${formatJsonText(summary)}`;
-    return textResult(text, {
+    const structured: Record<string, unknown> = {
       job: summaryRecord,
       job_id: job.job_id,
       job_ids: [job.job_id],
-    });
+    };
+    if (waitCommand) structured.wait_command = waitCommand;
+    return textResult(text, structured);
   }
 
   private buildResumePrepAndMeta(
@@ -1696,12 +1749,15 @@ export class OrchestratorServer {
     void this.manager.startJob(job, prep).catch(() => {
       // startJob already records errors on the job.
     });
+    const waitCommand = this.buildWaitCommand([job.job_id], "all");
     const text = `Started resumed job ${displayJobTitle(job)} (${job.job_id} · ${job.backend} · ${job.model}).\n${formatJsonText(summary)}`;
-    return textResult(text, {
+    const structured: Record<string, unknown> = {
       job: summaryRecord,
       job_id: job.job_id,
       job_ids: [job.job_id],
-    });
+    };
+    if (waitCommand) structured.wait_command = waitCommand;
+    return textResult(text, structured);
   }
 
   private async resumeJobSync(
@@ -1798,7 +1854,7 @@ export class OrchestratorServer {
     const rawTimeout =
       typeof args.timeout_seconds === "number"
         ? args.timeout_seconds
-        : 600;
+        : 150;
     const timeoutSeconds = Math.min(
       MAX_TIMEOUT_SECONDS,
       Math.max(1, Math.floor(rawTimeout)),
@@ -1899,6 +1955,10 @@ export class OrchestratorServer {
     };
     if (missingIds.length > 0) structured.missing_ids = missingIds;
     if (cancelled) structured.cancelled = true;
+    if (timedOut && activeIds.length > 0) {
+      const waitCommand = this.buildWaitCommand(activeIds, mode);
+      if (waitCommand) structured.wait_command = waitCommand;
+    }
     return textResult(blocks.join("\n\n"), structured);
   }
 
@@ -2195,6 +2255,10 @@ export class OrchestratorServer {
       fallbackAdvisorProfile: activeFallback(config.fallbackAdvisorProfile),
       policy: config.policy,
       maxWorkers: config.maxWorkers,
+      ...(this.resolveWaitScriptPath()
+        ? { wait_script: this.resolveWaitScriptPath() }
+        : {}),
+      ...(this.liveSignals ? { live_dir: this.liveSignals.dir } : {}),
     };
     return textResult(formatJsonText(structured), structured);
   }
