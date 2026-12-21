@@ -4019,7 +4019,7 @@ function renderHarnessesEditor(cfg: UserConfig): void {
   if (hiddenCount > 0) {
     const note = document.createElement('p');
     note.className = 'hidden-summary-note';
-    note.textContent = `${hiddenCount} undetected built-in CLI${hiddenCount === 1 ? '' : 's'} hidden · use + Add to add manually`;
+    note.textContent = 'Use + Add to add manually';
     el.harnessesEditor.append(note);
   }
 }
@@ -4197,7 +4197,7 @@ function renderModelsEditor(cfg: UserConfig): void {
   if (hiddenModelCount > 0) {
     const note = document.createElement('p');
     note.className = 'hidden-summary-note';
-    note.textContent = `${hiddenModelCount} disabled or undetected built-in model${hiddenModelCount === 1 ? '' : 's'} hidden · enable a CLI, Discover, or + Add profile`;
+    note.textContent = 'Enable a CLI, Discover, or + Add profile';
     el.modelsEditor.append(note);
   }
 }
