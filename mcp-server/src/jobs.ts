@@ -33,7 +33,6 @@ import {
   type HistoryStore,
   type JobSnapshot,
 } from "./history.ts";
-import { mergeUsage } from "./usage.ts";
 import {
   computeJobTelemetry,
   isSubstantiveEventKind,
@@ -50,6 +49,51 @@ export interface PendingFollowup {
 
 export function isTerminalStatus(status: JobStatus): boolean {
   return status === "done" || status === "error" || status === "cancelled";
+}
+
+const USAGE_TOKEN_KEYS = [
+  "input_tokens",
+  "output_tokens",
+  "cache_read_tokens",
+  "reasoning_tokens",
+] as const;
+
+function usageComponentsTotal(usage: TokenUsage | null | undefined): number {
+  if (!usage) return 0;
+  return (
+    Math.max(0, usage.input_tokens ?? 0) +
+    Math.max(0, usage.cache_read_tokens ?? 0) +
+    Math.max(0, usage.output_tokens ?? 0)
+  );
+}
+
+function addUsageTotals(
+  base: TokenUsage | null | undefined,
+  extra: TokenUsage | null | undefined,
+): TokenUsage | null {
+  if (!base && !extra) return null;
+  const result: TokenUsage = { ...(base ?? {}) };
+  for (const key of USAGE_TOKEN_KEYS) {
+    const extraValue = extra?.[key];
+    if (typeof extraValue === "number" && Number.isFinite(extraValue)) {
+      result[key] =
+        Math.max(0, result[key] ?? 0) + Math.max(0, extraValue);
+    }
+  }
+  const baseTotal = base?.total_tokens;
+  const extraTotal = extra?.total_tokens;
+  if (baseTotal !== undefined || extraTotal !== undefined) {
+    const baseEffective =
+      baseTotal !== undefined
+        ? Math.max(0, baseTotal)
+        : usageComponentsTotal(base);
+    const extraEffective =
+      extraTotal !== undefined
+        ? Math.max(0, extraTotal)
+        : usageComponentsTotal(extra);
+    result.total_tokens = baseEffective + extraEffective;
+  }
+  return result;
 }
 
 function makeActivity(title: string, text: string): string {
@@ -106,6 +150,8 @@ export class Job implements StreamSink {
   error: string | null = null;
   exit_code: number | null = null;
   usage: TokenUsage | null = null;
+  committedUsage: TokenUsage | null = null;
+  private currentAttemptUsage: TokenUsage | null = null;
   from_history = false;
   events: StreamEvent[] = [];
   lastSeq = 0;
@@ -237,7 +283,17 @@ export class Job implements StreamSink {
 
   setUsage(usage: TokenUsage | null | undefined): void {
     if (!usage) return;
-    this.usage = mergeUsage(this.usage, usage);
+    this.currentAttemptUsage = { ...usage };
+    this.usage = addUsageTotals(this.committedUsage, this.currentAttemptUsage);
+  }
+
+  beginNewAttempt(now: number): void {
+    if (this.usage) {
+      this.committedUsage = { ...this.usage };
+    }
+    this.currentAttemptUsage = null;
+    this.first_token_at_ms = null;
+    this.run_started_at_ms = now;
   }
 
   markFirstToken(): void {
@@ -758,6 +814,7 @@ export class JobManager {
                 "Fallback triggered",
                 `Primary worker (${fallbackFrom}) failed: ${outcome.error ?? "Worker failed."}. Falling back to ${nextPrep.harness_id} · ${nextPrep.model}.`,
               );
+              job.beginNewAttempt(this.now());
               activePrep = nextPrep;
               outcome = await runPreparedJob(job, activePrep, this.env);
               if (job.status === "cancelled") return;
@@ -777,6 +834,7 @@ export class JobManager {
             `Retry ${attempt}/${maxRetries}`,
             `Worker (${job.harness_id} · ${job.model}) failed: ${outcome.error ?? "Worker failed."}. Retrying (${attempt}/${maxRetries})…`,
           );
+          job.beginNewAttempt(this.now());
           outcome = await runPreparedJob(job, activePrep, this.env);
           if (job.status === "cancelled") return;
         }

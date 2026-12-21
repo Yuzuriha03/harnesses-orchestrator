@@ -39,6 +39,10 @@ const DISALLOWED_SHIM_EXECUTABLES = new Set<string>([
   "pwsh.exe",
   "sh.exe",
   "bash.exe",
+  "wscript.exe",
+  "cscript.exe",
+  "mshta.exe",
+  "rundll32.exe",
 ]);
 
 function isAllowedNativeShimTarget(candidatePath: string): boolean {
@@ -46,6 +50,118 @@ function isAllowedNativeShimTarget(candidatePath: string): boolean {
   if (!base.endsWith(".exe")) return false;
   if (DISALLOWED_SHIM_EXECUTABLES.has(base)) return false;
   return isFile(candidatePath);
+}
+
+const WINDOWS_SHELL_META_CHARS = /[&|<>^!]/;
+
+function containsDisallowedEnvExpansion(raw: string): boolean {
+  const stripped = raw
+    .replace(/%dp0%/gi, "")
+    .replace(/%~dp0/gi, "");
+  return stripped.includes("%");
+}
+
+function expandAllowedDp0(raw: string, shimDir: string): string {
+  const dir = shimDir.endsWith(path.sep) ? shimDir : `${shimDir}${path.sep}`;
+  return raw
+    .replace(/%dp0%\\?/gi, dir)
+    .replace(/%~dp0\\?/gi, dir);
+}
+
+interface WindowsCommandToken {
+  value: string;
+  quoted: boolean;
+}
+
+function tokenizeWindowsCommand(command: string): WindowsCommandToken[] | null {
+  const tokens: WindowsCommandToken[] = [];
+  let index = 0;
+  while (index < command.length) {
+    while (index < command.length && /\s/.test(command[index]!)) index += 1;
+    if (index >= command.length) break;
+    if (command[index] === '"') {
+      const start = index + 1;
+      index += 1;
+      while (index < command.length && command[index] !== '"') index += 1;
+      if (index >= command.length) return null;
+      const value = command.slice(start, index);
+      index += 1;
+      if (index < command.length && !/\s/.test(command[index]!)) return null;
+      tokens.push({ value, quoted: true });
+    } else {
+      const start = index;
+      while (index < command.length && !/\s/.test(command[index]!)) {
+        index += 1;
+      }
+      const value = command.slice(start, index);
+      if (/["()]/.test(value)) return null;
+      tokens.push({ value, quoted: false });
+    }
+  }
+  return tokens;
+}
+
+function extractIfExistCommand(line: string): string | null {
+  const match = /^if\s+exist\s+(?:"[^"]*"|\S+)\s+(.+)$/i.exec(line);
+  if (!match) return null;
+  let rest = match[1]?.trim() ?? "";
+  if (!rest) return null;
+  if (rest.startsWith("(")) {
+    if (!rest.endsWith(")")) return null;
+    if (/\)\s*else\b/i.test(rest)) return null;
+    rest = rest.slice(1, -1).trim();
+    if (!rest || /[()]/.test(rest)) return null;
+    return rest;
+  }
+  if (/[()]/.test(rest)) return null;
+  return rest;
+}
+
+type NativeShimParseResult =
+  | { status: "skip" }
+  | { status: "unsafe" }
+  | { status: "ok"; executable: string; fixedArgs: string[] };
+
+function parseNativeShimCommand(
+  command: string,
+  shimDir: string,
+): NativeShimParseResult {
+  if (WINDOWS_SHELL_META_CHARS.test(command)) return { status: "unsafe" };
+  const tokens = tokenizeWindowsCommand(command);
+  if (!tokens || tokens.length === 0) return { status: "unsafe" };
+  const first = tokens[0]!;
+  const rawExe = first.value;
+  // Only treat the command as a native target when its first token is an exe.
+  if (!/\.exe$/i.test(rawExe)) return { status: "skip" };
+  if (containsDisallowedEnvExpansion(rawExe)) return { status: "unsafe" };
+  const normalized = rawExe
+    .replace(/%dp0%\\?/gi, "")
+    .replace(/%~dp0\\?/gi, "");
+  if (normalized.includes("%")) return { status: "unsafe" };
+  const entry = path.isAbsolute(normalized)
+    ? normalized
+    : path.resolve(shimDir, normalized.replace(/[\\/]/g, path.sep));
+  if (DISALLOWED_SHIM_EXECUTABLES.has(path.basename(entry).toLowerCase())) {
+    return { status: "unsafe" };
+  }
+  if (!isAllowedNativeShimTarget(entry)) return { status: "skip" };
+
+  const fixedArgs: string[] = [];
+  let wildcardIndex = -1;
+  for (let i = 1; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    if (!token.quoted && token.value === "%*") {
+      wildcardIndex = i;
+      break;
+    }
+    if (containsDisallowedEnvExpansion(token.value)) {
+      return { status: "unsafe" };
+    }
+    fixedArgs.push(expandAllowedDp0(token.value, shimDir));
+  }
+  if (wildcardIndex === -1) return { status: "unsafe" };
+  if (wildcardIndex !== tokens.length - 1) return { status: "unsafe" };
+  return { status: "ok", executable: entry, fixedArgs };
 }
 
 /**
@@ -98,30 +214,26 @@ export function resolveWindowsShim(
   }
 
   // Native binary .cmd shims (e.g., `"%dp0%\node_modules\...\bin\claude.exe" %*`
-  // or `"%~dp0\codex.exe" %*`): inspect executable lines invoking `%*`.
+  // or `"%~dp0\codex.exe" --profile default %*`): inspect executable lines
+  // invoking `%*`, including simple `if exist` guarded commands.
   for (const rawLine of content.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || /^(?:@?echo\b|rem\b|::|set\b|if\b|goto\b|call\b|:)/i.test(line)) {
+    let line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith("@")) line = line.slice(1).trim();
+    if (!line) continue;
+    if (/^(?:echo\b|rem\b|::|set\b|goto\b|call\b|:)/i.test(line)) {
       continue;
     }
+    if (/^if\b/i.test(line)) {
+      const extracted = extractIfExistCommand(line);
+      if (!extracted) continue;
+      line = extracted.startsWith("@") ? extracted.slice(1).trim() : extracted;
+    }
     if (!/%\*/.test(line)) continue;
-    const exePatterns = [
-      /"([^"\r\n]+?\.exe)"/gi,
-      /(?:^|\s)((?:%~?dp0\\?|[A-Za-z]:\\)[^\s"\r\n]+?\.exe)\b/gi,
-    ];
-    for (const exePattern of exePatterns) {
-      for (const match of line.matchAll(exePattern)) {
-        const raw = match[1]?.trim();
-        if (!raw) continue;
-        const normalized = raw
-          .replace(/%dp0%\\?/gi, "")
-          .replace(/%~dp0\\?/gi, "");
-        const entry = path.isAbsolute(normalized)
-          ? normalized
-          : path.resolve(shimDir, normalized.replace(/[\\/]/g, path.sep));
-        if (!isAllowedNativeShimTarget(entry)) continue;
-        return [entry, ...args];
-      }
+    const parsed = parseNativeShimCommand(line, shimDir);
+    if (parsed.status === "unsafe") return null;
+    if (parsed.status === "ok") {
+      return [parsed.executable, ...parsed.fixedArgs, ...args];
     }
   }
 

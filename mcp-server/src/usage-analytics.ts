@@ -735,6 +735,7 @@ export function computeUsageAnalytics(
           ttft_ms: rollup.ttftMs,
           output_tps: rollup.outputTps,
           cache_hit_pct: rollup.cacheHitPct,
+          total_tokens: rollup.totalTokens,
           usage: rollup.usage,
         }));
       return {
@@ -782,6 +783,7 @@ export function computeUsageAnalytics(
       ttft_ms: rollup.ttftMs,
       output_tps: rollup.outputTps,
       cache_hit_pct: rollup.cacheHitPct,
+      total_tokens: rollup.totalTokens,
       usage: rollup.usage,
       conversation_id: rollup.conversationId,
       conversation_title: rollup.conversationTitle,

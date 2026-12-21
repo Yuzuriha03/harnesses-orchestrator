@@ -241,6 +241,9 @@ export class PiStreamParser {
   private readonly seenToolCallIds = new Set<string>();
   private readonly toolNames = new Map<string, string>();
   private readonly seenMessageFingerprints = new Set<string>();
+  private readonly seenUsageKeys = new Set<string>();
+  private pendingMessageUsage: { fingerprint: string; recorded: boolean } | null =
+    null;
   private streamText = "";
   private streamThinking = "";
 
@@ -283,7 +286,11 @@ export class PiStreamParser {
       case "turn_end": {
         const message = event.message;
         if (message && typeof message === "object") {
-          this.handleMessage(message as PiMessage, event.usage);
+          this.handleMessage(
+            message as PiMessage,
+            event.usage,
+            kind === "turn_end",
+          );
         } else {
           this.accumulateUsage(event.usage);
         }
@@ -328,10 +335,14 @@ export class PiStreamParser {
     }
   }
 
-  private accumulateUsage(raw: unknown): void {
+  private accumulateUsage(raw: unknown): boolean {
     const normalized = normalizeUsage(raw);
-    if (!normalized) return;
-    const summed: TokenUsage = { ...(this.usage ?? {}) };
+    if (!normalized) return false;
+    const clamp = (value: number | undefined): number | undefined => {
+      if (value === undefined || !Number.isFinite(value)) return undefined;
+      return Math.max(0, value);
+    };
+    const turn: TokenUsage = {};
     for (const key of [
       "input_tokens",
       "output_tokens",
@@ -339,13 +350,134 @@ export class PiStreamParser {
       "reasoning_tokens",
       "total_tokens",
     ] as const) {
-      const value = normalized[key];
-      if (typeof value === "number" && Number.isFinite(value)) {
+      const value = clamp(normalized[key]);
+      if (value !== undefined) turn[key] = value;
+    }
+
+    const summed: TokenUsage = { ...(this.usage ?? {}) };
+    for (const key of [
+      "input_tokens",
+      "output_tokens",
+      "cache_read_tokens",
+      "reasoning_tokens",
+    ] as const) {
+      const value = turn[key];
+      if (value !== undefined) {
         summed[key] = (summed[key] ?? 0) + value;
       }
     }
+
+    const hasComponents =
+      turn.input_tokens !== undefined ||
+      turn.output_tokens !== undefined ||
+      turn.cache_read_tokens !== undefined;
+    const turnComponents =
+      (turn.input_tokens ?? 0) +
+      (turn.cache_read_tokens ?? 0) +
+      (turn.output_tokens ?? 0);
+    let turnTotal: number | undefined;
+    if (hasComponents) {
+      const explicit = turn.total_tokens;
+      // Ignore cumulative/over-counted totals that dwarf this turn's components.
+      turnTotal =
+        explicit !== undefined &&
+        explicit > 0 &&
+        explicit <= turnComponents * 2
+          ? explicit
+          : turnComponents;
+    } else if (turn.total_tokens !== undefined) {
+      turnTotal = turn.total_tokens;
+    }
+    if (turnTotal !== undefined) {
+      summed.total_tokens = (summed.total_tokens ?? 0) + turnTotal;
+    }
+    const summedComponents =
+      (summed.input_tokens ?? 0) +
+      (summed.cache_read_tokens ?? 0) +
+      (summed.output_tokens ?? 0);
+    if (summed.total_tokens !== undefined) {
+      summed.total_tokens = Math.max(summed.total_tokens, summedComponents);
+    } else if (hasComponents) {
+      summed.total_tokens = summedComponents;
+    }
+
     this.usage = summed;
     this.sink.setUsage?.(this.usage);
+    return true;
+  }
+
+  private rememberUsageKey(key: string): void {
+    this.seenUsageKeys.add(key);
+    if (this.seenUsageKeys.size > 200) {
+      const oldest = this.seenUsageKeys.values().next().value as
+        | string
+        | undefined;
+      if (oldest !== undefined) this.seenUsageKeys.delete(oldest);
+    }
+  }
+
+  private handleMessageUsage(
+    message: PiMessage,
+    fingerprint: string,
+    hasTimestamp: boolean,
+    fallbackUsage: unknown,
+    isTurnEnd: boolean,
+  ): void {
+    const msgUsage = (message as Record<string, unknown>).usage;
+    const rawUsage = msgUsage !== undefined ? msgUsage : fallbackUsage;
+    const usagePresent = rawUsage !== undefined && rawUsage !== null;
+
+    if (!isTurnEnd) {
+      if (hasTimestamp) {
+        const key = `ts:${fingerprint}`;
+        if (this.seenUsageKeys.has(key)) {
+          this.pendingMessageUsage = { fingerprint, recorded: true };
+          return;
+        }
+        const recorded = usagePresent && this.accumulateUsage(rawUsage);
+        if (recorded) this.rememberUsageKey(key);
+        this.pendingMessageUsage = { fingerprint, recorded };
+        return;
+      }
+      // Without a timestamp each message_end is a distinct turn, even when
+      // the message text is identical to a previous turn.
+      const recorded = usagePresent && this.accumulateUsage(rawUsage);
+      this.pendingMessageUsage = { fingerprint, recorded };
+      return;
+    }
+
+    if (hasTimestamp) {
+      const key = `ts:${fingerprint}`;
+      if (this.seenUsageKeys.has(key)) return;
+      if (!usagePresent) return;
+      if (
+        this.pendingMessageUsage &&
+        this.pendingMessageUsage.fingerprint === fingerprint &&
+        this.pendingMessageUsage.recorded
+      ) {
+        this.rememberUsageKey(key);
+        return;
+      }
+      if (this.accumulateUsage(rawUsage)) {
+        this.rememberUsageKey(key);
+      }
+      this.pendingMessageUsage = { fingerprint, recorded: true };
+      return;
+    }
+
+    if (
+      this.pendingMessageUsage &&
+      this.pendingMessageUsage.fingerprint === fingerprint
+    ) {
+      if (this.pendingMessageUsage.recorded || !usagePresent) return;
+      if (this.accumulateUsage(rawUsage)) {
+        this.pendingMessageUsage.recorded = true;
+      }
+      return;
+    }
+    if (!usagePresent) return;
+    const recorded = this.accumulateUsage(rawUsage);
+    this.pendingMessageUsage = { fingerprint, recorded };
   }
 
   private handleMessageUpdate(event: Record<string, unknown>): void {
@@ -393,10 +525,26 @@ export class PiStreamParser {
     }
   }
 
-  private handleMessage(message: PiMessage, fallbackUsage?: unknown): void {
+  private handleMessage(
+    message: PiMessage,
+    fallbackUsage?: unknown,
+    isTurnEnd = false,
+  ): void {
     if (!message || message.role !== "assistant") return;
 
     const fingerprint = this.fingerprintMessage(message);
+    const hasTimestamp =
+      message.timestamp !== undefined &&
+      message.timestamp !== null &&
+      String(message.timestamp).trim() !== "";
+    this.handleMessageUsage(
+      message,
+      fingerprint,
+      hasTimestamp,
+      fallbackUsage,
+      isTurnEnd,
+    );
+
     if (this.seenMessageFingerprints.has(fingerprint)) return;
     this.seenMessageFingerprints.add(fingerprint);
     if (this.seenMessageFingerprints.size > 200) {
@@ -405,9 +553,6 @@ export class PiStreamParser {
         | undefined;
       if (oldest !== undefined) this.seenMessageFingerprints.delete(oldest);
     }
-
-    const msgUsage = (message as Record<string, unknown>).usage;
-    this.accumulateUsage(msgUsage !== undefined ? msgUsage : fallbackUsage);
 
     const parts: PiContentPart[] = Array.isArray(message.content)
       ? message.content

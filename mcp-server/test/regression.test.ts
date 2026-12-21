@@ -395,6 +395,93 @@ test("Windows .cmd/.bat shims resolve npm entries and preserve quoted arguments"
   }
 });
 
+test("Windows .cmd shims preserve fixed args, support if-exist guards, and reject unsafe hosts", { skip: process.platform !== "win32" }, () => {
+  const dir = tmpDir("harnesses-shim-native-");
+  try {
+    const toolExe = path.join(dir, "tool.exe");
+    fs.writeFileSync(toolExe, "", "utf8");
+
+    const fixedShim = path.join(dir, "fixed.cmd");
+    fs.writeFileSync(
+      fixedShim,
+      '@echo off\r\n"%dp0%\\tool.exe" --profile default "two words" %*\r\n',
+      "utf8",
+    );
+    assert.deepEqual(
+      resolveWindowsShim(fixedShim, ["--run", "x y"], process.env),
+      [toolExe, "--profile", "default", "two words", "--run", "x y"],
+    );
+
+    const guardedShim = path.join(dir, "guarded.cmd");
+    fs.writeFileSync(
+      guardedShim,
+      '@echo off\r\nif exist "%dp0%\\tool.exe" ("%dp0%\\tool.exe" --profile default %*)\r\n',
+      "utf8",
+    );
+    assert.deepEqual(
+      resolveWindowsShim(guardedShim, ["arg"], process.env),
+      [toolExe, "--profile", "default", "arg"],
+    );
+
+    const guardedPlainShim = path.join(dir, "guarded-plain.cmd");
+    fs.writeFileSync(
+      guardedPlainShim,
+      '@echo off\r\nif exist "%~dp0tool.exe" "%~dp0tool.exe" %*\r\n',
+      "utf8",
+    );
+    assert.deepEqual(
+      resolveWindowsShim(guardedPlainShim, ["a"], process.env),
+      [toolExe, "a"],
+    );
+
+    for (const host of ["wscript.exe", "mshta.exe", "cscript.exe", "rundll32.exe"]) {
+      const hostExe = path.join(dir, host);
+      fs.writeFileSync(hostExe, "", "utf8");
+      const hostShim = path.join(dir, `${host}.cmd`);
+      fs.writeFileSync(
+        hostShim,
+        `@echo off\r\n"%dp0%\\${host}" "%~dp0script" %*\r\n`,
+        "utf8",
+      );
+      assert.equal(resolveWindowsShim(hostShim, [], process.env), null);
+    }
+
+    const bareHostShim = path.join(dir, "bare-host.cmd");
+    fs.writeFileSync(
+      bareHostShim,
+      '@echo off\r\nwscript.exe //B "%~dp0script.vbs" %*\r\n',
+      "utf8",
+    );
+    assert.equal(resolveWindowsShim(bareHostShim, [], process.env), null);
+
+    const unsafeShim = path.join(dir, "unsafe.cmd");
+    fs.writeFileSync(
+      unsafeShim,
+      '@echo off\r\n"%dp0%\\tool.exe" --profile default %* && echo done\r\n',
+      "utf8",
+    );
+    assert.equal(resolveWindowsShim(unsafeShim, [], process.env), null);
+
+    const unsafeArgShim = path.join(dir, "unsafe-arg.cmd");
+    fs.writeFileSync(
+      unsafeArgShim,
+      '@echo off\r\n"%dp0%\\tool.exe" --flag=a&b %*\r\n',
+      "utf8",
+    );
+    assert.equal(resolveWindowsShim(unsafeArgShim, [], process.env), null);
+
+    const envArgShim = path.join(dir, "env-arg.cmd");
+    fs.writeFileSync(
+      envArgShim,
+      '@echo off\r\n"%dp0%\\tool.exe" "%USERPROFILE%" %*\r\n',
+      "utf8",
+    );
+    assert.equal(resolveWindowsShim(envArgShim, [], process.env), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("Pi rejects workspace-write sandbox and documents the limitation", () => {
   assert.throws(
     () =>

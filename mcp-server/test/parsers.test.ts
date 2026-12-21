@@ -174,6 +174,115 @@ test("PiStreamParser accumulates multi-turn usage without double-counting turn_e
   });
 });
 
+test("PiStreamParser records turn_end event usage when message_end had no usage", () => {
+  const sink = new FakeSink();
+  const parser = new PiStreamParser(sink);
+  const message = {
+    role: "assistant",
+    content: [{ type: "text", text: "usage arrives later" }],
+    stopReason: "stop",
+  };
+
+  parser.feedLine(JSON.stringify({ type: "message_end", message }));
+  assert.equal(parser.usage, null);
+
+  parser.feedLine(
+    JSON.stringify({
+      type: "turn_end",
+      message,
+      usage: { input: 100, output: 20, cacheRead: 30, totalTokens: 150 },
+    }),
+  );
+  assert.deepEqual(parser.usage, {
+    input_tokens: 100,
+    output_tokens: 20,
+    cache_read_tokens: 30,
+    total_tokens: 150,
+  });
+
+  // message.usage on turn_end is also accepted for a usage-less message_end.
+  const sink2 = new FakeSink();
+  const parser2 = new PiStreamParser(sink2);
+  const message2 = {
+    role: "assistant",
+    content: [{ type: "text", text: "usage in turn message" }],
+    stopReason: "stop",
+  };
+  parser2.feedLine(JSON.stringify({ type: "message_end", message: message2 }));
+  parser2.feedLine(
+    JSON.stringify({
+      type: "turn_end",
+      message: {
+        ...message2,
+        usage: { input: 10, output: 5, cacheRead: 0, totalTokens: 15 },
+      },
+    }),
+  );
+  assert.deepEqual(parser2.usage, {
+    input_tokens: 10,
+    output_tokens: 5,
+    cache_read_tokens: 0,
+    total_tokens: 15,
+  });
+});
+
+test("PiStreamParser clamps negative token counts to zero", () => {
+  const sink = new FakeSink();
+  const parser = new PiStreamParser(sink);
+  parser.feedLine(
+    JSON.stringify({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "negative usage" }],
+        stopReason: "stop",
+        usage: {
+          input: -100,
+          output: 50,
+          cacheRead: -25,
+          reasoning: -10,
+          totalTokens: -999,
+        },
+      },
+    }),
+  );
+  assert.deepEqual(parser.usage, {
+    input_tokens: 0,
+    output_tokens: 50,
+    cache_read_tokens: 0,
+    reasoning_tokens: 0,
+    total_tokens: 50,
+  });
+});
+
+test("PiStreamParser counts identical timestamp-less turns delivered via message_end", () => {
+  const sink = new FakeSink();
+  const parser = new PiStreamParser(sink);
+  const turn = {
+    role: "assistant",
+    content: [{ type: "text", text: "same text" }],
+    stopReason: "stop",
+    usage: { input: 100, output: 10, cacheRead: 0, totalTokens: 110 },
+  };
+  parser.feedLine(JSON.stringify({ type: "message_end", message: turn }));
+  parser.feedLine(JSON.stringify({ type: "turn_end", message: turn }));
+  assert.equal(parser.usage?.total_tokens, 110);
+
+  const secondTurn = {
+    ...turn,
+    content: [{ type: "text", text: "same text" }],
+    usage: { input: 100, output: 10, cacheRead: 0, totalTokens: 110 },
+  };
+  parser.feedLine(JSON.stringify({ type: "message_end", message: secondTurn }));
+  parser.feedLine(JSON.stringify({ type: "turn_end", message: secondTurn }));
+  assert.deepEqual(parser.usage, {
+    input_tokens: 200,
+    output_tokens: 20,
+    cache_read_tokens: 0,
+    total_tokens: 220,
+  });
+});
+
 test("PiStreamParser records errors and ignores garbage lines", () => {
   const sink = new FakeSink();
   const parser = new PiStreamParser(sink);

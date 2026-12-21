@@ -241,6 +241,7 @@ interface UsageWorkerRun {
   ttft_ms: number | null;
   output_tps: number | null;
   cache_hit_pct: number | null;
+  total_tokens?: number;
   usage: JobUsage | null;
   conversation_id?: string | null;
   conversation_title?: string | null;
@@ -293,6 +294,7 @@ let nextSeq = 0;
 let searchQuery = '';
 let autoFollow = true;
 let lastTimelineScrollTop = 0;
+let smoothScrollLockUntil = 0;
 let pollTimer: number | null = null;
 let pollingInFlight = false;
 let canSendChat = false;
@@ -544,9 +546,21 @@ function formatTps(tps?: number | null): string {
   return `${tps.toFixed(1)} tok/s`;
 }
 
-function formatTokens(usage?: JobUsage | null, cacheHitPct?: number | null): string {
-  if (!usage) return '';
-  const total = usage.total_tokens ?? ((usage.input_tokens ?? 0) + (usage.output_tokens ?? 0));
+function computeDisplayTotalTokens(usage?: JobUsage | null, backend?: string | null): number {
+  if (!usage) return 0;
+  if (typeof usage.total_tokens === 'number' && Number.isFinite(usage.total_tokens)) {
+    return Math.max(0, usage.total_tokens);
+  }
+  const input = typeof usage.input_tokens === 'number' && Number.isFinite(usage.input_tokens) ? Math.max(0, usage.input_tokens) : 0;
+  const output = typeof usage.output_tokens === 'number' && Number.isFinite(usage.output_tokens) ? Math.max(0, usage.output_tokens) : 0;
+  const cache = typeof usage.cache_read_tokens === 'number' && Number.isFinite(usage.cache_read_tokens) ? Math.max(0, usage.cache_read_tokens) : 0;
+  const inclusive = backend === 'codex' || backend === 'gemini' || backend === 'copilot';
+  const prompt = cache > input ? input + cache : inclusive ? Math.max(input, cache) : input + cache;
+  return prompt + output;
+}
+
+function formatTokens(usage?: JobUsage | null, cacheHitPct?: number | null, backend?: string | null): string {
+  const total = computeDisplayTotalTokens(usage, backend);
   if (!total) return '';
   const base = `${formatCompactNumber(total)} tok`;
   if (typeof cacheHitPct === 'number' && Number.isFinite(cacheHitPct) && cacheHitPct > 0) {
@@ -1512,8 +1526,16 @@ function formatPromptPrefix(workdir?: string | null): string {
   return `…${sep}${clipped} $`;
 }
 
+const MAX_SHELL_HIGHLIGHT_CHARS = 8192;
+
 function appendHighlightedShellCommand(container: HTMLElement, command: string): void {
-  const tokenRe = /('(?:\\.|[^'])*'|"(?:\\.|[^"])*"|#[^\n]*|&&|\|\||[;|{}()]|\$[A-Za-z_][A-Za-z0-9_:]*|\$\{[^}]+\}|(?:-[A-Za-z]+|\b\d+(?:\.\d+)?\b)|[^\s;|{}()'"]+|\s+)/g;
+  if (command.length > MAX_SHELL_HIGHLIGHT_CHARS) {
+    container.append(document.createTextNode(command));
+    return;
+  }
+  // Disjoint escape branches prevent catastrophic backtracking (ReDoS) on
+  // unterminated quotes containing many backslashes.
+  const tokenRe = /('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|#[^\n]*|&&|\|\||[;|{}()]|\$[A-Za-z_][A-Za-z0-9_:]*|\$\{[^}]+\}|(?:-[A-Za-z]+|\b\d+(?:\.\d+)?\b)|[^\s;|{}()'"]+|\s+)/g;
   let expectCmd = true;
   let match: RegExpExecArray | null;
   while ((match = tokenRe.exec(command)) !== null) {
@@ -2037,7 +2059,7 @@ function updateLiveTimers(job: JobDetail): void {
   }
   if (!isActive) {
     const finishTs = job.finished_at_ms ?? job.started_at_ms + job.elapsed_seconds * 1000;
-    const tok = formatTokens(job.usage, job.cache_hit_pct);
+    const tok = formatTokens(job.usage, job.cache_hit_pct, job.backend);
     const ttft = formatTtft(job.ttft_ms);
     const tps = formatTps(job.output_tps);
     const metaTail = [
@@ -2217,7 +2239,17 @@ function syncScrollButtons(direction?: 'up' | 'down'): void {
   const pane = el.timelinePane;
   updateFadeMasks(pane);
   const scrollable = pane.scrollHeight > pane.clientHeight + 24;
-  autoFollow = !scrollable || isNearBottom(pane);
+  const nearBottom = !scrollable || isNearBottom(pane);
+  if (nearBottom) {
+    smoothScrollLockUntil = 0;
+  }
+  if (Date.now() < smoothScrollLockUntil) {
+    autoFollow = true;
+    el.jumpBottomBtn.hidden = true;
+    el.jumpTopBtn.hidden = true;
+    return;
+  }
+  autoFollow = nearBottom;
   el.jumpBottomBtn.hidden = autoFollow;
   if (!scrollable || pane.scrollTop <= 48) {
     el.jumpTopBtn.hidden = true;
@@ -2229,6 +2261,7 @@ function syncScrollButtons(direction?: 'up' | 'down'): void {
 }
 
 function scrollToTop(smooth = false): void {
+  smoothScrollLockUntil = 0;
   if (smooth && typeof el.timelinePane.scrollTo === 'function') {
     el.timelinePane.scrollTo({ top: 0, behavior: 'smooth' });
   } else {
@@ -2241,8 +2274,10 @@ function scrollToTop(smooth = false): void {
 
 function scrollToBottom(smooth = false): void {
   if (smooth && typeof el.timelinePane.scrollTo === 'function') {
+    smoothScrollLockUntil = Date.now() + 700;
     el.timelinePane.scrollTo({ top: el.timelinePane.scrollHeight, behavior: 'smooth' });
   } else {
+    smoothScrollLockUntil = 0;
     el.timelinePane.scrollTop = el.timelinePane.scrollHeight;
   }
   lastTimelineScrollTop = el.timelinePane.scrollTop;
@@ -3936,11 +3971,12 @@ function refreshSettingsDetectionViews(cfg: UserConfig): void {
     active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT') &&
     el.modelsEditor.contains(active),
   );
+  const editingRawJson = active === el.rawJsonTextarea;
   renderProfileSelects(cfg);
   renderHarnessPresetSelect(cfg);
   if (!editingHarnesses) renderHarnessesEditor(cfg);
   if (!editingModels) renderModelsEditor(cfg);
-  syncRawJson();
+  if (!editingRawJson) syncRawJson();
 }
 
 async function loadSettings(options: { force?: boolean } = {}): Promise<void> {
@@ -4332,9 +4368,10 @@ function makeUsageRunRow(run: UsageWorkerRun, bordered: boolean): HTMLButtonElem
   const right = document.createElement('div');
   right.className = 'usage-metrics-inline mono';
 
-  const totalTok = run.usage
-    ? run.usage.total_tokens ?? ((run.usage.input_tokens ?? 0) + (run.usage.output_tokens ?? 0))
-    : 0;
+  const totalTok =
+    typeof run.total_tokens === 'number' && Number.isFinite(run.total_tokens)
+      ? Math.max(0, run.total_tokens)
+      : computeDisplayTotalTokens(run.usage, run.backend);
   if (totalTok > 0) {
     const tokEl = document.createElement('span');
     tokEl.className = 'usage-metric-strong';
@@ -4588,7 +4625,21 @@ async function loadUsageAnalytics(): Promise<void> {
   const data = await callAppTool<UsageAnalyticsResponse>('app_usage_analytics', {
     range: usageRange,
   });
-  if (seq !== usageLoadSeq || !data || !data.totals) return;
+  if (seq !== usageLoadSeq) return;
+  if (!data || !data.totals) {
+    lastUsageAnalytics = null;
+    el.usageKpiTokens.textContent = '—';
+    el.usageKpiTokensSub.textContent = 'Failed to load usage analytics';
+    el.usageKpiCache.textContent = '—';
+    el.usageKpiCacheSub.textContent = '—';
+    el.usageKpiTps.textContent = '—';
+    el.usageKpiTpsSub.textContent = '—';
+    el.usageKpiTtft.textContent = '—';
+    el.usageKpiTtftSub.textContent = '—';
+    el.usageContent.hidden = true;
+    el.usageEmpty.hidden = false;
+    return;
+  }
   renderUsageAnalytics(data);
 }
 

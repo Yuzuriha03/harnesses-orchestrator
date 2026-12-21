@@ -262,6 +262,78 @@ test("legacy history snapshots hydrate without first_token_at_ms and derive TTFT
   assert.equal(truncSummary.output_tps, 5);
 });
 
+test("beginNewAttempt resets per-attempt timing and preserves failed-attempt usage", () => {
+  let now = 10_000;
+  const manager = new JobManager({ now: () => now, env: {}, maxWorkers: 1 });
+  const job = manager.createJob({
+    prompt: "retry telemetry",
+    label: "retry",
+    backend: "pi",
+    harness_id: "pi",
+    model: "magpie/deepseek-flash",
+    reasoning_effort: null,
+    workdir: null,
+    worktree: null,
+  });
+  now = 11_000;
+  job.status = "running";
+  now = 11_400;
+  job.addEvent("message", "Message", "first attempt");
+  job.setUsage({
+    input_tokens: 100,
+    cache_read_tokens: 50,
+    output_tokens: 20,
+    total_tokens: 170,
+  });
+  assert.equal(job.run_started_at_ms, 11_000);
+  assert.equal(job.first_token_at_ms, 11_400);
+
+  now = 20_000;
+  job.beginNewAttempt(now);
+  assert.equal(job.run_started_at_ms, 20_000);
+  assert.equal(job.first_token_at_ms, null);
+  assert.deepEqual(job.usage, {
+    input_tokens: 100,
+    cache_read_tokens: 50,
+    output_tokens: 20,
+    total_tokens: 170,
+  });
+
+  now = 20_250;
+  job.markFirstToken();
+  assert.equal(job.first_token_at_ms, 20_250);
+  // Parser reports running totals for the current attempt: replace it rather
+  // than adding on top of itself, while retaining committed failed-attempt usage.
+  job.setUsage({
+    input_tokens: 10,
+    cache_read_tokens: 5,
+    output_tokens: 2,
+    total_tokens: 17,
+  });
+  job.setUsage({
+    input_tokens: 30,
+    cache_read_tokens: 15,
+    output_tokens: 7,
+    total_tokens: 52,
+  });
+  assert.deepEqual(job.usage, {
+    input_tokens: 130,
+    cache_read_tokens: 65,
+    output_tokens: 27,
+    total_tokens: 222,
+  });
+  const summary = job.summary();
+  assert.equal(summary.run_started_at_ms, 20_000);
+  assert.equal(summary.first_token_at_ms, 20_250);
+  assert.equal(summary.ttft_ms, 250);
+
+  // A further retry/failure commits the accumulated total without double-counting.
+  now = 30_000;
+  job.beginNewAttempt(now);
+  job.setUsage({ input_tokens: 5, output_tokens: 1, total_tokens: 6 });
+  assert.equal(job.usage?.total_tokens, 228);
+});
+
 test("historySnapshot persists run_started_at_ms and first_token_at_ms round-trip", () => {
   let now = 10_000;
   const manager = new JobManager({ now: () => now, env: {}, maxWorkers: 1 });
@@ -454,7 +526,10 @@ test("computeUsageAnalytics aggregates totals, by_model, by_conversation, and re
   assert.equal(conv1.last_activity_ms, now - 7_600);
   assert.equal(conv1.workers.length, 2);
   assert.equal(conv1.workers[0].job_id, "job-a");
+  assert.equal(conv1.workers[0].total_tokens, 1100);
+  assert.equal(conv1.workers[1].total_tokens, 500);
   const conv2 = analytics.by_conversation[1] as Record<string, any>;
+  assert.equal(conv2.workers[0].total_tokens, 1550);
   assert.equal(conv2.group_key, "conv:conv-2");
   assert.equal(conv2.exec_count, 0);
   assert.equal(conv2.advisor_count, 1);
@@ -469,6 +544,8 @@ test("computeUsageAnalytics aggregates totals, by_model, by_conversation, and re
   assert.equal(recentFirst.ttft_ms, 400);
   assert.equal(recentFirst.output_tps, 100);
   assert.equal(recentFirst.cache_hit_pct, 80);
+  assert.equal(recentFirst.total_tokens, 1100);
+  assert.equal((analytics.recent_runs[1] as Record<string, any>).total_tokens, 1550);
 
   // Conversation filter narrows all sections.
   const filtered = computeUsageAnalytics(jobs, {
@@ -536,7 +613,9 @@ test("app_usage_analytics is app-only and works via RPC", async () => {
     assert.equal(structured.by_model[0].key, "codex:gpt-5");
     assert.equal(structured.by_conversation[0].conversation_id, "conv-rpc");
     assert.equal(structured.by_conversation[0].workers[0].job_id, job.job_id);
+    assert.equal(structured.by_conversation[0].workers[0].total_tokens, 1100);
     assert.equal(structured.recent_runs[0].job_id, job.job_id);
+    assert.equal(structured.recent_runs[0].total_tokens, 1100);
 
     const filtered = await callTool(server, 2, "app_usage_analytics", {
       range: "all",

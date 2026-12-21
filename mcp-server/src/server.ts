@@ -2110,6 +2110,8 @@ export class OrchestratorServer {
     const config = this.configStore.save(args.config);
     this.pinnedMaxWorkers = false;
     this.syncSemaphore(config.maxWorkers);
+    this.probeCache = null;
+    this.discoveryCache = null;
     const structured: Record<string, unknown> = {
       ok: true,
       config,
@@ -2122,6 +2124,8 @@ export class OrchestratorServer {
     const config = this.configStore.reset();
     this.pinnedMaxWorkers = false;
     this.syncSemaphore(config.maxWorkers);
+    this.probeCache = null;
+    this.discoveryCache = null;
     const structured: Record<string, unknown> = {
       ok: true,
       config,
@@ -2143,9 +2147,20 @@ export class OrchestratorServer {
     void this.cachedDiscovery(false).catch(() => undefined);
   }
 
+  private settingsPathFingerprint(): string {
+    return JSON.stringify({
+      PATH: this.env.PATH ?? "",
+      Path: this.env.Path ?? "",
+      path: this.env.path ?? "",
+    });
+  }
+
   private cachedProbes(force: boolean): Promise<unknown[]> {
     const config = this.currentConfig();
-    const key = JSON.stringify(config.harnesses);
+    const key = JSON.stringify({
+      harnesses: config.harnesses,
+      path: this.settingsPathFingerprint(),
+    });
     const now = Date.now();
     const hit = this.probeCache;
     if (
@@ -2169,7 +2184,11 @@ export class OrchestratorServer {
 
   private cachedDiscovery(force: boolean): Promise<ModelDiscoveryResult> {
     const config = this.configStore.getConfig();
-    const key = JSON.stringify({ h: config.harnesses, m: config.models });
+    const key = JSON.stringify({
+      h: config.harnesses,
+      m: config.models,
+      path: this.settingsPathFingerprint(),
+    });
     const now = Date.now();
     const hit = this.discoveryCache;
     if (
