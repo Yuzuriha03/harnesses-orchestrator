@@ -1227,6 +1227,7 @@ function buildCollapsible(opts: CollapsibleOptions): HTMLElement {
     if (isOpen) {
       requestAnimationFrame(() => updateFadeMasks(content));
     }
+    requestAnimationFrame(() => syncScrollButtons());
   });
 
   wrap.append(trigger, content);
