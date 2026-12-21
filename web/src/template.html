@@ -397,6 +397,20 @@
 
                   <div class="pref-row">
                     <div class="pref-info">
+                      <label for="pol-delegation-mode" class="pref-label">Delegation mode</label>
+                      <span class="pref-desc">How aggressively non-exempt coding &amp; audit fixes route to workers</span>
+                    </div>
+                    <div class="pref-control">
+                      <select id="pol-delegation-mode" name="delegationMode">
+                        <option value="on-demand">On demand (User request &amp; active flows)</option>
+                        <option value="prefer-workers">Prefer workers (Multi-file &amp; substantive work)</option>
+                        <option value="strict-workers">Strict workers (All non-exempt backend &amp; test edits)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div class="pref-row">
+                    <div class="pref-info">
                       <label for="pol-review-mode" class="pref-label">Advisor reviews</label>
                       <span class="pref-desc">When the orchestrator requests an independent audit</span>
                     </div>

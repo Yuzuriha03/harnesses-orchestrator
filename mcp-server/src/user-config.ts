@@ -15,8 +15,16 @@ export type OutputMode = "text" | "jsonl";
 export type ModelRole = "execution" | "advisor" | "both";
 export type LegacyModelRole = "review";
 export type AdvisorReviewMode = "off" | "selective" | "always";
+export type DelegationMode = "on-demand" | "prefer-workers" | "strict-workers";
+
+export const DELEGATION_MODES: readonly DelegationMode[] = [
+  "on-demand",
+  "prefer-workers",
+  "strict-workers",
+];
 
 export interface DispatchPolicy {
+  delegationMode: DelegationMode;
   advisorReviewMode: AdvisorReviewMode;
   advisorDefaultEffort: string;
   advisorMaxProactiveEffort: string;
@@ -31,6 +39,7 @@ export interface DispatchPolicy {
 }
 
 export const DEFAULT_DISPATCH_POLICY: Readonly<DispatchPolicy> = {
+  delegationMode: "on-demand",
   advisorReviewMode: "selective",
   advisorDefaultEffort: "medium",
   advisorMaxProactiveEffort: "xhigh",
@@ -45,6 +54,7 @@ export const DEFAULT_DISPATCH_POLICY: Readonly<DispatchPolicy> = {
 
 export function defaultDispatchPolicy(): DispatchPolicy {
   return {
+    delegationMode: DEFAULT_DISPATCH_POLICY.delegationMode,
     advisorReviewMode: DEFAULT_DISPATCH_POLICY.advisorReviewMode,
     advisorDefaultEffort: DEFAULT_DISPATCH_POLICY.advisorDefaultEffort,
     advisorMaxProactiveEffort: DEFAULT_DISPATCH_POLICY.advisorMaxProactiveEffort,
@@ -414,6 +424,7 @@ function cloneModel(model: ModelProfile): ModelProfile {
 
 function cloneDispatchPolicy(policy: DispatchPolicy): DispatchPolicy {
   const copy: DispatchPolicy = {
+    delegationMode: policy.delegationMode,
     advisorReviewMode: policy.advisorReviewMode,
     advisorDefaultEffort: policy.advisorDefaultEffort,
     advisorMaxProactiveEffort: policy.advisorMaxProactiveEffort,
@@ -619,6 +630,7 @@ function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy
   rejectUnknownKeys(
     record,
     [
+      "delegationMode",
       "advisorReviewMode",
       "advisorDefaultEffort",
       "advisorMaxProactiveEffort",
@@ -634,6 +646,18 @@ function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy
     pathLabel,
   );
 
+  if (record.delegationMode !== undefined) {
+    if (
+      typeof record.delegationMode !== "string" ||
+      !DELEGATION_MODES.includes(record.delegationMode as DelegationMode)
+    ) {
+      schemaError(
+        `${pathLabel}.delegationMode`,
+        'expected one of: "on-demand", "prefer-workers", "strict-workers".',
+      );
+    }
+    policy.delegationMode = record.delegationMode as DelegationMode;
+  }
   if (record.advisorReviewMode !== undefined) {
     const mode = record.advisorReviewMode;
     if (mode !== "off" && mode !== "selective" && mode !== "always") {

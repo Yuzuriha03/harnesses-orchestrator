@@ -736,7 +736,7 @@ var TOOL_DEFINITIONS = [
       idempotentHint: true,
       openWorldHint: false
     },
-    description: "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supported/default/user-gated efforts), active default/fallback profiles, maxWorkers, and dispatch policy (runtime-enforced enableParallel & advisor effort limits, plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
+    description: "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supported/default/user-gated efforts), active default/fallback profiles, maxWorkers, and dispatch policy (delegationMode 'on-demand' | 'prefer-workers' | 'strict-workers', runtime-enforced enableParallel & advisor effort limits, plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
     inputSchema: {
       type: "object",
       properties: {}
@@ -14222,7 +14222,13 @@ import fs11 from "node:fs";
 import os7 from "node:os";
 import path13 from "node:path";
 import { randomUUID } from "node:crypto";
+var DELEGATION_MODES = [
+  "on-demand",
+  "prefer-workers",
+  "strict-workers"
+];
 var DEFAULT_DISPATCH_POLICY = {
+  delegationMode: "on-demand",
   advisorReviewMode: "selective",
   advisorDefaultEffort: "medium",
   advisorMaxProactiveEffort: "xhigh",
@@ -14236,6 +14242,7 @@ var DEFAULT_DISPATCH_POLICY = {
 };
 function defaultDispatchPolicy() {
   return {
+    delegationMode: DEFAULT_DISPATCH_POLICY.delegationMode,
     advisorReviewMode: DEFAULT_DISPATCH_POLICY.advisorReviewMode,
     advisorDefaultEffort: DEFAULT_DISPATCH_POLICY.advisorDefaultEffort,
     advisorMaxProactiveEffort: DEFAULT_DISPATCH_POLICY.advisorMaxProactiveEffort,
@@ -14543,6 +14550,7 @@ function cloneModel(model) {
 }
 function cloneDispatchPolicy(policy) {
   const copy = {
+    delegationMode: policy.delegationMode,
     advisorReviewMode: policy.advisorReviewMode,
     advisorDefaultEffort: policy.advisorDefaultEffort,
     advisorMaxProactiveEffort: policy.advisorMaxProactiveEffort,
@@ -14699,6 +14707,7 @@ function validateDispatchPolicy(raw, pathLabel) {
   rejectUnknownKeys(
     record,
     [
+      "delegationMode",
       "advisorReviewMode",
       "advisorDefaultEffort",
       "advisorMaxProactiveEffort",
@@ -14713,6 +14722,15 @@ function validateDispatchPolicy(raw, pathLabel) {
     ],
     pathLabel
   );
+  if (record.delegationMode !== void 0) {
+    if (typeof record.delegationMode !== "string" || !DELEGATION_MODES.includes(record.delegationMode)) {
+      schemaError(
+        `${pathLabel}.delegationMode`,
+        'expected one of: "on-demand", "prefer-workers", "strict-workers".'
+      );
+    }
+    policy.delegationMode = record.delegationMode;
+  }
   if (record.advisorReviewMode !== void 0) {
     const mode = record.advisorReviewMode;
     if (mode !== "off" && mode !== "selective" && mode !== "always") {

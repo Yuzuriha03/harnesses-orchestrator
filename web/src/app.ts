@@ -24,8 +24,10 @@ type HarnessType =
   | 'custom';
 type ModelRole = 'execution' | 'advisor' | 'both';
 type AdvisorReviewMode = 'off' | 'selective' | 'always';
+type DelegationMode = 'on-demand' | 'prefer-workers' | 'strict-workers';
 
 interface DispatchPolicy {
+  delegationMode?: DelegationMode;
   advisorReviewMode: AdvisorReviewMode;
   advisorDefaultEffort: string;
   advisorMaxProactiveEffort: string;
@@ -476,6 +478,7 @@ const el = {
   cfgFallbackExec: document.getElementById('cfg-fallback-exec') as HTMLSelectElement,
   cfgFallbackAdvisor: document.getElementById('cfg-fallback-advisor') as HTMLSelectElement,
   cfgPersistHistory: document.getElementById('cfg-persist-history') as HTMLInputElement,
+  polDelegationMode: document.getElementById('pol-delegation-mode') as HTMLSelectElement,
   polReviewMode: document.getElementById('pol-review-mode') as HTMLSelectElement,
   polAdvisorEffort: document.getElementById('pol-advisor-effort') as HTMLSelectElement,
   polAdvisorMaxEffort: document.getElementById('pol-advisor-max-effort') as HTMLSelectElement,
@@ -4382,6 +4385,7 @@ function renderSettings(cfg: UserConfig): void {
   el.cfgDefaultSandbox.value = cfg.defaultSandbox || 'workspace-write';
   el.cfgPersistHistory.checked = Boolean(cfg.persistHistory);
   const pol = cfg.policy || {
+    delegationMode: 'on-demand',
     advisorReviewMode: 'selective',
     advisorDefaultEffort: 'medium',
     advisorMaxProactiveEffort: 'xhigh',
@@ -4395,6 +4399,7 @@ function renderSettings(cfg: UserConfig): void {
     customNotes: '',
   };
   cfg.policy = pol;
+  el.polDelegationMode.value = pol.delegationMode || 'on-demand';
   el.polReviewMode.value = pol.advisorReviewMode;
   el.polAdvisorEffort.value = pol.advisorDefaultEffort;
   el.polAdvisorMaxEffort.value = pol.advisorMaxProactiveEffort;
@@ -6238,6 +6243,7 @@ el.settingsForm.addEventListener('submit', (e) => {
   currentConfig.fallbackAdvisorProfile = el.cfgFallbackAdvisor.value || undefined;
   currentConfig.persistHistory = el.cfgPersistHistory.checked;
   currentConfig.policy = {
+    delegationMode: (el.polDelegationMode.value as DelegationMode) || 'on-demand',
     advisorReviewMode: (el.polReviewMode.value as AdvisorReviewMode) || 'selective',
     advisorDefaultEffort: el.polAdvisorEffort.value || 'medium',
     advisorMaxProactiveEffort: el.polAdvisorMaxEffort.value || 'xhigh',

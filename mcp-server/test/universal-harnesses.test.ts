@@ -225,6 +225,7 @@ test("UserConfig generates defaults and returns independent clones", () => {
   assert.equal(config.defaultExecutionProfile, "codex-default");
   assert.equal(config.defaultAdvisorProfile, "claude-opus");
   assert.equal(config.persistHistory, true);
+  assert.equal(config.policy.delegationMode, "on-demand");
   assert.equal(config.policy.advisorReviewMode, "selective");
   assert.equal(config.policy.advisorDefaultEffort, "medium");
   assert.equal(config.policy.advisorMaxProactiveEffort, "xhigh");
@@ -359,6 +360,7 @@ test("legacy review role and defaultReviewProfile migrate to advisor", () => {
 test("DispatchPolicy defaults, strict validation, and save/reload via app_save_config", async () => {
   const base = defaultUserConfig({});
   assert.deepEqual(base.policy, {
+    delegationMode: "on-demand",
     advisorReviewMode: "selective",
     advisorDefaultEffort: "medium",
     advisorMaxProactiveEffort: "xhigh",
@@ -1616,6 +1618,7 @@ test("ListHarnesses lists enabled harnesses/models/defaults and never leaks env 
     assert.equal(structured.defaultExecutionProfile, "codex-default");
     assert.equal(structured.defaultAdvisorProfile, "claude-opus");
     assert.equal(structured.defaultSandbox, "workspace-write");
+    assert.equal(structured.policy.delegationMode, "on-demand");
     assert.equal(structured.policy.advisorReviewMode, "selective");
     assert.equal(structured.policy.advisorDefaultEffort, "medium");
     assert.equal(structured.policy.advisorMaxProactiveEffort, "xhigh");

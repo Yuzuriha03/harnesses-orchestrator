@@ -26,7 +26,7 @@
   - **Orchestrator（编排总控）** = Antigravity 主代理（始终负责拆解边界、验收 diff 与测试，并按实时策略调度）。
   - **执行模型（`role: "execution"`）**：由用户指定的编码主力（默认 `sandbox: "workspace-write"`），负责功能实现、排错、单测、脚本与多路并发执行。
   - **顾问模型（`role: "advisor"`）**：由用户指定的高阶顾问（默认 `sandbox: "read-only"`），负责独立代码审查、架构咨询与跨模块疑难升级。
-  - **可视化调度策略（Dispatch Policy）**：在 **Workers Monitor → Settings** 或 `config.json` 中随时调整顾问审查频率（`off` / `selective` / `always`）、顾问默认/主动最高思考深度、仅限用户指令档位（`max`/`ultra`/`persistent`）、失败最大重试次数、并发开关、本地直出例外（前端 / 纯文字 / 琐碎改动）以及自定义调度备注，保存即热生效，且支持一键 **Probe CLIs** 探测本机各 CLI 安装与版本状态。
+  - **可视化调度策略（Dispatch Policy）**：在 **Workers Monitor → Settings** 或 `config.json` 中随时调整外派模式（`delegationMode`：`on-demand` 按需 / `prefer-workers` 优先外派 / `strict-workers` 严格外派）、顾问审查频率（`off` / `selective` / `always`）、顾问默认/主动最高思考深度、仅限用户指令档位（`max`/`ultra`/`persistent`）、失败最大重试次数、并发开关、本地直出例外（前端 / 纯文字 / 琐碎改动）以及自定义调度备注，保存即热生效，且支持一键 **Probe CLIs** 探测本机各 CLI 安装与版本状态。
 - **实时流式侧栏 — Workers Monitor（MCP App）**：
   - 在 Antigravity 右侧辅助栏（`aux_pane`）或左侧栏（`global`）实时监控最多 **10+ 路并发 Worker**；
   - 支持关键词搜索、状态筛选、**同会话/插话链路聚合分组**、事件类型开关（`Thinking` / `Tools` / `Messages` / `Errors`）、**运行中实时插话（Steer live）与可视化排队管理（行内编辑、上下调序、单条删除、清空队列与热驻留打断纠偏）**、**协议传输标记**、**静默卡死与自动降级标记**、**Token 用量统计**（输入 / 输出 / 思考 token）、一键**复制 Session ID / 复制输出 / 导出 Markdown**、**发送到对话（Send to Chat）**、**Worktree Diff、预检防冲突一键合入与清理**、终止进程树，以及跨重启的**历史任务持久化**。

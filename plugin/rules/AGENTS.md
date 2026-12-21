@@ -1,10 +1,14 @@
 # Harnesses Orchestrator Guidelines
 
-When the user asks to delegate work to external coding CLIs, run parallel workers, or request an independent second-opinion review, coordinate configured worker roles via `harnesses-orchestrator_run` (`StartTask`, `WaitTasks`, `CheckTasks`, `SteerTask`, `CancelTask`, `RunTask`, `ResumeTask`, `ListHarnesses`, `OpenMonitor`). Always respect the user's explicit instructions and local workspace rules first.
+Coordinate configured external CLI worker roles via `harnesses-orchestrator_run` (`StartTask`, `WaitTasks`, `CheckTasks`, `SteerTask`, `CancelTask`, `RunTask`, `ResumeTask`, `ListHarnesses`, `OpenMonitor`) according to the user's live `policy`. Always respect the user's explicit instructions and local workspace rules first.
 
-1. **Discover Live Configuration First**:
-   - Call `ListHarnesses` before delegating to inspect enabled harnesses, configured models, `defaultSandbox`, `maxWorkers`, and the user's live `policy` (`advisorReviewMode`, `advisorDefaultEffort`, `advisorMaxProactiveEffort`, `advisorUserGatedEfforts`, `executionMaxRetries`, `advisorMaxRetries`, `skipFrontend`, `skipPureText`, `skipTrivial`, `enableParallel`, `customNotes`).
-   - Honor every `policy` flag and `customNotes` entry. Keep frontend/UI edits, pure text/documentation, and trivial single-line edits local when `skipFrontend`, `skipPureText`, or `skipTrivial` is `true`.
+1. **Discover Live Configuration & Delegation Mode First**:
+   - Call `ListHarnesses` before editing or delegating to inspect enabled harnesses, configured models, `defaultSandbox`, `maxWorkers`, and the user's live `policy` (`delegationMode`, `advisorReviewMode`, `advisorDefaultEffort`, `advisorMaxProactiveEffort`, `advisorUserGatedEfforts`, `executionMaxRetries`, `advisorMaxRetries`, `skipFrontend`, `skipPureText`, `skipTrivial`, `enableParallel`, `customNotes`).
+   - Honor `policy.delegationMode` and every `customNotes` entry:
+     - `"on-demand"` (default): delegate when the user asks for external coding CLIs, parallel workers, or second-opinion reviews, or when continuing rework inside an already-orchestrated task.
+     - `"prefer-workers"`: proactively delegate multi-file or substantive coding, refactoring, debugging, and test work to `role: "execution"` workers while keeping local exemptions local.
+     - `"strict-workers"`: delegate **all** non-exempt backend, script, and test edits to `role: "execution"` workers — never modify non-exempt backend/test files directly in the Orchestrator.
+   - Local exemptions apply across all modes: keep frontend/UI edits (`skipFrontend`), pure text/documentation (`skipPureText`), and truly trivial Q&A or 1–5 line single-spot tweaks (`skipTrivial` — never multi-file or 10+ line logic changes) local when enabled.
 
 2. **Safe Sandbox Defaults (Least Privilege)**:
    - Use **`sandbox: "read-only"`** for read-only analysis, audits, and Advisor reviews (`role: "advisor"` defaults to `"read-only"`).
@@ -21,8 +25,9 @@ When the user asks to delegate work to external coding CLIs, run parallel worker
    - Use `CheckTasks(..., tail_events: 8)` before deciding to `SteerTask` (`mode: "steer"` for live mid-turn injection / front-of-queue, `"followup"` to append to the queue, `"interrupt"` to abort the active turn and redirect immediately, or `"edit_followup"` / `"remove_followup"` / `"replace_queue"` / `"clear_queue"` to edit queued follow-ups) or `CancelTask`.
    - Use `OpenMonitor` when the user wants to inspect live worker streams, usage analytics, or Settings.
 
-4. **Verification & Independent Advisor Review (`role: "advisor"`)**:
+4. **Verification, Warm-Session Rework (`ResumeTask`) & Independent Advisor Review (`role: "advisor"`)**:
    - After delegated edits finish, verify diffs and run relevant tests directly before reporting completion.
+   - **Warm-Session Rework Loop**: When test runs or an Advisor review surface non-trivial (`!skipTrivial`, >5 lines, or multi-spot) backend or test fixes on work produced by an Execution Worker, **prefer `ResumeTask` with that Execution Worker's `session_id`** (reusing its warm `LiveSessionPool` process and loaded codebase context with zero cold-start) instead of editing those backend/test files directly in the Orchestrator or cold-starting a fresh worker.
    - Follow `policy.advisorReviewMode`: `"off"` (only on explicit user request), `"selective"` (only on explicit request, high-risk/cross-module changes, or repeated failures), or `"always"` (after non-trivial implementation tasks).
    - Respect `policy.advisorDefaultEffort`, `policy.advisorMaxProactiveEffort`, and `policy.advisorUserGatedEfforts` (set `allow_user_gated_effort: true` only when the user explicitly requests a gated effort).
    - If an Advisor call fails, report the failure reason transparently to the user instead of silently swallowing it.
