@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type {
   BidirectionalSpec,
+  FallbackCandidate,
   OutputMode,
   PreparedRun,
   PromptMode,
@@ -212,6 +213,45 @@ export function resolveContextFiles(
   return { relativePaths, header };
 }
 
+function resolveFallbackTarget(params: {
+  config: UserConfig;
+  role: "execution" | "advisor" | undefined;
+  currentHarness: HarnessConfig;
+  currentModel: string;
+}): { profile: ModelProfile; harness: HarnessConfig } | null {
+  const { config, role, currentHarness, currentModel } = params;
+  const rawFallbackId =
+    role === "advisor"
+      ? config.fallbackAdvisorProfile
+      : config.fallbackExecutionProfile;
+  const fallbackId = rawFallbackId?.trim();
+  if (!fallbackId) return null;
+  const fbProfile = config.models.find((profile) => profile.id === fallbackId);
+  if (!fbProfile) return null;
+  const fbHarness = config.harnesses[fbProfile.harness];
+  if (!fbHarness || !fbHarness.enabled) return null;
+  if (
+    fbHarness.id === currentHarness.id &&
+    fbProfile.model === currentModel
+  ) {
+    return null;
+  }
+  return { profile: fbProfile, harness: fbHarness };
+}
+
+function toFallbackCandidate(target: {
+  profile: ModelProfile;
+  harness: HarnessConfig;
+}): FallbackCandidate {
+  const candidate: FallbackCandidate = {
+    profile_id: target.profile.id,
+    harness_id: target.harness.id,
+    model: target.profile.model,
+  };
+  if (target.profile.label) candidate.label = target.profile.label;
+  return candidate;
+}
+
 function buildFallbackPrep(params: {
   config: UserConfig;
   env: NodeJS.ProcessEnv;
@@ -238,10 +278,12 @@ function buildFallbackPrep(params: {
     prompt,
     contextFiles,
   } = params;
-  const rawFallbackId =
-    role === "advisor"
-      ? config.fallbackAdvisorProfile
-      : config.fallbackExecutionProfile;
+  // Default (autoFallback: false): never auto-switch models inside a job. The
+  // Orchestrator decides whether to retry the primary model or dispatch the
+  // fallback profile using fallbackCandidate metadata instead.
+  if (config.policy?.autoFallback !== true) {
+    return undefined;
+  }
   // Honor executionMaxRetries / advisorMaxRetries: 0 disables automatic retries & fallback.
   const maxRetriesForRole =
     role === "advisor"
@@ -250,18 +292,14 @@ function buildFallbackPrep(params: {
   if (maxRetriesForRole <= 0) {
     return undefined;
   }
-  const fallbackId = rawFallbackId?.trim();
-  if (!fallbackId) return undefined;
-  const fbProfile = config.models.find((profile) => profile.id === fallbackId);
-  if (!fbProfile) return undefined;
-  const fbHarness = config.harnesses[fbProfile.harness];
-  if (!fbHarness || !fbHarness.enabled) return undefined;
-  if (
-    fbHarness.id === currentHarness.id &&
-    fbProfile.model === currentModel
-  ) {
-    return undefined;
-  }
+  const target = resolveFallbackTarget({
+    config,
+    role,
+    currentHarness,
+    currentModel,
+  });
+  if (!target) return undefined;
+  const fbProfile = target.profile;
   const requestedWorktree = args.worktree === true;
   return (existingWorktree?: string | null) => {
     // Never fall back into the main workspace when worktree isolation was
@@ -1146,6 +1184,18 @@ export function prepareExec(
             : (config.policy?.executionMaxRetries ?? 1),
         ),
       );
+  const fallbackTarget =
+    internal.fromFallback === true
+      ? null
+      : resolveFallbackTarget({
+          config,
+          role,
+          currentHarness: harness,
+          currentModel: model,
+        });
+  const fallbackCandidate = fallbackTarget
+    ? toFallbackCandidate(fallbackTarget)
+    : null;
   const fallbackPrep = internal.fromFallback
     ? undefined
     : buildFallbackPrep({
@@ -1191,6 +1241,7 @@ export function prepareExec(
       ? { contextFiles: context.relativePaths }
       : {}),
     ...(fallbackPrep ? { fallbackPrep } : {}),
+    ...(fallbackCandidate ? { fallbackCandidate } : {}),
   } as const;
 
   switch (harness.type) {

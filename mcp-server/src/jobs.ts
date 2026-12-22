@@ -3,6 +3,7 @@ import type { ChildProcess } from "node:child_process";
 import type {
   Backend,
   EventKind,
+  FallbackCandidate,
   JobDetail,
   JobStatus,
   JobSummary,
@@ -74,6 +75,28 @@ function makeFollowupView(
     label: item.label ?? null,
     requested_at_ms: item.requested_at_ms,
   };
+}
+
+export function isNonRetryableWorkerError(
+  error: string | null | undefined,
+): boolean {
+  if (!error) return false;
+  const text = error.toLowerCase();
+  return [
+    /cyber_policy/,
+    /invalid_prompt/,
+    /safety filter/,
+    /\bhttp\s*(400|401|403|404)\b/,
+    /\bstatus\s*(400|401|403|404)\b/,
+    /knows no model/,
+    /model not found/,
+    /does not support sandbox/,
+    /full-access mode .* is disabled/,
+    /\bunauthorized\b/,
+    /\bforbidden\b/,
+    /authentication failed/,
+    /invalid api key/,
+  ].some((pattern) => pattern.test(text));
 }
 
 export function isTerminalStatus(status: JobStatus): boolean {
@@ -156,6 +179,7 @@ export interface JobParams {
   conversation_title?: string | null;
   role?: "execution" | "advisor" | null;
   agent_name?: string | null;
+  fallbackCandidate?: FallbackCandidate | null;
   onSession?: (sessionId: string) => void;
   onActivity?: () => void;
 }
@@ -194,6 +218,7 @@ export class Job implements StreamSink {
   last_event_at_ms: number;
   fallback_used = false;
   fallback_from: string | null = null;
+  fallbackCandidate: FallbackCandidate | null = null;
   context_files?: string[];
   conversation_id: string | null = null;
   conversation_title: string | null = null;
@@ -244,6 +269,7 @@ export class Job implements StreamSink {
     this.conversation_title = params.conversation_title?.trim() || null;
     this.role = params.role ?? null;
     this.agent_name = params.agent_name?.trim() || null;
+    this.fallbackCandidate = params.fallbackCandidate ?? null;
     this.from_history = params.from_history === true;
     this.originSandbox = params.originSandbox;
     this.effectiveSandbox = params.effectiveSandbox;
@@ -518,6 +544,7 @@ export class Job implements StreamSink {
       steered_from_job_id: this.steered_from_job_id,
       fallback_used: this.fallback_used,
       fallback_from: this.fallback_from,
+      fallback_candidate: this.fallbackCandidate ?? null,
       conversation_id: this.conversation_id,
       conversation_title: this.conversation_title,
       role: this.role,
@@ -718,6 +745,7 @@ export interface CreateJobParams {
   conversation_title?: string | null;
   role?: "execution" | "advisor" | null;
   agent_name?: string | null;
+  fallbackCandidate?: FallbackCandidate | null;
 }
 
 export type CreateJobInput = CreateJobParams;
@@ -1047,6 +1075,7 @@ export class JobManager {
       conversation_title: params.conversation_title ?? null,
       role: params.role ?? null,
       agent_name: params.agent_name ?? null,
+      fallbackCandidate: params.fallbackCandidate ?? null,
       onSession: (sessionId) => {
         this.sessions.set(sessionId, {
           backend: job.backend,
@@ -1284,6 +1313,15 @@ export class JobManager {
             await waitForChildExit(job.child, 3000);
           }
           if (job.cancelled || this.shuttingDown) return;
+
+          const autoFallbackAvailable =
+            !job.fallback_used && Boolean(prep.fallbackPrep);
+          if (
+            isNonRetryableWorkerError(outcome.error) &&
+            !autoFallbackAvailable
+          ) {
+            break;
+          }
 
           if (!job.fallback_used && prep.fallbackPrep) {
             let nextPrep: PreparedRun | null = null;

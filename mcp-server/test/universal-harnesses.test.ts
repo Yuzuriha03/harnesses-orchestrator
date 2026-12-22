@@ -367,6 +367,7 @@ test("DispatchPolicy defaults, strict validation, and save/reload via app_save_c
     advisorUserGatedEfforts: ["max", "ultra", "persistent"],
     executionMaxRetries: 1,
     advisorMaxRetries: 1,
+    autoFallback: false,
     skipFrontend: true,
     skipPureText: true,
     skipTrivial: true,
@@ -394,6 +395,7 @@ test("DispatchPolicy defaults, strict validation, and save/reload via app_save_c
     "persistent",
   ]);
   assert.equal(partial.policy.advisorMaxRetries, 3);
+  assert.equal(partial.policy.autoFallback, false);
   assert.equal(partial.policy.skipFrontend, true);
   assert.equal(partial.policy.skipPureText, true);
   assert.equal(partial.policy.skipTrivial, true);

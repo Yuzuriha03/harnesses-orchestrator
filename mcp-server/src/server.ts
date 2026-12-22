@@ -192,6 +192,11 @@ function formatJobBlock(job: Job): string {
   if (job.status === "error" || job.status === "cancelled") {
     if (job.error) lines.push(`Error: ${job.error}`);
   }
+  if (job.status === "error" && !job.fallback_used && job.fallbackCandidate) {
+    lines.push(
+      `[fallback_candidate: ${job.fallbackCandidate.profile_id} (${job.fallbackCandidate.harness_id} · ${job.fallbackCandidate.model})]`,
+    );
+  }
   if (job.session_id) lines.push(`[session_id: ${job.session_id}]`);
   if (job.worktree) lines.push(`[worktree: ${job.worktree}]`);
   return lines.join("\n");
@@ -1304,6 +1309,7 @@ export class OrchestratorServer {
         conversation_title: meta.conversation_title ?? null,
         role: meta.role ?? null,
         agent_name: agentName,
+        fallbackCandidate: prep.fallbackCandidate ?? null,
       },
       options?.protectJobIds ? { protectJobIds: options.protectJobIds } : undefined,
     );

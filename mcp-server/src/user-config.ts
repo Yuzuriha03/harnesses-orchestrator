@@ -31,6 +31,7 @@ export interface DispatchPolicy {
   advisorUserGatedEfforts: string[];
   executionMaxRetries: number;
   advisorMaxRetries: number;
+  autoFallback: boolean;
   skipFrontend: boolean;
   skipPureText: boolean;
   skipTrivial: boolean;
@@ -46,6 +47,7 @@ export const DEFAULT_DISPATCH_POLICY: Readonly<DispatchPolicy> = {
   advisorUserGatedEfforts: ["max", "ultra", "persistent"],
   executionMaxRetries: 1,
   advisorMaxRetries: 1,
+  autoFallback: false,
   skipFrontend: true,
   skipPureText: true,
   skipTrivial: true,
@@ -63,6 +65,7 @@ export function defaultDispatchPolicy(): DispatchPolicy {
     ],
     executionMaxRetries: DEFAULT_DISPATCH_POLICY.executionMaxRetries,
     advisorMaxRetries: DEFAULT_DISPATCH_POLICY.advisorMaxRetries,
+    autoFallback: DEFAULT_DISPATCH_POLICY.autoFallback,
     skipFrontend: DEFAULT_DISPATCH_POLICY.skipFrontend,
     skipPureText: DEFAULT_DISPATCH_POLICY.skipPureText,
     skipTrivial: DEFAULT_DISPATCH_POLICY.skipTrivial,
@@ -435,6 +438,7 @@ function cloneDispatchPolicy(policy: DispatchPolicy): DispatchPolicy {
     advisorUserGatedEfforts: [...policy.advisorUserGatedEfforts],
     executionMaxRetries: policy.executionMaxRetries,
     advisorMaxRetries: policy.advisorMaxRetries,
+    autoFallback: policy.autoFallback,
     skipFrontend: policy.skipFrontend,
     skipPureText: policy.skipPureText,
     skipTrivial: policy.skipTrivial,
@@ -641,6 +645,7 @@ function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy
       "advisorUserGatedEfforts",
       "executionMaxRetries",
       "advisorMaxRetries",
+      "autoFallback",
       "skipFrontend",
       "skipPureText",
       "skipTrivial",
@@ -724,7 +729,12 @@ function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy
   retryField("executionMaxRetries");
   retryField("advisorMaxRetries");
   const booleanField = (
-    key: "skipFrontend" | "skipPureText" | "skipTrivial" | "enableParallel",
+    key:
+      | "skipFrontend"
+      | "skipPureText"
+      | "skipTrivial"
+      | "enableParallel"
+      | "autoFallback",
   ): void => {
     const value = record[key];
     if (value === undefined) return;
@@ -733,6 +743,7 @@ function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy
     }
     policy[key] = value;
   };
+  booleanField("autoFallback");
   booleanField("skipFrontend");
   booleanField("skipPureText");
   booleanField("skipTrivial");

@@ -5,7 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { OrchestratorServer } from "../src/server.ts";
-import { JobManager, type Job } from "../src/jobs.ts";
+import {
+  isNonRetryableWorkerError,
+  JobManager,
+  type Job,
+} from "../src/jobs.ts";
 import { runPreparedJob } from "../src/runner.ts";
 import {
   MAX_CONTEXT_FILES,
@@ -746,6 +750,7 @@ test("UserConfig validates fallback profiles, strips legacy timeout keys, and Li
     assert.equal(structured.defaultIdleTimeoutSeconds, undefined);
     assert.equal(structured.fallbackExecutionProfile, "claude-sonnet");
     assert.equal(structured.fallbackAdvisorProfile, "claude-opus");
+    assert.equal(structured.policy.autoFallback, false);
   } finally {
     server.shutdown();
     cleanupPaths(dir);
@@ -883,6 +888,7 @@ process.stdout.write("fallback success\\n");
 process.exit(0);
 `,
     configure: (config) => {
+      config.policy.autoFallback = true;
       config.fallbackExecutionProfile = "fallback-model";
     },
   });
@@ -953,6 +959,7 @@ process.stderr.write("fallback failed too\\n");
 process.exit(3);
 `,
     configure: (config) => {
+      config.policy.autoFallback = true;
       config.fallbackExecutionProfile = "fallback-model";
       config.fallbackAdvisorProfile = "fallback-model";
     },
@@ -1010,6 +1017,7 @@ process.stdout.write("should not run\\n");
 process.exit(0);
 `,
     configure: (config) => {
+      config.policy.autoFallback = true;
       config.fallbackExecutionProfile = "fallback-model";
     },
   });
@@ -1058,6 +1066,7 @@ process.stdout.write("should not run\\n");
 process.exit(0);
 `,
     configure: (config) => {
+      config.policy.autoFallback = true;
       config.fallbackExecutionProfile = "fallback-model";
     },
   });
@@ -1112,6 +1121,7 @@ process.stdout.write("worktree fallback success\\n");
 process.exit(0);
 `,
     configure: (config) => {
+      config.policy.autoFallback = true;
       config.fallbackExecutionProfile = "fallback-model";
     },
   });
@@ -1225,6 +1235,7 @@ test("fallback worktree targeting passes job.worktree to codex -C and dsh --add-
       ];
       config.defaultExecutionProfile = "primary-model";
       config.defaultAdvisorProfile = "fallback-model";
+      config.policy.autoFallback = true;
       config.fallbackExecutionProfile = "fallback-model";
       return validateUserConfig(config);
     };
@@ -1390,6 +1401,7 @@ test("prepareExec prepends the context header and stores contextFiles without do
       primaryScript: "process.exit(2);\n",
       fallbackScript: "process.stdout.write('ok\\n');\n",
       configure: (config) => {
+        config.policy.autoFallback = true;
         config.fallbackExecutionProfile = "fallback-model";
       },
     });
@@ -1526,6 +1538,7 @@ process.stdin.on("end", () => {
 });
 `,
     configure: (config) => {
+      config.policy.autoFallback = true;
       config.fallbackExecutionProfile = "fallback-model";
     },
   });
@@ -1556,6 +1569,215 @@ process.stdin.on("end", () => {
     assert.match(finalOutput, /- notes\.txt \(13 B\)/);
     assert.match(finalOutput, /fallback context task/);
     assert.deepEqual(job.detail().context_files, ["notes.txt"]);
+  } finally {
+    await server.shutdownAndWait(2500);
+    setup.cleanup();
+  }
+});
+
+
+// ---------------------------------------------------------------------------
+// Fallback policy default: autoFallback=false returns control to Orchestrator
+// ---------------------------------------------------------------------------
+
+test("policy.autoFallback defaults to false and validates booleans", () => {
+  const base = defaultUserConfig({});
+  assert.equal(base.policy.autoFallback, false);
+
+  const raw = JSON.parse(JSON.stringify(base));
+  delete raw.policy.autoFallback;
+  const normalized = validateUserConfig(raw);
+  assert.equal(normalized.policy.autoFallback, false);
+
+  const enabled = validateUserConfig({
+    ...raw,
+    policy: { ...raw.policy, autoFallback: true },
+  });
+  assert.equal(enabled.policy.autoFallback, true);
+
+  assert.throws(
+    () =>
+      validateUserConfig({
+        ...raw,
+        policy: { ...raw.policy, autoFallback: "yes" },
+      }),
+    /policy\.autoFallback.*expected a boolean/,
+  );
+});
+
+test("default autoFallback=false exposes fallbackCandidate but never attaches fallbackPrep", () => {
+  const setup = setupFallbackEnv({
+    primaryScript: "process.exit(2);\n",
+    fallbackScript: "process.stdout.write('ok\\n');\n",
+    configure: (config) => {
+      config.fallbackExecutionProfile = "fallback-model";
+    },
+  });
+  try {
+    const prep = prepareExec(
+      {
+        prompt: "default fallback policy",
+        model: "primary-model",
+        workdir: setup.dir,
+      },
+      setup.env,
+      setup.config,
+    );
+    assert.equal(prep.fallbackPrep, undefined);
+    assert.deepEqual(prep.fallbackCandidate, {
+      profile_id: "fallback-model",
+      harness_id: "fallback-custom",
+      model: "fallback-model-slug",
+      label: "Fallback Model",
+    });
+  } finally {
+    setup.cleanup();
+  }
+});
+
+test("default autoFallback=false returns primary failure with fallback_candidate instead of switching models", async () => {
+  const setup = setupFallbackEnv({
+    primaryScript: `
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify("__LOG__")}, "primary\\n");
+process.stderr.write("primary exploded\\n");
+process.exit(2);
+`,
+    fallbackScript: `
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify("__LOG__")}, "fallback\\n");
+process.stdout.write("fallback success\\n");
+process.exit(0);
+`,
+    configure: (config) => {
+      config.fallbackExecutionProfile = "fallback-model";
+    },
+  });
+  const server = new OrchestratorServer({
+    env: setup.env,
+    disableHistory: true,
+  });
+  try {
+    const result = await callTool(server, 1, "RunTask", {
+      prompt: "fail without auto fallback",
+      model: "primary-model",
+      workdir: setup.dir,
+    });
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent.status, "error");
+    const jobId = result.structuredContent.job_id as string;
+    const job = server.manager.get(jobId);
+    assert.ok(job);
+    assert.equal(job.status, "error");
+    assert.equal(job.fallback_used, false);
+    assert.equal(job.fallback_from, null);
+    assert.equal(job.harness_id, "primary-custom");
+    assert.equal(job.model, "primary-model-slug");
+    assert.deepEqual(job.summary().fallback_candidate, {
+      profile_id: "fallback-model",
+      harness_id: "fallback-custom",
+      model: "fallback-model-slug",
+      label: "Fallback Model",
+    });
+    const hint =
+      "[fallback_candidate: fallback-model (fallback-custom · fallback-model-slug)]";
+    assert.ok(String(result.content?.[0]?.text).includes(hint));
+    assert.ok(
+      readLogLines(setup.logPath).every((line) => line === "primary"),
+      "primary failures must never silently invoke the fallback profile",
+    );
+
+    const waited = await callTool(server, 2, "WaitTasks", {
+      job_ids: [jobId],
+      timeout_seconds: 5,
+    });
+    assert.ok(String(waited.content?.[0]?.text).includes(hint));
+    const waitedJob = waited.structuredContent.jobs.find(
+      (entry: Record<string, any>) => entry.job_id === jobId,
+    );
+    assert.deepEqual(waitedJob.fallback_candidate, job.summary().fallback_candidate);
+  } finally {
+    await server.shutdownAndWait(2500);
+    setup.cleanup();
+  }
+});
+
+test("deterministic worker errors fail fast with zero blind retries and return fallback_candidate", async () => {
+  assert.equal(isNonRetryableWorkerError("HTTP 403, cyber_policy"), true);
+  assert.equal(isNonRetryableWorkerError("invalid_prompt: rejected"), true);
+  assert.equal(isNonRetryableWorkerError("Provider knows no model foo"), true);
+  assert.equal(isNonRetryableWorkerError("transient 429 rate limit"), false);
+
+  const setup = setupFallbackEnv({
+    primaryScript: `
+const fs = require("node:fs");
+let input = "";
+process.stdin.on("data", (chunk) => { input += chunk.toString("utf8"); });
+process.stdin.on("end", () => {
+  fs.appendFileSync(${JSON.stringify("__LOG__")}, "primary\\n");
+  if (input.includes("INVALID")) {
+    process.stderr.write("invalid_prompt: prompt rejected\\n");
+  } else if (input.includes("MODEL")) {
+    process.stderr.write("Provider knows no model foo\\n");
+  } else {
+    process.stderr.write("HTTP 403, cyber_policy violation\\n");
+  }
+  process.exit(1);
+});
+`,
+    fallbackScript: `
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify("__LOG__")}, "fallback\\n");
+process.stdout.write("fallback success\\n");
+process.exit(0);
+`,
+    configure: (config) => {
+      config.fallbackExecutionProfile = "fallback-model";
+      config.fallbackAdvisorProfile = "fallback-model";
+      config.policy.executionMaxRetries = 3;
+      config.policy.advisorMaxRetries = 3;
+    },
+  });
+  const server = new OrchestratorServer({
+    env: setup.env,
+    disableHistory: true,
+  });
+  try {
+    const cases = [
+      {
+        args: { prompt: "trigger policy error", model: "primary-model", workdir: setup.dir },
+        pattern: /HTTP 403, cyber_policy/,
+      },
+      {
+        args: { prompt: "INVALID prompt", model: "primary-model", workdir: setup.dir },
+        pattern: /invalid_prompt/,
+      },
+      {
+        args: {
+          prompt: "MODEL lookup",
+          role: "advisor",
+          model: "primary-model",
+          workdir: setup.dir,
+        },
+        pattern: /knows no model/,
+      },
+    ];
+    for (let index = 0; index < cases.length; index += 1) {
+      const testCase = cases[index]!;
+      const result = await callTool(server, index + 1, "RunTask", testCase.args);
+      assert.equal(result.isError, true);
+      const job = server.manager.get(result.structuredContent.job_id as string);
+      assert.ok(job);
+      assert.match(String(job.error), testCase.pattern);
+      assert.equal(job.fallback_used, false);
+      assert.equal(job.summary().fallback_candidate?.profile_id, "fallback-model");
+      assert.equal(
+        readLogLines(setup.logPath).length,
+        index + 1,
+        "deterministic errors must not trigger blind same-model retries",
+      );
+    }
+    assert.ok(!readLogLines(setup.logPath).includes("fallback"));
   } finally {
     await server.shutdownAndWait(2500);
     setup.cleanup();

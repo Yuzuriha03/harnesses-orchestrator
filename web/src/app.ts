@@ -34,6 +34,7 @@ interface DispatchPolicy {
   advisorUserGatedEfforts: string[];
   executionMaxRetries: number;
   advisorMaxRetries: number;
+  autoFallback?: boolean;
   skipFrontend: boolean;
   skipPureText: boolean;
   skipTrivial: boolean;
@@ -488,6 +489,7 @@ const el = {
   polGatedEfforts: document.getElementById('pol-gated-efforts') as HTMLInputElement,
   polExecRetries: document.getElementById('pol-exec-retries') as HTMLInputElement,
   polAdvisorRetries: document.getElementById('pol-advisor-retries') as HTMLInputElement,
+  polAutoFallback: document.getElementById('pol-auto-fallback') as HTMLInputElement,
   polParallel: document.getElementById('pol-parallel') as HTMLInputElement,
   polSkipFrontend: document.getElementById('pol-skip-frontend') as HTMLInputElement,
   polSkipText: document.getElementById('pol-skip-text') as HTMLInputElement,
@@ -4470,6 +4472,7 @@ function renderSettings(cfg: UserConfig): void {
     advisorUserGatedEfforts: ['max', 'ultra', 'persistent'],
     executionMaxRetries: 1,
     advisorMaxRetries: 1,
+    autoFallback: false,
     skipFrontend: true,
     skipPureText: true,
     skipTrivial: true,
@@ -4484,6 +4487,7 @@ function renderSettings(cfg: UserConfig): void {
   el.polGatedEfforts.value = (pol.advisorUserGatedEfforts || []).join(', ');
   el.polExecRetries.value = String(pol.executionMaxRetries ?? 1);
   el.polAdvisorRetries.value = String(pol.advisorMaxRetries ?? 1);
+  el.polAutoFallback.checked = Boolean(pol.autoFallback);
   el.polParallel.checked = Boolean(pol.enableParallel);
   el.polSkipFrontend.checked = Boolean(pol.skipFrontend);
   el.polSkipText.checked = Boolean(pol.skipPureText);
@@ -6437,6 +6441,7 @@ el.settingsForm.addEventListener('submit', (e) => {
     advisorUserGatedEfforts: parseCsv(el.polGatedEfforts.value),
     executionMaxRetries: Math.max(0, Math.min(3, Number(el.polExecRetries.value) || 0)),
     advisorMaxRetries: Math.max(0, Math.min(3, Number(el.polAdvisorRetries.value) || 0)),
+    autoFallback: el.polAutoFallback.checked,
     enableParallel: el.polParallel.checked,
     skipFrontend: el.polSkipFrontend.checked,
     skipPureText: el.polSkipText.checked,

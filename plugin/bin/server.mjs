@@ -736,7 +736,7 @@ var TOOL_DEFINITIONS = [
       idempotentHint: true,
       openWorldHint: false
     },
-    description: "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supported/default/user-gated efforts), active default/fallback profiles, maxWorkers, and dispatch policy (delegationMode 'on-demand' | 'prefer-workers' | 'strict-workers', runtime-enforced enableParallel & advisor effort limits, plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
+    description: "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supported/default/user-gated efforts), active default/fallback profiles, maxWorkers, and dispatch policy (delegationMode 'on-demand' | 'prefer-workers' | 'strict-workers', runtime-enforced enableParallel & advisor effort limits, autoFallback (default false; when false failed primary workers return fallback_candidate metadata to the Orchestrator instead of silently switching models), plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
     inputSchema: {
       type: "object",
       properties: {}
@@ -14244,6 +14244,7 @@ var DEFAULT_DISPATCH_POLICY = {
   advisorUserGatedEfforts: ["max", "ultra", "persistent"],
   executionMaxRetries: 1,
   advisorMaxRetries: 1,
+  autoFallback: false,
   skipFrontend: true,
   skipPureText: true,
   skipTrivial: true,
@@ -14260,6 +14261,7 @@ function defaultDispatchPolicy() {
     ],
     executionMaxRetries: DEFAULT_DISPATCH_POLICY.executionMaxRetries,
     advisorMaxRetries: DEFAULT_DISPATCH_POLICY.advisorMaxRetries,
+    autoFallback: DEFAULT_DISPATCH_POLICY.autoFallback,
     skipFrontend: DEFAULT_DISPATCH_POLICY.skipFrontend,
     skipPureText: DEFAULT_DISPATCH_POLICY.skipPureText,
     skipTrivial: DEFAULT_DISPATCH_POLICY.skipTrivial,
@@ -14569,6 +14571,7 @@ function cloneDispatchPolicy(policy) {
     advisorUserGatedEfforts: [...policy.advisorUserGatedEfforts],
     executionMaxRetries: policy.executionMaxRetries,
     advisorMaxRetries: policy.advisorMaxRetries,
+    autoFallback: policy.autoFallback,
     skipFrontend: policy.skipFrontend,
     skipPureText: policy.skipPureText,
     skipTrivial: policy.skipTrivial,
@@ -14726,6 +14729,7 @@ function validateDispatchPolicy(raw, pathLabel) {
       "advisorUserGatedEfforts",
       "executionMaxRetries",
       "advisorMaxRetries",
+      "autoFallback",
       "skipFrontend",
       "skipPureText",
       "skipTrivial",
@@ -14804,6 +14808,7 @@ function validateDispatchPolicy(raw, pathLabel) {
     }
     policy[key] = value;
   };
+  booleanField("autoFallback");
   booleanField("skipFrontend");
   booleanField("skipPureText");
   booleanField("skipTrivial");
@@ -16492,6 +16497,25 @@ function makeFollowupView(item, index) {
     requested_at_ms: item.requested_at_ms
   };
 }
+function isNonRetryableWorkerError(error) {
+  if (!error) return false;
+  const text = error.toLowerCase();
+  return [
+    /cyber_policy/,
+    /invalid_prompt/,
+    /safety filter/,
+    /\bhttp\s*(400|401|403|404)\b/,
+    /\bstatus\s*(400|401|403|404)\b/,
+    /knows no model/,
+    /model not found/,
+    /does not support sandbox/,
+    /full-access mode .* is disabled/,
+    /\bunauthorized\b/,
+    /\bforbidden\b/,
+    /authentication failed/,
+    /invalid api key/
+  ].some((pattern) => pattern.test(text));
+}
 function isTerminalStatus(status) {
   return status === "done" || status === "error" || status === "cancelled";
 }
@@ -16563,6 +16587,7 @@ var Job = class {
   last_event_at_ms;
   fallback_used = false;
   fallback_from = null;
+  fallbackCandidate = null;
   context_files;
   conversation_id = null;
   conversation_title = null;
@@ -16611,6 +16636,7 @@ var Job = class {
     this.conversation_title = params.conversation_title?.trim() || null;
     this.role = params.role ?? null;
     this.agent_name = params.agent_name?.trim() || null;
+    this.fallbackCandidate = params.fallbackCandidate ?? null;
     this.from_history = params.from_history === true;
     this.originSandbox = params.originSandbox;
     this.effectiveSandbox = params.effectiveSandbox;
@@ -16837,6 +16863,7 @@ var Job = class {
       steered_from_job_id: this.steered_from_job_id,
       fallback_used: this.fallback_used,
       fallback_from: this.fallback_from,
+      fallback_candidate: this.fallbackCandidate ?? null,
       conversation_id: this.conversation_id,
       conversation_title: this.conversation_title,
       role: this.role,
@@ -17208,6 +17235,7 @@ var JobManager = class _JobManager {
       conversation_title: params.conversation_title ?? null,
       role: params.role ?? null,
       agent_name: params.agent_name ?? null,
+      fallbackCandidate: params.fallbackCandidate ?? null,
       onSession: (sessionId) => {
         this.sessions.set(sessionId, {
           backend: job.backend,
@@ -17406,6 +17434,10 @@ var JobManager = class _JobManager {
             await waitForChildExit(job.child, 3e3);
           }
           if (job.cancelled || this.shuttingDown) return;
+          const autoFallbackAvailable = !job.fallback_used && Boolean(prep.fallbackPrep);
+          if (isNonRetryableWorkerError(outcome.error) && !autoFallbackAvailable) {
+            break;
+          }
           if (!job.fallback_used && prep.fallbackPrep) {
             let nextPrep = null;
             try {
@@ -17906,6 +17938,29 @@ function resolveContextFiles(workdir, rawFiles) {
 ${lines.join("\n")}` : "";
   return { relativePaths, header };
 }
+function resolveFallbackTarget(params) {
+  const { config, role, currentHarness, currentModel } = params;
+  const rawFallbackId = role === "advisor" ? config.fallbackAdvisorProfile : config.fallbackExecutionProfile;
+  const fallbackId = rawFallbackId?.trim();
+  if (!fallbackId) return null;
+  const fbProfile = config.models.find((profile) => profile.id === fallbackId);
+  if (!fbProfile) return null;
+  const fbHarness = config.harnesses[fbProfile.harness];
+  if (!fbHarness || !fbHarness.enabled) return null;
+  if (fbHarness.id === currentHarness.id && fbProfile.model === currentModel) {
+    return null;
+  }
+  return { profile: fbProfile, harness: fbHarness };
+}
+function toFallbackCandidate(target) {
+  const candidate = {
+    profile_id: target.profile.id,
+    harness_id: target.harness.id,
+    model: target.profile.model
+  };
+  if (target.profile.label) candidate.label = target.profile.label;
+  return candidate;
+}
 function buildFallbackPrep(params) {
   const {
     config,
@@ -17920,20 +17975,21 @@ function buildFallbackPrep(params) {
     prompt,
     contextFiles
   } = params;
-  const rawFallbackId = role === "advisor" ? config.fallbackAdvisorProfile : config.fallbackExecutionProfile;
+  if (config.policy?.autoFallback !== true) {
+    return void 0;
+  }
   const maxRetriesForRole = role === "advisor" ? config.policy?.advisorMaxRetries ?? 1 : config.policy?.executionMaxRetries ?? 1;
   if (maxRetriesForRole <= 0) {
     return void 0;
   }
-  const fallbackId = rawFallbackId?.trim();
-  if (!fallbackId) return void 0;
-  const fbProfile = config.models.find((profile) => profile.id === fallbackId);
-  if (!fbProfile) return void 0;
-  const fbHarness = config.harnesses[fbProfile.harness];
-  if (!fbHarness || !fbHarness.enabled) return void 0;
-  if (fbHarness.id === currentHarness.id && fbProfile.model === currentModel) {
-    return void 0;
-  }
+  const target = resolveFallbackTarget({
+    config,
+    role,
+    currentHarness,
+    currentModel
+  });
+  if (!target) return void 0;
+  const fbProfile = target.profile;
   const requestedWorktree = args.worktree === true;
   return (existingWorktree) => {
     if (requestedWorktree && !existingWorktree) {
@@ -18552,6 +18608,13 @@ ${rawPrompt}` : rawPrompt;
       role === "advisor" ? config.policy?.advisorMaxRetries ?? 1 : config.policy?.executionMaxRetries ?? 1
     )
   );
+  const fallbackTarget = internal.fromFallback === true ? null : resolveFallbackTarget({
+    config,
+    role,
+    currentHarness: harness,
+    currentModel: model
+  });
+  const fallbackCandidate = fallbackTarget ? toFallbackCandidate(fallbackTarget) : null;
   const fallbackPrep = internal.fromFallback ? void 0 : buildFallbackPrep({
     config,
     env,
@@ -18592,7 +18655,8 @@ ${rawPrompt}` : rawPrompt;
     inheritDesktopProviders: harness.inheritDesktopProviders === true,
     useWorktree,
     ...context.relativePaths.length > 0 ? { contextFiles: context.relativePaths } : {},
-    ...fallbackPrep ? { fallbackPrep } : {}
+    ...fallbackPrep ? { fallbackPrep } : {},
+    ...fallbackCandidate ? { fallbackCandidate } : {}
   };
   switch (harness.type) {
     case "pi": {
@@ -22780,6 +22844,11 @@ function formatJobBlock(job) {
   if (job.status === "error" || job.status === "cancelled") {
     if (job.error) lines.push(`Error: ${job.error}`);
   }
+  if (job.status === "error" && !job.fallback_used && job.fallbackCandidate) {
+    lines.push(
+      `[fallback_candidate: ${job.fallbackCandidate.profile_id} (${job.fallbackCandidate.harness_id} \xB7 ${job.fallbackCandidate.model})]`
+    );
+  }
   if (job.session_id) lines.push(`[session_id: ${job.session_id}]`);
   if (job.worktree) lines.push(`[worktree: ${job.worktree}]`);
   return lines.join("\n");
@@ -23622,7 +23691,8 @@ var OrchestratorServer = class _OrchestratorServer {
         conversation_id: meta.conversation_id ?? null,
         conversation_title: meta.conversation_title ?? null,
         role: meta.role ?? null,
-        agent_name: agentName
+        agent_name: agentName,
+        fallbackCandidate: prep.fallbackCandidate ?? null
       },
       options?.protectJobIds ? { protectJobIds: options.protectJobIds } : void 0
     );

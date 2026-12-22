@@ -513,6 +513,13 @@
                     <div class="switch-stack">
                       <label class="inline-switch-row">
                         <span class="switch-text">
+                          <span class="switch-title">Auto-fallback inside worker (skip Orchestrator decision)</span>
+                          <span class="switch-desc">Off by default — on primary failure, the Orchestrator inspects the error and decides whether to retry or fallback while reporting to you</span>
+                        </span>
+                        <input id="pol-auto-fallback" name="autoFallback" type="checkbox" class="toggle-switch" />
+                      </label>
+                      <label class="inline-switch-row">
+                        <span class="switch-text">
                           <span class="switch-title">Run independent tasks in parallel</span>
                           <span class="switch-desc">Allow multiple workers at once — turn Off to run strictly 1 worker at a time</span>
                         </span>

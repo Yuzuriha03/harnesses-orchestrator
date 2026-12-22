@@ -104,6 +104,13 @@ export interface StreamEvent {
   text: string;
 }
 
+export interface FallbackCandidate {
+  profile_id: string;
+  harness_id: string;
+  model: string;
+  label?: string;
+}
+
 export interface JobSummary {
   job_id: string;
   label: string | null;
@@ -130,6 +137,7 @@ export interface JobSummary {
   steered_from_job_id: string | null;
   fallback_used: boolean;
   fallback_from: string | null;
+  fallback_candidate?: FallbackCandidate | null;
   conversation_id?: string | null;
   conversation_title?: string | null;
   role?: "execution" | "advisor" | null;
@@ -213,6 +221,7 @@ export interface PreparedRun {
   useWorktree?: boolean;
   maxRetries?: number;
   fallbackPrep?: (existingWorktree?: string | null) => PreparedRun | null;
+  fallbackCandidate?: FallbackCandidate | null;
   contextFiles?: string[];
   bidirectional?: BidirectionalSpec | null;
   createCommand: (outFile: string | null) => string[];

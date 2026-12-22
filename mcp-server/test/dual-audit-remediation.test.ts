@@ -267,6 +267,7 @@ test("H2: advisor fallback preserves read-only sandbox and updates job.originSan
       enabled: true,
       command: process.execPath,
     };
+    config.policy.autoFallback = true;
     config.fallbackAdvisorProfile = "codex-default";
     const advisorPrep = prepareExec(
       { prompt: "advisor audit", role: "advisor", workdir: dir },

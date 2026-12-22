@@ -787,6 +787,7 @@ test("Pi's Windows workspace-write conversion preserves fallback sandbox and per
   const prep = (overrides = {}) =>
     prepareExec({ prompt: "x", harness: "pi", ...overrides }, {}, config, { platform: "win32" });
 
+  config.policy.autoFallback = true;
   config.fallbackExecutionProfile = "codex-default";
   const primary = prep({ sandbox: "workspace-write" });
   assert.equal(primary.originSandbox, "workspace-write");
@@ -825,6 +826,7 @@ test("H2: fallback into Pi fails closed on workspace-write and allows read-only 
       config.harnesses.codex.command = process.execPath;
       config.harnesses.claude.command = process.execPath;
       config.harnesses.claude.allowFullAccess = true;
+      config.policy.autoFallback = true;
       config.fallbackExecutionProfile = "pi-default";
       const model = harness === "codex" ? "codex-default" : "claude-sonnet";
       const base = {

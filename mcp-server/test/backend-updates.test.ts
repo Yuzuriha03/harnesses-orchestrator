@@ -861,6 +861,7 @@ test("Dispatch audit fixes: H1 sandbox preservation, H3 codex worktree, H5 singl
 
     // H7: advisorMaxRetries=0 disables automatic advisor fallback.
     const noRetryCfg = cloneUserConfig(codexCfg);
+    noRetryCfg.policy.autoFallback = true;
     noRetryCfg.fallbackAdvisorProfile = "codex-default";
     noRetryCfg.policy.advisorMaxRetries = 0;
     const noRetryPrep = prepareExec(
@@ -986,6 +987,7 @@ process.exit(0);
     cfg.defaultExecutionProfile = "flaky-exec";
 
     // executionMaxRetries = 0: fails immediately on first error without retry or fallback.
+    cfg.policy.autoFallback = true;
     cfg.policy.executionMaxRetries = 0;
     cfg.fallbackExecutionProfile = "codex-default";
     const prepZero = prepareExec(
