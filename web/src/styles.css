@@ -2897,6 +2897,22 @@
     color: var(--tone-danger);
   }
 
+  .status-badge[data-status="warning"] {
+    background: color-mix(in srgb, var(--tone-warning) 14%, transparent);
+    color: var(--tone-warning);
+  }
+
+  .model-catalog-warning {
+    margin: 0 0 10px;
+    padding: 7px 10px;
+    border-radius: var(--radius-xs);
+    font-size: 11.5px;
+    line-height: 1.45;
+    background: color-mix(in srgb, var(--tone-warning) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--tone-warning) 30%, transparent);
+    color: var(--tone-warning);
+  }
+
   .toggle-switch {
     appearance: none;
     -webkit-appearance: none;
@@ -3118,8 +3134,18 @@
   }
 
   .discover-row[data-configured="true"] {
-    opacity: 0.6;
-    cursor: default;
+    opacity: 0.88;
+    cursor: pointer;
+  }
+
+  .discover-row[data-pending-remove="true"] {
+    opacity: 0.72;
+    background: color-mix(in srgb, var(--tone-danger) 7%, transparent);
+  }
+
+  .discover-row[data-pending-remove="true"] .discover-row-label {
+    text-decoration: line-through;
+    color: var(--text-secondary);
   }
 
   .discover-row input[type="checkbox"] {

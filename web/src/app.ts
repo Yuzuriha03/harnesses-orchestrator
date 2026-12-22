@@ -347,6 +347,7 @@ let discoveredHarnesses: HarnessDiscoverySummary[] = [];
 let discoverHarnessFilter = 'all';
 let discoverSearchQuery = '';
 const selectedDiscoveredKeys = new Set<string>();
+const deselectedDiscoveredKeys = new Set<string>();
 const openHarnessIds = new Set<string>();
 const openModelIds = new Set<string>();
 const collapsedOrgNodes = new Set<string>();
@@ -3539,6 +3540,17 @@ function isModelDetectedLocally(m: ModelProfile): boolean {
   return harnessModels.some((d) => candidates.has(d.model.toLowerCase()));
 }
 
+function isModelMissingFromLocalCatalog(m: ModelProfile): boolean {
+  if (!discoveryLoaded) return false;
+  const harnessModels = discoveredModels.filter((d) => d.harness === m.harness);
+  if (harnessModels.length === 0) return false;
+  const candidates = new Set<string>([
+    m.model.toLowerCase(),
+    ...(m.aliases || []).map((a) => a.toLowerCase()),
+  ]);
+  return !harnessModels.some((d) => candidates.has(d.model.toLowerCase()));
+}
+
 function isModelVisible(cfg: UserConfig, m: ModelProfile): boolean {
   const harness = cfg.harnesses[m.harness];
   // Models whose harness is missing or hidden (e.g. an undetected built-in CLI
@@ -3577,8 +3589,10 @@ function renderProfileSelects(cfg: UserConfig): void {
       const opt = document.createElement('option');
       opt.value = m.id;
       const baseLabel = m.label || `${m.harness} · ${m.model}`;
-      const isDisabledHarness = !cfg.harnesses[m.harness]?.enabled;
-      opt.textContent = isDisabledHarness ? `${baseLabel} (disabled)` : baseLabel;
+      const tags: string[] = [];
+      if (!cfg.harnesses[m.harness]?.enabled) tags.push('disabled');
+      if (isModelMissingFromLocalCatalog(m)) tags.push('not in local catalog');
+      opt.textContent = tags.length > 0 ? `${baseLabel} (${tags.join(', ')})` : baseLabel;
       select.append(opt);
     }
     select.value = current || '';
@@ -4261,6 +4275,11 @@ function renderModelsEditor(cfg: UserConfig): void {
     titleStack.append(titleSpan, subSpan);
     left.append(titleStack);
 
+    const warnBadge = document.createElement('span');
+    warnBadge.className = 'status-badge';
+    warnBadge.dataset.status = 'warning';
+    warnBadge.textContent = 'Not in local catalog';
+
     const roleBadge = document.createElement('span');
     roleBadge.className = 'status-badge';
     roleBadge.textContent = (m.role as string) === 'review' ? 'advisor' : m.role;
@@ -4272,13 +4291,28 @@ function renderModelsEditor(cfg: UserConfig): void {
 
     const right = document.createElement('div');
     right.className = 'accordion-right';
-    right.append(roleBadge, chevron);
+    right.append(warnBadge, roleBadge, chevron);
 
     summary.append(left, right);
     row.append(summary);
 
     const body = document.createElement('div');
     body.className = 'accordion-body';
+
+    const warnNote = document.createElement('p');
+    warnNote.className = 'model-catalog-warning';
+
+    const syncCatalogWarning = () => {
+      const missing = isModelMissingFromLocalCatalog(m);
+      warnBadge.hidden = !missing;
+      warnNote.hidden = !missing;
+      if (missing) {
+        const harnessLabel = cfg.harnesses[m.harness]?.displayName || m.harness;
+        warnBadge.title = `Model '${m.model}' was not found in the local ${harnessLabel} catalog during Discover.`;
+        warnNote.textContent = `Model "${m.model || '(empty)'}" was not found in ${harnessLabel}'s local catalog. Check the model slug or remove this profile.`;
+      }
+    };
+    syncCatalogWarning();
 
     const grid = document.createElement('div');
     grid.className = 'grid-fields';
@@ -4322,6 +4356,9 @@ function renderModelsEditor(cfg: UserConfig): void {
     hSel.value = m.harness;
     hSel.addEventListener('change', () => {
       m.harness = hSel.value;
+      syncCatalogWarning();
+      renderProfileSelects(cfg);
+      if (!el.discoverPanel.hidden) renderDiscoverPanel();
       syncRawJson();
     });
     harnessField.append(hl, hSel);
@@ -4362,6 +4399,9 @@ function renderModelsEditor(cfg: UserConfig): void {
       addInput('slug', 'Model slug', m.model, (v) => {
         m.model = v.trim();
         subSpan.textContent = m.model;
+        syncCatalogWarning();
+        renderProfileSelects(cfg);
+        if (!el.discoverPanel.hidden) renderDiscoverPanel();
       }),
       roleField,
       addInput('efforts', 'Efforts (CSV)', (m.supportedEfforts || []).join(', '), (v) => {
@@ -4374,6 +4414,9 @@ function renderModelsEditor(cfg: UserConfig): void {
       addInput('aliases', 'Aliases (CSV)', (m.aliases || []).join(', '), (v) => {
         const list = parseCsv(v);
         m.aliases = list.length ? list : undefined;
+        syncCatalogWarning();
+        renderProfileSelects(cfg);
+        if (!el.discoverPanel.hidden) renderDiscoverPanel();
       }),
     );
 
@@ -4392,7 +4435,7 @@ function renderModelsEditor(cfg: UserConfig): void {
     });
     foot.append(delBtn);
 
-    body.append(grid, foot);
+    body.append(warnNote, grid, foot);
     row.append(body);
     el.modelsEditor.append(row);
   });
@@ -4545,14 +4588,19 @@ function discoveredKey(m: DiscoveredModel): string {
   return `${m.harness}\0${m.model.toLowerCase()}`;
 }
 
-function isModelAlreadyConfigured(cfg: UserConfig | null, m: DiscoveredModel): boolean {
-  if (!cfg) return m.alreadyConfigured;
+function findMatchingConfiguredProfiles(cfg: UserConfig | null, m: DiscoveredModel): ModelProfile[] {
+  if (!cfg) return [];
   const target = m.model.toLowerCase();
-  return cfg.models.some((existing) => {
+  return cfg.models.filter((existing) => {
     if (existing.harness !== m.harness) return false;
     if (existing.model.toLowerCase() === target) return true;
     return (existing.aliases || []).some((a) => a.toLowerCase() === target);
   });
+}
+
+function isModelAlreadyConfigured(cfg: UserConfig | null, m: DiscoveredModel): boolean {
+  if (!cfg) return m.alreadyConfigured;
+  return findMatchingConfiguredProfiles(cfg, m).length > 0;
 }
 
 function isDiscoveredHarnessVisible(harnessId: string): boolean {
@@ -4577,9 +4625,16 @@ function filteredDiscoveredModels(): DiscoveredModel[] {
 }
 
 function updateDiscoverImportButton(): void {
-  const count = selectedDiscoveredKeys.size;
-  el.discoverImportBtn.textContent = `Import (${count})`;
-  el.discoverImportBtn.disabled = count === 0;
+  const addCount = selectedDiscoveredKeys.size;
+  const removeCount = deselectedDiscoveredKeys.size;
+  if (addCount > 0 && removeCount > 0) {
+    el.discoverImportBtn.textContent = `Apply (+${addCount} / -${removeCount})`;
+  } else if (removeCount > 0) {
+    el.discoverImportBtn.textContent = `Remove (${removeCount})`;
+  } else {
+    el.discoverImportBtn.textContent = `Import (${addCount})`;
+  }
+  el.discoverImportBtn.disabled = addCount === 0 && removeCount === 0;
 }
 
 function renderDiscoverPanel(): void {
@@ -4597,8 +4652,16 @@ function renderDiscoverPanel(): void {
       : 'No local catalogs found for enabled CLIs';
 
   const visibleKeySet = new Set(allVisibleDiscovered.map((m) => discoveredKey(m)));
+  const configuredKeySet = new Set(
+    allVisibleDiscovered
+      .filter((m) => isModelAlreadyConfigured(currentConfig, m))
+      .map((m) => discoveredKey(m)),
+  );
   for (const key of [...selectedDiscoveredKeys]) {
-    if (!visibleKeySet.has(key)) selectedDiscoveredKeys.delete(key);
+    if (!visibleKeySet.has(key) || configuredKeySet.has(key)) selectedDiscoveredKeys.delete(key);
+  }
+  for (const key of [...deselectedDiscoveredKeys]) {
+    if (!visibleKeySet.has(key) || !configuredKeySet.has(key)) deselectedDiscoveredKeys.delete(key);
   }
 
   el.discoverHarnessFilters.replaceChildren();
@@ -4628,21 +4691,18 @@ function renderDiscoverPanel(): void {
     const key = discoveredKey(m);
     const configured = isModelAlreadyConfigured(currentConfig, m);
     if (configured) selectedDiscoveredKeys.delete(key);
+    else deselectedDiscoveredKeys.delete(key);
+    const pendingRemove = configured && deselectedDiscoveredKeys.has(key);
 
     const li = document.createElement('li');
     const row = document.createElement('label');
     row.className = 'discover-row';
     row.dataset.configured = String(configured);
+    row.dataset.pendingRemove = String(pendingRemove);
 
     const cb = document.createElement('input');
     cb.type = 'checkbox';
-    cb.checked = configured || selectedDiscoveredKeys.has(key);
-    cb.disabled = configured;
-    cb.addEventListener('change', () => {
-      if (cb.checked) selectedDiscoveredKeys.add(key);
-      else selectedDiscoveredKeys.delete(key);
-      updateDiscoverImportButton();
-    });
+    cb.checked = configured ? !pendingRemove : selectedDiscoveredKeys.has(key);
 
     const main = document.createElement('div');
     main.className = 'discover-row-main';
@@ -4660,13 +4720,31 @@ function renderDiscoverPanel(): void {
 
     top.append(labelSpan, harnessChip);
 
+    let stateBadge: HTMLSpanElement | null = null;
     if (configured) {
-      const addedBadge = document.createElement('span');
-      addedBadge.className = 'status-badge';
-      addedBadge.dataset.status = 'installed';
-      addedBadge.textContent = 'Added';
-      top.append(addedBadge);
+      stateBadge = document.createElement('span');
+      stateBadge.className = 'status-badge';
+      stateBadge.dataset.status = pendingRemove ? 'missing' : 'installed';
+      stateBadge.textContent = pendingRemove ? 'Will remove' : 'Added';
+      top.append(stateBadge);
     }
+
+    cb.addEventListener('change', () => {
+      if (configured) {
+        if (cb.checked) deselectedDiscoveredKeys.delete(key);
+        else deselectedDiscoveredKeys.add(key);
+        const willRemove = deselectedDiscoveredKeys.has(key);
+        row.dataset.pendingRemove = String(willRemove);
+        if (stateBadge) {
+          stateBadge.dataset.status = willRemove ? 'missing' : 'installed';
+          stateBadge.textContent = willRemove ? 'Will remove' : 'Added';
+        }
+      } else {
+        if (cb.checked) selectedDiscoveredKeys.add(key);
+        else selectedDiscoveredKeys.delete(key);
+      }
+      updateDiscoverImportButton();
+    });
 
     const slug = document.createElement('div');
     slug.className = 'discover-row-slug mono';
@@ -4713,6 +4791,7 @@ async function runModelDiscovery(): Promise<void> {
     discoveredModels = [];
     discoveredHarnesses = [];
     selectedDiscoveredKeys.clear();
+    deselectedDiscoveredKeys.clear();
     el.discoverPanel.hidden = false;
     renderDiscoverPanel();
     showBanner('No enabled CLIs to discover models from. Enable a CLI first.', 'info');
@@ -4733,13 +4812,26 @@ async function runModelDiscovery(): Promise<void> {
       discoverSearchQuery = '';
       el.discoverSearch.value = '';
       selectedDiscoveredKeys.clear();
+      deselectedDiscoveredKeys.clear();
       el.discoverPanel.hidden = false;
       if (currentConfig) renderSettings(currentConfig);
       renderDiscoverPanel();
       el.discoverPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       const visibleDisc = visibleDiscoveredModels();
       const newCount = visibleDisc.filter((m) => !isModelAlreadyConfigured(currentConfig, m)).length;
-      showBanner(`Discovered ${visibleDisc.length} models (${newCount} new).`, 'info');
+      const missingCount = currentConfig
+        ? currentConfig.models.filter(
+            (m) =>
+              isModelVisible(currentConfig!, m) &&
+              Boolean(currentConfig!.harnesses[m.harness]?.enabled) &&
+              isModelMissingFromLocalCatalog(m),
+          ).length
+        : 0;
+      const missingNote =
+        missingCount > 0
+          ? ` · ${missingCount} configured profile${missingCount === 1 ? '' : 's'} not in local catalog.`
+          : '';
+      showBanner(`Discovered ${visibleDisc.length} models (${newCount} new).${missingNote}`, 'info');
     }
   } finally {
     el.discoverModelsBtn.disabled = false;
@@ -4750,11 +4842,43 @@ async function runModelDiscovery(): Promise<void> {
 }
 
 function importSelectedDiscoveredModels(): void {
-  if (!currentConfig || selectedDiscoveredKeys.size === 0) return;
+  if (!currentConfig || (selectedDiscoveredKeys.size === 0 && deselectedDiscoveredKeys.size === 0)) return;
   let imported = 0;
+  let removed = 0;
   const disabledHarnesses = new Set<string>();
+  const visible = visibleDiscoveredModels();
 
-  for (const m of visibleDiscoveredModels()) {
+  const profilesToRemove = new Set<ModelProfile>();
+  for (const m of visible) {
+    const key = discoveredKey(m);
+    if (!deselectedDiscoveredKeys.has(key)) continue;
+    for (const matched of findMatchingConfiguredProfiles(currentConfig, m)) {
+      profilesToRemove.add(matched);
+    }
+  }
+
+  const additionsCount = visible.filter(
+    (m) => selectedDiscoveredKeys.has(discoveredKey(m)) && !isModelAlreadyConfigured(currentConfig, m),
+  ).length;
+  if (profilesToRemove.size > 0 && currentConfig.models.length - profilesToRemove.size + additionsCount <= 0) {
+    showBanner('Cannot remove all model profiles; keep at least one profile configured.', 'error');
+    return;
+  }
+
+  const removedIds = new Set<string>();
+  if (profilesToRemove.size > 0) {
+    currentConfig.models = currentConfig.models.filter((existing) => {
+      if (profilesToRemove.has(existing)) {
+        openModelIds.delete(existing.id);
+        removedIds.add(existing.id);
+        removed += 1;
+        return false;
+      }
+      return true;
+    });
+  }
+
+  for (const m of visible) {
     const key = discoveredKey(m);
     if (!selectedDiscoveredKeys.has(key)) continue;
     if (isModelAlreadyConfigured(currentConfig, m)) continue;
@@ -4783,15 +4907,39 @@ function importSelectedDiscoveredModels(): void {
     }
   }
 
+  if (removedIds.size > 0) {
+    const fallbackModelId =
+      currentConfig.models.find((m) => currentConfig!.harnesses[m.harness]?.enabled)?.id ||
+      currentConfig.models[0]?.id ||
+      '';
+    if (removedIds.has(currentConfig.defaultExecutionProfile) && fallbackModelId) {
+      currentConfig.defaultExecutionProfile = fallbackModelId;
+    }
+    if (removedIds.has(currentConfig.defaultAdvisorProfile) && fallbackModelId) {
+      currentConfig.defaultAdvisorProfile = fallbackModelId;
+    }
+    if (currentConfig.fallbackExecutionProfile && removedIds.has(currentConfig.fallbackExecutionProfile)) {
+      currentConfig.fallbackExecutionProfile = undefined;
+    }
+    if (currentConfig.fallbackAdvisorProfile && removedIds.has(currentConfig.fallbackAdvisorProfile)) {
+      currentConfig.fallbackAdvisorProfile = undefined;
+    }
+  }
+
   selectedDiscoveredKeys.clear();
-  if (imported > 0) {
+  deselectedDiscoveredKeys.clear();
+  if (imported > 0 || removed > 0) {
     renderSettings(currentConfig);
     renderDiscoverPanel();
+    const parts: string[] = [];
+    if (imported > 0) parts.push(`Imported ${imported}`);
+    if (removed > 0) parts.push(`Removed ${removed}`);
+    const total = imported + removed;
     const hint =
       disabledHarnesses.size > 0
         ? ` Enable ${[...disabledHarnesses].join(', ')} and click Save.`
         : ' Click Save to apply.';
-    showBanner(`Imported ${imported} profile${imported === 1 ? '' : 's'}.${hint}`, 'success');
+    showBanner(`${parts.join(', ')} profile${total === 1 ? '' : 's'}.${hint}`, 'success');
   }
 }
 
@@ -6165,6 +6313,7 @@ el.discoverSelectNewBtn.addEventListener('click', () => {
 
 el.discoverClearSelBtn.addEventListener('click', () => {
   selectedDiscoveredKeys.clear();
+  deselectedDiscoveredKeys.clear();
   renderDiscoverPanel();
 });
 
@@ -6179,7 +6328,10 @@ el.resetConfigBtn.addEventListener('click', async () => {
     currentConfigPath = res.config_path || currentConfigPath;
     openHarnessIds.clear();
     openModelIds.clear();
+    selectedDiscoveredKeys.clear();
+    deselectedDiscoveredKeys.clear();
     renderSettings(currentConfig);
+    if (!el.discoverPanel.hidden) renderDiscoverPanel();
     showBanner('Reset to defaults.', 'success');
   }
 });
