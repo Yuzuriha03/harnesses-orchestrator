@@ -16,6 +16,7 @@ import {
   discoverModels,
   parseCodexConfigToml,
   parseCodexModelCatalog,
+  parseCopilotConfigJson,
   parseDshPatchYaml,
   parseOpenCodeModelsOutput,
   parsePiAuthProviderNames,
@@ -42,6 +43,7 @@ function isolatedEnv(home: string): NodeJS.ProcessEnv {
     "DSH_CLI_PATH",
     "DSH_HOME",
     "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
     "HARNESSES_CONFIG_PATH",
     "npm_config_prefix",
     "NPM_CONFIG_PREFIX",
@@ -945,6 +947,7 @@ test("Claude discovery returns only configured models, falls back to aliases whe
         "low",
         "medium",
         "high",
+        "xhigh",
         "max",
       ]);
       assert.equal(model.defaultEffort, "medium");
@@ -1107,6 +1110,15 @@ test("Claude discovery parses modelPicker options, modelSettings effortLevel, an
     assert.ok(!bySlug.has("sonnet"));
     assert.ok(!bySlug.has("haiku"));
     assert.equal(bySlug.get("claude-opus-5-6")?.label, "Claude · Opus 5.6");
+    // Harness-prefixed model ids must not be double-prefixed in suggestedId.
+    assert.equal(
+      bySlug.get("claude-opus-5-6")?.suggestedId,
+      "claude-opus-5-6",
+    );
+    assert.equal(
+      bySlug.get("claude-sonnet-5-6")?.suggestedId,
+      "claude-sonnet-5-6",
+    );
     assert.equal(bySlug.get("claude-opus-5-6")?.defaultEffort, "high");
     assert.equal(bySlug.get("claude-sonnet-5-6")?.label, "Claude · Sonnet 5.6");
     assert.equal(bySlug.get("claude-sonnet-5-6")?.defaultEffort, "low");
@@ -1329,6 +1341,7 @@ test("discovery guarantees unique suggestedId, alreadyConfigured detection, and 
               { id: "deepseek-flash", name: "DeepSeek Flash", reasoning: true },
               { id: "new-model", name: "New Model", reasoning: true },
               { id: "case-alias", name: "Case Alias", reasoning: true },
+              { id: "case-canonical", name: "Case Canonical", reasoning: true },
             ],
           },
         },
@@ -1396,6 +1409,13 @@ test("discovery guarantees unique suggestedId, alreadyConfigured detection, and 
         aliases: ["MAGPIE/CASE-ALIAS"],
         role: "both",
       },
+      {
+        id: "canonical-case-profile",
+        label: "Canonical Case",
+        harness: "pi",
+        model: "MAGPIE/CASE-CANONICAL",
+        role: "both",
+      },
     ];
     config.defaultExecutionProfile = "existing-flash";
     config.defaultAdvisorProfile = "existing-flash";
@@ -1422,7 +1442,13 @@ test("discovery guarantees unique suggestedId, alreadyConfigured detection, and 
     const bySlug = new Map(result.models.map((model) => [model.model, model]));
     assert.equal(bySlug.get("magpie/deepseek-flash")?.alreadyConfigured, true);
     assert.equal(bySlug.get("magpie/new-model")?.alreadyConfigured, false);
-    assert.equal(bySlug.get("magpie/case-alias")?.alreadyConfigured, true);
+    // Alias-only profile must NOT mark another slug as alreadyConfigured.
+    assert.equal(bySlug.get("magpie/case-alias")?.alreadyConfigured, false);
+    // Canonical model matching stays case-insensitive for the same harness.
+    assert.equal(
+      bySlug.get("magpie/case-canonical")?.alreadyConfigured,
+      true,
+    );
     // Existing profile id collision increments the suffix.
     assert.equal(
       bySlug.get("magpie/new-model")?.suggestedId,
@@ -1748,6 +1774,347 @@ test("app_discover_models caches full scans and refreshes on force: true", async
     } finally {
       await server.shutdownAndWait();
     }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Audit fixes: alias matching, Codex explicit catalog, xhigh, generic JSON
+// precedence/authoritativeCatalog, suggestedId, CLAUDE_CONFIG_DIR, modelPicker
+// ---------------------------------------------------------------------------
+
+test("isAlreadyConfigured ignores aliases and matches canonical model case-insensitively", async () => {
+  const home = tmpDir("harnesses-disc-alias-only-");
+  try {
+    const env = isolatedEnv(home);
+    const agentDir = path.join(home, ".pi", "agent");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(agentDir, "models.json"),
+      JSON.stringify({
+        providers: {
+          magpie: {
+            models: [
+              { id: "alias-target", name: "Alias Target", reasoning: false },
+              { id: "canonical-target", name: "Canonical Target", reasoning: false },
+            ],
+          },
+        },
+      }),
+      "utf8",
+    );
+    const config = configWithHarnesses(env, {
+      pi: {
+        id: "pi",
+        type: "pi",
+        displayName: "Pi CLI",
+        enabled: false,
+        command: missingCommand(home, "pi"),
+      },
+    });
+    config.models = [
+      {
+        id: "alias-only",
+        label: "Alias Only",
+        harness: "pi",
+        model: "unrelated-model",
+        aliases: ["magpie/alias-target"],
+        role: "both",
+      },
+      {
+        id: "canonical",
+        label: "Canonical",
+        harness: "pi",
+        model: "MAGPIE/CANONICAL-TARGET",
+        role: "both",
+      },
+    ];
+    const result = await discoverModels(config, { harnessIds: ["pi"], env });
+    const bySlug = new Map(result.models.map((model) => [model.model, model]));
+    assert.equal(bySlug.get("magpie/alias-target")?.alreadyConfigured, false);
+    assert.equal(
+      bySlug.get("magpie/canonical-target")?.alreadyConfigured,
+      true,
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Codex explicit model_catalog_json missing or corrupt never falls back to stale caches or marks authoritative", async () => {
+  const home = tmpDir("harnesses-disc-codex-explicit-");
+  try {
+    const env = isolatedEnv(home);
+    const config = configWithHarnesses(env, {
+      codex: {
+        id: "codex",
+        type: "codex",
+        displayName: "Codex CLI",
+        enabled: true,
+      },
+    });
+
+    const staleCache = {
+      models: [
+        {
+          slug: "stale-cache-model",
+          display_name: "Stale Cache",
+          supported_reasoning_levels: ["low", "high"],
+        },
+      ],
+    };
+    const staleJson = {
+      models: [
+        {
+          slug: "stale-json-model",
+          display_name: "Stale JSON",
+          supported_reasoning_levels: ["medium", "high"],
+        },
+      ],
+    };
+
+    // Missing explicit catalog: no cache fallback, clear error, not authoritative.
+    const missingHome = path.join(home, "codex-missing");
+    fs.mkdirSync(missingHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(missingHome, "config.toml"),
+      [
+        'model = "active-only"',
+        'model_catalog_json = "missing-catalog.json"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(missingHome, "models_cache.json"),
+      JSON.stringify(staleCache),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(missingHome, "models.json"),
+      JSON.stringify(staleJson),
+      "utf8",
+    );
+    const missingResult = await discoverModels(config, {
+      harnessIds: ["codex"],
+      env: { ...env, CODEX_HOME: missingHome },
+    });
+    assert.deepEqual(
+      missingResult.models.map((model) => model.model),
+      ["active-only"],
+    );
+    assert.equal(missingResult.harnesses[0]?.authoritativeCatalog, false);
+    assert.match(
+      String(missingResult.harnesses[0]?.error),
+      /Configured model_catalog_json not found/,
+    );
+    assert.ok(
+      !missingResult.harnesses[0]?.sources.some((source) =>
+        source.includes("models_cache.json") || source.includes("models.json"),
+      ),
+    );
+
+    // Corrupt explicit catalog: parse error, no cache fallback, not authoritative.
+    const corruptHome = path.join(home, "codex-corrupt");
+    fs.mkdirSync(corruptHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(corruptHome, "config.toml"),
+      [
+        'model = "active-only"',
+        'model_catalog_json = "corrupt-catalog.json"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(corruptHome, "corrupt-catalog.json"),
+      "{ not valid json",
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(corruptHome, "models_cache.json"),
+      JSON.stringify(staleCache),
+      "utf8",
+    );
+    const corruptResult = await discoverModels(config, {
+      harnessIds: ["codex"],
+      env: { ...env, CODEX_HOME: corruptHome },
+    });
+    assert.deepEqual(
+      corruptResult.models.map((model) => model.model),
+      ["active-only"],
+    );
+    assert.equal(corruptResult.harnesses[0]?.authoritativeCatalog, false);
+    assert.match(
+      String(corruptResult.harnesses[0]?.error),
+      /Failed to parse/,
+    );
+    assert.ok(
+      !corruptResult.harnesses[0]?.sources.some((source) =>
+        source.includes("models_cache.json"),
+      ),
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("default Claude profiles and discovery include xhigh effort", async () => {
+  const defaults = defaultUserConfig({});
+  for (const id of ["claude-sonnet", "claude-opus"]) {
+    const profile = defaults.models.find((entry) => entry.id === id);
+    assert.ok(profile, `expected default profile '${id}'`);
+    assert.deepEqual(profile?.supportedEfforts, [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+  }
+});
+
+test("generic JSON discovery prefers canonical id over display name and only marks authoritative when models parse", async () => {
+  assert.deepEqual(
+    parseCopilotConfigJson(
+      JSON.stringify({ model: { name: "GPT 5", id: "gpt-5" } }),
+      { source: "fixture" },
+    ).map((model) => model.model),
+    ["gpt-5"],
+  );
+
+  const home = tmpDir("harnesses-disc-generic-json-");
+  try {
+    const env = isolatedEnv(home);
+    const copilotDir = path.join(home, ".copilot");
+    fs.mkdirSync(copilotDir, { recursive: true });
+    const configPath = path.join(copilotDir, "config.json");
+    const config = configWithHarnesses(env, {
+      copilot: {
+        id: "copilot",
+        type: "copilot",
+        displayName: "Copilot",
+        enabled: false,
+        command: missingCommand(home, "copilot"),
+      },
+    });
+
+    // Empty JSON object: file exists but no models parsed -> not authoritative.
+    fs.writeFileSync(configPath, JSON.stringify({}), "utf8");
+    const empty = await discoverModels(config, {
+      harnessIds: ["copilot"],
+      env,
+    });
+    assert.equal(empty.harnesses[0]?.authoritativeCatalog, false);
+
+    // Malformed JSON: file exists but parse failed -> not authoritative.
+    fs.writeFileSync(configPath, "{ broken", "utf8");
+    const malformed = await discoverModels(config, {
+      harnessIds: ["copilot"],
+      env,
+    });
+    assert.equal(malformed.harnesses[0]?.authoritativeCatalog, false);
+    assert.match(String(malformed.harnesses[0]?.error), /Failed to parse/);
+
+    // Valid canonical id: parsed cleanly -> authoritative.
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ model: { name: "GPT 5", id: "gpt-5" } }),
+      "utf8",
+    );
+    const valid = await discoverModels(config, {
+      harnessIds: ["copilot"],
+      env,
+    });
+    assert.equal(valid.harnesses[0]?.authoritativeCatalog, true);
+    const validModels = valid.models.map((model) => model.model);
+    assert.ok(validModels.includes("gpt-5"));
+    assert.ok(!validModels.includes("GPT 5"));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Claude discovery honors CLAUDE_CONFIG_DIR", async () => {
+  const home = tmpDir("harnesses-disc-claude-dir-");
+  try {
+    const env = isolatedEnv(home);
+    const customDir = path.join(home, "custom-claude-config");
+    fs.mkdirSync(customDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(customDir, "settings.json"),
+      JSON.stringify({ availableModels: ["claude-custom-1"] }),
+      "utf8",
+    );
+    // Also place a default ~/.claude/settings.json that must be ignored.
+    const defaultDir = path.join(home, ".claude");
+    fs.mkdirSync(defaultDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(defaultDir, "settings.json"),
+      JSON.stringify({ availableModels: ["claude-default-1"] }),
+      "utf8",
+    );
+    const config = configWithHarnesses(env, {
+      claude: {
+        id: "claude",
+        type: "claude",
+        displayName: "Claude Code",
+        enabled: false,
+        command: missingCommand(home, "claude"),
+      },
+    });
+    const result = await discoverModels(config, {
+      harnessIds: ["claude"],
+      env: { ...env, CLAUDE_CONFIG_DIR: customDir },
+    });
+    assert.deepEqual(
+      result.models.map((model) => model.model),
+      ["claude-custom-1"],
+    );
+    assert.deepEqual(result.harnesses[0]?.sources, [
+      "~/custom-claude-config/settings.json",
+    ]);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Claude all-invalid modelPicker options do not suppress fallback aliases or mark authoritative", async () => {
+  const home = tmpDir("harnesses-disc-claude-invalid-picker-");
+  try {
+    const env = isolatedEnv(home);
+    const claudeDir = path.join(home, ".claude");
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(claudeDir, "settings.json"),
+      JSON.stringify({
+        modelPicker: {
+          replaceBuiltInOptions: true,
+          options: [{ model: "" }, { label: "no model" }, { model: 42 }, null],
+        },
+      }),
+      "utf8",
+    );
+    const config = configWithHarnesses(env, {
+      claude: {
+        id: "claude",
+        type: "claude",
+        displayName: "Claude Code",
+        enabled: false,
+        command: missingCommand(home, "claude"),
+      },
+    });
+    const result = await discoverModels(config, {
+      harnessIds: ["claude"],
+      env,
+    });
+    assert.equal(result.harnesses[0]?.authoritativeCatalog, false);
+    assert.deepEqual(
+      result.models.map((model) => model.model).sort(),
+      ["haiku", "opus", "sonnet"],
+    );
+    assert.ok(result.harnesses[0]?.sources.includes("claude aliases"));
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

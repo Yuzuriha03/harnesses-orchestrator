@@ -6,7 +6,6 @@ import type { Readable } from "node:stream";
 import type {
   BidirectionalProtocol,
   PreparedRun,
-  SandboxMode,
   TokenUsage,
 } from "../types.ts";
 import {
@@ -583,8 +582,4 @@ export function makeErrorTurnResult(
     handshakeFailed: options?.handshakeFailed === true,
     turnAccepted: options?.turnAccepted === true,
   };
-}
-
-export function sandboxOrDefault(sandbox: SandboxMode | undefined): SandboxMode {
-  return sandbox ?? "workspace-write";
 }

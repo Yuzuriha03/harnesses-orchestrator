@@ -1179,7 +1179,7 @@ export function prepareExec(
         0,
         Math.min(
           3,
-          role === "advisor"
+          effectiveRole === "advisor"
             ? (config.policy?.advisorMaxRetries ?? 1)
             : (config.policy?.executionMaxRetries ?? 1),
         ),
@@ -1189,7 +1189,7 @@ export function prepareExec(
       ? null
       : resolveFallbackTarget({
           config,
-          role,
+          role: effectiveRole,
           currentHarness: harness,
           currentModel: model,
         });
@@ -1203,7 +1203,7 @@ export function prepareExec(
         env,
         platform,
         args,
-        role,
+        role: effectiveRole,
         // The Windows Pi conversion applies only to the Pi invocation.
         resolvedSandbox,
         currentHarness: harness,
@@ -1224,6 +1224,7 @@ export function prepareExec(
     prompt,
     label: resolveLabel(args),
     agent_name: resolveRequestedAgentName(args),
+    ...(effectiveRole ? { role: effectiveRole } : {}),
     workdir,
     worktree: existingWorktree,
     cwd: existingWorktree ?? workdir,
@@ -1951,6 +1952,7 @@ export function prepareResume(
     prompt,
     label: resolveLabel(args),
     agent_name: resolveRequestedAgentName(args) ?? recorded?.agent_name ?? null,
+    ...(isAdvisor ? { role: "advisor" as const } : {}),
     workdir,
     worktree,
     cwd: worktree ?? workdir,

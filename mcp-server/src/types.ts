@@ -207,6 +207,7 @@ export interface PreparedRun {
   prompt: string;
   label: string | null;
   agent_name?: string | null;
+  role?: "execution" | "advisor";
   workdir: string;
   worktree: string | null;
   cwd: string;

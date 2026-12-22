@@ -268,7 +268,7 @@ export const DEFAULT_MODELS: readonly ModelProfile[] = [
     model: "sonnet",
     aliases: ["claude-sonnet", "sonnet"],
     role: "both",
-    supportedEfforts: ["low", "medium", "high", "max"],
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
     defaultEffort: "medium",
   },
   {
@@ -278,7 +278,7 @@ export const DEFAULT_MODELS: readonly ModelProfile[] = [
     model: "opus",
     aliases: ["claude-opus", "opus"],
     role: "advisor",
-    supportedEfforts: ["low", "medium", "high", "max"],
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
     defaultEffort: "medium",
   },
   {

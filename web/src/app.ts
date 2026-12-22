@@ -3536,11 +3536,8 @@ function isModelDetectedLocally(m: ModelProfile): boolean {
   if (harnessModels.length === 0) {
     return probesById.get(m.harness)?.installed === true;
   }
-  const candidates = new Set<string>([
-    m.model.toLowerCase(),
-    ...(m.aliases || []).map((a) => a.toLowerCase()),
-  ]);
-  return harnessModels.some((d) => candidates.has(d.model.toLowerCase()));
+  const canonical = m.model.toLowerCase();
+  return harnessModels.some((d) => d.model.toLowerCase() === canonical);
 }
 
 function isModelMissingFromLocalCatalog(m: ModelProfile): boolean {
@@ -3548,12 +3545,11 @@ function isModelMissingFromLocalCatalog(m: ModelProfile): boolean {
   const summary = discoveredHarnesses.find((h) => h.harness === m.harness);
   if (summary && summary.authoritativeCatalog === false) return false;
   const harnessModels = discoveredModels.filter((d) => d.harness === m.harness);
-  if (harnessModels.length === 0) return false;
-  const candidates = new Set<string>([
-    m.model.toLowerCase(),
-    ...(m.aliases || []).map((a) => a.toLowerCase()),
-  ]);
-  return !harnessModels.some((d) => candidates.has(d.model.toLowerCase()));
+  if (harnessModels.length === 0) {
+    return Boolean(summary && summary.authoritativeCatalog === true);
+  }
+  const canonical = m.model.toLowerCase();
+  return !harnessModels.some((d) => d.model.toLowerCase() === canonical);
 }
 
 function isModelVisible(cfg: UserConfig, m: ModelProfile): boolean {
@@ -3570,6 +3566,45 @@ function isModelVisible(cfg: UserConfig, m: ModelProfile): boolean {
   if (isModelReferencedAsDefault(cfg, m.id)) return true;
   if (isHarnessManual(harness)) return true;
   return isModelDetectedLocally(m);
+}
+
+function repairModelReferences(
+  cfg: UserConfig,
+  removedIds: ReadonlySet<string>,
+  renamed?: { from: string; to: string },
+): void {
+  if (renamed && renamed.from && renamed.to && renamed.from !== renamed.to) {
+    if (cfg.defaultExecutionProfile === renamed.from) {
+      cfg.defaultExecutionProfile = renamed.to;
+    }
+    if (cfg.defaultAdvisorProfile === renamed.from) {
+      cfg.defaultAdvisorProfile = renamed.to;
+    }
+    if (cfg.fallbackExecutionProfile === renamed.from) {
+      cfg.fallbackExecutionProfile = renamed.to;
+    }
+    if (cfg.fallbackAdvisorProfile === renamed.from) {
+      cfg.fallbackAdvisorProfile = renamed.to;
+    }
+  }
+  if (removedIds.size > 0) {
+    const fallbackModelId =
+      cfg.models.find((entry) => cfg.harnesses[entry.harness]?.enabled)?.id ||
+      cfg.models[0]?.id ||
+      '';
+    if (removedIds.has(cfg.defaultExecutionProfile) && fallbackModelId) {
+      cfg.defaultExecutionProfile = fallbackModelId;
+    }
+    if (removedIds.has(cfg.defaultAdvisorProfile) && fallbackModelId) {
+      cfg.defaultAdvisorProfile = fallbackModelId;
+    }
+    if (cfg.fallbackExecutionProfile && removedIds.has(cfg.fallbackExecutionProfile)) {
+      cfg.fallbackExecutionProfile = undefined;
+    }
+    if (cfg.fallbackAdvisorProfile && removedIds.has(cfg.fallbackAdvisorProfile)) {
+      cfg.fallbackAdvisorProfile = undefined;
+    }
+  }
 }
 
 function renderProfileSelects(cfg: UserConfig): void {
@@ -3640,7 +3675,7 @@ const NATIVE_HARNESS_PRESETS: readonly HarnessPreset[] = [
     label: 'Claude Code',
     idBase: 'claude',
     harness: { type: 'claude', displayName: 'Claude Code', enabled: true },
-    model: { id: 'claude-sonnet', label: 'Claude · Sonnet', model: 'sonnet', aliases: ['claude-sonnet', 'sonnet'], role: 'both', supportedEfforts: ['low', 'medium', 'high', 'max'], defaultEffort: 'medium' },
+    model: { id: 'claude-sonnet', label: 'Claude · Sonnet', model: 'sonnet', aliases: ['claude-sonnet', 'sonnet'], role: 'both', supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'medium' },
   },
   {
     key: 'native:gemini',
@@ -4226,9 +4261,21 @@ function renderHarnessesEditor(cfg: UserConfig): void {
             }
           }
         } else {
+          const dependentModels = cfg.models.filter((m) => m.harness === h.id);
+          if (dependentModels.length > 0 && cfg.models.length - dependentModels.length <= 0) {
+            showBanner('Cannot remove this harness because it owns the only remaining model profile.', 'error');
+            return;
+          }
+          if (dependentModels.length > 0) {
+            const removedIds = new Set(dependentModels.map((m) => m.id));
+            for (const id of removedIds) openModelIds.delete(id);
+            cfg.models = cfg.models.filter((m) => m.harness !== h.id);
+            repairModelReferences(cfg, removedIds);
+          }
           delete cfg.harnesses[h.id];
         }
         renderSettings(cfg);
+        if (!el.discoverPanel.hidden) renderDiscoverPanel();
       });
       foot.append(delBtn);
       body.append(foot);
@@ -4394,6 +4441,7 @@ function renderModelsEditor(cfg: UserConfig): void {
         const prev = m.id;
         m.id = v.trim();
         if (openModelIds.delete(prev) && m.id) openModelIds.add(m.id);
+        repairModelReferences(cfg, new Set(), { from: prev, to: m.id });
         renderProfileSelects(cfg);
       }),
       addInput('label', 'Label', m.label, (v) => {
@@ -4432,9 +4480,14 @@ function renderModelsEditor(cfg: UserConfig): void {
     delBtn.className = 'danger-btn';
     delBtn.textContent = 'Delete profile';
     delBtn.addEventListener('click', () => {
+      if (cfg.models.length <= 1) {
+        showBanner('Cannot delete the last remaining model profile.', 'error');
+        return;
+      }
       openModelIds.delete(m.id);
       const realIdx = cfg.models.indexOf(m);
       if (realIdx !== -1) cfg.models.splice(realIdx, 1);
+      repairModelReferences(cfg, new Set([m.id]));
       renderSettings(cfg);
       if (!el.discoverPanel.hidden) renderDiscoverPanel();
     });
@@ -4598,11 +4651,9 @@ function discoveredKey(m: DiscoveredModel): string {
 function findMatchingConfiguredProfiles(cfg: UserConfig | null, m: DiscoveredModel): ModelProfile[] {
   if (!cfg) return [];
   const target = m.model.toLowerCase();
-  return cfg.models.filter((existing) => {
-    if (existing.harness !== m.harness) return false;
-    if (existing.model.toLowerCase() === target) return true;
-    return (existing.aliases || []).some((a) => a.toLowerCase() === target);
-  });
+  return cfg.models.filter(
+    (existing) => existing.harness === m.harness && existing.model.toLowerCase() === target,
+  );
 }
 
 function isModelAlreadyConfigured(cfg: UserConfig | null, m: DiscoveredModel): boolean {
@@ -4809,7 +4860,8 @@ async function runModelDiscovery(): Promise<void> {
   el.discoverModelsBtn.textContent = 'Discovering...';
   el.discoverModelsBtnInline.textContent = 'Discovering...';
   try {
-    const args = enabledHarnessIds.length > 0 ? { harness_ids: enabledHarnessIds } : {};
+    const args: Record<string, unknown> = { force: true };
+    if (enabledHarnessIds.length > 0) args.harness_ids = enabledHarnessIds;
     const data = await callAppTool<ModelDiscoveryResult>('app_discover_models', args);
     if (data && Array.isArray(data.models)) {
       discoveredModels = data.models;
@@ -4915,22 +4967,7 @@ function importSelectedDiscoveredModels(): void {
   }
 
   if (removedIds.size > 0) {
-    const fallbackModelId =
-      currentConfig.models.find((m) => currentConfig!.harnesses[m.harness]?.enabled)?.id ||
-      currentConfig.models[0]?.id ||
-      '';
-    if (removedIds.has(currentConfig.defaultExecutionProfile) && fallbackModelId) {
-      currentConfig.defaultExecutionProfile = fallbackModelId;
-    }
-    if (removedIds.has(currentConfig.defaultAdvisorProfile) && fallbackModelId) {
-      currentConfig.defaultAdvisorProfile = fallbackModelId;
-    }
-    if (currentConfig.fallbackExecutionProfile && removedIds.has(currentConfig.fallbackExecutionProfile)) {
-      currentConfig.fallbackExecutionProfile = undefined;
-    }
-    if (currentConfig.fallbackAdvisorProfile && removedIds.has(currentConfig.fallbackAdvisorProfile)) {
-      currentConfig.fallbackAdvisorProfile = undefined;
-    }
+    repairModelReferences(currentConfig, removedIds);
   }
 
   selectedDiscoveredKeys.clear();

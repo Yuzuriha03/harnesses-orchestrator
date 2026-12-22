@@ -1756,3 +1756,124 @@ test("ClaudeStreamParser emits one permission tip when Auto mode blocks Bash", (
   assert.equal(tips.length, 1);
   assert.match(tips[0].text, /Allow full-access mode/);
 });
+
+test("#3 profile-derived advisor propagates effectiveRole into retries, fallback target/prep, and resume metadata", () => {
+  const config = defaultUserConfig({});
+  config.harnesses.claude.enabled = true;
+  config.harnesses.claude.command = process.execPath;
+  config.harnesses.codex.enabled = true;
+  config.harnesses.codex.command = process.execPath;
+  config.policy.autoFallback = true;
+  config.policy.executionMaxRetries = 3;
+  config.policy.advisorMaxRetries = 1;
+  config.fallbackExecutionProfile = "codex-default";
+  config.fallbackAdvisorProfile = "claude-sonnet";
+
+  // Resolves an advisor profile without an explicit role argument.
+  const advisorPrep = prepareExec(
+    { prompt: "audit", model: "claude-opus" },
+    {},
+    config,
+  );
+  assert.equal(advisorPrep.role, "advisor");
+  assert.equal(advisorPrep.maxRetries, 1);
+  assert.equal(advisorPrep.fallbackCandidate?.profile_id, "claude-sonnet");
+  const fallback = advisorPrep.fallbackPrep?.();
+  assert.ok(fallback);
+  assert.equal(fallback.harness_id, "claude");
+  assert.equal(fallback.model, "sonnet");
+  assert.equal(fallback.sandbox, "read-only");
+  assert.equal(fallback.role, "advisor");
+
+  const execPrep = prepareExec(
+    { prompt: "work", model: "claude-sonnet", role: "execution" },
+    {},
+    config,
+  );
+  assert.equal(execPrep.role, "execution");
+  assert.equal(execPrep.maxRetries, 3);
+  assert.equal(execPrep.fallbackCandidate?.profile_id, "codex-default");
+
+  const sessions = new SessionStore();
+  const resumedAdvisor = prepareResume(
+    { prompt: "continue", model: "claude-opus" },
+    {},
+    sessions,
+    config,
+  );
+  assert.equal(resumedAdvisor.role, "advisor");
+  const resumedExec = prepareResume(
+    { prompt: "continue", model: "claude-sonnet", role: "execution" },
+    {},
+    sessions,
+    config,
+  );
+  assert.equal(resumedExec.role, undefined);
+});
+
+test("#3 profile-derived advisor job records role advisor in metadata", async () => {
+  const dir = tmpDir("harnesses-role-meta-");
+  const scriptPath = path.join(dir, "worker-ok.mjs");
+  fs.writeFileSync(scriptPath, "process.stdout.write('ok\\n');\n", "utf8");
+  const env = { ...process.env, HARNESSES_DATA_DIR: dir };
+  const configPath = path.join(dir, "config.json");
+  const config = defaultUserConfig(env);
+  config.harnesses["role-custom"] = {
+    id: "role-custom",
+    type: "custom",
+    displayName: "Role Custom",
+    enabled: true,
+    command: process.execPath,
+    argsTemplate: [scriptPath, "{{prompt}}"],
+    promptMode: "arg",
+    outputMode: "text",
+  };
+  config.models = [
+    {
+      id: "exec-profile",
+      label: "Execution Profile",
+      harness: "role-custom",
+      model: "exec-model",
+      role: "execution",
+      supportedEfforts: ["low", "medium", "high"],
+      defaultEffort: "high",
+    },
+    {
+      id: "advisor-profile",
+      label: "Advisor Profile",
+      harness: "role-custom",
+      model: "advisor-model",
+      role: "advisor",
+      supportedEfforts: ["low", "medium", "high"],
+      defaultEffort: "medium",
+    },
+  ];
+  config.defaultExecutionProfile = "exec-profile";
+  config.defaultAdvisorProfile = "advisor-profile";
+  saveUserConfig(config, { configPath, env });
+  const server = new OrchestratorServer({ env, disableHistory: true });
+  try {
+    const response = asSingle(
+      await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "RunTask",
+          arguments: {
+            prompt: "hello advisor",
+            model: "advisor-profile",
+            workdir: dir,
+          },
+        },
+      }),
+    );
+    const result = response.result as Record<string, any>;
+    assert.notEqual(result.isError, true, result.content?.[0]?.text);
+    const job = result.structuredContent.job as Record<string, any>;
+    assert.equal(job.role, "advisor");
+  } finally {
+    server.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

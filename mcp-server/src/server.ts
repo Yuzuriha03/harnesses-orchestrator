@@ -1285,9 +1285,13 @@ export class OrchestratorServer {
     } = {},
     options?: { inherited?: Job; protectJobIds?: Iterable<string> },
   ): Job {
+    const role: "execution" | "advisor" | null =
+      meta.role === "execution" || meta.role === "advisor"
+        ? meta.role
+        : prep.role ?? null;
     const agentName = this.resolveAgentNameForNewJob(
       prep,
-      meta,
+      { ...meta, role },
       options?.inherited,
     );
     return this.manager.createJob(
@@ -1307,7 +1311,7 @@ export class OrchestratorServer {
         context_files: prep.contextFiles,
         conversation_id: meta.conversation_id ?? null,
         conversation_title: meta.conversation_title ?? null,
-        role: meta.role ?? null,
+        role,
         agent_name: agentName,
         fallbackCandidate: prep.fallbackCandidate ?? null,
       },

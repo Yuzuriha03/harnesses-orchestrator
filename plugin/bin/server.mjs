@@ -14404,7 +14404,7 @@ var DEFAULT_MODELS = [
     model: "sonnet",
     aliases: ["claude-sonnet", "sonnet"],
     role: "both",
-    supportedEfforts: ["low", "medium", "high", "max"],
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
     defaultEffort: "medium"
   },
   {
@@ -14414,7 +14414,7 @@ var DEFAULT_MODELS = [
     model: "opus",
     aliases: ["claude-opus", "opus"],
     role: "advisor",
-    supportedEfforts: ["low", "medium", "high", "max"],
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max"],
     defaultEffort: "medium"
   },
   {
@@ -18605,12 +18605,12 @@ ${rawPrompt}` : rawPrompt;
     0,
     Math.min(
       3,
-      role === "advisor" ? config.policy?.advisorMaxRetries ?? 1 : config.policy?.executionMaxRetries ?? 1
+      effectiveRole === "advisor" ? config.policy?.advisorMaxRetries ?? 1 : config.policy?.executionMaxRetries ?? 1
     )
   );
   const fallbackTarget = internal.fromFallback === true ? null : resolveFallbackTarget({
     config,
-    role,
+    role: effectiveRole,
     currentHarness: harness,
     currentModel: model
   });
@@ -18620,7 +18620,7 @@ ${rawPrompt}` : rawPrompt;
     env,
     platform,
     args,
-    role,
+    role: effectiveRole,
     // The Windows Pi conversion applies only to the Pi invocation.
     resolvedSandbox,
     currentHarness: harness,
@@ -18641,6 +18641,7 @@ ${rawPrompt}` : rawPrompt;
     prompt,
     label: resolveLabel(args),
     agent_name: resolveRequestedAgentName(args),
+    ...effectiveRole ? { role: effectiveRole } : {},
     workdir,
     worktree: existingWorktree,
     cwd: existingWorktree ?? workdir,
@@ -19266,6 +19267,7 @@ function prepareResume(args, env = process.env, sessions, configInput, platform 
     prompt,
     label: resolveLabel(args),
     agent_name: resolveRequestedAgentName(args) ?? recorded?.agent_name ?? null,
+    ...isAdvisor ? { role: "advisor" } : {},
     workdir,
     worktree,
     cwd: worktree ?? workdir,
@@ -20652,30 +20654,6 @@ function parsePiListModelsOutput(output, options = {}) {
   }
   return results;
 }
-function parsePiAuthProviderNames(text) {
-  let data;
-  try {
-    data = JSON.parse(text);
-  } catch {
-    return [];
-  }
-  if (!isPlainObject4(data)) return [];
-  const names = [];
-  const seen = /* @__PURE__ */ new Set();
-  for (const [key, value] of Object.entries(data)) {
-    if (value === null || value === void 0) continue;
-    if (typeof value === "string" && value.trim() === "") continue;
-    if (Array.isArray(value) && value.length === 0) continue;
-    if (isPlainObject4(value) && Object.keys(value).length === 0) continue;
-    const provider = key.trim();
-    if (!provider || !isSafeProviderToken(provider)) continue;
-    const lower = provider.toLowerCase();
-    if (seen.has(lower)) continue;
-    seen.add(lower);
-    names.push(provider);
-  }
-  return names;
-}
 function parsePiSettingsJson(text) {
   const empty = {
     defaultProvider: null,
@@ -20729,7 +20707,6 @@ async function discoverPi(harness, env, home) {
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
-  const configuredProviders = /* @__PURE__ */ new Set();
   let settings = {
     defaultProvider: null,
     defaultModel: null,
@@ -20746,39 +20723,23 @@ async function discoverPi(harness, env, home) {
   const file = readTextFile(modelsPath);
   if (file.exists && file.text !== null) {
     sources.push(modelsSource);
-    authoritativeCatalog = true;
+    let parsedOk = false;
     try {
-      const parsed = JSON.parse(file.text);
-      if (isPlainObject4(parsed) && isPlainObject4(parsed.providers)) {
-        for (const providerName of Object.keys(parsed.providers)) {
-          const trimmed = providerName.trim();
-          if (trimmed) configuredProviders.add(trimmed.toLowerCase());
-        }
-      }
+      JSON.parse(file.text);
+      parsedOk = true;
     } catch (error) {
       errors.push(`Failed to parse ${modelsSource}: ${errorMessage(error)}`);
     }
-    for (const candidate of parsePiModelsJson(file.text, { source: modelsSource })) {
-      const key = candidate.model.toLowerCase();
-      if (!modelsByKey.has(key)) modelsByKey.set(key, candidate);
+    if (parsedOk) {
+      const candidates = parsePiModelsJson(file.text, { source: modelsSource });
+      if (candidates.length > 0) authoritativeCatalog = true;
+      for (const candidate of candidates) {
+        const key = candidate.model.toLowerCase();
+        if (!modelsByKey.has(key)) modelsByKey.set(key, candidate);
+      }
     }
   } else if (file.error) {
     errors.push(`Failed to read ${modelsSource}: ${file.error}`);
-  }
-  const authPath = path18.join(agentDir, "auth.json");
-  const authSource = displayPath(authPath, home);
-  const authFile = readTextFile(authPath);
-  if (authFile.exists && authFile.text !== null) {
-    try {
-      JSON.parse(authFile.text);
-    } catch (error) {
-      errors.push(`Failed to parse ${authSource}: ${errorMessage(error)}`);
-    }
-    for (const providerName of parsePiAuthProviderNames(authFile.text)) {
-      configuredProviders.add(providerName.toLowerCase());
-    }
-  } else if (authFile.error) {
-    errors.push(`Failed to read ${authSource}: ${authFile.error}`);
   }
   const settingsPath = path18.join(agentDir, "settings.json");
   const settingsSource = displayPath(settingsPath, home);
@@ -20790,9 +20751,6 @@ async function discoverPi(harness, env, home) {
       errors.push(`Failed to parse ${settingsSource}: ${errorMessage(error)}`);
     }
     settings = parsePiSettingsJson(settingsFile.text);
-    if (settings.defaultProvider) {
-      configuredProviders.add(settings.defaultProvider.toLowerCase());
-    }
   } else if (settingsFile.error) {
     errors.push(`Failed to read ${settingsSource}: ${settingsFile.error}`);
   }
@@ -20970,16 +20928,24 @@ async function discoverCodex(harness, env, home) {
     if (catalogPaths.some((existing) => path18.resolve(existing) === resolved)) return;
     catalogPaths.push(resolved);
   };
-  let explicitCatalogConfigured = false;
-  if (configSummary.modelCatalogJson) {
-    const expanded = expandHomePath(configSummary.modelCatalogJson, home);
+  const explicitCatalogSetting = Boolean(configSummary.modelCatalogJson);
+  if (explicitCatalogSetting) {
+    const expanded = expandHomePath(configSummary.modelCatalogJson ?? "", home);
     const resolved = path18.isAbsolute(expanded) ? path18.resolve(expanded) : path18.resolve(codexHome, expanded);
-    if (fs16.existsSync(resolved) && fs16.statSync(resolved).isFile()) {
-      addCatalogPath(resolved);
-      explicitCatalogConfigured = true;
+    let isRegularFile = false;
+    try {
+      isRegularFile = fs16.statSync(resolved).isFile();
+    } catch {
+      isRegularFile = false;
     }
-  }
-  if (!explicitCatalogConfigured) {
+    if (isRegularFile) {
+      addCatalogPath(resolved);
+    } else {
+      errors.push(
+        `Configured model_catalog_json not found: ${displayPath(resolved, home)}`
+      );
+    }
+  } else {
     addCatalogPath(path18.join(codexHome, "models_cache.json"));
     addCatalogPath(path18.join(codexHome, "models.json"));
   }
@@ -21008,19 +20974,27 @@ async function discoverCodex(harness, env, home) {
     const catalogSource = displayPath(catalogPath, home);
     const file = readTextFile(catalogPath);
     if (!file.exists || file.text === null) {
-      if (file.error) errors.push(`Failed to read ${catalogSource}: ${file.error}`);
+      if (file.error) {
+        errors.push(`Failed to read ${catalogSource}: ${file.error}`);
+      } else if (explicitCatalogSetting) {
+        errors.push(`Configured model_catalog_json not found: ${catalogSource}`);
+      }
       continue;
     }
-    loadedCatalog = true;
     sources.push(catalogSource);
+    let parsedOk = false;
     try {
       JSON.parse(file.text);
+      parsedOk = true;
     } catch (error) {
       errors.push(`Failed to parse ${catalogSource}: ${errorMessage(error)}`);
     }
-    for (const candidate of parseCodexModelCatalog(file.text, {
+    if (!parsedOk) continue;
+    const candidates = parseCodexModelCatalog(file.text, {
       source: catalogSource
-    })) {
+    });
+    if (candidates.length > 0) loadedCatalog = true;
+    for (const candidate of candidates) {
       mergeCandidate(candidate);
     }
   }
@@ -21554,7 +21528,7 @@ async function discoverDsh(harness, env, home) {
     authoritativeCatalog
   };
 }
-var CLAUDE_STANDARD_EFFORTS = ["low", "medium", "high", "max"];
+var CLAUDE_STANDARD_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 var CLAUDE_ALIASES = ["opus", "sonnet", "haiku"];
 var CLAUDE_ALIAS_LABELS = {
   opus: "Opus",
@@ -21606,7 +21580,6 @@ function parseClaudeSettingsDetail(text, source) {
   };
   const modelPicker = isPlainObject4(data.modelPicker) ? data.modelPicker : null;
   const rawPickerOptions = modelPicker && Array.isArray(modelPicker.options) ? modelPicker.options : null;
-  const hasModelPickerOptions = rawPickerOptions !== null && rawPickerOptions.length > 0;
   const replaceBuiltInOptions = modelPicker?.replaceBuiltInOptions === true;
   const pickerEntries = [];
   const pickerSeen = /* @__PURE__ */ new Set();
@@ -21624,6 +21597,7 @@ function parseClaudeSettingsDetail(text, source) {
     }
   }
   const hasValidPickerOptions = pickerEntries.length > 0;
+  const hasModelPickerOptions = hasValidPickerOptions;
   for (const entry of pickerEntries) addEntry(entry.model, entry.label);
   const availableModels = Array.isArray(data.availableModels) ? data.availableModels : null;
   const hasExplicitAvailableModels = availableModels !== null && availableModels.length > 0;
@@ -21701,7 +21675,12 @@ async function discoverClaude(harness, env, home) {
   const modelsByKey = /* @__PURE__ */ new Map();
   let hasExplicitAvailableModels = false;
   let hasModelPickerOptions = false;
-  const settingsPath = path18.join(home, ".claude", "settings.json");
+  const claudeHome = resolveDirectorySetting(
+    env.CLAUDE_CONFIG_DIR,
+    home,
+    path18.join(home, ".claude")
+  );
+  const settingsPath = path18.join(claudeHome, "settings.json");
   const settingsSource = displayPath(settingsPath, home);
   const settingsFile = readTextFile(settingsPath);
   const settingsExists = settingsFile.exists;
@@ -21987,7 +21966,7 @@ var JSON_MODEL_ARRAY_KEYS = [
 function modelNameFromValue(value) {
   if (typeof value === "string") return value.trim();
   if (!isPlainObject4(value)) return "";
-  for (const key of ["name", "model", "modelId", "model_id", "id"]) {
+  for (const key of ["id", "model", "modelId", "model_id", "slug", "name"]) {
     const inner = value[key];
     if (typeof inner === "string" && inner.trim()) return inner.trim();
   }
@@ -22065,6 +22044,7 @@ function modelsFromJsonText(text, source, harnessLabel, supportedEfforts = [], d
 }
 function readLocalConfigModels(specs, home, sources, errors, modelsByKey) {
   let foundAny = false;
+  let parsedCount = 0;
   for (const spec of specs) {
     const source = displayPath(spec.filePath, home);
     const file = readTextFile(spec.filePath);
@@ -22081,9 +22061,11 @@ function readLocalConfigModels(specs, home, sources, errors, modelsByKey) {
         errors.push(`Failed to parse ${source}: ${errorMessage(error)}`);
       }
     }
-    mergeParsedModels(modelsByKey, spec.parse(file.text, source));
+    const parsed = spec.parse(file.text, source);
+    parsedCount += parsed.length;
+    mergeParsedModels(modelsByKey, parsed);
   }
-  return foundAny;
+  return { found: foundAny, parsedCount };
 }
 function addDefaultPresets(harness, env, configFound, presetSource, presets, sources, modelsByKey) {
   const installState = harnessInstallState(harness, env);
@@ -22176,7 +22158,7 @@ async function discoverCopilot(harness, env, home) {
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
-  const configFound = readLocalConfigModels(
+  const configFile = readLocalConfigModels(
     [
       {
         filePath: path18.join(home, ".copilot", "config.json"),
@@ -22192,6 +22174,7 @@ async function discoverCopilot(harness, env, home) {
     errors,
     modelsByKey
   );
+  const configFound = configFile.found;
   addDefaultPresets(
     harness,
     env,
@@ -22205,14 +22188,14 @@ async function discoverCopilot(harness, env, home) {
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFound
+    authoritativeCatalog: configFile.parsedCount > 0
   };
 }
 async function discoverCursor(harness, env, home) {
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
-  const configFound = readLocalConfigModels(
+  const configFile = readLocalConfigModels(
     [
       {
         filePath: path18.join(home, ".cursor", "cli-config.json"),
@@ -22232,6 +22215,7 @@ async function discoverCursor(harness, env, home) {
     errors,
     modelsByKey
   );
+  const configFound = configFile.found;
   addDefaultPresets(
     harness,
     env,
@@ -22245,14 +22229,14 @@ async function discoverCursor(harness, env, home) {
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFound
+    authoritativeCatalog: configFile.parsedCount > 0
   };
 }
 async function discoverQwen(harness, env, home) {
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
-  const configFound = readLocalConfigModels(
+  const configFile = readLocalConfigModels(
     [
       {
         filePath: path18.join(home, ".qwen", "settings.json"),
@@ -22268,6 +22252,7 @@ async function discoverQwen(harness, env, home) {
     errors,
     modelsByKey
   );
+  const configFound = configFile.found;
   addDefaultPresets(
     harness,
     env,
@@ -22281,14 +22266,14 @@ async function discoverQwen(harness, env, home) {
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFound
+    authoritativeCatalog: configFile.parsedCount > 0
   };
 }
 async function discoverKimi(harness, env, home) {
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
-  const configFound = readLocalConfigModels(
+  const configFile = readLocalConfigModels(
     [
       {
         filePath: path18.join(home, ".kimi", "config.json"),
@@ -22304,6 +22289,7 @@ async function discoverKimi(harness, env, home) {
     errors,
     modelsByKey
   );
+  const configFound = configFile.found;
   addDefaultPresets(
     harness,
     env,
@@ -22317,14 +22303,14 @@ async function discoverKimi(harness, env, home) {
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFound
+    authoritativeCatalog: configFile.parsedCount > 0
   };
 }
 async function discoverDroid(harness, env, home) {
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
-  const configFound = readLocalConfigModels(
+  const configFile = readLocalConfigModels(
     [
       {
         filePath: path18.join(home, ".factory", "config.json"),
@@ -22340,6 +22326,7 @@ async function discoverDroid(harness, env, home) {
     errors,
     modelsByKey
   );
+  const configFound = configFile.found;
   addDefaultPresets(
     harness,
     env,
@@ -22361,14 +22348,14 @@ async function discoverDroid(harness, env, home) {
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFound
+    authoritativeCatalog: configFile.parsedCount > 0
   };
 }
 async function discoverAmp(harness, env, home) {
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
-  const configFound = readLocalConfigModels(
+  const configFile = readLocalConfigModels(
     [
       {
         filePath: path18.join(home, ".amp", "config.json"),
@@ -22392,6 +22379,7 @@ async function discoverAmp(harness, env, home) {
     errors,
     modelsByKey
   );
+  const configFound = configFile.found;
   addDefaultPresets(
     harness,
     env,
@@ -22405,7 +22393,7 @@ async function discoverAmp(harness, env, home) {
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFound
+    authoritativeCatalog: configFile.parsedCount > 0
   };
 }
 async function discoverGoose(harness, env, home) {
@@ -22434,13 +22422,14 @@ async function discoverGoose(harness, env, home) {
       parse: (text, source) => parseGooseConfigYaml(text, { source })
     });
   }
-  const configFound = readLocalConfigModels(
+  const configFile = readLocalConfigModels(
     specs,
     home,
     sources,
     errors,
     modelsByKey
   );
+  const configFound = configFile.found;
   addDefaultPresets(
     harness,
     env,
@@ -22454,7 +22443,7 @@ async function discoverGoose(harness, env, home) {
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFound
+    authoritativeCatalog: configFile.parsedCount > 0
   };
 }
 function isAlreadyConfigured(config, harnessId, model) {
@@ -22462,10 +22451,7 @@ function isAlreadyConfigured(config, harnessId, model) {
   const harnessTarget = harnessId.trim().toLowerCase();
   return config.models.some((profile) => {
     if (profile.harness.trim().toLowerCase() !== harnessTarget) return false;
-    if (profile.model.trim().toLowerCase() === target) return true;
-    return (profile.aliases ?? []).some(
-      (alias) => alias.trim().toLowerCase() === target
-    );
+    return profile.model.trim().toLowerCase() === target;
   });
 }
 function uniqueSources(sources) {
@@ -22633,7 +22619,10 @@ async function discoverHarness(harness, env, home) {
   }
 }
 function makeSuggestedId(harnessId, model, usedIds) {
-  const base = slugifyModelIdPart(`${harnessId}-${model}`) || slugifyModelIdPart(model) || slugifyModelIdPart(harnessId) || "model";
+  const harnessPart = slugifyModelIdPart(harnessId);
+  const modelPart = slugifyModelIdPart(model);
+  const avoidDoublePrefix = harnessPart.length > 0 && modelPart.length > 0 && (modelPart === harnessPart || modelPart.startsWith(`${harnessPart}-`));
+  const base = (avoidDoublePrefix ? modelPart : slugifyModelIdPart(`${harnessId}-${model}`)) || modelPart || harnessPart || "model";
   let candidate = base;
   let counter = 2;
   while (usedIds.has(candidate.toLowerCase())) {
@@ -23668,9 +23657,10 @@ var OrchestratorServer = class _OrchestratorServer {
     return { conversation_id, conversation_title, role };
   }
   createJobFromPrep(prep, meta = {}, options) {
+    const role = meta.role === "execution" || meta.role === "advisor" ? meta.role : prep.role ?? null;
     const agentName = this.resolveAgentNameForNewJob(
       prep,
-      meta,
+      { ...meta, role },
       options?.inherited
     );
     return this.manager.createJob(
@@ -23690,7 +23680,7 @@ var OrchestratorServer = class _OrchestratorServer {
         context_files: prep.contextFiles,
         conversation_id: meta.conversation_id ?? null,
         conversation_title: meta.conversation_title ?? null,
-        role: meta.role ?? null,
+        role,
         agent_name: agentName,
         fallbackCandidate: prep.fallbackCandidate ?? null
       },
