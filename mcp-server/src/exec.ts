@@ -1742,7 +1742,10 @@ export function prepareExec(
           : null;
       const gooseBase = {
         ...base,
-        envOverrides: mergeResolvedEnv({ GOOSE_MODE: "auto" }, harness.env),
+        envOverrides:
+          sandbox === "danger-full-access"
+            ? mergeResolvedEnv({ GOOSE_MODE: "auto" }, harness.env)
+            : mergeResolvedEnv(harness.env, { GOOSE_MODE: "approve" }),
         bidirectional,
       };
       return makePreparedRun(gooseBase, () => {
@@ -2498,7 +2501,10 @@ export function prepareResume(
           : null;
       const gooseBase = {
         ...base,
-        envOverrides: mergeResolvedEnv({ GOOSE_MODE: "auto" }, harness.env),
+        envOverrides:
+          sandbox === "danger-full-access"
+            ? mergeResolvedEnv({ GOOSE_MODE: "auto" }, harness.env)
+            : mergeResolvedEnv(harness.env, { GOOSE_MODE: "approve" }),
         bidirectional,
       };
       return makePreparedRun(gooseBase, () => {

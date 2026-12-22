@@ -708,6 +708,14 @@ function globToRegExp(pattern: string): RegExp {
   return new RegExp(`^${escaped}$`, "i");
 }
 
+function stripPiEnabledThinkingSuffix(pattern: string): string {
+  const match =
+    /^(.+):(?:off|minimal|low|medium|high|xhigh|max|ultra|persistent)$/i.exec(
+      pattern,
+    );
+  return match?.[1] ?? pattern;
+}
+
 function piEnabledModelsMatch(
   model: string,
   enabledModels: readonly string[],
@@ -716,7 +724,16 @@ function piEnabledModelsMatch(
   const slash = full.indexOf("/");
   const modelPart = slash >= 0 ? full.slice(slash + 1) : full;
   for (const entry of enabledModels) {
-    const pattern = entry.trim().toLowerCase();
+    const rawPattern = entry.trim().toLowerCase();
+    if (!rawPattern) continue;
+    // Exact/glob match first so real colon-tagged model IDs
+    // (e.g. `ollama/qwen3:32b`) are preserved.
+    if (rawPattern === full || rawPattern === modelPart) return true;
+    if (rawPattern.includes("*")) {
+      const rawRe = globToRegExp(rawPattern);
+      if (rawRe.test(full) || rawRe.test(modelPart)) return true;
+    }
+    const pattern = stripPiEnabledThinkingSuffix(rawPattern);
     if (!pattern) continue;
     if (pattern === full || pattern === modelPart) return true;
     if (pattern.includes("*")) {
@@ -817,9 +834,13 @@ async function discoverPi(
 
   let models = [...modelsByKey.values()];
   if (settings.enabledModels.length > 0) {
-    models = models.filter((candidate) =>
+    const allModels = models;
+    models = allModels.filter((candidate) =>
       piEnabledModelsMatch(candidate.model, settings.enabledModels),
     );
+    // enabledModels is a cycling/UI scope filter, not an exhaustive catalog:
+    // if it narrowed the list, models omitted from enabledModels remain valid.
+    if (models.length < allModels.length) authoritativeCatalog = false;
   }
 
   return { models, sources, errors, authoritativeCatalog };
@@ -2462,15 +2483,34 @@ interface LocalConfigSpec {
   parse: (text: string, source: string) => ParsedDiscoveryModel[];
 }
 
+function jsonConfigHasModelCatalogList(text: string): boolean {
+  let data: unknown;
+  try {
+    data = parseJsonc(text);
+  } catch {
+    return false;
+  }
+  if (!isPlainObject(data)) return false;
+  for (const key of JSON_MODEL_ARRAY_KEYS) {
+    const value = data[key];
+    if (!Array.isArray(value)) continue;
+    for (const entry of value) {
+      if (modelNameFromValue(entry)) return true;
+    }
+  }
+  return false;
+}
+
 function readLocalConfigModels(
   specs: readonly LocalConfigSpec[],
   home: string,
   sources: string[],
   errors: string[],
   modelsByKey: Map<string, ParsedDiscoveryModel>,
-): { found: boolean; parsedCount: number } {
+): { found: boolean; parsedCount: number; hasCatalogList: boolean } {
   let foundAny = false;
   let parsedCount = 0;
+  let hasCatalogList = false;
   for (const spec of specs) {
     const source = displayPath(spec.filePath, home);
     const file = readTextFile(spec.filePath);
@@ -2489,11 +2529,14 @@ function readLocalConfigModels(
         errors.push(`Failed to parse ${source}: ${errorMessage(error)}`);
       }
     }
+    if (!hasCatalogList && jsonConfigHasModelCatalogList(file.text)) {
+      hasCatalogList = true;
+    }
     const parsed = spec.parse(file.text, source);
     parsedCount += parsed.length;
     mergeParsedModels(modelsByKey, parsed);
   }
-  return { found: foundAny, parsedCount };
+  return { found: foundAny, parsedCount, hasCatalogList };
 }
 
 function addDefaultPresets(
@@ -2673,7 +2716,7 @@ async function discoverCopilot(
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFile.parsedCount > 0,
+    authoritativeCatalog: configFile.hasCatalogList,
   };
 }
 
@@ -2719,7 +2762,7 @@ async function discoverCursor(
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFile.parsedCount > 0,
+    authoritativeCatalog: configFile.hasCatalogList,
   };
 }
 
@@ -2761,7 +2804,7 @@ async function discoverQwen(
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFile.parsedCount > 0,
+    authoritativeCatalog: configFile.hasCatalogList,
   };
 }
 
@@ -2803,7 +2846,7 @@ async function discoverKimi(
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFile.parsedCount > 0,
+    authoritativeCatalog: configFile.hasCatalogList,
   };
 }
 
@@ -2853,7 +2896,7 @@ async function discoverDroid(
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFile.parsedCount > 0,
+    authoritativeCatalog: configFile.hasCatalogList,
   };
 }
 
@@ -2903,7 +2946,7 @@ async function discoverAmp(
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFile.parsedCount > 0,
+    authoritativeCatalog: configFile.hasCatalogList,
   };
 }
 
@@ -2958,7 +3001,7 @@ async function discoverGoose(
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFile.parsedCount > 0,
+    authoritativeCatalog: configFile.hasCatalogList,
   };
 }
 

@@ -350,7 +350,8 @@ test("Pi discovery keeps env-var list providers, reads auth provider names safel
       env,
     });
     assert.equal(result.harnesses[0]?.error, null);
-    assert.equal(result.harnesses[0]?.authoritativeCatalog, true);
+    // enabledModels filtered out google/gemini-2.5-pro: subset is not authoritative.
+    assert.equal(result.harnesses[0]?.authoritativeCatalog, false);
     assert.deepEqual(result.harnesses[0]?.sources, [
       "~/.pi/agent/models.json",
       "pi --list-models",
@@ -2075,7 +2076,7 @@ test("generic JSON discovery prefers canonical id over display name and only mar
     assert.equal(malformed.harnesses[0]?.authoritativeCatalog, false);
     assert.match(String(malformed.harnesses[0]?.error), /Failed to parse/);
 
-    // Valid canonical id: parsed cleanly -> authoritative.
+    // Lone scalar model object is an active default, NOT a catalog -> not authoritative.
     fs.writeFileSync(
       configPath,
       JSON.stringify({ model: { name: "GPT 5", id: "gpt-5" } }),
@@ -2085,10 +2086,22 @@ test("generic JSON discovery prefers canonical id over display name and only mar
       harnessIds: ["copilot"],
       env,
     });
-    assert.equal(valid.harnesses[0]?.authoritativeCatalog, true);
+    assert.equal(valid.harnesses[0]?.authoritativeCatalog, false);
     const validModels = valid.models.map((model) => model.model);
     assert.ok(validModels.includes("gpt-5"));
     assert.ok(!validModels.includes("GPT 5"));
+
+    // Explicit model array key IS a catalog -> authoritative.
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ model: "gpt-5", models: ["gpt-5", "gpt-5-mini"] }),
+      "utf8",
+    );
+    const listCatalog = await discoverModels(config, {
+      harnessIds: ["copilot"],
+      env,
+    });
+    assert.equal(listCatalog.harnesses[0]?.authoritativeCatalog, true);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

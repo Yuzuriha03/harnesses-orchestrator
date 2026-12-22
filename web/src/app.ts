@@ -333,8 +333,13 @@ let currentConfig: UserConfig | null = null;
 let currentConfigPath = '';
 let currentConfigRevision = '';
 let lastSyncedRawJson = '';
+let savedConfigSnapshotJson = '';
 let resetConfirmTimer: number | null = null;
 let resetConfirmArmed = false;
+let refreshConfirmTimer: number | null = null;
+let refreshConfirmArmed = false;
+let clearConfirmTimer: number | null = null;
+let clearConfirmArmed = false;
 let probesById = new Map<string, ProbeResult>();
 let probesLoaded = false;
 let discoveryLoaded = false;
@@ -2599,6 +2604,10 @@ function switchTab(next: MainTab): void {
   el.topbarDivider.hidden = !isWorkers || !selectedDetail;
   el.topbarJobTitle.hidden = !isWorkers || !selectedDetail;
   el.moreActionsMenu.hidden = !isWorkers || !selectedDetail;
+  disarmRefreshConfirm();
+  disarmClearConfirm();
+  const finishedCount = jobs.filter((j) => j.status !== 'running' && j.status !== 'queued').length;
+  el.clearBtn.hidden = !isWorkers || finishedCount === 0;
   if (!isWorkers) el.cancelBtn.hidden = true;
   else if (selectedDetail) {
     renderSteerBar(selectedDetail);
@@ -3069,7 +3078,7 @@ function renderDetailLineage(job: JobSummary): void {
 
 function renderJobList(): void {
   const finishedCount = jobs.filter((j) => j.status !== 'running' && j.status !== 'queued').length;
-  el.clearBtn.hidden = finishedCount === 0;
+  el.clearBtn.hidden = activeTab !== 'workers' || finishedCount === 0;
 
   const visible = jobs.filter(matchesSearch);
   el.emptyList.hidden = visible.length > 0;
@@ -4696,6 +4705,8 @@ async function loadSettings(options: { force?: boolean } = {}): Promise<void> {
     currentConfigPath = cfg.config_path || '';
     if (cfg.revision) currentConfigRevision = cfg.revision;
     renderSettings(currentConfig);
+    savedConfigSnapshotJson = lastSyncedRawJson;
+    disarmRefreshConfirm();
     if (cfg.config_error) {
       showBanner(
         `Warning: config.json failed to parse (${cfg.config_error}). Showing defaults — saving will back up your old file to config.json.bak.`,
@@ -5105,6 +5116,8 @@ async function saveConfig(cfg: UserConfig, options: { force?: boolean } = {}): P
       currentConfigPath = saved.config_path || currentConfigPath;
       if (saved.revision) currentConfigRevision = saved.revision;
       renderSettings(currentConfig);
+      savedConfigSnapshotJson = lastSyncedRawJson;
+      disarmRefreshConfirm();
       if (!el.discoverPanel.hidden) renderDiscoverPanel();
       showBanner('Settings saved.', 'success');
     }
@@ -5552,13 +5565,70 @@ el.timelinePane.addEventListener('scroll', () => {
 
 el.jumpTopBtn.addEventListener('click', () => scrollToTop(true));
 el.jumpBottomBtn.addEventListener('click', () => scrollToBottom(true));
+function disarmRefreshConfirm(): void {
+  refreshConfirmArmed = false;
+  if (refreshConfirmTimer !== null) {
+    window.clearTimeout(refreshConfirmTimer);
+    refreshConfirmTimer = null;
+  }
+  el.refreshBtn.textContent = 'Refresh';
+  el.refreshBtn.title = 'Refresh';
+  el.refreshBtn.classList.remove('danger-btn');
+}
+
+function disarmClearConfirm(): void {
+  clearConfirmArmed = false;
+  if (clearConfirmTimer !== null) {
+    window.clearTimeout(clearConfirmTimer);
+    clearConfirmTimer = null;
+  }
+  el.clearBtn.textContent = 'Clear';
+  el.clearBtn.title = 'Clear finished sessions';
+  el.clearBtn.classList.remove('danger-btn');
+}
+
+function hasUnsavedSettingsChanges(): boolean {
+  if (!currentConfig || !savedConfigSnapshotJson) return false;
+  if (el.rawJsonTextarea.value !== savedConfigSnapshotJson) return true;
+  return JSON.stringify(currentConfig, null, 2) !== savedConfigSnapshotJson;
+}
+
 el.refreshBtn.addEventListener('click', () => {
-  if (activeTab === 'settings') void loadSettings({ force: true });
-  else if (activeTab === 'usage') void loadUsageAnalytics();
-  else void refreshAll();
+  if (activeTab === 'settings') {
+    if (hasUnsavedSettingsChanges() && !refreshConfirmArmed) {
+      refreshConfirmArmed = true;
+      el.refreshBtn.textContent = 'Discard & Refresh';
+      el.refreshBtn.title = 'Click again within 4s to discard unsaved Settings edits and reload';
+      el.refreshBtn.classList.add('danger-btn');
+      showBanner('Unsaved Settings changes will be lost. Click "Discard & Refresh" within 4s to reload from disk.', 'info');
+      refreshConfirmTimer = window.setTimeout(() => {
+        disarmRefreshConfirm();
+      }, 4000);
+      return;
+    }
+    disarmRefreshConfirm();
+    void loadSettings({ force: true });
+  } else if (activeTab === 'usage') {
+    void loadUsageAnalytics();
+  } else {
+    void refreshAll();
+  }
 });
 
 el.clearBtn.addEventListener('click', async () => {
+  const finishedCount = jobs.filter((j) => j.status !== 'running' && j.status !== 'queued').length;
+  if (!clearConfirmArmed) {
+    clearConfirmArmed = true;
+    el.clearBtn.textContent = finishedCount > 0 ? `Clear ${finishedCount}?` : 'Confirm Clear';
+    el.clearBtn.title = 'Click again within 4s to clear all finished sessions, history, and Usage data';
+    el.clearBtn.classList.add('danger-btn');
+    announce(`Click again within 4s to clear ${finishedCount} finished session${finishedCount === 1 ? '' : 's'} and persisted history.`);
+    clearConfirmTimer = window.setTimeout(() => {
+      disarmClearConfirm();
+    }, 4000);
+    return;
+  }
+  disarmClearConfirm();
   const res = await callAppTool<{ removed?: number }>('app_clear_finished', {});
   if (!res) return;
   chainTurnCache.clear();
@@ -6506,6 +6576,8 @@ el.resetConfigBtn.addEventListener('click', async () => {
     selectedDiscoveredKeys.clear();
     deselectedDiscoveredKeys.clear();
     renderSettings(currentConfig);
+    savedConfigSnapshotJson = lastSyncedRawJson;
+    disarmRefreshConfirm();
     if (!el.discoverPanel.hidden) renderDiscoverPanel();
     const bakNote = res.backup_path ? ` Previous config backed up to ${res.backup_path}.` : '';
     showBanner(`Reset to defaults.${bakNote}`, 'success');

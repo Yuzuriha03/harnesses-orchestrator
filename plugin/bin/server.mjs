@@ -19230,7 +19230,7 @@ ${rawPrompt}` : rawPrompt;
       }) : null;
       const gooseBase = {
         ...base,
-        envOverrides: mergeResolvedEnv({ GOOSE_MODE: "auto" }, harness.env),
+        envOverrides: sandbox === "danger-full-access" ? mergeResolvedEnv({ GOOSE_MODE: "auto" }, harness.env) : mergeResolvedEnv(harness.env, { GOOSE_MODE: "approve" }),
         bidirectional
       };
       return makePreparedRun(gooseBase, () => {
@@ -19887,7 +19887,7 @@ function prepareResume(args, env = process.env, sessions, configInput, platform 
       }) : null;
       const gooseBase = {
         ...base,
-        envOverrides: mergeResolvedEnv({ GOOSE_MODE: "auto" }, harness.env),
+        envOverrides: sandbox === "danger-full-access" ? mergeResolvedEnv({ GOOSE_MODE: "auto" }, harness.env) : mergeResolvedEnv(harness.env, { GOOSE_MODE: "approve" }),
         bidirectional
       };
       return makePreparedRun(gooseBase, () => {
@@ -20881,12 +20881,25 @@ function globToRegExp(pattern) {
   const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
   return new RegExp(`^${escaped}$`, "i");
 }
+function stripPiEnabledThinkingSuffix(pattern) {
+  const match = /^(.+):(?:off|minimal|low|medium|high|xhigh|max|ultra|persistent)$/i.exec(
+    pattern
+  );
+  return match?.[1] ?? pattern;
+}
 function piEnabledModelsMatch(model, enabledModels) {
   const full = model.trim().toLowerCase();
   const slash = full.indexOf("/");
   const modelPart = slash >= 0 ? full.slice(slash + 1) : full;
   for (const entry of enabledModels) {
-    const pattern = entry.trim().toLowerCase();
+    const rawPattern = entry.trim().toLowerCase();
+    if (!rawPattern) continue;
+    if (rawPattern === full || rawPattern === modelPart) return true;
+    if (rawPattern.includes("*")) {
+      const rawRe = globToRegExp(rawPattern);
+      if (rawRe.test(full) || rawRe.test(modelPart)) return true;
+    }
+    const pattern = stripPiEnabledThinkingSuffix(rawPattern);
     if (!pattern) continue;
     if (pattern === full || pattern === modelPart) return true;
     if (pattern.includes("*")) {
@@ -20977,9 +20990,11 @@ async function discoverPi(harness, env, home) {
   }
   let models = [...modelsByKey.values()];
   if (settings.enabledModels.length > 0) {
-    models = models.filter(
+    const allModels = models;
+    models = allModels.filter(
       (candidate) => piEnabledModelsMatch(candidate.model, settings.enabledModels)
     );
+    if (models.length < allModels.length) authoritativeCatalog = false;
   }
   return { models, sources, errors, authoritativeCatalog };
 }
@@ -22235,9 +22250,27 @@ function modelsFromJsonText(text, source, harnessLabel, supportedEfforts = [], d
   }
   return results;
 }
+function jsonConfigHasModelCatalogList(text) {
+  let data;
+  try {
+    data = parseJsonc(text);
+  } catch {
+    return false;
+  }
+  if (!isPlainObject4(data)) return false;
+  for (const key of JSON_MODEL_ARRAY_KEYS) {
+    const value = data[key];
+    if (!Array.isArray(value)) continue;
+    for (const entry of value) {
+      if (modelNameFromValue(entry)) return true;
+    }
+  }
+  return false;
+}
 function readLocalConfigModels(specs, home, sources, errors, modelsByKey) {
   let foundAny = false;
   let parsedCount = 0;
+  let hasCatalogList = false;
   for (const spec of specs) {
     const source = displayPath(spec.filePath, home);
     const file = readTextFile(spec.filePath);
@@ -22254,11 +22287,14 @@ function readLocalConfigModels(specs, home, sources, errors, modelsByKey) {
         errors.push(`Failed to parse ${source}: ${errorMessage(error)}`);
       }
     }
+    if (!hasCatalogList && jsonConfigHasModelCatalogList(file.text)) {
+      hasCatalogList = true;
+    }
     const parsed = spec.parse(file.text, source);
     parsedCount += parsed.length;
     mergeParsedModels(modelsByKey, parsed);
   }
-  return { found: foundAny, parsedCount };
+  return { found: foundAny, parsedCount, hasCatalogList };
 }
 function addDefaultPresets(harness, env, configFound, presetSource, presets, sources, modelsByKey) {
   const installState = harnessInstallState(harness, env);
@@ -22381,7 +22417,7 @@ async function discoverCopilot(harness, env, home) {
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFile.parsedCount > 0
+    authoritativeCatalog: configFile.hasCatalogList
   };
 }
 async function discoverCursor(harness, env, home) {
@@ -22422,7 +22458,7 @@ async function discoverCursor(harness, env, home) {
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFile.parsedCount > 0
+    authoritativeCatalog: configFile.hasCatalogList
   };
 }
 async function discoverQwen(harness, env, home) {
@@ -22459,7 +22495,7 @@ async function discoverQwen(harness, env, home) {
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFile.parsedCount > 0
+    authoritativeCatalog: configFile.hasCatalogList
   };
 }
 async function discoverKimi(harness, env, home) {
@@ -22496,7 +22532,7 @@ async function discoverKimi(harness, env, home) {
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFile.parsedCount > 0
+    authoritativeCatalog: configFile.hasCatalogList
   };
 }
 async function discoverDroid(harness, env, home) {
@@ -22541,7 +22577,7 @@ async function discoverDroid(harness, env, home) {
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFile.parsedCount > 0
+    authoritativeCatalog: configFile.hasCatalogList
   };
 }
 async function discoverAmp(harness, env, home) {
@@ -22586,7 +22622,7 @@ async function discoverAmp(harness, env, home) {
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFile.parsedCount > 0
+    authoritativeCatalog: configFile.hasCatalogList
   };
 }
 async function discoverGoose(harness, env, home) {
@@ -22636,7 +22672,7 @@ async function discoverGoose(harness, env, home) {
     models: [...modelsByKey.values()],
     sources,
     errors,
-    authoritativeCatalog: configFile.parsedCount > 0
+    authoritativeCatalog: configFile.hasCatalogList
   };
 }
 function isAlreadyConfigured(config, harnessId, model) {
