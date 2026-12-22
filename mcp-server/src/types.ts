@@ -203,6 +203,7 @@ export interface PreparedRun {
   worktree: string | null;
   cwd: string;
   sandbox: SandboxMode;
+  originSandbox?: SandboxMode;
   resumeSessionId: string | null;
   promptMode?: PromptMode;
   outputMode?: OutputMode;

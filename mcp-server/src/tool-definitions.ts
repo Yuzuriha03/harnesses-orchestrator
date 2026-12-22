@@ -101,7 +101,7 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
       enum: SANDBOX_ENUM,
       default: "workspace-write",
       description:
-        "Sandbox policy. Codex, DeepSeek Harness (dsh), Claude, Gemini, OpenCode, Cursor, Qwen, Droid, and universal ACP harnesses support read-only, workspace-write, and danger-full-access (ACP enforces permissions per tool request). Pi CLI supports only 'read-only' (tools restricted to read,grep,find,ls) and 'danger-full-access'; requesting 'workspace-write' for Pi is rejected. Copilot, Kimi, Amp, and Goose headless modes require 'danger-full-access' and reject stricter sandbox modes. Defaults to workspace-write for execution tasks; Advisor role defaults to 'read-only'. 'danger-full-access' is explicit opt-in or configured via a per-profile defaultSandbox (or top-level defaultSandbox).",
+        "Sandbox policy. Codex, DeepSeek Harness (dsh), Claude, Gemini, OpenCode, Cursor, Qwen, Droid, and universal ACP harnesses support all three modes (ACP enforces permissions per tool request). Pi CLI restricts 'read-only' to tools read,grep,find,ls, and by default rejects an explicit or per-profile 'workspace-write' while using 'read-only' for an inherited 'workspace-write' default. On Windows (win32), enabling mapWorkspaceWriteToFullAccess on the Pi harness maps non-advisor execution 'workspace-write' to 'danger-full-access' (never escalated on fallback into Pi); on other platforms Pi still rejects explicit/per-profile 'workspace-write' and downgrades inherited defaults to 'read-only'. Copilot, Kimi, Amp, and Goose headless modes require 'danger-full-access'. Execution defaults to 'workspace-write' and Advisor defaults to 'read-only'. Full access can also be requested explicitly or set via per-profile or top-level defaultSandbox.",
     },
     worktree: {
       type: "boolean",
@@ -389,7 +389,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           type: "string",
           enum: SANDBOX_ENUM,
           description:
-            "Optional sandbox override. Omit to inherit the original session's sandbox policy without silently escalating permissions.",
+            "Optional sandbox override. Omit to inherit the original session's sandbox policy. Pi CLI restricts 'read-only' to tools read,grep,find,ls, and by default rejects an explicit or per-profile 'workspace-write' while using 'read-only' for an inherited 'workspace-write' default (never escalated on fallback into Pi). On Windows (win32), enabling mapWorkspaceWriteToFullAccess on the Pi harness maps non-advisor execution 'workspace-write' to 'danger-full-access'; on other platforms Pi rejects explicit 'workspace-write' overrides.",
         },
         workdir: {
           type: "string",

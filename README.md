@@ -159,7 +159,7 @@ Settings are persisted to `config.json` (resolution order: `HARNESSES_CONFIG_PAT
 ### Default Built-in Profiles
 
 - Starter profiles are provided for **Codex CLI**, **Claude Code** (`sonnet` / `opus`), **Pi CLI**, **Gemini CLI** (`gemini-2.5-pro`), **OpenCode**, **DeepSeek Harness (`dsh`)** (local `~/.dsh` credential and desktop `llm-pi-ai` provider inheritance are opt-in in Settings), **GitHub Copilot CLI**, **Cursor CLI**, **Qwen Code**, **Kimi CLI**, **Factory Droid**, **Amp CLI**, and **Goose CLI** — plus **ACP** and **Custom** templates.
-- Execution defaults to **`sandbox: "workspace-write"`** and Advisor defaults to **`sandbox: "read-only"`**; `danger-full-access` is explicit opt-in per task or per model profile.
+- Execution defaults to **`sandbox: "workspace-write"`** and Advisor defaults to **`sandbox: "read-only"`**; `danger-full-access` is explicit opt-in per task, per model profile, or via harness toggles in Settings (e.g. Claude Code `allowFullAccess`, Pi CLI Windows-only `mapWorkspaceWriteToFullAccess`).
 
 ---
 

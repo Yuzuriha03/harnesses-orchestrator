@@ -131,6 +131,7 @@ interface HarnessConfig {
   inheritLocalCredentials?: boolean;
   inheritDesktopProviders?: boolean;
   allowFullAccess?: boolean;
+  mapWorkspaceWriteToFullAccess?: boolean;
   transport?: 'auto' | 'bidirectional' | 'oneshot';
 }
 
@@ -4146,6 +4147,36 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       body.append(claudeOpts);
     }
 
+    if (h.type === 'pi') {
+      const piOpts = document.createElement('div');
+      piOpts.className = 'switch-list';
+      piOpts.style.marginTop = '8px';
+      const lbl = document.createElement('label');
+      lbl.className = 'inline-switch-row';
+      const txt = document.createElement('span');
+      txt.className = 'switch-text';
+      const t = document.createElement('span');
+      t.className = 'switch-title';
+      t.textContent = 'Map workspace-write to full-access on Windows';
+      const d = document.createElement('span');
+      d.className = 'switch-desc';
+      d.textContent =
+        'Off by default (Pi rejects explicit workspace-write and downgrades inherited defaults to read-only). When enabled on Windows (win32), non-advisor execution tasks with workspace-write run as danger-full-access (never escalated on fallback into Pi).';
+      txt.append(t, d);
+      const inp = document.createElement('input');
+      inp.type = 'checkbox';
+      inp.id = `h-pi-win-full-access-${h.id}`;
+      inp.className = 'toggle-switch';
+      inp.checked = h.mapWorkspaceWriteToFullAccess === true;
+      inp.addEventListener('change', () => {
+        h.mapWorkspaceWriteToFullAccess = inp.checked || undefined;
+        syncRawJson();
+      });
+      lbl.append(txt, inp);
+      piOpts.append(lbl);
+      body.append(piOpts);
+    }
+
     const canRemove = h.type === 'custom' || h.type === 'acp' || h.userAdded === true;
     if (canRemove) {
       const foot = document.createElement('div');
@@ -4166,6 +4197,7 @@ function renderHarnessesEditor(cfg: UserConfig): void {
           h.extraArgs = undefined;
           h.env = undefined;
           h.allowFullAccess = undefined;
+          h.mapWorkspaceWriteToFullAccess = undefined;
           h.transport = undefined;
           // Revert models that were flagged userAdded when this built-in CLI
           // was added via "+ Add", so they no longer count as manual entries.

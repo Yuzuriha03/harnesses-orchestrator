@@ -148,6 +148,7 @@ export interface JobParams {
   started_at_ms?: number;
   from_history?: boolean;
   originSandbox?: SandboxMode;
+  effectiveSandbox?: SandboxMode;
   originWorktreeFlag?: boolean;
   intendedResumeSessionId?: string | null;
   context_files?: string[];
@@ -209,6 +210,7 @@ export class Job implements StreamSink {
   steered_to_job_id: string | null = null;
   steered_from_job_id: string | null = null;
   originSandbox?: SandboxMode;
+  effectiveSandbox?: SandboxMode;
   originWorktreeFlag: boolean;
   intendedResumeSessionId: string | null = null;
 
@@ -244,6 +246,7 @@ export class Job implements StreamSink {
     this.agent_name = params.agent_name?.trim() || null;
     this.from_history = params.from_history === true;
     this.originSandbox = params.originSandbox;
+    this.effectiveSandbox = params.effectiveSandbox;
     this.originWorktreeFlag = params.originWorktreeFlag === true;
     this.intendedResumeSessionId =
       params.intendedResumeSessionId?.trim() || null;
@@ -519,7 +522,7 @@ export class Job implements StreamSink {
       conversation_title: this.conversation_title,
       role: this.role,
       agent_name: this.agent_name,
-      sandbox: this.originSandbox ?? null,
+      sandbox: this.effectiveSandbox ?? this.originSandbox ?? null,
       run_started_at_ms: this.run_started_at_ms,
       first_token_at_ms: this.first_token_at_ms,
       generation_ms: genMs,
@@ -608,6 +611,9 @@ export class Job implements StreamSink {
       ...(this.agent_name !== null ? { agent_name: this.agent_name } : {}),
       ...(this.originSandbox !== undefined
         ? { origin_sandbox: this.originSandbox }
+        : {}),
+      ...(this.effectiveSandbox !== undefined
+        ? { effective_sandbox: this.effectiveSandbox }
         : {}),
       checkpoint: !isTerminalStatus(this._status) ? true : undefined,
       run_started_at_ms: this.run_started_at_ms,
@@ -704,6 +710,7 @@ export interface CreateJobParams {
   workdir: string | null;
   worktree?: string | null;
   originSandbox?: SandboxMode;
+  effectiveSandbox?: SandboxMode;
   originWorktreeFlag?: boolean;
   intendedResumeSessionId?: string | null;
   context_files?: string[];
@@ -1032,6 +1039,7 @@ export class JobManager {
       order,
       now: this.now,
       originSandbox: params.originSandbox,
+      effectiveSandbox: params.effectiveSandbox,
       originWorktreeFlag: params.originWorktreeFlag,
       intendedResumeSessionId: params.intendedResumeSessionId ?? null,
       context_files: params.context_files,
@@ -1132,6 +1140,7 @@ export class JobManager {
             ? snapshot.agent_name
             : null,
         originSandbox: snapshot.origin_sandbox,
+        effectiveSandbox: snapshot.effective_sandbox,
         originWorktreeFlag: Boolean(
           snapshot.origin_worktree || snapshot.worktree,
         ),
@@ -1280,7 +1289,14 @@ export class JobManager {
             let nextPrep: PreparedRun | null = null;
             try {
               nextPrep = prep.fallbackPrep(job.worktree);
-            } catch {
+            } catch (error) {
+              const reason =
+                error instanceof Error ? error.message : String(error);
+              job.addEvent(
+                "status",
+                "Fallback skipped",
+                `Automatic fallback unavailable: ${reason}`,
+              );
               nextPrep = null;
             }
             if (nextPrep) {
@@ -1305,7 +1321,8 @@ export class JobManager {
               job.harness_id = nextPrep.harness_id;
               job.model = nextPrep.model;
               job.reasoning_effort = nextPrep.reasoning_effort;
-              job.originSandbox = nextPrep.sandbox;
+              job.originSandbox = nextPrep.originSandbox ?? nextPrep.sandbox;
+              job.effectiveSandbox = nextPrep.sandbox;
               activePrep = nextPrep;
               outcome = await runPreparedJob(
                 job,

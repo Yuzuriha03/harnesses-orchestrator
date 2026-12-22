@@ -1,6 +1,6 @@
 import path from "node:path";
 import os from "node:os";
-import type { EventKind, StreamSink } from "../types.ts";
+import type { EventKind, SandboxMode, StreamSink } from "../types.ts";
 import { isFile } from "../discovery.ts";
 import { resolveExecutable } from "./command.ts";
 import type { TokenUsage } from "../types.ts";
@@ -140,24 +140,46 @@ export function findPiCommand(
 export interface PiArgsOptions {
   model: string;
   effort: string | null;
-  sandbox?: string;
+  sandbox?: SandboxMode;
   resume?: boolean;
   sessionId?: string | null;
   extraArgs?: string[];
 }
 
 export const PI_WORKSPACE_WRITE_ERROR =
-  "Pi CLI does not support sandbox 'workspace-write'. Use 'read-only' (tools limited to read,grep,find,ls) or 'danger-full-access' (workspace-write is only supported by Codex CLI).";
+  "Pi CLI does not support sandbox 'workspace-write' by default. Use 'read-only' (tools limited to read,grep,find,ls) or 'danger-full-access', or on Windows enable mapWorkspaceWriteToFullAccess on the Pi harness in Settings.";
 
-export function buildPiArgs(options: PiArgsOptions): string[] {
-  if (options.sandbox === "workspace-write") {
-    throw new Error(PI_WORKSPACE_WRITE_ERROR);
+export function resolvePiSandbox(
+  sandbox: SandboxMode,
+  options: {
+    platform?: NodeJS.Platform;
+    mapWorkspaceWriteToFullAccess?: boolean;
+  } = {},
+): SandboxMode {
+  if (sandbox !== "workspace-write") return sandbox;
+  const platform = options.platform ?? process.platform;
+  if (platform === "win32" && options.mapWorkspaceWriteToFullAccess === true) {
+    return "danger-full-access";
   }
+  throw new Error(PI_WORKSPACE_WRITE_ERROR);
+}
+
+export function buildPiArgs(
+  options: PiArgsOptions,
+  runtime: {
+    platform?: NodeJS.Platform;
+    mapWorkspaceWriteToFullAccess?: boolean;
+  } = {},
+): string[] {
+  const sandbox = resolvePiSandbox(
+    options.sandbox ?? "danger-full-access",
+    runtime,
+  );
   const args = ["--print", "--mode", "json", "--model", options.model];
   if (options.effort) {
     args.push("--thinking", options.effort);
   }
-  if (options.sandbox === "read-only") {
+  if (sandbox === "read-only") {
     args.push("--tools", "read,grep,find,ls");
   }
   if (options.resume) {

@@ -18,9 +18,9 @@ import {
 } from "./effort.ts";
 import { isDirectory } from "./discovery.ts";
 import {
-  PI_WORKSPACE_WRITE_ERROR,
   buildPiArgs,
   findPiCommand,
+  resolvePiSandbox,
 } from "./backends/pi.ts";
 import {
   buildCodexExecArgs,
@@ -215,6 +215,7 @@ export function resolveContextFiles(
 function buildFallbackPrep(params: {
   config: UserConfig;
   env: NodeJS.ProcessEnv;
+  platform: NodeJS.Platform;
   args: Record<string, unknown>;
   role: "execution" | "advisor" | undefined;
   resolvedSandbox: SandboxMode;
@@ -227,6 +228,7 @@ function buildFallbackPrep(params: {
   const {
     config,
     env,
+    platform,
     args,
     role,
     resolvedSandbox,
@@ -287,6 +289,7 @@ function buildFallbackPrep(params: {
         fromFallback: true,
         existingWorktree: existingWorktree ?? null,
         fallbackContextFiles: contextFiles,
+        platform,
       },
     );
   };
@@ -615,14 +618,14 @@ function resolveSandbox(
   profile: ModelProfile | undefined,
   config: UserConfig,
   role: "execution" | "advisor" | undefined,
-  harnessType?: HarnessConfig["type"],
+  usePiReadOnlyDefault: boolean,
 ): SandboxMode {
   const fromArgs = optionString(args, "sandbox");
   if (fromArgs) return fromArgs as SandboxMode;
   if (profile?.defaultSandbox) return profile.defaultSandbox;
   if (role === "advisor") return "read-only";
   const inherited = config.defaultSandbox ?? "workspace-write";
-  if (harnessType === "pi" && inherited === "workspace-write") {
+  if (usePiReadOnlyDefault && inherited === "workspace-write") {
     return "read-only";
   }
   return inherited;
@@ -1005,6 +1008,7 @@ export function prepareExec(
     fromFallback?: boolean;
     existingWorktree?: string | null;
     fallbackContextFiles?: string[];
+    platform?: NodeJS.Platform;
   } = {},
 ): PreparedRun {
   const rawPrompt = optionString(args, "prompt");
@@ -1079,7 +1083,38 @@ export function prepareExec(
   }
 
   const { workdir, explicit: explicitWorkdir } = resolveWorkdir(args);
-  const sandbox = resolveSandbox(args, profile, config, role, harness.type);
+  const platform = internal.platform ?? process.platform;
+  const isAdvisor = role === "advisor" || (!role && profile?.role === "advisor");
+  const allowWindowsPiWorkspaceWrite =
+    harness.type === "pi" &&
+    platform === "win32" &&
+    harness.mapWorkspaceWriteToFullAccess === true &&
+    !isAdvisor &&
+    internal.fromFallback !== true;
+  const effectiveRole = isAdvisor ? "advisor" : role;
+  const resolvedSandbox = resolveSandbox(
+    args,
+    profile,
+    config,
+    effectiveRole,
+    harness.type === "pi" && !allowWindowsPiWorkspaceWrite,
+  );
+  if (
+    internal.fromFallback === true &&
+    harness.type === "pi" &&
+    resolvedSandbox === "workspace-write"
+  ) {
+    throw new Error(
+      "Pi CLI fallback refuses sandbox 'workspace-write' to avoid escalating to 'danger-full-access'. Use 'read-only' or 'danger-full-access'.",
+    );
+  }
+  const sandbox =
+    harness.type === "pi"
+      ? resolvePiSandbox(resolvedSandbox, {
+          platform,
+          mapWorkspaceWriteToFullAccess: allowWindowsPiWorkspaceWrite,
+        })
+      : resolvedSandbox;
   const useWorktree = args.worktree === true;
   const skipGitRepoCheck =
     args.skip_git_repo_check === undefined
@@ -1116,9 +1151,11 @@ export function prepareExec(
     : buildFallbackPrep({
         config,
         env,
+        platform,
         args,
         role,
-        resolvedSandbox: sandbox,
+        // The Windows Pi conversion applies only to the Pi invocation.
+        resolvedSandbox,
         currentHarness: harness,
         currentModel: model,
         workdir,
@@ -1142,6 +1179,7 @@ export function prepareExec(
     cwd: existingWorktree ?? workdir,
     maxRetries: configuredMaxRetries,
     sandbox,
+    originSandbox: resolvedSandbox,
     resumeSessionId: null,
     promptMode,
     outputMode,
@@ -1157,16 +1195,11 @@ export function prepareExec(
 
   switch (harness.type) {
     case "pi": {
-      if (sandbox === "workspace-write") {
-        throw new Error(PI_WORKSPACE_WRITE_ERROR);
-      }
       const piCommand = findPiCommand(resolveEnv, harness.command);
-      const piArgs = buildPiArgs({
-        model,
-        effort,
-        sandbox,
-        extraArgs,
-      });
+      const piArgs = buildPiArgs(
+        { model, effort, sandbox, extraArgs },
+        { platform, mapWorkspaceWriteToFullAccess: allowWindowsPiWorkspaceWrite },
+      );
       const piCap = probeHarnessCapability({
         harness,
         command: piCommand,
@@ -1720,6 +1753,7 @@ export function prepareResume(
   env: NodeJS.ProcessEnv = process.env,
   sessions?: SessionStore,
   configInput?: ConfigInput,
+  platform: NodeJS.Platform = process.platform,
 ): PreparedRun {
   const prompt = optionString(args, "prompt");
   if (!prompt) {
@@ -1778,6 +1812,10 @@ export function prepareResume(
   const model =
     harness.type === "pi" ? canonicalPiModel(target.model) : target.model;
   const recorded = sessionId ? sessions?.get(sessionId) : undefined;
+  const roleArg = optionString(args, "role");
+  const isAdvisor =
+    roleArg === "advisor" ||
+    (!roleArg && (recorded?.role === "advisor" || profile?.role === "advisor"));
   const requestedEffort = optionString(args, "reasoning_effort");
   const effortResult = resolveEffortForTarget(
     model,
@@ -1797,11 +1835,7 @@ export function prepareResume(
       ? null
       : recordedWorktree;
   const allowUserGatedEffort = args.allow_user_gated_effort === true;
-  if (
-    (recorded?.role === "advisor" || profile?.role === "advisor") &&
-    effort &&
-    !allowUserGatedEffort
-  ) {
+  if (isAdvisor && effort && !allowUserGatedEffort) {
     const policy = config.policy;
     const gatedSet = new Set<string>([
       ...(policy?.advisorUserGatedEfforts ?? []),
@@ -1820,21 +1854,40 @@ export function prepareResume(
     }
   }
   const requestedSandbox = optionString(args, "sandbox");
-  let sandbox: SandboxMode = (
-    requestedSandbox ||
-    recorded?.sandbox ||
-    profile?.defaultSandbox ||
-    config.defaultSandbox ||
-    (recorded?.role === "advisor" ? "read-only" : "workspace-write")
-  ) as SandboxMode;
+  const allowWindowsPiWorkspaceWrite =
+    harness.type === "pi" &&
+    platform === "win32" &&
+    harness.mapWorkspaceWriteToFullAccess === true &&
+    !isAdvisor;
+  let resolvedSandbox: SandboxMode;
+  if (isAdvisor && !requestedSandbox) {
+    resolvedSandbox = "read-only";
+  } else {
+    resolvedSandbox = (
+      requestedSandbox ||
+      recorded?.sandbox ||
+      profile?.defaultSandbox ||
+      (isAdvisor ? "read-only" : undefined) ||
+      config.defaultSandbox ||
+      (isAdvisor ? "read-only" : "workspace-write")
+    ) as SandboxMode;
+  }
   if (
     harness.type === "pi" &&
+    !allowWindowsPiWorkspaceWrite &&
     !requestedSandbox &&
     !profile?.defaultSandbox &&
-    sandbox === "workspace-write"
+    resolvedSandbox === "workspace-write"
   ) {
-    sandbox = "read-only";
+    resolvedSandbox = "read-only";
   }
+  const sandbox =
+    harness.type === "pi"
+      ? resolvePiSandbox(resolvedSandbox, {
+          platform,
+          mapWorkspaceWriteToFullAccess: allowWindowsPiWorkspaceWrite,
+        })
+      : resolvedSandbox;
   const { promptMode, outputMode } = harnessModes(harness);
   const extraArgs = harness.extraArgs;
   const envOverrides = envOverridesFor(harness);
@@ -1851,6 +1904,7 @@ export function prepareResume(
     worktree,
     cwd: worktree ?? workdir,
     sandbox,
+    originSandbox: resolvedSandbox,
     resumeSessionId: sessionId,
     promptMode,
     outputMode,
@@ -1861,18 +1915,11 @@ export function prepareResume(
 
   switch (harness.type) {
     case "pi": {
-      if (sandbox === "workspace-write") {
-        throw new Error(PI_WORKSPACE_WRITE_ERROR);
-      }
       const piCommand = findPiCommand(resolveEnv, harness.command);
-      const piArgs = buildPiArgs({
-        model,
-        effort,
-        sandbox,
-        resume: true,
-        sessionId,
-        extraArgs,
-      });
+      const piArgs = buildPiArgs(
+        { model, effort, sandbox, resume: true, sessionId, extraArgs },
+        { platform, mapWorkspaceWriteToFullAccess: allowWindowsPiWorkspaceWrite },
+      );
       const piCap = probeHarnessCapability({
         harness,
         command: piCommand,

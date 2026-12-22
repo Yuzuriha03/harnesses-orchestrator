@@ -9,11 +9,20 @@ import { OrchestratorServer, attachStdio } from "../src/server.ts";
 import { JobManager } from "../src/jobs.ts";
 import { runPreparedJob } from "../src/runner.ts";
 import { spawnProcess, terminateChild, resolveWindowsShim } from "../src/process-utils.ts";
-import { buildPiArgs } from "../src/backends/pi.ts";
+import {
+  buildPiArgs,
+  PI_WORKSPACE_WRITE_ERROR,
+  resolvePiSandbox,
+} from "../src/backends/pi.ts";
 import { buildClaudeArgs, ClaudeStreamParser } from "../src/backends/claude.ts";
 import { prepareExec, prepareResume } from "../src/exec.ts";
 import { SessionStore } from "../src/sessions.ts";
-import { defaultUserConfig } from "../src/user-config.ts";
+import {
+  cloneUserConfig,
+  defaultUserConfig,
+  saveUserConfig,
+  validateUserConfig,
+} from "../src/user-config.ts";
 import { CodexStreamParser } from "../src/backends/codex.ts";
 import { Semaphore } from "../src/semaphore.ts";
 import { PROTOCOL_VERSION } from "../src/config.ts";
@@ -489,34 +498,661 @@ test("Windows .cmd shims preserve fixed args, support if-exist guards, and rejec
   }
 });
 
-test("Pi rejects workspace-write sandbox and documents the limitation", () => {
+function piSandboxTestConfig() {
+  const config = defaultUserConfig({});
+  config.harnesses.pi.enabled = true;
+  config.harnesses.pi.command = process.execPath;
+  config.defaultExecutionProfile = "pi-default";
+  return config;
+}
+
+test("UserConfig validates and clones harness.mapWorkspaceWriteToFullAccess", () => {
+  const config = defaultUserConfig({});
+  config.harnesses.pi.mapWorkspaceWriteToFullAccess = true;
+  const cloned = cloneUserConfig(config);
+  assert.equal(cloned.harnesses.pi.mapWorkspaceWriteToFullAccess, true);
+  const validated = validateUserConfig(cloned);
+  assert.equal(validated.harnesses.pi.mapWorkspaceWriteToFullAccess, true);
+
+  const disabled = cloneUserConfig(config);
+  disabled.harnesses.pi.mapWorkspaceWriteToFullAccess = false;
+  assert.equal(
+    validateUserConfig(disabled).harnesses.pi.mapWorkspaceWriteToFullAccess,
+    false,
+  );
+
+  for (const bad of ["true", 1, null, {}]) {
+    const invalid = cloneUserConfig(config) as any;
+    invalid.harnesses.pi.mapWorkspaceWriteToFullAccess = bad;
+    assert.throws(
+      () => validateUserConfig(invalid),
+      /mapWorkspaceWriteToFullAccess/,
+    );
+  }
+});
+
+test("Pi sandbox resolution rejects workspace-write by default and maps only opted-in Windows", () => {
+  const options = { model: "default", effort: null };
+  for (const platform of ["win32", "linux", "darwin"] as const) {
+    assert.equal(resolvePiSandbox("read-only", { platform }), "read-only");
+    assert.equal(
+      resolvePiSandbox("danger-full-access", {
+        platform,
+        mapWorkspaceWriteToFullAccess: true,
+      }),
+      "danger-full-access",
+    );
+    assert.throws(
+      () => resolvePiSandbox("workspace-write", { platform }),
+      { message: PI_WORKSPACE_WRITE_ERROR },
+    );
+    assert.throws(
+      () =>
+        resolvePiSandbox("workspace-write", {
+          platform,
+          mapWorkspaceWriteToFullAccess: false,
+        }),
+      { message: PI_WORKSPACE_WRITE_ERROR },
+    );
+    assert.throws(
+      () => buildPiArgs({ ...options, sandbox: "workspace-write" }, { platform }),
+      { message: PI_WORKSPACE_WRITE_ERROR },
+    );
+    assert.deepEqual(
+      buildPiArgs({ ...options, sandbox: "read-only" }, { platform }).slice(-2),
+      ["--tools", "read,grep,find,ls"],
+    );
+  }
+
+  assert.equal(
+    resolvePiSandbox("workspace-write", {
+      platform: "win32",
+      mapWorkspaceWriteToFullAccess: true,
+    }),
+    "danger-full-access",
+  );
+  const mapped = buildPiArgs(
+    { ...options, sandbox: "workspace-write" },
+    { platform: "win32", mapWorkspaceWriteToFullAccess: true },
+  );
+  assert.deepEqual(
+    mapped,
+    buildPiArgs(
+      { ...options, sandbox: "danger-full-access" },
+      { platform: "win32", mapWorkspaceWriteToFullAccess: true },
+    ),
+  );
+  assert.ok(!mapped.includes("--tools"));
+
+  for (const platform of ["linux", "darwin"] as const) {
+    assert.throws(
+      () =>
+        resolvePiSandbox("workspace-write", {
+          platform,
+          mapWorkspaceWriteToFullAccess: true,
+        }),
+      { message: PI_WORKSPACE_WRITE_ERROR },
+    );
+    assert.throws(
+      () =>
+        buildPiArgs(
+          { ...options, sandbox: "workspace-write" },
+          { platform, mapWorkspaceWriteToFullAccess: true },
+        ),
+      { message: PI_WORKSPACE_WRITE_ERROR },
+    );
+  }
+
+  for (const name of ["RunTask", "StartTask", "ResumeTask"]) {
+    const schema = getToolDefinition(name)?.inputSchema as Record<string, any>;
+    const description = schema.properties.sandbox.description as string;
+    assert.match(description, /mapWorkspaceWriteToFullAccess/);
+    assert.match(description, /read,grep,find,ls/);
+    assert.match(description, /fallback into Pi/i);
+  }
+});
+
+test("Pi execution and resume reject explicit/per-profile workspace-write by default and downgrade inherited defaults", () => {
+  for (const platform of ["win32", "linux", "darwin"] as const) {
+    const config = piSandboxTestConfig();
+    const profile = config.models.find((model) => model.id === "pi-default")!;
+    const args = { prompt: "x", harness: "pi", model: "pi-default" };
+    const sessions = new SessionStore();
+    const run = (overrides = {}) =>
+      prepareExec({ ...args, ...overrides }, {}, config, { platform });
+    const resume = (overrides = {}) =>
+      prepareResume({ ...args, ...overrides }, {}, sessions, config, platform);
+
+    // Inherited workspace-write downgrades to read-only on every platform.
+    for (const prep of [
+      run(),
+      resume(),
+      prepareExec({ prompt: "x", role: "execution" }, {}, config, { platform }),
+    ]) {
+      assert.equal(prep.sandbox, "read-only");
+      assert.equal(prep.originSandbox, "read-only");
+      const command = prep.createCommand(null);
+      assert.equal(command[command.indexOf("--tools") + 1], "read,grep,find,ls");
+    }
+    delete config.defaultSandbox;
+    assert.equal(run().sandbox, "read-only");
+    assert.equal(resume().sandbox, "read-only");
+    config.defaultSandbox = "workspace-write";
+
+    // Legacy recorded workspace-write is downgraded when inherited.
+    sessions.set("legacy", {
+      backend: "pi",
+      harness_id: "pi",
+      model: "default",
+      sandbox: "workspace-write",
+    });
+    assert.equal(resume({ session_id: "legacy" }).sandbox, "read-only");
+
+    // Explicit and per-profile workspace-write are rejected on all platforms.
+    for (const prep of [
+      () => run({ sandbox: "workspace-write" }),
+      () => resume({ sandbox: "workspace-write" }),
+    ]) {
+      assert.throws(prep, { message: PI_WORKSPACE_WRITE_ERROR });
+    }
+    profile.defaultSandbox = "workspace-write";
+    assert.throws(() => run(), { message: PI_WORKSPACE_WRITE_ERROR });
+    assert.throws(() => resume(), { message: PI_WORKSPACE_WRITE_ERROR });
+
+    profile.defaultSandbox = "read-only";
+    assert.equal(run().sandbox, "read-only");
+    assert.equal(resume().sandbox, "read-only");
+    delete profile.defaultSandbox;
+    config.defaultSandbox = "workspace-write";
+  }
+});
+
+test("Pi execution and resume map workspace-write only on opted-in Windows for one-shot and pi-rpc", () => {
+  const dir = tmpDir("harnesses-pi-map-");
+  try {
+    const cli = path.join(dir, "mock-pi.mjs");
+    fs.writeFileSync(
+      cli,
+      '// runRpcMode get_state "rpc"\nprocess.exit(0);\n',
+      "utf8",
+    );
+    const env = { ...process.env, PI_CLI_JS: cli };
+    const config = defaultUserConfig(env);
+    config.harnesses.pi.enabled = true;
+    delete config.harnesses.pi.command;
+    config.harnesses.pi.mapWorkspaceWriteToFullAccess = true;
+    config.defaultExecutionProfile = "pi-default";
+    config.defaultSandbox = "workspace-write";
+    const profile = config.models.find((model) => model.id === "pi-default")!;
+    const sessions = new SessionStore();
+    const args = { prompt: "x", harness: "pi", model: "pi-default" };
+    const run = (overrides = {}) =>
+      prepareExec({ ...args, ...overrides }, env, config, { platform: "win32" });
+    const resume = (overrides = {}) =>
+      prepareResume({ ...args, ...overrides }, env, sessions, config, "win32");
+
+    for (const prep of [
+      run(),
+      resume(),
+      run({ sandbox: "workspace-write" }),
+      resume({ sandbox: "workspace-write" }),
+    ]) {
+      assert.equal(prep.originSandbox, "workspace-write");
+      assert.equal(prep.sandbox, "danger-full-access");
+      const command = prep.createCommand(null);
+      assert.ok(!command.includes("--tools"));
+      assert.equal(prep.bidirectional?.protocol, "pi-rpc");
+      const rpcCommand = prep.bidirectional!.createCommand();
+      assert.ok(!rpcCommand.includes("--tools"));
+    }
+
+    for (const prep of [
+      run({ sandbox: "read-only" }),
+      resume({ sandbox: "read-only" }),
+    ]) {
+      assert.equal(prep.sandbox, "read-only");
+      const command = prep.createCommand(null);
+      assert.equal(command[command.indexOf("--tools") + 1], "read,grep,find,ls");
+      const rpcCommand = prep.bidirectional!.createCommand();
+      assert.equal(
+        rpcCommand[rpcCommand.indexOf("--tools") + 1],
+        "read,grep,find,ls",
+      );
+    }
+
+    profile.defaultSandbox = "workspace-write";
+    assert.equal(run().sandbox, "danger-full-access");
+    assert.equal(resume().sandbox, "danger-full-access");
+    delete profile.defaultSandbox;
+
+    for (const platform of ["linux", "darwin"] as const) {
+      assert.throws(
+        () =>
+          prepareExec(
+            { ...args, sandbox: "workspace-write" },
+            env,
+            config,
+            { platform },
+          ),
+        { message: PI_WORKSPACE_WRITE_ERROR },
+      );
+      profile.defaultSandbox = "workspace-write";
+      assert.throws(
+        () => prepareExec(args, env, config, { platform }),
+        { message: PI_WORKSPACE_WRITE_ERROR },
+      );
+      assert.throws(
+        () =>
+          prepareResume(
+            args,
+            env,
+            new SessionStore(),
+            config,
+            platform,
+          ),
+        { message: PI_WORKSPACE_WRITE_ERROR },
+      );
+      delete profile.defaultSandbox;
+      const inherited = prepareExec(args, env, config, { platform });
+      assert.equal(inherited.sandbox, "read-only");
+      assert.equal(inherited.originSandbox, "read-only");
+      assert.throws(
+        () =>
+          prepareResume(
+            { ...args, sandbox: "workspace-write" },
+            env,
+            new SessionStore(),
+            config,
+            platform,
+          ),
+        { message: PI_WORKSPACE_WRITE_ERROR },
+      );
+      assert.equal(
+        prepareResume(args, env, new SessionStore(), config, platform).sandbox,
+        "read-only",
+      );
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Pi's Windows workspace-write conversion preserves fallback sandbox and permission checks", () => {
+  const config = piSandboxTestConfig();
+  config.harnesses.pi.mapWorkspaceWriteToFullAccess = true;
+  const profile = config.models.find((model) => model.id === "pi-default")!;
+  config.harnesses.codex.command = process.execPath;
+  config.harnesses.claude.command = process.execPath;
+  config.harnesses.claude.allowFullAccess = false;
+  const prep = (overrides = {}) =>
+    prepareExec({ prompt: "x", harness: "pi", ...overrides }, {}, config, { platform: "win32" });
+
+  config.fallbackExecutionProfile = "codex-default";
+  const primary = prep({ sandbox: "workspace-write" });
+  assert.equal(primary.originSandbox, "workspace-write");
+  assert.equal(primary.sandbox, "danger-full-access");
+  const codex = primary.fallbackPrep?.();
+  assert.ok(codex);
+  assert.equal(codex.backend, "codex");
+  assert.equal(codex.sandbox, "workspace-write");
+  const codexCommand = codex.createCommand("output.txt");
+  assert.equal(codexCommand[codexCommand.indexOf("-s") + 1], "workspace-write");
+
+  config.fallbackExecutionProfile = config.defaultAdvisorProfile;
+  for (const profileSandbox of [undefined, "workspace-write"] as const) {
+    profile.defaultSandbox = profileSandbox;
+    const primaryPrep = prep();
+    assert.equal(primaryPrep.originSandbox, "workspace-write");
+    assert.equal(primaryPrep.sandbox, "danger-full-access");
+    const claude = primaryPrep.fallbackPrep?.();
+    assert.ok(claude);
+    assert.equal(claude.backend, "claude");
+    assert.equal(claude.sandbox, "workspace-write");
+    const command = claude.createCommand(null);
+    assert.equal(command[command.indexOf("--permission-mode") + 1], "acceptEdits");
+  }
+  assert.throws(
+    () => prep({ sandbox: "danger-full-access" }).fallbackPrep?.(),
+    /Claude full-access mode .* is disabled/,
+  );
+});
+
+test("H2: fallback into Pi fails closed on workspace-write and allows read-only or full access", () => {
+  for (const platform of ["win32", "linux", "darwin"] as const) {
+    for (const harness of ["codex", "claude"] as const) {
+      const config = piSandboxTestConfig();
+      config.harnesses.pi.mapWorkspaceWriteToFullAccess = true;
+      config.harnesses.codex.command = process.execPath;
+      config.harnesses.claude.command = process.execPath;
+      config.harnesses.claude.allowFullAccess = true;
+      config.fallbackExecutionProfile = "pi-default";
+      const model = harness === "codex" ? "codex-default" : "claude-sonnet";
+      const base = {
+        prompt: "x",
+        harness,
+        model,
+        workdir: process.cwd(),
+      };
+
+      const primary = prepareExec(
+        { ...base, sandbox: "workspace-write" },
+        {},
+        config,
+        { platform },
+      );
+      assert.throws(
+        () => primary.fallbackPrep?.(),
+        /Pi CLI fallback refuses sandbox 'workspace-write'/i,
+      );
+
+      for (const sandbox of ["read-only", "danger-full-access"] as const) {
+        const prep = prepareExec(
+          { ...base, sandbox },
+          {},
+          config,
+          { platform },
+        );
+        const fallback = prep.fallbackPrep?.();
+        assert.ok(fallback);
+        assert.equal(fallback.backend, "pi");
+        assert.equal(fallback.sandbox, sandbox);
+        assert.equal(fallback.originSandbox, sandbox);
+      }
+    }
+  }
+});
+
+test("H2: JobManager records a Fallback skipped status event when fallback preparation fails", async () => {
+  const dir = tmpDir("harnesses-h2-fallback-");
+  const manager = new JobManager({ env: {}, maxWorkers: 1 });
+  try {
+    const job = manager.createJob({
+      prompt: "fallback skipped",
+      label: null,
+      backend: "codex",
+      harness_id: "codex",
+      model: "codex-default",
+      reasoning_effort: null,
+      workdir: dir,
+      worktree: null,
+      originSandbox: "workspace-write",
+      effectiveSandbox: "workspace-write",
+    });
+    const primary: PreparedRun = {
+      ...fakePrep("process.exit(1);", "codex"),
+      maxRetries: 1,
+      originSandbox: "workspace-write",
+      fallbackPrep: () => {
+        throw new Error("Pi CLI fallback refuses sandbox 'workspace-write'");
+      },
+    };
+    await manager.startJob(job, primary);
+    assert.equal(job.status, "error");
+    const skipped = job.events.find(
+      (event) => event.kind === "status" && event.title === "Fallback skipped",
+    );
+    assert.ok(skipped, "expected Fallback skipped status event");
+    assert.match(
+      skipped!.text,
+      /Automatic fallback unavailable: Pi CLI fallback refuses sandbox 'workspace-write'/,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("H3: advisor execution and resume never escalate to danger-full-access on Windows Pi", () => {
+  const config = piSandboxTestConfig();
+  config.harnesses.pi.mapWorkspaceWriteToFullAccess = true;
+  const profile = config.models.find((model) => model.id === "pi-default")!;
+  const sessions = new SessionStore();
+  const args = { prompt: "audit", harness: "pi", model: "pi-default" };
+  const run = (overrides = {}) =>
+    prepareExec({ ...args, ...overrides }, {}, config, { platform: "win32" });
+  const resume = (overrides = {}) =>
+    prepareResume({ ...args, ...overrides }, {}, sessions, config, "win32");
+
+  assert.equal(run({ role: "advisor" }).sandbox, "read-only");
+  assert.throws(
+    () => run({ role: "advisor", sandbox: "workspace-write" }),
+    { message: PI_WORKSPACE_WRITE_ERROR },
+  );
+
+  sessions.set("advisor-role", {
+    backend: "pi",
+    harness_id: "pi",
+    model: "default",
+    role: "advisor",
+    sandbox: "workspace-write",
+  });
+  assert.equal(resume({ session_id: "advisor-role" }).sandbox, "read-only");
   assert.throws(
     () =>
-      buildPiArgs({
-        model: "pi-default",
-        effort: null,
+      resume({ session_id: "advisor-role", sandbox: "workspace-write" }),
+    { message: PI_WORKSPACE_WRITE_ERROR },
+  );
+
+  sessions.set("exec-role", {
+    backend: "pi",
+    harness_id: "pi",
+    model: "default",
+    role: "execution",
+    sandbox: "workspace-write",
+  });
+  assert.equal(
+    resume({ session_id: "exec-role", role: "advisor" }).sandbox,
+    "read-only",
+  );
+  assert.throws(
+    () =>
+      resume({
+        session_id: "exec-role",
+        role: "advisor",
         sandbox: "workspace-write",
       }),
-    /workspace-write/,
+    { message: PI_WORKSPACE_WRITE_ERROR },
   );
+
+  profile.role = "advisor";
+  delete profile.defaultSandbox;
+  assert.equal(run().sandbox, "read-only");
+  profile.defaultSandbox = "workspace-write";
+  assert.throws(() => run(), { message: PI_WORKSPACE_WRITE_ERROR });
+  assert.equal(resume({ session_id: "exec-role" }).sandbox, "read-only");
   assert.throws(
-    () =>
-      prepareExec(
-        {
-          prompt: "x",
-          harness: "pi",
-          model: "pi-default",
-          sandbox: "workspace-write",
-        },
-        {},
-      ),
-    /workspace-write.*Codex|Pi CLI does not support sandbox 'workspace-write'/,
+    () => resume({ session_id: "exec-role", sandbox: "workspace-write" }),
+    { message: PI_WORKSPACE_WRITE_ERROR },
   );
-  const schema = getToolDefinition("RunTask")?.inputSchema as Record<string, any>;
-  const description = schema.properties.sandbox.description as string;
-  assert.match(description, /Pi CLI supports only 'read-only'/);
-  assert.match(description, /workspace-write.*rejected/);
 });
+
+test("M4: PreparedRun, jobs, and history separate origin policy sandbox from effective sandbox", () => {
+  const config = piSandboxTestConfig();
+  config.harnesses.pi.mapWorkspaceWriteToFullAccess = true;
+  const args = { prompt: "x", harness: "pi", model: "pi-default" };
+  const execPrep = prepareExec(args, {}, config, { platform: "win32" });
+  assert.equal(execPrep.originSandbox, "workspace-write");
+  assert.equal(execPrep.sandbox, "danger-full-access");
+
+  const sessions = new SessionStore();
+  const resumePrep = prepareResume(args, {}, sessions, config, "win32");
+  assert.equal(resumePrep.originSandbox, "workspace-write");
+  assert.equal(resumePrep.sandbox, "danger-full-access");
+
+  const manager = new JobManager({ env: {}, maxWorkers: 1 });
+  const job = manager.createJob({
+    prompt: "x",
+    label: null,
+    backend: "pi",
+    harness_id: "pi",
+    model: "pi-default",
+    reasoning_effort: null,
+    workdir: process.cwd(),
+    worktree: null,
+    originSandbox: execPrep.originSandbox,
+    effectiveSandbox: execPrep.sandbox,
+  });
+  assert.equal(job.originSandbox, "workspace-write");
+  assert.equal(job.effectiveSandbox, "danger-full-access");
+  assert.equal(job.summary().sandbox, "danger-full-access");
+  const snapshot = job.historySnapshot();
+  assert.equal(snapshot.origin_sandbox, "workspace-write");
+  assert.equal(snapshot.effective_sandbox, "danger-full-access");
+
+  const reloadedManager = new JobManager({ env: {}, maxWorkers: 1 });
+  reloadedManager.loadHistory([
+    { ...snapshot, job_id: "history-m4", status: "done" },
+  ]);
+  const reloaded = reloadedManager.get("history-m4");
+  assert.ok(reloaded);
+  assert.equal(reloaded!.originSandbox, "workspace-write");
+  assert.equal(reloaded!.summary().sandbox, "danger-full-access");
+});
+
+test(
+  "M4: server ResumeTask/SteerTask keep origin workspace-write while effective sandbox is danger-full-access",
+  { skip: process.platform !== "win32" },
+  async () => {
+    const dir = tmpDir("harnesses-m4-server-");
+    const dataDir = path.join(dir, "data");
+    fs.mkdirSync(dataDir, { recursive: true });
+    const cli = path.join(dir, "mock-pi.mjs");
+    fs.writeFileSync(
+      cli,
+      `
+const emit = (payload) => process.stdout.write(JSON.stringify(payload) + "\\n");
+emit({ type: "session", id: "sess-m4" });
+emit({
+  type: "message_end",
+  message: {
+    role: "assistant",
+    content: [{ type: "text", text: "m4 done" }],
+    stopReason: "stop",
+  },
+});
+process.exit(0);
+`,
+      "utf8",
+    );
+    const env = {
+      ...process.env,
+      HARNESSES_DATA_DIR: dataDir,
+      PI_CLI_JS: cli,
+    };
+    delete env.HARNESSES_CONFIG_PATH;
+    const config = defaultUserConfig(env);
+    config.harnesses.pi.enabled = true;
+    config.harnesses.pi.mapWorkspaceWriteToFullAccess = true;
+    config.harnesses.codex.enabled = true;
+    config.harnesses.codex.command = process.execPath;
+    config.harnesses.claude.enabled = true;
+    config.harnesses.claude.command = process.execPath;
+    config.harnesses.claude.allowFullAccess = false;
+    config.defaultExecutionProfile = "pi-default";
+    saveUserConfig(config, { env });
+
+    const server = new OrchestratorServer({ env, disableHistory: true });
+    try {
+      const runResp = asSingle(
+        await server.handleMessage({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "RunTask",
+            arguments: {
+              prompt: "m4",
+              harness: "pi",
+              model: "pi-default",
+              workdir: dir,
+            },
+          },
+        }),
+      );
+      const runResult = runResp.result as Record<string, any>;
+      assert.notEqual(runResult.isError, true, runResult.content?.[0]?.text);
+      const runJobId = runResult.structuredContent?.job_id as string;
+      const runJob = server.manager.get(runJobId);
+      assert.ok(runJob);
+      assert.equal(runJob!.originSandbox, "workspace-write");
+      assert.equal(runJob!.effectiveSandbox, "danger-full-access");
+      assert.equal(runJob!.summary().sandbox, "danger-full-access");
+      assert.equal(runJob!.session_id, "sess-m4");
+      assert.equal(
+        server.manager.sessions.get("sess-m4")?.sandbox,
+        "workspace-write",
+      );
+
+      const steerResp = asSingle(
+        await server.handleMessage({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "SteerTask",
+            arguments: { job_id: runJobId, prompt: "follow up" },
+          },
+        }),
+      );
+      const steerResult = steerResp.result as Record<string, any>;
+      assert.notEqual(steerResult.isError, true, steerResult.content?.[0]?.text);
+      const steeredJobId = steerResult.structuredContent?.job_id as string;
+      const steeredJob = server.manager.get(steeredJobId);
+      assert.ok(steeredJob);
+      assert.equal(steeredJob!.originSandbox, "workspace-write");
+      assert.equal(steeredJob!.summary().sandbox, "danger-full-access");
+      await waitFor(
+        () =>
+          (steeredJob!.status === "done" || steeredJob!.status === "error") &&
+          !server.manager.isJobActive(steeredJobId),
+      );
+
+      let id = 10;
+      for (const target of [
+        { harness: "codex", model: "codex-default" },
+        { harness: "claude", model: "claude-sonnet" },
+      ]) {
+        const resumeResp = asSingle(
+          await server.handleMessage({
+            jsonrpc: "2.0",
+            id: id++,
+            method: "tools/call",
+            params: {
+              name: "ResumeTask",
+              arguments: {
+                prompt: "cross harness",
+                session_id: "sess-m4",
+                harness: target.harness,
+                model: target.model,
+                workdir: dir,
+                async: true,
+              },
+            },
+          }),
+        );
+        const resumeResult = resumeResp.result as Record<string, any>;
+        assert.notEqual(
+          resumeResult.isError,
+          true,
+          resumeResult.content?.[0]?.text,
+        );
+        const crossJobId = resumeResult.structuredContent?.job_id as string;
+        const crossJob = server.manager.get(crossJobId);
+        assert.ok(crossJob);
+        assert.equal(crossJob!.originSandbox, "workspace-write");
+        assert.equal(crossJob!.summary().sandbox, "workspace-write");
+        assert.equal(
+          resumeResult.structuredContent?.job?.sandbox,
+          "workspace-write",
+        );
+        server.manager.cancelJob(crossJob!, "test cleanup");
+        await waitFor(() => !server.manager.isJobActive(crossJobId));
+      }
+    } finally {
+      await server.shutdownAndWait(2500);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 test("runner uses LF-only JSONL framing and flushes a trailing record", async () => {
   const script = `

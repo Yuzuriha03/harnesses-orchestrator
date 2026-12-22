@@ -86,6 +86,7 @@ export interface HarnessConfig {
   inheritLocalCredentials?: boolean;
   inheritDesktopProviders?: boolean;
   allowFullAccess?: boolean;
+  mapWorkspaceWriteToFullAccess?: boolean;
   transport?: "auto" | "bidirectional" | "oneshot";
 }
 
@@ -392,6 +393,9 @@ function cloneHarness(harness: HarnessConfig): HarnessConfig {
   }
   if (harness.allowFullAccess !== undefined) {
     copy.allowFullAccess = harness.allowFullAccess;
+  }
+  if (harness.mapWorkspaceWriteToFullAccess !== undefined) {
+    copy.mapWorkspaceWriteToFullAccess = harness.mapWorkspaceWriteToFullAccess;
   }
   if (harness.transport !== undefined) {
     copy.transport = harness.transport;
@@ -772,6 +776,7 @@ function validateHarnessConfig(
       "inheritLocalCredentials",
       "inheritDesktopProviders",
       "allowFullAccess",
+      "mapWorkspaceWriteToFullAccess",
       "transport",
     ],
     pathLabel,
@@ -882,6 +887,15 @@ function validateHarnessConfig(
       );
     }
     harness.allowFullAccess = record.allowFullAccess;
+  }
+  if (record.mapWorkspaceWriteToFullAccess !== undefined) {
+    if (typeof record.mapWorkspaceWriteToFullAccess !== "boolean") {
+      schemaError(
+        `${pathLabel}.mapWorkspaceWriteToFullAccess`,
+        "expected a boolean.",
+      );
+    }
+    harness.mapWorkspaceWriteToFullAccess = record.mapWorkspaceWriteToFullAccess;
   }
   if (record.transport !== undefined) {
     if (

@@ -159,7 +159,7 @@ npm run setup
 ### 内置默认 Profile 与安全沙箱
 
 - 内置 **Codex CLI**、**Claude Code**（`sonnet` / `opus`）、**Pi CLI**、**Gemini CLI**（`gemini-2.5-pro`）、**OpenCode**、**DeepSeek Harness (`dsh`)**（本地 `~/.dsh` 凭据与桌面端 `llm-pi-ai` 继承在 Settings 中按需显式开启）、**GitHub Copilot CLI**、**Cursor CLI**、**Qwen Code**、**Kimi CLI**、**Factory Droid**、**Amp CLI** 与 **Goose CLI** 模板，以及通用 **ACP** 与 **自定义模板**。
-- 执行任务默认 **`sandbox: "workspace-write"`**，顾问审查默认 **`sandbox: "read-only"`**；`danger-full-access` 仅在显式指定或单个模型 Profile 中显式配置时启用。
+- 执行任务默认 **`sandbox: "workspace-write"`**，顾问审查默认 **`sandbox: "read-only"`**；`danger-full-access` 仅在显式指定、单个模型 Profile 中配置，或在 Settings 中显式开启对应 Harness 开关（如 Claude Code 的 `allowFullAccess`、Pi CLI 的 Windows 专用 `mapWorkspaceWriteToFullAccess`）时启用。
 
 ---
 
