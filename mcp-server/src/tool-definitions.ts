@@ -619,6 +619,16 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           type: "object",
           description: "Complete UserConfig object to validate and save.",
         },
+        expected_revision: {
+          type: "string",
+          description:
+            "Optional config revision from app_get_config for optimistic concurrency. Rejects save if config changed unless force is true.",
+        },
+        force: {
+          type: "boolean",
+          description:
+            "When true, bypasses expected_revision mismatch rejection and overwrites config.",
+        },
       },
       required: ["config"],
     },
@@ -699,6 +709,11 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         force: {
           type: "boolean",
           description: "Bypass the short-lived discovery cache and re-scan all harnesses.",
+        },
+        draft_harnesses: {
+          type: "object",
+          description:
+            "Optional map of draft harness configs (keyed by harness id) to merge into an ephemeral config for model discovery before saving. Never persisted.",
         },
       },
     },

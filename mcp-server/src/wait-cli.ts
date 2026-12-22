@@ -57,11 +57,13 @@ function parseArgs(argv: string[]): {
   dir: string;
   mode: "all" | "any";
   timeoutSeconds: number;
+  failFastOnError: boolean;
   jobIds: string[];
 } {
   let dir = defaultLiveDir();
   let mode: "all" | "any" = "all";
   let timeoutSeconds = 0;
+  let failFastOnError = true;
   const jobIds: string[] = [];
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -86,9 +88,14 @@ function parseArgs(argv: string[]): {
       timeoutSeconds = Math.floor(parsed);
       continue;
     }
+    if (arg === "--no-fail-fast") {
+      failFastOnError = false;
+      continue;
+    }
     if (arg === "-h" || arg === "--help") {
       process.stdout.write(
-        "Usage: node wait.mjs [--dir <liveDir>] [--mode all|any] [--timeout <sec>] <job_id> [...]\n",
+        "Usage: node wait.mjs [--dir <liveDir>] [--mode all|any] [--timeout <sec>] [--no-fail-fast] <job_id> [...]\n" +
+          "  --no-fail-fast  In --mode all, wait for all workers even if one fails (default: wake early on first failure).\n",
       );
       process.exit(0);
     }
@@ -105,7 +112,7 @@ function parseArgs(argv: string[]): {
   if (jobIds.length === 0) {
     throw new Error("At least one job_id is required.");
   }
-  return { dir, mode, timeoutSeconds, jobIds };
+  return { dir, mode, timeoutSeconds, failFastOnError, jobIds };
 }
 
 function readSignal(dir: string, jobId: string): SignalRecord | null {
@@ -131,10 +138,16 @@ function formatSummary(
   jobIds: string[],
   records: Map<string, SignalRecord | null>,
   timedOut: boolean,
+  failedEarly = false,
 ): string {
   const lines: string[] = [];
   if (timedOut) {
     lines.push("Wait timed out before completion condition was met.");
+  }
+  if (failedEarly) {
+    lines.push(
+      "EARLY FAILURE ALERT: one or more workers failed (status error/lost) while sibling workers are still running. Recover or retry the failed worker(s) immediately instead of waiting for all siblings.",
+    );
   }
   for (const id of jobIds) {
     const rec = records.get(id) ?? null;
@@ -154,9 +167,18 @@ function formatSummary(
       `- ${title} (${id}) [${rec.status}] ${elapsed}${extraStr}${detail ? ` — ${detail}` : ""}`,
     );
   }
-  lines.push(
-    "Workers finished. Call CheckTasks or WaitTasks with these job_ids to retrieve full output.",
-  );
+  if (failedEarly) {
+    const activeIds = jobIds.filter(
+      (id) => !isTerminal(records.get(id) ?? null),
+    );
+    lines.push(
+      `Remaining active job_ids (still running; keep waiting on these after recovering failed workers): ${activeIds.join(", ")}`,
+    );
+  } else {
+    lines.push(
+      "Workers finished. Call CheckTasks or WaitTasks with these job_ids to retrieve full output.",
+    );
+  }
   return `${lines.join("\n")}\n`;
 }
 
@@ -173,10 +195,12 @@ function main(): void {
 
   const evaluate = (): {
     satisfied: boolean;
+    failedEarly: boolean;
     records: Map<string, SignalRecord | null>;
   } => {
     const records = new Map<string, SignalRecord | null>();
     let terminalCount = 0;
+    let failedCount = 0;
     for (const id of opts.jobIds) {
       const rec = readSignal(opts.dir, id);
       if (
@@ -194,17 +218,27 @@ function main(): void {
       }
       records.set(id, rec);
       if (isTerminal(rec)) terminalCount += 1;
+      if (rec && (rec.status === "error" || rec.status === "lost")) {
+        failedCount += 1;
+      }
     }
+    const failedEarly =
+      opts.mode === "all" &&
+      opts.failFastOnError &&
+      failedCount > 0 &&
+      terminalCount < opts.jobIds.length;
     const satisfied =
       opts.mode === "any"
         ? terminalCount > 0
-        : terminalCount === opts.jobIds.length;
-    return { satisfied, records };
+        : terminalCount === opts.jobIds.length || failedEarly;
+    return { satisfied, failedEarly, records };
   };
 
   const initial = evaluate();
   if (initial.satisfied) {
-    process.stdout.write(formatSummary(opts.jobIds, initial.records, false));
+    process.stdout.write(
+      formatSummary(opts.jobIds, initial.records, false, initial.failedEarly),
+    );
     process.exit(0);
   }
 
@@ -241,19 +275,22 @@ function main(): void {
     code: number,
     records: Map<string, SignalRecord | null>,
     timedOut: boolean,
+    failedEarly = false,
   ): void => {
     if (settled) return;
     settled = true;
     cleanup();
-    process.stdout.write(formatSummary(opts.jobIds, records, timedOut));
+    process.stdout.write(
+      formatSummary(opts.jobIds, records, timedOut, failedEarly),
+    );
     process.exit(code);
   };
 
   const checkNow = (): void => {
     if (settled) return;
-    const { satisfied, records } = evaluate();
+    const { satisfied, records, failedEarly } = evaluate();
     if (satisfied) {
-      finish(0, records, false);
+      finish(0, records, false, failedEarly);
     }
   };
 

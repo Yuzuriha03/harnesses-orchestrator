@@ -34,9 +34,11 @@ import { errorMessage, formatJsonText, clipText } from "./util.ts";
 import {
   ConfigStore,
   MASKED_ENV_VALUE,
+  cloneUserConfig,
   collectHarnessEnvSecrets,
   maskConfigEnvSecrets,
   restoreMaskedEnvSecrets,
+  validateUserConfig,
   type UserConfig,
 } from "./user-config.ts";
 import {
@@ -114,6 +116,10 @@ function errorResult(text: string): ToolResult {
     content: [{ type: "text", text }],
     isError: true,
   };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 const UI_EXTENSION_IDS = [
@@ -2930,10 +2936,10 @@ export class OrchestratorServer {
     if (secrets.length === 0) return masked;
     for (const harness of Object.values(masked.harnesses)) {
       if (!Array.isArray(harness.extraArgs)) continue;
-      harness.extraArgs = harness.extraArgs.map((arg) =>
+      harness.extraArgs = harness.extraArgs.map((arg, index) =>
         typeof arg === "string" &&
         secrets.some((secret) => secret.length > 0 && arg.includes(secret))
-          ? MASKED_ENV_VALUE
+          ? `${MASKED_ENV_VALUE}#${index}`
           : arg,
       );
     }
@@ -2952,12 +2958,27 @@ export class OrchestratorServer {
       config_path: this.configStore.configPath,
       data_dir: this.configStore.dataDir,
       config_error: this.configStore.getLastError(),
+      revision: this.configStore.getRevision(),
     };
     return textResult(formatJsonText(structured), structured);
   }
 
   private appSaveConfig(args: Record<string, unknown>): ToolResult {
     this.collectActiveSecrets();
+    const currentRevision = this.configStore.getRevision();
+    const expectedRevision =
+      typeof args.expected_revision === "string"
+        ? args.expected_revision.trim()
+        : "";
+    if (
+      expectedRevision &&
+      args.force !== true &&
+      expectedRevision !== currentRevision
+    ) {
+      return errorResult(
+        `Config changed since it was loaded (expected revision ${expectedRevision}, current ${currentRevision}). Reload Settings before saving or retry to overwrite.`,
+      );
+    }
     const existing = this.configStore.getConfig();
     const restored = restoreMaskedEnvSecrets(args.config, existing);
     const config = this.configStore.save(restored);
@@ -2970,13 +2991,14 @@ export class OrchestratorServer {
       ok: true,
       config: this.maskConfigForResponse(config),
       config_path: this.configStore.configPath,
+      revision: this.configStore.getRevision(),
     };
     return textResult(formatJsonText(structured), structured);
   }
 
   private appResetConfig(): ToolResult {
     this.collectActiveSecrets();
-    const config = this.configStore.reset();
+    const { config, backupPath } = this.configStore.reset();
     this.collectActiveSecrets();
     this.pinnedMaxWorkers = false;
     this.syncSemaphore(config.maxWorkers);
@@ -2986,6 +3008,8 @@ export class OrchestratorServer {
       ok: true,
       config: this.maskConfigForResponse(config),
       config_path: this.configStore.configPath,
+      revision: this.configStore.getRevision(),
+      ...(backupPath ? { backup_path: backupPath } : {}),
     };
     return textResult(formatJsonText(structured), structured);
   }
@@ -3126,6 +3150,48 @@ export class OrchestratorServer {
     args: Record<string, unknown>,
   ): Promise<ToolResult> {
     const config = this.currentConfig();
+    if (isPlainObject(args.draft_harnesses)) {
+      // Ephemeral merge for UI preview before Save: never mutates configStore.
+      const storedConfig = this.configStore.getConfig();
+      let ephemeral = cloneUserConfig(config);
+      for (const [key, draftValue] of Object.entries(args.draft_harnesses)) {
+        if (!isPlainObject(draftValue)) continue;
+        try {
+          const restored = restoreMaskedEnvSecrets(
+            { harnesses: { [key]: draftValue } },
+            storedConfig,
+          ) as { harnesses: Record<string, unknown> };
+          ephemeral = validateUserConfig({
+            ...ephemeral,
+            harnesses: { ...ephemeral.harnesses, [key]: restored.harnesses[key] },
+          });
+        } catch {
+          // Skip invalid draft entries; keep other valid drafts and saved config.
+        }
+      }
+      const rawDraftIds = Array.isArray(args.harness_ids)
+        ? (args.harness_ids as string[])
+        : undefined;
+      const requestedDraftIds =
+        rawDraftIds && rawDraftIds.length > 0 ? rawDraftIds : undefined;
+      const includeDisabledDrafts = args.include_disabled === true;
+      const scopedDraftIds =
+        requestedDraftIds ??
+        Object.values(ephemeral.harnesses)
+          .filter((harness) => includeDisabledDrafts || harness.enabled)
+          .map((harness) => harness.id);
+      const draftResult =
+        scopedDraftIds.length === 0
+          ? { models: [], harnesses: [] }
+          : await discoverModels(ephemeral, {
+              harnessIds: scopedDraftIds,
+              env: this.env,
+            });
+      return textResult(
+        formatJsonText(draftResult),
+        draftResult as unknown as Record<string, unknown>,
+      );
+    }
     const rawHarnessIds = Array.isArray(args.harness_ids)
       ? (args.harness_ids as string[])
       : undefined;

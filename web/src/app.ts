@@ -331,6 +331,10 @@ let lastHandledFocusSeq = 0;
 
 let currentConfig: UserConfig | null = null;
 let currentConfigPath = '';
+let currentConfigRevision = '';
+let lastSyncedRawJson = '';
+let resetConfirmTimer: number | null = null;
+let resetConfirmArmed = false;
 let probesById = new Map<string, ProbeResult>();
 let probesLoaded = false;
 let discoveryLoaded = false;
@@ -3456,10 +3460,54 @@ function parseCsv(val: string): string[] {
 }
 
 function parseArgsText(val: string): string[] {
-  return val
-    .split(/\s+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const args: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let hasToken = false;
+  for (let i = 0; i < val.length; i += 1) {
+    const ch = val[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < val.length && (val[i + 1] === '"' || val[i + 1] === '\\')) {
+        cur += val[++i];
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        args.push(cur);
+        cur = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    cur += ch;
+    hasToken = true;
+  }
+  if (hasToken) args.push(cur);
+  return args;
+}
+
+function formatArgsText(args?: string[]): string {
+  if (!Array.isArray(args) || args.length === 0) return '';
+  return args
+    .map((arg) => {
+      if (arg === '') return '""';
+      if (/[\s"']/.test(arg)) {
+        return `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+      }
+      return arg;
+    })
+    .join(' ');
 }
 
 const STOCK_NATIVE_HARNESS_IDS = new Set<string>([
@@ -3610,7 +3658,11 @@ function repairModelReferences(
 function renderProfileSelects(cfg: UserConfig): void {
   const selectableModels = cfg.models.filter((m) => {
     const harness = cfg.harnesses[m.harness];
-    return Boolean(harness?.enabled) && isModelVisible(cfg, m);
+    return (
+      Boolean(harness?.enabled) &&
+      isModelVisible(cfg, m) &&
+      !isModelMissingFromLocalCatalog(m)
+    );
   });
   const fill = (select: HTMLSelectElement, current: string, allowEmpty = false) => {
     select.replaceChildren();
@@ -3837,7 +3889,7 @@ const FALLBACK_HARNESS_PRESETS: readonly HarnessPreset[] = [
     tier: 'custom',
     label: 'Custom CLI (Blank)',
     idBase: 'custom',
-    harness: { type: 'custom', displayName: 'Custom CLI', enabled: true, command: '', argsTemplate: ['--model', '{{model}}'], promptMode: 'stdin', outputMode: 'jsonl' },
+    harness: { type: 'custom', displayName: 'Custom CLI', enabled: true, command: 'my-cli', argsTemplate: ['--model', '{{model}}'], promptMode: 'stdin', outputMode: 'jsonl' },
   },
 ];
 
@@ -4024,7 +4076,7 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       makeTextField(`h-cmd-${h.id}`, 'Command override', h.command || '', cmdPlaceholder, (v) => {
         h.command = v.trim() || undefined;
       }),
-      makeTextField(`h-args-${h.id}`, 'Extra args', (h.extraArgs || []).join(' '), argsPlaceholder, (v) => {
+      makeTextField(`h-args-${h.id}`, 'Extra args', formatArgsText(h.extraArgs), argsPlaceholder, (v) => {
         const parsed = parseArgsText(v);
         h.extraArgs = parsed.length ? parsed : undefined;
       }),
@@ -4061,10 +4113,10 @@ function renderHarnessesEditor(cfg: UserConfig): void {
 
     if (h.type === 'custom') {
       grid.append(
-        makeTextField(`h-tpl-${h.id}`, 'Args template', (h.argsTemplate || []).join(' '), '--model {{model}} {{prompt}}', (v) => {
+        makeTextField(`h-tpl-${h.id}`, 'Args template', formatArgsText(h.argsTemplate), '--model {{model}} {{prompt}}', (v) => {
           h.argsTemplate = parseArgsText(v);
         }),
-        makeTextField(`h-rtpl-${h.id}`, 'Resume template', (h.resumeArgsTemplate || []).join(' '), '--resume {{session_id}}', (v) => {
+        makeTextField(`h-rtpl-${h.id}`, 'Resume template', formatArgsText(h.resumeArgsTemplate), '--resume {{session_id}}', (v) => {
           const parsed = parseArgsText(v);
           h.resumeArgsTemplate = parsed.length ? parsed : undefined;
         }),
@@ -4252,6 +4304,8 @@ function renderHarnessesEditor(cfg: UserConfig): void {
           h.env = undefined;
           h.allowFullAccess = undefined;
           h.mapWorkspaceWriteToFullAccess = undefined;
+          h.inheritLocalCredentials = undefined;
+          h.inheritDesktopProviders = undefined;
           h.transport = undefined;
           // Revert models that were flagged userAdded when this built-in CLI
           // was added via "+ Add", so they no longer count as manual entries.
@@ -4436,12 +4490,23 @@ function renderModelsEditor(cfg: UserConfig): void {
     });
     roleField.append(rl, rSel);
 
+    let committedId = m.id;
+    let defaultEffortInput: HTMLInputElement | null = null;
+    const defEffField = addInput('defeff', 'Default effort', m.defaultEffort || '', (v) => {
+      m.defaultEffort = v.trim() || undefined;
+    });
+    defaultEffortInput = defEffField.querySelector('input');
+
     grid.append(
       addInput('id', 'Profile ID', m.id, (v) => {
         const prev = m.id;
-        m.id = v.trim();
-        if (openModelIds.delete(prev) && m.id) openModelIds.add(m.id);
-        repairModelReferences(cfg, new Set(), { from: prev, to: m.id });
+        const next = v.trim();
+        m.id = next;
+        if (openModelIds.delete(prev) && next) openModelIds.add(next);
+        if (next && committedId && next !== committedId) {
+          repairModelReferences(cfg, new Set(), { from: committedId, to: next });
+          committedId = next;
+        }
         renderProfileSelects(cfg);
       }),
       addInput('label', 'Label', m.label, (v) => {
@@ -4460,10 +4525,15 @@ function renderModelsEditor(cfg: UserConfig): void {
       addInput('efforts', 'Efforts (CSV)', (m.supportedEfforts || []).join(', '), (v) => {
         const list = parseCsv(v);
         m.supportedEfforts = list.length ? list : undefined;
+        if (m.defaultEffort && list.length > 0 && !list.includes(m.defaultEffort)) {
+          m.defaultEffort = list[0];
+          if (defaultEffortInput) defaultEffortInput.value = m.defaultEffort;
+        } else if (m.defaultEffort && list.length === 0) {
+          m.defaultEffort = undefined;
+          if (defaultEffortInput) defaultEffortInput.value = '';
+        }
       }),
-      addInput('defeff', 'Default effort', m.defaultEffort || '', (v) => {
-        m.defaultEffort = v.trim() || null;
-      }),
+      defEffField,
       addInput('aliases', 'Aliases (CSV)', (m.aliases || []).join(', '), (v) => {
         const list = parseCsv(v);
         m.aliases = list.length ? list : undefined;
@@ -4508,7 +4578,37 @@ function renderModelsEditor(cfg: UserConfig): void {
 
 function syncRawJson(): void {
   if (!currentConfig) return;
-  el.rawJsonTextarea.value = JSON.stringify(currentConfig, null, 2);
+  const serialized = JSON.stringify(currentConfig, null, 2);
+  lastSyncedRawJson = serialized;
+  el.rawJsonTextarea.value = serialized;
+}
+
+function syncFormScalarsToConfig(): void {
+  if (!currentConfig) return;
+  currentConfig.maxWorkers = Math.max(1, Math.min(32, Number(el.cfgMaxWorkers.value) || 10));
+  currentConfig.defaultSandbox =
+    (el.cfgDefaultSandbox.value as 'read-only' | 'workspace-write' | 'danger-full-access') || 'workspace-write';
+  if (el.cfgDefaultExec.value) currentConfig.defaultExecutionProfile = el.cfgDefaultExec.value;
+  if (el.cfgDefaultAdvisor.value) currentConfig.defaultAdvisorProfile = el.cfgDefaultAdvisor.value;
+  currentConfig.fallbackExecutionProfile = el.cfgFallbackExec.value || undefined;
+  currentConfig.fallbackAdvisorProfile = el.cfgFallbackAdvisor.value || undefined;
+  currentConfig.persistHistory = el.cfgPersistHistory.checked;
+  currentConfig.policy = {
+    delegationMode: (el.polDelegationMode.value as DelegationMode) || 'on-demand',
+    advisorReviewMode: (el.polReviewMode.value as AdvisorReviewMode) || 'selective',
+    advisorDefaultEffort: el.polAdvisorEffort.value || 'medium',
+    advisorMaxProactiveEffort: el.polAdvisorMaxEffort.value || 'xhigh',
+    advisorUserGatedEfforts: parseCsv(el.polGatedEfforts.value),
+    executionMaxRetries: Math.max(0, Math.min(3, Number(el.polExecRetries.value) || 0)),
+    advisorMaxRetries: Math.max(0, Math.min(3, Number(el.polAdvisorRetries.value) || 0)),
+    autoFallback: el.polAutoFallback.checked,
+    enableParallel: el.polParallel.checked,
+    skipFrontend: el.polSkipFrontend.checked,
+    skipPureText: el.polSkipText.checked,
+    skipTrivial: el.polSkipTrivial.checked,
+    customNotes: el.polCustomNotes.value.trim() || undefined,
+  };
+  syncRawJson();
 }
 
 function renderSettings(cfg: UserConfig): void {
@@ -4584,7 +4684,7 @@ async function loadSettings(options: { force?: boolean } = {}): Promise<void> {
   }
 
   const cfgP = needConfig
-    ? callAppTool<{ config?: UserConfig; config_path?: string; config_error?: string | null }>('app_get_config', { prewarm: true })
+    ? callAppTool<{ config?: UserConfig; config_path?: string; config_error?: string | null; revision?: string }>('app_get_config', { prewarm: true })
     : Promise.resolve(null);
   const probeP = needProbes
     ? callAppTool<{ probes?: ProbeResult[] }>('app_probe_harnesses', force ? { force: true } : {})
@@ -4594,6 +4694,7 @@ async function loadSettings(options: { force?: boolean } = {}): Promise<void> {
     if (seq !== settingsLoadSeq || !cfg?.config) return;
     currentConfig = structuredClone(cfg.config);
     currentConfigPath = cfg.config_path || '';
+    if (cfg.revision) currentConfigRevision = cfg.revision;
     renderSettings(currentConfig);
     if (cfg.config_error) {
       showBanner(
@@ -4862,6 +4963,9 @@ async function runModelDiscovery(): Promise<void> {
   try {
     const args: Record<string, unknown> = { force: true };
     if (enabledHarnessIds.length > 0) args.harness_ids = enabledHarnessIds;
+    if (currentConfig) {
+      args.draft_harnesses = currentConfig.harnesses;
+    }
     const data = await callAppTool<ModelDiscoveryResult>('app_discover_models', args);
     if (data && Array.isArray(data.models)) {
       discoveredModels = data.models;
@@ -4987,16 +5091,21 @@ function importSelectedDiscoveredModels(): void {
   }
 }
 
-async function saveConfig(cfg: UserConfig): Promise<void> {
+async function saveConfig(cfg: UserConfig, options: { force?: boolean } = {}): Promise<void> {
   el.saveConfigBtn.disabled = true;
   try {
-    const saved = await callAppTool<{ ok?: boolean; config?: UserConfig; config_path?: string }>('app_save_config', {
-      config: cfg,
-    });
+    const payload: Record<string, unknown> = { config: cfg };
+    if (currentConfigRevision && !options.force) {
+      payload.expected_revision = currentConfigRevision;
+    }
+    if (options.force) payload.force = true;
+    const saved = await callAppTool<{ ok?: boolean; config?: UserConfig; config_path?: string; revision?: string }>('app_save_config', payload);
     if (saved?.ok && saved.config) {
       currentConfig = structuredClone(saved.config);
       currentConfigPath = saved.config_path || currentConfigPath;
+      if (saved.revision) currentConfigRevision = saved.revision;
       renderSettings(currentConfig);
+      if (!el.discoverPanel.hidden) renderDiscoverPanel();
       showBanner('Settings saved.', 'success');
     }
   } finally {
@@ -6365,18 +6474,41 @@ el.discoverImportBtn.addEventListener('click', () => {
   importSelectedDiscoveredModels();
 });
 
+function disarmResetConfirm(): void {
+  resetConfirmArmed = false;
+  if (resetConfirmTimer !== null) {
+    window.clearTimeout(resetConfirmTimer);
+    resetConfirmTimer = null;
+  }
+  el.resetConfigBtn.textContent = 'Reset';
+  el.resetConfigBtn.classList.remove('danger-btn');
+}
+
 el.resetConfigBtn.addEventListener('click', async () => {
-  const res = await callAppTool<{ ok?: boolean; config?: UserConfig; config_path?: string }>('app_reset_config', {});
+  if (!resetConfirmArmed) {
+    resetConfirmArmed = true;
+    el.resetConfigBtn.textContent = 'Click again to reset';
+    el.resetConfigBtn.classList.add('danger-btn');
+    showBanner('Click "Click again to reset" within 4s to confirm resetting config.json (a .bak backup will be created).', 'info');
+    resetConfirmTimer = window.setTimeout(() => {
+      disarmResetConfirm();
+    }, 4000);
+    return;
+  }
+  disarmResetConfirm();
+  const res = await callAppTool<{ ok?: boolean; config?: UserConfig; config_path?: string; revision?: string; backup_path?: string }>('app_reset_config', {});
   if (res?.config) {
     currentConfig = structuredClone(res.config);
     currentConfigPath = res.config_path || currentConfigPath;
+    if (res.revision) currentConfigRevision = res.revision;
     openHarnessIds.clear();
     openModelIds.clear();
     selectedDiscoveredKeys.clear();
     deselectedDiscoveredKeys.clear();
     renderSettings(currentConfig);
     if (!el.discoverPanel.hidden) renderDiscoverPanel();
-    showBanner('Reset to defaults.', 'success');
+    const bakNote = res.backup_path ? ` Previous config backed up to ${res.backup_path}.` : '';
+    showBanner(`Reset to defaults.${bakNote}`, 'success');
   }
 });
 
@@ -6443,7 +6575,11 @@ el.addModelBtn.addEventListener('click', () => {
   const firstVisible =
     Object.values(currentConfig.harnesses).find((h) => isHarnessVisible(h) && h.enabled) ||
     Object.values(currentConfig.harnesses).find((h) => isHarnessVisible(h));
-  const firstHarness = firstVisible?.id || Object.keys(currentConfig.harnesses)[0] || 'pi';
+  if (!firstVisible) {
+    showBanner('Add or enable a CLI harness before adding a model profile.', 'error');
+    return;
+  }
+  const firstHarness = firstVisible.id;
   const idx = currentConfig.models.length + 1;
   const id = uniqueProfileId(currentConfig, `model-${idx}`);
   currentConfig.models.push({
@@ -6460,31 +6596,49 @@ el.addModelBtn.addEventListener('click', () => {
   renderSettings(currentConfig);
 });
 
+for (const scalarEl of [
+  el.cfgMaxWorkers,
+  el.cfgDefaultSandbox,
+  el.cfgDefaultExec,
+  el.cfgDefaultAdvisor,
+  el.cfgFallbackExec,
+  el.cfgFallbackAdvisor,
+  el.cfgPersistHistory,
+  el.polDelegationMode,
+  el.polReviewMode,
+  el.polAdvisorEffort,
+  el.polAdvisorMaxEffort,
+  el.polGatedEfforts,
+  el.polExecRetries,
+  el.polAdvisorRetries,
+  el.polAutoFallback,
+  el.polParallel,
+  el.polSkipFrontend,
+  el.polSkipText,
+  el.polSkipTrivial,
+  el.polCustomNotes,
+]) {
+  const ev = scalarEl.tagName === 'INPUT' && (scalarEl as HTMLInputElement).type !== 'checkbox' || scalarEl.tagName === 'TEXTAREA'
+    ? 'input'
+    : 'change';
+  scalarEl.addEventListener(ev, () => {
+    syncFormScalarsToConfig();
+  });
+}
+
 el.settingsForm.addEventListener('submit', (e) => {
   e.preventDefault();
   if (!currentConfig) return;
-  currentConfig.maxWorkers = Math.max(1, Math.min(32, Number(el.cfgMaxWorkers.value) || 10));
-  currentConfig.defaultSandbox = (el.cfgDefaultSandbox.value as 'read-only' | 'workspace-write' | 'danger-full-access') || 'workspace-write';
-  currentConfig.defaultExecutionProfile = el.cfgDefaultExec.value;
-  currentConfig.defaultAdvisorProfile = el.cfgDefaultAdvisor.value;
-  currentConfig.fallbackExecutionProfile = el.cfgFallbackExec.value || undefined;
-  currentConfig.fallbackAdvisorProfile = el.cfgFallbackAdvisor.value || undefined;
-  currentConfig.persistHistory = el.cfgPersistHistory.checked;
-  currentConfig.policy = {
-    delegationMode: (el.polDelegationMode.value as DelegationMode) || 'on-demand',
-    advisorReviewMode: (el.polReviewMode.value as AdvisorReviewMode) || 'selective',
-    advisorDefaultEffort: el.polAdvisorEffort.value || 'medium',
-    advisorMaxProactiveEffort: el.polAdvisorMaxEffort.value || 'xhigh',
-    advisorUserGatedEfforts: parseCsv(el.polGatedEfforts.value),
-    executionMaxRetries: Math.max(0, Math.min(3, Number(el.polExecRetries.value) || 0)),
-    advisorMaxRetries: Math.max(0, Math.min(3, Number(el.polAdvisorRetries.value) || 0)),
-    autoFallback: el.polAutoFallback.checked,
-    enableParallel: el.polParallel.checked,
-    skipFrontend: el.polSkipFrontend.checked,
-    skipPureText: el.polSkipText.checked,
-    skipTrivial: el.polSkipTrivial.checked,
-    customNotes: el.polCustomNotes.value.trim() || undefined,
-  };
+  if (lastSyncedRawJson && el.rawJsonTextarea.value.trim() !== lastSyncedRawJson.trim()) {
+    try {
+      const parsed = JSON.parse(el.rawJsonTextarea.value) as UserConfig;
+      void saveConfig(parsed);
+    } catch (err) {
+      showBanner(`Invalid Raw JSON: ${err}`, 'error');
+    }
+    return;
+  }
+  syncFormScalarsToConfig();
   void saveConfig(currentConfig);
 });
 
@@ -6539,10 +6693,11 @@ el.railViewList.addEventListener('click', () => {
 
 async function bootstrapLightConfig(): Promise<void> {
   if (currentConfig) return;
-  const data = await callAppTool<{ config?: UserConfig; config_path?: string }>('app_get_config', {});
+  const data = await callAppTool<{ config?: UserConfig; config_path?: string; revision?: string }>('app_get_config', {});
   if (data?.config && !currentConfig) {
     currentConfig = structuredClone(data.config);
     currentConfigPath = data.config_path || '';
+    if (data.revision) currentConfigRevision = data.revision;
     renderJobList();
     if (activeTab === 'settings' && !settingsRendered) {
       renderSettings(currentConfig);

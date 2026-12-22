@@ -18,8 +18,12 @@ import { buildClaudeArgs, ClaudeStreamParser } from "../src/backends/claude.ts";
 import { prepareExec, prepareResume } from "../src/exec.ts";
 import { SessionStore } from "../src/sessions.ts";
 import {
+  ConfigStore,
+  MASKED_ENV_VALUE,
   cloneUserConfig,
   defaultUserConfig,
+  maskConfigEnvSecrets,
+  restoreMaskedEnvSecrets,
   saveUserConfig,
   validateUserConfig,
 } from "../src/user-config.ts";
@@ -1874,6 +1878,184 @@ test("#3 profile-derived advisor job records role advisor in metadata", async ()
     assert.equal(job.role, "advisor");
   } finally {
     server.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("extraArgs secret masking uses index-bound placeholders that survive deletion, insertion, and reordering", () => {
+  const secret = ["s", "k-live-secret-abcdef123456"].join("");
+  const secondSecret = ["gh", "p_secrettoken9876543210"].join("");
+  const existing = defaultUserConfig({});
+  existing.harnesses.pi!.extraArgs = [
+    "--plain",
+    `--api-key=${secret}`,
+    "--verbose",
+    secondSecret,
+  ];
+  const masked = maskConfigEnvSecrets(existing);
+  assert.deepEqual(masked.harnesses.pi!.extraArgs, [
+    "--plain",
+    `${MASKED_ENV_VALUE}#1`,
+    "--verbose",
+    `${MASKED_ENV_VALUE}#3`,
+  ]);
+
+  // Delete args before secret 1, insert a new flag, reorder remaining masked args.
+  const edited = cloneUserConfig(masked);
+  edited.harnesses.pi!.extraArgs = [
+    "--new-flag",
+    `${MASKED_ENV_VALUE}#3`,
+    `${MASKED_ENV_VALUE}#1`,
+    "--extra",
+  ];
+  const restored = restoreMaskedEnvSecrets(edited, existing) as UserConfig;
+  assert.deepEqual(restored.harnesses.pi!.extraArgs, [
+    "--new-flag",
+    secondSecret,
+    `--api-key=${secret}`,
+    "--extra",
+  ]);
+
+  // Bare placeholder only restores onto a secret-looking existing arg; rejects non-secret flags.
+  const bareOk = restoreMaskedEnvSecrets(
+    { ...existing, harnesses: { ...existing.harnesses, pi: { ...existing.harnesses.pi!, extraArgs: [MASKED_ENV_VALUE] } } },
+    { ...existing, harnesses: { ...existing.harnesses, pi: { ...existing.harnesses.pi!, extraArgs: [secondSecret] } } },
+  ) as UserConfig;
+  assert.deepEqual(bareOk.harnesses.pi!.extraArgs, [secondSecret]);
+
+  assert.throws(
+    () =>
+      restoreMaskedEnvSecrets(
+        {
+          ...existing,
+          harnesses: {
+            ...existing.harnesses,
+            pi: { ...existing.harnesses.pi!, extraArgs: [MASKED_ENV_VALUE] },
+          },
+        },
+        {
+          ...existing,
+          harnesses: {
+            ...existing.harnesses,
+            pi: { ...existing.harnesses.pi!, extraArgs: ["--not-a-secret"] },
+          },
+        },
+      ),
+    /Cannot save unresolved masked placeholder/,
+  );
+
+  // Out-of-range indexed placeholder also rejects rather than inventing a value.
+  assert.throws(
+    () =>
+      restoreMaskedEnvSecrets(
+        {
+          ...existing,
+          harnesses: {
+            ...existing.harnesses,
+            pi: { ...existing.harnesses.pi!, extraArgs: [`${MASKED_ENV_VALUE}#9`] },
+          },
+        },
+        existing,
+      ),
+    /Cannot save unresolved masked placeholder/,
+  );
+});
+
+test("app_get_config/app_save_config optimistic revision and reset() backup to config.json.bak", async () => {
+  const dir = tmpDir("harnesses-config-revision-");
+  try {
+    const env = { ...process.env, HARNESSES_DATA_DIR: dir, HARNESSES_CONFIG_PATH: "" };
+    delete env.HARNESSES_CONFIG_PATH;
+    const configPath = path.join(dir, "config.json");
+    const initial = defaultUserConfig(env);
+    initial.maxWorkers = 3;
+    saveUserConfig(initial, { configPath, env });
+
+    const server = new OrchestratorServer({ env, disableHistory: true });
+    const callApp = async (id: number, name: string, args: Record<string, unknown>) => {
+      const resp = asSingle(
+        await server.handleMessage({
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      );
+      return resp.result as Record<string, any>;
+    };
+
+    try {
+      const got = await callApp(1, "app_get_config", {});
+      assert.notEqual(got.isError, true);
+      const rev1 = got.structuredContent.revision as string;
+      assert.equal(typeof rev1, "string");
+      assert.ok(rev1.length >= 16);
+
+      // External write changes revision on disk.
+      const external = defaultUserConfig(env);
+      external.maxWorkers = 5;
+      saveUserConfig(external, { configPath, env });
+
+      const staleCandidate = cloneUserConfig(got.structuredContent.config);
+      staleCandidate.maxWorkers = 4;
+      const conflict = await callApp(2, "app_save_config", {
+        config: staleCandidate,
+        expected_revision: rev1,
+      });
+      assert.equal(conflict.isError, true);
+      assert.match(String(conflict.content[0].text), /Config changed since it was loaded/);
+      assert.equal(JSON.parse(fs.readFileSync(configPath, "utf8")).maxWorkers, 5);
+
+      // Matching expected_revision succeeds and returns a fresh revision.
+      const currentGot = await callApp(3, "app_get_config", {});
+      const rev2 = currentGot.structuredContent.revision as string;
+      assert.notEqual(rev2, rev1);
+      const savedWithMatch = await callApp(4, "app_save_config", {
+        config: staleCandidate,
+        expected_revision: rev2,
+      });
+      assert.notEqual(savedWithMatch.isError, true, savedWithMatch.content?.[0]?.text);
+      const rev3 = savedWithMatch.structuredContent.revision as string;
+      assert.notEqual(rev3, rev2);
+
+      // Stale revision with force: true overrides.
+      const forcedCandidate = cloneUserConfig(savedWithMatch.structuredContent.config);
+      forcedCandidate.maxWorkers = 6;
+      const forced = await callApp(5, "app_save_config", {
+        config: forcedCandidate,
+        expected_revision: rev1,
+        force: true,
+      });
+      assert.notEqual(forced.isError, true, forced.content?.[0]?.text);
+      assert.equal(JSON.parse(fs.readFileSync(configPath, "utf8")).maxWorkers, 6);
+
+      // reset() backs up existing config.json to .bak (0o600 best-effort) and returns backup_path + revision.
+      const beforeResetRaw = fs.readFileSync(configPath, "utf8");
+      const resetRes = await callApp(6, "app_reset_config", {});
+      assert.notEqual(resetRes.isError, true, resetRes.content?.[0]?.text);
+      const backupPath = resetRes.structuredContent.backup_path as string;
+      assert.equal(backupPath, `${configPath}.bak`);
+      assert.ok(fs.existsSync(backupPath));
+      assert.equal(fs.readFileSync(backupPath, "utf8"), beforeResetRaw);
+      if (process.platform !== "win32") {
+        assert.equal(fs.statSync(backupPath).mode & 0o777, 0o600);
+      }
+      assert.equal(typeof resetRes.structuredContent.revision, "string");
+      assert.equal(resetRes.structuredContent.revision.length > 0, true);
+      assert.equal(
+        resetRes.structuredContent.revision,
+        new ConfigStore({ env, configPath }).getRevision(),
+      );
+
+      // Tool schema includes the new fields.
+      const saveDef = getToolDefinition("app_save_config")!;
+      const saveProps = (saveDef.inputSchema as Record<string, any>).properties;
+      assert.equal(saveProps.expected_revision.type, "string");
+      assert.equal(saveProps.force.type, "boolean");
+    } finally {
+      await server.shutdownAndWait();
+    }
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

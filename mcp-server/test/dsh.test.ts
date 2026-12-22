@@ -469,6 +469,53 @@ test("buildDshOverlayYaml opt-in credentials/providers, safely copies only llm-p
   }
 });
 
+test("buildDshOverlayYaml expands ~ in DSH_HOME against USERPROFILE/HOME", () => {
+  const home = tmpDir("harnesses-dsh-tilde-home-");
+  try {
+    const dshHome = path.join(home, ".dsh-work");
+    const desktopDir = path.join(dshHome, "profiles", "desktop");
+    fs.mkdirSync(desktopDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(desktopDir, "cordis.patch.yml"),
+      [
+        "- id: llm-pi-ai",
+        "  config:",
+        "    providers:",
+        "      custom:",
+        "        models:",
+        "          - id: tilde-model",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const env = {
+      USERPROFILE: home,
+      HOME: home,
+      DSH_HOME: "~/.dsh-work",
+      DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS: "true",
+    };
+    const yaml = buildDshOverlayYaml({ env, model: "default" });
+    assert.ok(yaml.includes("- id: llm-pi-ai"));
+    assert.ok(yaml.includes("tilde-model"));
+
+    const windowsSepYaml = buildDshOverlayYaml({
+      env: { ...env, DSH_HOME: "~\\.dsh-work" },
+      inheritDesktopProviders: true,
+      model: "default",
+    });
+    assert.ok(windowsSepYaml.includes("tilde-model"));
+
+    const homeOnlyYaml = buildDshOverlayYaml({
+      env: { USERPROFILE: home, DSH_HOME: "~" },
+      inheritDesktopProviders: true,
+      model: "default",
+    });
+    assert.ok(!homeOnlyYaml.includes("tilde-model"));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("buildDshArgs supports all sandbox modes, add-dir, resume, extraArgs, and rejects missing resume session", () => {
   for (const sandbox of [
     "read-only",

@@ -883,6 +883,14 @@ var TOOL_DEFINITIONS = [
         config: {
           type: "object",
           description: "Complete UserConfig object to validate and save."
+        },
+        expected_revision: {
+          type: "string",
+          description: "Optional config revision from app_get_config for optimistic concurrency. Rejects save if config changed unless force is true."
+        },
+        force: {
+          type: "boolean",
+          description: "When true, bypasses expected_revision mismatch rejection and overwrites config."
         }
       },
       required: ["config"]
@@ -959,6 +967,10 @@ var TOOL_DEFINITIONS = [
         force: {
           type: "boolean",
           description: "Bypass the short-lived discovery cache and re-scan all harnesses."
+        },
+        draft_harnesses: {
+          type: "object",
+          description: "Optional map of draft harness configs (keyed by harness id) to merge into an ephemeral config for model discovery before saving. Never persisted."
         }
       }
     },
@@ -4110,9 +4122,10 @@ function buildDshOverlayYaml(options = {}) {
   if (options.inheritLocalCredentials === true || env.DSH_HEADLESS_LOCAL_CREDENTIALS === "1") {
     entries.push("- id: credentials\n  disabled: false");
   }
-  if (options.inheritDesktopProviders === true || env.DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS === "1") {
+  if (options.inheritDesktopProviders === true || env.DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS === "1" || env.DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS?.toLowerCase() === "true") {
     const home = options.homeDir?.trim() || homeDirFromEnv(env);
-    const dshHome = options.dshHome?.trim() || env.DSH_HOME?.trim() || path5.join(home, ".dsh");
+    const rawDshHome = options.dshHome?.trim() || env.DSH_HOME?.trim() || path5.join(home, ".dsh");
+    const dshHome = rawDshHome === "~" ? home : rawDshHome.startsWith("~/") || rawDshHome.startsWith("~\\") ? path5.join(home, rawDshHome.slice(2)) : rawDshHome;
     const desktopPatch = path5.join(
       dshHome,
       "profiles",
@@ -14230,7 +14243,7 @@ import path14 from "node:path";
 import fs11 from "node:fs";
 import os7 from "node:os";
 import path13 from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 var DELEGATION_MODES = [
   "on-demand",
   "prefer-workers",
@@ -15303,7 +15316,7 @@ function maskConfigEnvSecrets(config) {
     }
     if (Array.isArray(harness.extraArgs)) {
       harness.extraArgs = harness.extraArgs.map(
-        (arg) => typeof arg === "string" && containsExtraArgSecret(arg) ? MASKED_ENV_VALUE : arg
+        (arg, index) => typeof arg === "string" && containsExtraArgSecret(arg) ? `${MASKED_ENV_VALUE}#${index}` : arg
       );
     }
   }
@@ -15334,10 +15347,34 @@ function restoreMaskedEnvSecrets(rawConfig, existingConfig) {
     }
     const extraArgs = rawHarness.extraArgs;
     if (Array.isArray(extraArgs)) {
+      const escapedMask = MASKED_ENV_VALUE.replace(
+        /[.*+?^${}()|[\]\\]/g,
+        "\\$&"
+      );
+      const indexedPlaceholderRe = new RegExp(`^${escapedMask}#(\\d+)$`);
+      const knownSecrets = collectHarnessEnvSecrets(existingConfig);
       for (let i = 0; i < extraArgs.length; i += 1) {
-        if (extraArgs[i] !== MASKED_ENV_VALUE) continue;
+        const value = extraArgs[i];
+        if (typeof value !== "string") continue;
+        const indexedMatch = indexedPlaceholderRe.exec(value);
+        if (indexedMatch) {
+          const sourceIndex = Number(indexedMatch[1]);
+          const sourceValue = existingHarness?.extraArgs?.[sourceIndex];
+          if (typeof sourceValue === "string") {
+            extraArgs[i] = sourceValue;
+          } else {
+            throw new Error(
+              `Cannot save unresolved masked placeholder for harnesses.${harnessId}.extraArgs.${i}. Re-enter the actual value or remove the argument.`
+            );
+          }
+          continue;
+        }
+        if (value !== MASKED_ENV_VALUE) continue;
         const existingValue = existingHarness?.extraArgs?.[i];
-        if (typeof existingValue === "string") {
+        const isSecretArg = typeof existingValue === "string" && (containsExtraArgSecret(existingValue) || knownSecrets.some(
+          (secret) => secret.length > 0 && existingValue.includes(secret)
+        ));
+        if (isSecretArg) {
           extraArgs[i] = existingValue;
         } else {
           throw new Error(
@@ -15418,6 +15455,9 @@ var ConfigStore = class _ConfigStore {
     this.reloadIfChanged();
     return cloneUserConfig(this.current);
   }
+  getRevision() {
+    return createHash("sha256").update(JSON.stringify(this.getConfig())).digest("hex").slice(0, 16);
+  }
   get() {
     return this.getConfig();
   }
@@ -15464,7 +15504,19 @@ var ConfigStore = class _ConfigStore {
     return cloneUserConfig(this.current);
   }
   reset() {
-    return this.save(defaultUserConfig(this.env));
+    let backupPath = null;
+    if (fs11.existsSync(this.configPath)) {
+      try {
+        const existingRaw = fs11.readFileSync(this.configPath, "utf8");
+        const target = `${this.configPath}.bak`;
+        atomicWriteFileSync(target, existingRaw);
+        backupPath = target;
+      } catch {
+        backupPath = null;
+      }
+    }
+    const config = this.save(defaultUserConfig(this.env));
+    return { config, backupPath };
   }
   reloadFromDisk(throwOnError) {
     const stampResult = this.readStamp();
@@ -20326,6 +20378,73 @@ var DISCOVERY_STDERR_LIMIT_CHARS = 32 * 1024;
 function isPlainObject4(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
+function stripJsonc(text) {
+  let withoutComments = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      withoutComments += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      withoutComments += ch;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      i += 2;
+      while (i < text.length && text[i] !== "\n") i += 1;
+      if (i < text.length) withoutComments += "\n";
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) {
+        if (text[i] === "\n") withoutComments += "\n";
+        i += 1;
+      }
+      if (i < text.length) i += 1;
+      continue;
+    }
+    withoutComments += ch;
+  }
+  let result = "";
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < withoutComments.length; i += 1) {
+    const ch = withoutComments[i];
+    if (inString) {
+      result += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      result += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < withoutComments.length && /\s/.test(withoutComments[j])) {
+        j += 1;
+      }
+      const next = withoutComments[j];
+      if (next === "}" || next === "]") continue;
+    }
+    result += ch;
+  }
+  return result;
+}
+function parseJsonc(text) {
+  return JSON.parse(stripJsonc(text));
+}
 function isReasoningEffort(value) {
   return typeof value === "string" && VALID_REASONING_EFFORTS.includes(value);
 }
@@ -21482,7 +21601,6 @@ function mergeParsedModels(target, incoming) {
   }
 }
 async function discoverDsh(harness, env, home) {
-  void harness;
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
@@ -21492,8 +21610,9 @@ async function discoverDsh(harness, env, home) {
     home,
     path18.join(home, ".dsh")
   );
+  const inheritDesktop = harness.inheritDesktopProviders === true || env.DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS === "1" || env.DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS?.toLowerCase() === "true";
   const patchFiles = [
-    path18.join(dshHome, "profiles", "desktop", "cordis.patch.yml"),
+    ...inheritDesktop ? [path18.join(dshHome, "profiles", "desktop", "cordis.patch.yml")] : [],
     path18.join(dshHome, "profiles", "headless", "cordis.patch.yml")
   ];
   for (const patchFile of patchFiles) {
@@ -21552,7 +21671,7 @@ function claudeCandidate(model, source, defaultCandidate = "medium", labelOverri
 function parseClaudeSettingsDetail(text, source) {
   let data;
   try {
-    data = JSON.parse(text);
+    data = parseJsonc(text);
   } catch {
     return {
       models: [],
@@ -21687,7 +21806,7 @@ async function discoverClaude(harness, env, home) {
   if (settingsFile.exists && settingsFile.text !== null) {
     sources.push(settingsSource);
     try {
-      JSON.parse(settingsFile.text);
+      parseJsonc(settingsFile.text);
     } catch (error) {
       errors.push(`Failed to parse ${settingsSource}: ${errorMessage(error)}`);
     }
@@ -21738,7 +21857,7 @@ function parseGeminiSettingsJson(text, options = {}) {
   const source = sourceFromOption(options, "~/.gemini/settings.json");
   let data;
   try {
-    data = JSON.parse(text);
+    data = parseJsonc(text);
   } catch {
     return [];
   }
@@ -21769,7 +21888,7 @@ async function discoverGemini(harness, env, home) {
   if (settingsFile.exists && settingsFile.text !== null) {
     sources.push(settingsSource);
     try {
-      JSON.parse(settingsFile.text);
+      parseJsonc(settingsFile.text);
     } catch (error) {
       errors.push(`Failed to parse ${settingsSource}: ${errorMessage(error)}`);
     }
@@ -21780,7 +21899,7 @@ async function discoverGemini(harness, env, home) {
   } else if (settingsFile.error) {
     errors.push(`Failed to read ${settingsSource}: ${settingsFile.error}`);
   }
-  if (settingsExists || isHarnessInstalled(harness, env)) {
+  if (modelsByKey.size === 0 && (settingsExists || isHarnessInstalled(harness, env))) {
     const presetSource = "gemini presets";
     const presets = geminiPresetModels(presetSource);
     for (const preset of presets) {
@@ -21811,7 +21930,7 @@ function parseOpenCodeConfigJson(text, options = {}) {
   const source = sourceFromOption(options, "~/.config/opencode/opencode.json");
   let data;
   try {
-    data = JSON.parse(text);
+    data = parseJsonc(text);
   } catch {
     return [];
   }
@@ -21899,9 +22018,8 @@ async function discoverOpencode(harness, env, home) {
       continue;
     }
     sources.push(source);
-    authoritativeCatalog = true;
     try {
-      JSON.parse(file.text);
+      parseJsonc(file.text);
     } catch (error) {
       errors.push(`Failed to parse ${source}: ${errorMessage(error)}`);
     }
@@ -21909,6 +22027,7 @@ async function discoverOpencode(harness, env, home) {
       modelsByKey,
       parseOpenCodeConfigJson(file.text, { source })
     );
+    if (modelsByKey.size > 0) authoritativeCatalog = true;
   }
   const resolved = harnessCommand(harness, env);
   if (resolved) {
@@ -22019,7 +22138,7 @@ function presetCandidate(label, model, source, supportedEfforts = [], defaultEff
 function modelsFromJsonText(text, source, harnessLabel, supportedEfforts = [], defaultEffort = null) {
   let data;
   try {
-    data = JSON.parse(text);
+    data = parseJsonc(text);
   } catch {
     return [];
   }
@@ -22055,7 +22174,7 @@ function readLocalConfigModels(specs, home, sources, errors, modelsByKey) {
     foundAny = true;
     sources.push(source);
     try {
-      JSON.parse(file.text);
+      parseJsonc(file.text);
     } catch (error) {
       if (spec.filePath.toLowerCase().endsWith(".json")) {
         errors.push(`Failed to parse ${source}: ${errorMessage(error)}`);
@@ -22763,6 +22882,9 @@ function errorResult(text) {
     content: [{ type: "text", text }],
     isError: true
   };
+}
+function isPlainObject5(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 var UI_EXTENSION_IDS = [
   "io.modelcontextprotocol/ui",
@@ -25020,7 +25142,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
     for (const harness of Object.values(masked.harnesses)) {
       if (!Array.isArray(harness.extraArgs)) continue;
       harness.extraArgs = harness.extraArgs.map(
-        (arg) => typeof arg === "string" && secrets.some((secret) => secret.length > 0 && arg.includes(secret)) ? MASKED_ENV_VALUE : arg
+        (arg, index) => typeof arg === "string" && secrets.some((secret) => secret.length > 0 && arg.includes(secret)) ? `${MASKED_ENV_VALUE}#${index}` : arg
       );
     }
     return masked;
@@ -25034,12 +25156,20 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       config,
       config_path: this.configStore.configPath,
       data_dir: this.configStore.dataDir,
-      config_error: this.configStore.getLastError()
+      config_error: this.configStore.getLastError(),
+      revision: this.configStore.getRevision()
     };
     return textResult(formatJsonText(structured), structured);
   }
   appSaveConfig(args) {
     this.collectActiveSecrets();
+    const currentRevision = this.configStore.getRevision();
+    const expectedRevision = typeof args.expected_revision === "string" ? args.expected_revision.trim() : "";
+    if (expectedRevision && args.force !== true && expectedRevision !== currentRevision) {
+      return errorResult(
+        `Config changed since it was loaded (expected revision ${expectedRevision}, current ${currentRevision}). Reload Settings before saving or retry to overwrite.`
+      );
+    }
     const existing = this.configStore.getConfig();
     const restored = restoreMaskedEnvSecrets(args.config, existing);
     const config = this.configStore.save(restored);
@@ -25051,13 +25181,14 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
     const structured = {
       ok: true,
       config: this.maskConfigForResponse(config),
-      config_path: this.configStore.configPath
+      config_path: this.configStore.configPath,
+      revision: this.configStore.getRevision()
     };
     return textResult(formatJsonText(structured), structured);
   }
   appResetConfig() {
     this.collectActiveSecrets();
-    const config = this.configStore.reset();
+    const { config, backupPath } = this.configStore.reset();
     this.collectActiveSecrets();
     this.pinnedMaxWorkers = false;
     this.syncSemaphore(config.maxWorkers);
@@ -25066,7 +25197,9 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
     const structured = {
       ok: true,
       config: this.maskConfigForResponse(config),
-      config_path: this.configStore.configPath
+      config_path: this.configStore.configPath,
+      revision: this.configStore.getRevision(),
+      ...backupPath ? { backup_path: backupPath } : {}
     };
     return textResult(formatJsonText(structured), structured);
   }
@@ -25152,6 +25285,36 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
   }
   async appDiscoverModels(args) {
     const config = this.currentConfig();
+    if (isPlainObject5(args.draft_harnesses)) {
+      const storedConfig = this.configStore.getConfig();
+      let ephemeral = cloneUserConfig(config);
+      for (const [key, draftValue] of Object.entries(args.draft_harnesses)) {
+        if (!isPlainObject5(draftValue)) continue;
+        try {
+          const restored = restoreMaskedEnvSecrets(
+            { harnesses: { [key]: draftValue } },
+            storedConfig
+          );
+          ephemeral = validateUserConfig({
+            ...ephemeral,
+            harnesses: { ...ephemeral.harnesses, [key]: restored.harnesses[key] }
+          });
+        } catch {
+        }
+      }
+      const rawDraftIds = Array.isArray(args.harness_ids) ? args.harness_ids : void 0;
+      const requestedDraftIds = rawDraftIds && rawDraftIds.length > 0 ? rawDraftIds : void 0;
+      const includeDisabledDrafts = args.include_disabled === true;
+      const scopedDraftIds = requestedDraftIds ?? Object.values(ephemeral.harnesses).filter((harness) => includeDisabledDrafts || harness.enabled).map((harness) => harness.id);
+      const draftResult = scopedDraftIds.length === 0 ? { models: [], harnesses: [] } : await discoverModels(ephemeral, {
+        harnessIds: scopedDraftIds,
+        env: this.env
+      });
+      return textResult(
+        formatJsonText(draftResult),
+        draftResult
+      );
+    }
     const rawHarnessIds = Array.isArray(args.harness_ids) ? args.harness_ids : void 0;
     const harnessIds = rawHarnessIds && rawHarnessIds.length > 0 ? rawHarnessIds : void 0;
     const includeDisabled = args.include_disabled === true;

@@ -42,6 +42,7 @@ function isolatedEnv(home: string): NodeJS.ProcessEnv {
     "PI_NODE_EXE",
     "DSH_CLI_PATH",
     "DSH_HOME",
+    "DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS",
     "CODEX_HOME",
     "CLAUDE_CONFIG_DIR",
     "HARNESSES_CONFIG_PATH",
@@ -764,6 +765,21 @@ test("DSH discovery parses llm-pi-ai providers/models, filters invalid efforts, 
         enabled: true,
       },
     });
+    // Default: headless profile only; desktop-only models must NOT be returned.
+    const headlessOnly = await discoverModels(config, {
+      harnessIds: ["dsh"],
+      env,
+    });
+    assert.deepEqual(
+      headlessOnly.models.map((model) => model.model),
+      ["vendor/unique-model"],
+    );
+    assert.deepEqual(headlessOnly.harnesses[0]?.sources, [
+      "~/.dsh/profiles/headless/cordis.patch.yml",
+    ]);
+
+    // Opt-in via harness.inheritDesktopProviders: true merges desktop + headless.
+    config.harnesses.dsh!.inheritDesktopProviders = true;
     const result = await discoverModels(config, {
       harnessIds: ["dsh"],
       env,
@@ -1176,15 +1192,16 @@ test("Claude discovery parses modelPicker options, modelSettings effortLevel, an
 // Gemini discovery
 // ---------------------------------------------------------------------------
 
-test("Gemini discovery reads model object/string settings and exposes presets", async () => {
+test("Gemini discovery returns only the explicit configured model, falling back to presets when unset", async () => {
   const home = tmpDir("harnesses-disc-gemini-");
   try {
     const env = isolatedEnv(home);
     const geminiDir = path.join(home, ".gemini");
     fs.mkdirSync(geminiDir, { recursive: true });
+    const settingsPath = path.join(geminiDir, "settings.json");
     fs.writeFileSync(
-      path.join(geminiDir, "settings.json"),
-      JSON.stringify({ model: { name: "gemini-custom-x" } }, null, 2),
+      settingsPath,
+      `{\n  // explicit user model\n  "model": { "name": "gemini-custom-x" },\n}\n`,
       "utf8",
     );
     const config = configWithHarnesses(env, {
@@ -1201,19 +1218,58 @@ test("Gemini discovery reads model object/string settings and exposes presets", 
       env,
     });
     assert.equal(result.harnesses[0]?.error, null);
+    assert.deepEqual(
+      result.models.map((model) => model.model),
+      ["gemini-custom-x"],
+    );
     const bySlug = new Map(result.models.map((model) => [model.model, model]));
-    assert.ok(bySlug.has("gemini-custom-x"));
-    assert.ok(bySlug.has("gemini-2.5-pro"));
-    assert.ok(bySlug.has("gemini-2.5-flash"));
     assert.equal(bySlug.get("gemini-custom-x")?.label, "Gemini · gemini-custom-x");
-    assert.equal(bySlug.get("gemini-2.5-pro")?.label, "Gemini · Pro");
-    for (const model of result.models) {
-      assert.deepEqual(model.supportedEfforts, ["low", "medium", "high"]);
-      assert.ok(
-        model.defaultEffort !== null &&
-          model.supportedEfforts.includes(model.defaultEffort),
-      );
-    }
+    assert.deepEqual(result.models[0]?.supportedEfforts, [
+      "low",
+      "medium",
+      "high",
+    ]);
+
+    // When settings.json yields no model, presets are exposed as fallback.
+    fs.writeFileSync(settingsPath, JSON.stringify({}), "utf8");
+    const fallback = await discoverModels(config, {
+      harnessIds: ["gemini"],
+      env,
+    });
+    const fallbackSlugs = new Set(fallback.models.map((model) => model.model));
+    assert.ok(fallbackSlugs.has("gemini-2.5-pro"));
+    assert.ok(fallbackSlugs.has("gemini-2.5-flash"));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("OpenCode discovery with empty {} opencode.json and unavailable CLI is not authoritative", async () => {
+  const home = tmpDir("harnesses-disc-opencode-empty-");
+  try {
+    const env = isolatedEnv(home);
+    const configDir = path.join(home, ".config", "opencode");
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(configDir, "opencode.json"),
+      JSON.stringify({}),
+      "utf8",
+    );
+    const config = configWithHarnesses(env, {
+      opencode: {
+        id: "opencode",
+        type: "opencode",
+        displayName: "OpenCode",
+        enabled: true,
+        command: missingCommand(home, "opencode"),
+      },
+    });
+    const result = await discoverModels(config, {
+      harnessIds: ["opencode"],
+      env,
+    });
+    assert.equal(result.harnesses[0]?.authoritativeCatalog, false);
+    assert.equal(result.harnesses[0]?.count, 0);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -1579,6 +1635,7 @@ test("app_discover_models is app-only and works through OrchestratorServer RPC",
       type: "dsh",
       displayName: "DeepSeek Harness",
       enabled: true,
+      inheritDesktopProviders: true,
     };
     saveUserConfig(config, {
       configPath: path.join(env.HARNESSES_DATA_DIR ?? home, "config.json"),
@@ -1688,6 +1745,7 @@ test("discovery rejects secret-like CLI stdout lines and redacts external env pa
         type: "dsh",
         displayName: "DeepSeek Harness",
         enabled: true,
+        inheritDesktopProviders: true,
       },
     });
     const res = await discoverModels(cfg, { harnessIds: ["dsh"], env });
@@ -1706,7 +1764,7 @@ test("app_discover_models caches full scans and refreshes on force: true", async
   const home = tmpDir("harnesses-disc-cache-");
   try {
     const env = isolatedEnv(home);
-    const dshDir = path.join(home, ".dsh", "profiles", "desktop");
+    const dshDir = path.join(home, ".dsh", "profiles", "headless");
     fs.mkdirSync(dshDir, { recursive: true });
     const patchPath = path.join(dshDir, "cordis.patch.yml");
     fs.writeFileSync(
@@ -2115,6 +2173,168 @@ test("Claude all-invalid modelPicker options do not suppress fallback aliases or
       ["haiku", "opus", "sonnet"],
     );
     assert.ok(result.harnesses[0]?.sources.includes("claude aliases"));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Copilot JSONC config with comments, URLs, and trailing commas parses cleanly", async () => {
+  const home = tmpDir("harnesses-disc-copilot-jsonc-");
+  try {
+    const env = isolatedEnv(home);
+    const copilotDir = path.join(home, ".copilot");
+    fs.mkdirSync(copilotDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(copilotDir, "config.json"),
+      [
+        "{",
+        "  // Copilot CLI default model (line comment with \"quote\")",
+        '  "model": "gpt-5.2-jsonc", // trailing line comment',
+        "  /* block comment with braces { } and comma , */",
+        '  "baseUrl": "https://api.githubcopilot.com/v1", // URL must keep //',
+        '  "models": [',
+        '    "gpt-5.2-jsonc-alt", // first model',
+        "  ],",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+    const config = configWithHarnesses(env, {
+      copilot: {
+        id: "copilot",
+        type: "copilot",
+        displayName: "Copilot",
+        enabled: true,
+        command: missingCommand(home, "copilot"),
+      },
+    });
+    const result = await discoverModels(config, {
+      harnessIds: ["copilot"],
+      env,
+    });
+    assert.equal(result.harnesses[0]?.error, null);
+    assert.equal(result.harnesses[0]?.authoritativeCatalog, true);
+    const slugs = result.models.map((model) => model.model);
+    assert.ok(slugs.includes("gpt-5.2-jsonc"), JSON.stringify(slugs));
+    assert.ok(slugs.includes("gpt-5.2-jsonc-alt"));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("app_discover_models draft_harnesses discovers unsaved toggles/additions without persisting or leaking secrets", async () => {
+  const home = tmpDir("harnesses-disc-draft-");
+  try {
+    const env = isolatedEnv(home);
+    const desktopDir = path.join(home, ".dsh", "profiles", "desktop");
+    fs.mkdirSync(desktopDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(desktopDir, "cordis.patch.yml"),
+      [
+        "- id: agent-default-model",
+        "  config:",
+        "    provider: draft-provider",
+        "    model: draft-only-model",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const geminiDir = path.join(home, ".gemini");
+    fs.mkdirSync(geminiDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(geminiDir, "settings.json"),
+      JSON.stringify({ model: "gemini-draft-configured" }),
+      "utf8",
+    );
+
+    const secretValue = "sk-draft-harness-secret-1234567890";
+    const config = defaultUserConfig(env);
+    config.harnesses.dsh = {
+      ...config.harnesses.dsh!,
+      id: "dsh",
+      type: "dsh",
+      enabled: true,
+      inheritDesktopProviders: false,
+    };
+    if (!config.harnesses.gemini) {
+      config.harnesses.gemini = {
+        id: "gemini",
+        type: "gemini",
+        displayName: "Gemini CLI",
+        enabled: false,
+        command: missingCommand(home, "gemini"),
+      };
+    }
+    config.harnesses.gemini.enabled = false;
+    config.harnesses.gemini.command = missingCommand(home, "gemini");
+    config.harnesses.pi!.env = { API_KEY: secretValue };
+    const configPath = path.join(home, "data", "config.json");
+    saveUserConfig(config, { configPath, env });
+
+    const definition = TOOL_DEFINITIONS.find(
+      (tool) => tool.name === "app_discover_models",
+    );
+    assert.ok(
+      (definition?.inputSchema as Record<string, any>).properties.draft_harnesses,
+    );
+
+    const server = new OrchestratorServer({ env, disableHistory: true });
+    try {
+      // Baseline: desktop model not discovered when inheritDesktopProviders is false.
+      const baseline = await callTool(server, 1, "app_discover_models", {
+        harness_ids: ["dsh"],
+      });
+      assert.ok(
+        !(baseline.structuredContent as ModelDiscoveryResult).models.some(
+          (m) => m.model === "draft-provider/draft-only-model",
+        ),
+      );
+
+      // Draft override toggles inheritDesktopProviders on for an existing harness.
+      const draftDsh = await callTool(server, 2, "app_discover_models", {
+        harness_ids: ["dsh"],
+        draft_harnesses: {
+          dsh: {
+            ...config.harnesses.dsh,
+            inheritDesktopProviders: true,
+          },
+        },
+      });
+      const draftDshModels = (draftDsh.structuredContent as ModelDiscoveryResult).models;
+      assert.ok(
+        draftDshModels.some((m) => m.model === "draft-provider/draft-only-model"),
+      );
+
+      // Draft enables a disabled harness with masked secret env restored.
+      const draftGemini = await callTool(server, 3, "app_discover_models", {
+        draft_harnesses: {
+          gemini: {
+            ...config.harnesses.gemini,
+            enabled: true,
+          },
+          pi: {
+            ...config.harnesses.pi,
+            env: { API_KEY: "••••••••" },
+          },
+        },
+      });
+      assert.notEqual(draftGemini.isError, true, JSON.stringify(draftGemini));
+      const draftGeminiStructured = draftGemini.structuredContent as ModelDiscoveryResult;
+      assert.ok(
+        draftGeminiStructured.models.some(
+          (m) => m.model === "gemini-draft-configured",
+        ),
+      );
+      assert.ok(!JSON.stringify(draftGemini).includes(secretValue));
+
+      // configStore and disk config were never mutated.
+      const persisted = JSON.parse(fs.readFileSync(configPath, "utf8")) as UserConfig;
+      assert.equal(persisted.harnesses.dsh?.inheritDesktopProviders, false);
+      assert.equal(persisted.harnesses.gemini?.enabled, false);
+      assert.equal(persisted.harnesses.pi?.env?.API_KEY, secretValue);
+    } finally {
+      await server.shutdownAndWait();
+    }
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

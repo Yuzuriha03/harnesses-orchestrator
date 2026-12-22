@@ -372,13 +372,20 @@ export function buildDshOverlayYaml(
 
   if (
     options.inheritDesktopProviders === true ||
-    env.DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS === "1"
+    env.DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS === "1" ||
+    env.DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS?.toLowerCase() === "true"
   ) {
     const home = options.homeDir?.trim() || homeDirFromEnv(env);
-    const dshHome =
+    const rawDshHome =
       options.dshHome?.trim() ||
       env.DSH_HOME?.trim() ||
       path.join(home, ".dsh");
+    const dshHome =
+      rawDshHome === "~"
+        ? home
+        : rawDshHome.startsWith("~/") || rawDshHome.startsWith("~\\")
+          ? path.join(home, rawDshHome.slice(2))
+          : rawDshHome;
     const desktopPatch = path.join(
       dshHome,
       "profiles",

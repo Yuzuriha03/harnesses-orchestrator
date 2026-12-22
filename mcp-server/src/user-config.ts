@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type {
   HarnessType,
   ReasoningEffort,
@@ -1331,9 +1331,9 @@ export function maskConfigEnvSecrets(config: UserConfig): UserConfig {
       }
     }
     if (Array.isArray(harness.extraArgs)) {
-      harness.extraArgs = harness.extraArgs.map((arg) =>
+      harness.extraArgs = harness.extraArgs.map((arg, index) =>
         typeof arg === "string" && containsExtraArgSecret(arg)
-          ? MASKED_ENV_VALUE
+          ? `${MASKED_ENV_VALUE}#${index}`
           : arg,
       );
     }
@@ -1369,11 +1369,38 @@ export function restoreMaskedEnvSecrets(
     }
     const extraArgs = rawHarness.extraArgs;
     if (Array.isArray(extraArgs)) {
+      const escapedMask = MASKED_ENV_VALUE.replace(
+        /[.*+?^${}()|[\]\\]/g,
+        "\\$&",
+      );
+      const indexedPlaceholderRe = new RegExp(`^${escapedMask}#(\\d+)$`);
+      const knownSecrets = collectHarnessEnvSecrets(existingConfig);
       for (let i = 0; i < extraArgs.length; i += 1) {
-        if (extraArgs[i] !== MASKED_ENV_VALUE) continue;
+        const value = extraArgs[i];
+        if (typeof value !== "string") continue;
+        const indexedMatch = indexedPlaceholderRe.exec(value);
+        if (indexedMatch) {
+          const sourceIndex = Number(indexedMatch[1]);
+          const sourceValue = existingHarness?.extraArgs?.[sourceIndex];
+          if (typeof sourceValue === "string") {
+            extraArgs[i] = sourceValue;
+          } else {
+            throw new Error(
+              `Cannot save unresolved masked placeholder for harnesses.${harnessId}.extraArgs.${i}. Re-enter the actual value or remove the argument.`,
+            );
+          }
+          continue;
+        }
+        if (value !== MASKED_ENV_VALUE) continue;
         const existingValue = existingHarness?.extraArgs?.[i];
-        if (typeof existingValue === "string") {
-          extraArgs[i] = existingValue;
+        const isSecretArg =
+          typeof existingValue === "string" &&
+          (containsExtraArgSecret(existingValue) ||
+            knownSecrets.some(
+              (secret) => secret.length > 0 && existingValue.includes(secret),
+            ));
+        if (isSecretArg) {
+          extraArgs[i] = existingValue as string;
         } else {
           throw new Error(
             `Cannot save unresolved masked placeholder for harnesses.${harnessId}.extraArgs.${i}. Re-enter the actual value or remove the argument.`,
@@ -1501,6 +1528,13 @@ export class ConfigStore {
     return cloneUserConfig(this.current);
   }
 
+  getRevision(): string {
+    return createHash("sha256")
+      .update(JSON.stringify(this.getConfig()))
+      .digest("hex")
+      .slice(0, 16);
+  }
+
   get(): UserConfig {
     return this.getConfig();
   }
@@ -1555,8 +1589,20 @@ export class ConfigStore {
     return cloneUserConfig(this.current);
   }
 
-  reset(): UserConfig {
-    return this.save(defaultUserConfig(this.env));
+  reset(): { config: UserConfig; backupPath: string | null } {
+    let backupPath: string | null = null;
+    if (fs.existsSync(this.configPath)) {
+      try {
+        const existingRaw = fs.readFileSync(this.configPath, "utf8");
+        const target = `${this.configPath}.bak`;
+        atomicWriteFileSync(target, existingRaw);
+        backupPath = target;
+      } catch {
+        backupPath = null;
+      }
+    }
+    const config = this.save(defaultUserConfig(this.env));
+    return { config, backupPath };
   }
 
   private reloadFromDisk(throwOnError: boolean): boolean {

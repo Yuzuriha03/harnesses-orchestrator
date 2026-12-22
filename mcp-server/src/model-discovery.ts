@@ -68,6 +68,85 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+/**
+ * Strip line comments (`//`), block comments, and trailing commas outside
+ * string literals so JSONC config files can be parsed with JSON.parse.
+ */
+export function stripJsonc(text: string): string {
+  // Pass 1: remove comments (string-aware, preserving newlines/offsets).
+  let withoutComments = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inString) {
+      withoutComments += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      withoutComments += ch;
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "/") {
+      i += 2;
+      while (i < text.length && text[i] !== "\n") i += 1;
+      if (i < text.length) withoutComments += "\n";
+      continue;
+    }
+    if (ch === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (
+        i < text.length &&
+        !(text[i] === "*" && text[i + 1] === "/")
+      ) {
+        if (text[i] === "\n") withoutComments += "\n";
+        i += 1;
+      }
+      if (i < text.length) i += 1; // skip closing "*/"
+      continue;
+    }
+    withoutComments += ch;
+  }
+
+  // Pass 2: drop trailing commas before `}` or `]` outside strings.
+  let result = "";
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < withoutComments.length; i += 1) {
+    const ch = withoutComments[i]!;
+    if (inString) {
+      result += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      result += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < withoutComments.length && /\s/.test(withoutComments[j]!)) {
+        j += 1;
+      }
+      const next = withoutComments[j];
+      if (next === "}" || next === "]") continue;
+    }
+    result += ch;
+  }
+  return result;
+}
+
+function parseJsonc(text: string): unknown {
+  return JSON.parse(stripJsonc(text));
+}
+
 function isReasoningEffort(value: unknown): value is ReasoningEffort {
   return (
     typeof value === "string" &&
@@ -1614,7 +1693,6 @@ async function discoverDsh(
   env: NodeJS.ProcessEnv,
   home: string,
 ): Promise<HarnessDiscoveryResult> {
-  void harness;
   const sources: string[] = [];
   const errors: string[] = [];
   const modelsByKey = new Map<string, ParsedDiscoveryModel>();
@@ -1625,8 +1703,14 @@ async function discoverDsh(
     home,
     path.join(home, ".dsh"),
   );
+  const inheritDesktop =
+    harness.inheritDesktopProviders === true ||
+    env.DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS === "1" ||
+    env.DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS?.toLowerCase() === "true";
   const patchFiles = [
-    path.join(dshHome, "profiles", "desktop", "cordis.patch.yml"),
+    ...(inheritDesktop
+      ? [path.join(dshHome, "profiles", "desktop", "cordis.patch.yml")]
+      : []),
     path.join(dshHome, "profiles", "headless", "cordis.patch.yml"),
   ];
 
@@ -1710,7 +1794,7 @@ function parseClaudeSettingsDetail(
 ): ClaudeSettingsDetail {
   let data: unknown;
   try {
-    data = JSON.parse(text);
+    data = parseJsonc(text);
   } catch {
     return {
       models: [],
@@ -1894,7 +1978,7 @@ async function discoverClaude(
   if (settingsFile.exists && settingsFile.text !== null) {
     sources.push(settingsSource);
     try {
-      JSON.parse(settingsFile.text);
+      parseJsonc(settingsFile.text);
     } catch (error) {
       errors.push(`Failed to parse ${settingsSource}: ${errorMessage(error)}`);
     }
@@ -1973,7 +2057,7 @@ export function parseGeminiSettingsJson(
   const source = sourceFromOption(options, "~/.gemini/settings.json");
   let data: unknown;
   try {
-    data = JSON.parse(text);
+    data = parseJsonc(text);
   } catch {
     return [];
   }
@@ -2021,7 +2105,7 @@ async function discoverGemini(
   if (settingsFile.exists && settingsFile.text !== null) {
     sources.push(settingsSource);
     try {
-      JSON.parse(settingsFile.text);
+      parseJsonc(settingsFile.text);
     } catch (error) {
       errors.push(`Failed to parse ${settingsSource}: ${errorMessage(error)}`);
     }
@@ -2033,7 +2117,10 @@ async function discoverGemini(
     errors.push(`Failed to read ${settingsSource}: ${settingsFile.error}`);
   }
 
-  if (settingsExists || isHarnessInstalled(harness, env)) {
+  if (
+    modelsByKey.size === 0 &&
+    (settingsExists || isHarnessInstalled(harness, env))
+  ) {
     const presetSource = "gemini presets";
     const presets = geminiPresetModels(presetSource);
     for (const preset of presets) {
@@ -2079,7 +2166,7 @@ export function parseOpenCodeConfigJson(
   const source = sourceFromOption(options, "~/.config/opencode/opencode.json");
   let data: unknown;
   try {
-    data = JSON.parse(text);
+    data = parseJsonc(text);
   } catch {
     return [];
   }
@@ -2191,9 +2278,8 @@ async function discoverOpencode(
       continue;
     }
     sources.push(source);
-    authoritativeCatalog = true;
     try {
-      JSON.parse(file.text);
+      parseJsonc(file.text);
     } catch (error) {
       errors.push(`Failed to parse ${source}: ${errorMessage(error)}`);
     }
@@ -2201,6 +2287,7 @@ async function discoverOpencode(
       modelsByKey,
       parseOpenCodeConfigJson(file.text, { source }),
     );
+    if (modelsByKey.size > 0) authoritativeCatalog = true;
   }
 
   const resolved = harnessCommand(harness, env);
@@ -2346,7 +2433,7 @@ function modelsFromJsonText(
 ): ParsedDiscoveryModel[] {
   let data: unknown;
   try {
-    data = JSON.parse(text);
+    data = parseJsonc(text);
   } catch {
     return [];
   }
@@ -2394,7 +2481,7 @@ function readLocalConfigModels(
     foundAny = true;
     sources.push(source);
     try {
-      JSON.parse(file.text);
+      parseJsonc(file.text);
     } catch (error) {
       // Parsers may accept non-JSON formats (e.g. TOML/YAML); only report
       // JSON parse errors for JSON-looking files.

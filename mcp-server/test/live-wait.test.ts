@@ -162,6 +162,100 @@ test("wait.mjs exits immediately on terminal jobs and wakes immediately on compl
   }
 });
 
+test("wait.mjs --mode all wakes early on worker failure by default and waits for siblings with --no-fail-fast", async () => {
+  assert.ok(
+    fs.existsSync(WAIT_SCRIPT),
+    `Expected built wait script at ${WAIT_SCRIPT}`,
+  );
+  const dir = tmpDir("harnesses-wait-failfast-");
+  try {
+    const store = new LiveSignalStore({ dir });
+    const makeJob = (
+      id: string,
+      status: "running" | "done" | "error",
+    ) => ({
+      job_id: id,
+      status,
+      agent_name: `Worker ${id}`,
+      label: null,
+      backend: "pi",
+      model: "pi-default",
+      session_id: `sess-${id}`,
+      worktree: null,
+      started_at_ms: Date.now() - 1000,
+      finished_at_ms: status === "running" ? null : Date.now(),
+      last_activity: status === "running" ? "Running" : "Finished",
+      error: status === "error" ? "worker exploded" : null,
+      summary: () => ({ elapsed_seconds: 1 }),
+    });
+
+    // 1. Job A errors while job B stays running -> wakes immediately with early-failure alert.
+    store.writeJob(makeJob("fail0001", "running"));
+    store.writeJob(makeJob("sib00001", "running"));
+    const earlyWait = runWaitCli([
+      "--dir",
+      dir,
+      "--mode",
+      "all",
+      "--timeout",
+      "20",
+      "fail0001",
+      "sib00001",
+    ]);
+    setTimeout(() => store.writeJob(makeJob("fail0001", "error")), 200);
+    const earlyRes = await earlyWait;
+    assert.equal(earlyRes.code, 0, earlyRes.stderr);
+    assert.ok(
+      earlyRes.ms < 3000,
+      `Expected immediate early-failure wakeup, took ${earlyRes.ms}ms`,
+    );
+    assert.match(earlyRes.stdout, /EARLY FAILURE ALERT/);
+    assert.match(earlyRes.stdout, /fail0001.*\[error\].*worker exploded/);
+    assert.match(earlyRes.stdout, /sib00001.*\[running\]/);
+    const lastLine = earlyRes.stdout.trim().split(/\r?\n/).pop() ?? "";
+    assert.match(lastLine, /Remaining active job_ids/);
+    assert.ok(lastLine.includes("sib00001"));
+    assert.ok(!lastLine.includes("fail0001"));
+
+    // 2. --no-fail-fast keeps waiting until sibling B also finishes.
+    store.writeJob(makeJob("nf000001", "error"));
+    store.writeJob(makeJob("nf000002", "running"));
+    let finishedB = false;
+    const noFfWait = runWaitCli([
+      "--dir",
+      dir,
+      "--mode",
+      "all",
+      "--timeout",
+      "20",
+      "--no-fail-fast",
+      "nf000001",
+      "nf000002",
+    ]).then((res) => ({ ...res, settledBeforeB: !finishedB }));
+
+    // While B is still running (past the 200ms failure point), wait must still be pending.
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    assert.equal(finishedB, false);
+    store.writeJob(makeJob("nf000002", "done"));
+    finishedB = true;
+
+    const noFfRes = await noFfWait;
+    assert.equal(noFfRes.code, 0, noFfRes.stderr);
+    assert.equal(noFfRes.settledBeforeB, false);
+    assert.ok(!noFfRes.stdout.includes("EARLY FAILURE ALERT"));
+    assert.match(noFfRes.stdout, /nf000001.*\[error\]/);
+    assert.match(noFfRes.stdout, /nf000002.*\[done\]/);
+    assert.match(noFfRes.stdout, /Workers finished/);
+
+    // 3. --help documents --no-fail-fast
+    const help = await runWaitCli(["--help"]);
+    assert.equal(help.code, 0);
+    assert.match(help.stdout, /--no-fail-fast/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("OrchestratorServer writes live signals, exposes wait_command, and defaults WaitTasks timeout to 150s", async () => {
   const dir = tmpDir("harnesses-srv-live-");
   const dataDir = path.join(dir, "data");
