@@ -121,6 +121,7 @@ interface TranscriptCapabilities {
   read: boolean;
   rewind: boolean;
   fork: boolean;
+  delete?: boolean;
 }
 
 interface RewindPoint {
@@ -346,6 +347,10 @@ let opsRewindArmed = false;
 let opsRewindTimer: number | null = null;
 let loadedEvents: StreamEvent[] = [];
 let nextSeq = 0;
+let earliestLoadedSeq: number | null = null;
+let totalJobEvents = 0;
+let hasMoreEarlierEvents = false;
+let loadingEarlierEvents = false;
 const chainTurnCache = new Map<string, { detail: JobDetail; events: StreamEvent[] }>();
 const expandedTurnPrompts = new Set<string>();
 let lastRailRenderKey = '';
@@ -435,10 +440,14 @@ const el = {
   refreshBtn: document.getElementById('refresh-btn') as HTMLButtonElement,
   clearBtn: document.getElementById('clear-btn') as HTMLButtonElement,
   cancelBtn: document.getElementById('cancel-btn') as HTMLButtonElement,
+  topbarRewindBtn: document.getElementById('topbar-rewind-btn') as HTMLButtonElement,
+  topbarForkBtn: document.getElementById('topbar-fork-btn') as HTMLButtonElement,
+  topbarDeleteBtn: document.getElementById('topbar-delete-btn') as HTMLButtonElement,
   moreActionsMenu: document.getElementById('more-actions-menu') as HTMLDetailsElement,
   copySessionBtn: document.getElementById('copy-session-btn') as HTMLButtonElement,
   rewindSessionBtn: document.getElementById('rewind-session-btn') as HTMLButtonElement,
   forkSessionBtn: document.getElementById('fork-session-btn') as HTMLButtonElement,
+  deleteSessionBtn: document.getElementById('delete-session-btn') as HTMLButtonElement,
   exportMdBtn: document.getElementById('export-md-btn') as HTMLButtonElement,
   sendChatBtn: document.getElementById('send-chat-btn') as HTMLButtonElement,
   jobSearch: document.getElementById('job-search') as HTMLInputElement,
@@ -466,6 +475,8 @@ const el = {
   detailIdle: document.getElementById('detail-idle') as HTMLSpanElement,
   detailFallback: document.getElementById('detail-fallback') as HTMLSpanElement,
   detailRewindErrorBtn: document.getElementById('detail-rewind-error-btn') as HTMLButtonElement,
+  earlierEventsBar: document.getElementById('earlier-events-bar') as HTMLDivElement,
+  loadEarlierBtn: document.getElementById('load-earlier-btn') as HTMLButtonElement,
   sessionOpsPanel: document.getElementById('session-ops-panel') as HTMLDivElement,
   sessionOpsTitle: document.getElementById('session-ops-title') as HTMLSpanElement,
   sessionOpsClose: document.getElementById('session-ops-close') as HTMLButtonElement,
@@ -496,6 +507,8 @@ const el = {
   copyOutputBtn: document.getElementById('copy-output-btn') as HTMLButtonElement,
   inlineExportBtn: document.getElementById('inline-export-btn') as HTMLButtonElement,
   inlineSendBtn: document.getElementById('inline-send-btn') as HTMLButtonElement,
+  inlineRewindBtn: document.getElementById('inline-rewind-btn') as HTMLButtonElement,
+  inlineForkBtn: document.getElementById('inline-fork-btn') as HTMLButtonElement,
   responseMetaTail: document.getElementById('response-meta-tail') as HTMLSpanElement,
   timelinePane: document.getElementById('timeline-pane') as HTMLDivElement,
   eventStream: document.getElementById('event-stream') as HTMLDivElement,
@@ -2658,10 +2671,16 @@ function switchTab(next: MainTab): void {
   el.moreActionsMenu.hidden = !isWorkers || !selectedDetail;
   disarmRefreshConfirm();
   disarmClearConfirm();
+  disarmAllInlineConfirms();
   const finishedCount = jobs.filter((j) => j.status !== 'running' && j.status !== 'queued').length;
   el.clearBtn.hidden = !isWorkers || finishedCount === 0;
-  if (!isWorkers) el.cancelBtn.hidden = true;
-  else if (selectedDetail) {
+  if (!isWorkers) {
+    el.cancelBtn.hidden = true;
+    el.topbarRewindBtn.hidden = true;
+    el.topbarForkBtn.hidden = true;
+    el.topbarDeleteBtn.hidden = true;
+  } else if (selectedDetail) {
+    renderDetailChrome(selectedDetail);
     renderSteerBar(selectedDetail);
   }
 
@@ -3084,6 +3103,9 @@ function renderOrgTree(visible: JobSummary[]): void {
 }
 
 function renderDetailLineage(job: JobSummary): void {
+  if ([...armedInlineConfirms.keys()].some((btn) => el.detailLineage.contains(btn))) {
+    return;
+  }
   el.detailLineage.replaceChildren();
 
   const convId = job.conversation_id?.trim() || null;
@@ -3147,6 +3169,55 @@ function renderDetailLineage(job: JobSummary): void {
         : `Reading live CLI transcript (${selectedTranscript.raw_line_count} lines)`;
       el.detailLineage.append(cliPill);
     }
+  }
+
+  const isActiveLineage = job.status === 'running' || job.status === 'queued';
+  if (!isActiveLineage && selectedDetail?.job_id === job.job_id) {
+    const canRewindLineage =
+      Boolean(job.session_id) &&
+      selectedTranscript?.source === 'cli' &&
+      Boolean(selectedTranscript.capabilities.rewind);
+    const canForkLineage =
+      Boolean(job.session_id) &&
+      selectedTranscript?.source === 'cli' &&
+      Boolean(selectedTranscript.capabilities.fork);
+    const deletesCliLineage =
+      Boolean(job.session_id) &&
+      selectedTranscript?.source === 'cli' &&
+      selectedTranscript.capabilities.delete !== false;
+
+    const actionsWrap = document.createElement('span');
+    actionsWrap.className = 'lineage-session-actions';
+
+    if (canRewindLineage) {
+      const rwBtn = document.createElement('button');
+      rwBtn.type = 'button';
+      rwBtn.className = 'lineage-action-btn';
+      rwBtn.textContent = 'Rewind';
+      rwBtn.title = 'Rewind CLI session transcript (auto-saves .bak backup)';
+      rwBtn.addEventListener('click', () => openSessionOpsPanel('rewind'));
+      actionsWrap.append(rwBtn);
+    }
+    if (canForkLineage) {
+      const fkBtn = document.createElement('button');
+      fkBtn.type = 'button';
+      fkBtn.className = 'lineage-action-btn';
+      fkBtn.textContent = 'Fork';
+      fkBtn.title = 'Fork CLI session into a new session ID';
+      fkBtn.addEventListener('click', () => openSessionOpsPanel('fork'));
+      actionsWrap.append(fkBtn);
+    }
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'lineage-action-btn danger';
+    delBtn.textContent = 'Delete';
+    delBtn.title = deletesCliLineage
+      ? 'Delete this session from Monitor AND permanently delete the CLI transcript on disk'
+      : 'Delete this session from Monitor history';
+    delBtn.addEventListener('click', () => void deleteSelectedSession(delBtn, false));
+    actionsWrap.append(delBtn);
+
+    el.detailLineage.append(actionsWrap);
   }
 
   el.detailLineage.hidden = false;
@@ -3258,14 +3329,37 @@ function renderDetailChrome(job: JobDetail): void {
     Boolean(job.session_id) &&
     selectedTranscript?.source === 'cli' &&
     Boolean(selectedTranscript.capabilities.fork);
+  const canDelete = !isActive;
+  const deletesCliToo =
+    Boolean(job.session_id) &&
+    selectedTranscript?.source === 'cli' &&
+    selectedTranscript.capabilities.delete !== false;
   const showQuickRewindError = canRewind && Boolean(selectedTranscript?.has_trailing_error);
 
   el.detailRewindErrorBtn.hidden = !showQuickRewindError;
   if (!showQuickRewindError) disarmQuickRewind();
   el.detailAlerts.hidden = !isIdleWarning && !job.fallback_used && !showQuickRewindError;
 
+  el.topbarRewindBtn.hidden = !isWorkers || !canRewind;
+  el.topbarForkBtn.hidden = !isWorkers || !canFork;
+  el.topbarDeleteBtn.hidden = !isWorkers || !canDelete;
+  if (!armedInlineConfirms.has(el.topbarDeleteBtn)) {
+    el.topbarDeleteBtn.title = deletesCliToo
+      ? 'Delete this session from Monitor AND permanently delete the CLI transcript on disk'
+      : 'Delete this session from Monitor history';
+  }
+
+  el.inlineRewindBtn.hidden = !canRewind;
+  el.inlineForkBtn.hidden = !canFork;
+
   el.rewindSessionBtn.hidden = !canRewind;
   el.forkSessionBtn.hidden = !canFork;
+  el.deleteSessionBtn.hidden = !canDelete;
+  if (!armedInlineConfirms.has(el.deleteSessionBtn)) {
+    el.deleteSessionBtn.textContent = deletesCliToo
+      ? 'Delete Session (CLI + History)…'
+      : 'Delete Session…';
+  }
   if ((!canRewind && sessionOpsMode === 'rewind') || (!canFork && sessionOpsMode === 'fork')) {
     closeSessionOpsPanel();
   }
@@ -3364,8 +3458,14 @@ async function selectJob(jobId: string): Promise<void> {
     selectedTranscriptVersion = null;
     closeSessionOpsPanel();
     disarmQuickRewind();
+    disarmAllInlineConfirms();
     loadedEvents = [];
     nextSeq = 0;
+    earliestLoadedSeq = null;
+    totalJobEvents = 0;
+    hasMoreEarlierEvents = false;
+    loadingEarlierEvents = false;
+    renderEarlierEventsPill();
     autoFollow = true;
     promptExpanded = false;
     lastRenderedSignature = '';
@@ -3406,14 +3506,174 @@ async function selectJob(jobId: string): Promise<void> {
   await refreshSelectedJob();
 }
 
+function renderEarlierEventsPill(): void {
+  const show = Boolean(selectedJobId) && hasMoreEarlierEvents;
+  el.earlierEventsBar.hidden = !show;
+  if (!show) return;
+  el.loadEarlierBtn.disabled = loadingEarlierEvents;
+  const remaining = Math.max(0, totalJobEvents - loadedEvents.length);
+  el.loadEarlierBtn.textContent = loadingEarlierEvents
+    ? 'Loading earlier…'
+    : remaining > 0
+      ? `↑ Load earlier (${remaining} more)`
+      : '↑ Load earlier';
+}
+
+async function loadEarlierEvents(): Promise<void> {
+  if (
+    !selectedJobId ||
+    !selectedDetail ||
+    !hasMoreEarlierEvents ||
+    loadingEarlierEvents ||
+    earliestLoadedSeq === null ||
+    earliestLoadedSeq <= 1
+  ) {
+    return;
+  }
+  const requestedId = selectedJobId;
+  const beforeSeq = earliestLoadedSeq;
+  loadingEarlierEvents = true;
+  renderEarlierEventsPill();
+  try {
+    const args: Record<string, unknown> = {
+      job_id: requestedId,
+      before_seq: beforeSeq,
+      limit: 120,
+    };
+    if (selectedTranscriptVersion) {
+      args.known_version = selectedTranscriptVersion;
+    }
+    const data = await callAppTool<{
+      job?: JobDetail;
+      events?: StreamEvent[];
+      next_seq?: number;
+      total_events?: number;
+      earliest_seq?: number | null;
+      has_more_before?: boolean;
+      transcript?: TranscriptInfo;
+      reset_events?: boolean;
+    }>('app_get_job', args);
+    if (selectedJobId !== requestedId || !data?.job) return;
+    selectedDetail = data.job;
+    if (data.transcript) {
+      selectedTranscript = data.transcript;
+      selectedTranscriptVersion = data.transcript.version ?? null;
+    }
+    if (typeof data.total_events === 'number') {
+      totalJobEvents = data.total_events;
+    }
+    if (data.reset_events) {
+      loadedEvents = Array.isArray(data.events) ? [...data.events] : [];
+      nextSeq = typeof data.next_seq === 'number' ? data.next_seq : loadedEvents.length;
+      earliestLoadedSeq = data.earliest_seq ?? (loadedEvents[0]?.seq ?? null);
+      hasMoreEarlierEvents = Boolean(data.has_more_before);
+      lastRenderedSignature = '';
+      renderDetailChrome(data.job);
+      chainTurnCache.set(data.job.job_id, { detail: data.job, events: [...loadedEvents] });
+      renderThread(data.job);
+      return;
+    }
+    const incoming = Array.isArray(data.events) ? data.events : [];
+    hasMoreEarlierEvents = Boolean(data.has_more_before) && incoming.length > 0;
+    if (incoming.length === 0) return;
+
+    const prevHeight = el.timelinePane.scrollHeight;
+    const prevTop = el.timelinePane.scrollTop;
+    const existingSeqs = new Set(loadedEvents.map((e) => e.seq));
+    const prepended: StreamEvent[] = [];
+    for (const ev of incoming) {
+      if (!existingSeqs.has(ev.seq)) {
+        existingSeqs.add(ev.seq);
+        prepended.push(ev);
+      }
+    }
+    if (prepended.length > 0) {
+      loadedEvents = [...prepended, ...loadedEvents].sort((a, b) => a.seq - b.seq);
+      earliestLoadedSeq = loadedEvents[0]?.seq ?? earliestLoadedSeq;
+      autoFollow = false;
+      lastRenderedSignature = '';
+      chainTurnCache.set(data.job.job_id, { detail: data.job, events: [...loadedEvents] });
+      renderThread(data.job);
+      const heightDelta = el.timelinePane.scrollHeight - prevHeight;
+      if (heightDelta > 0) {
+        el.timelinePane.scrollTop = prevTop + heightDelta;
+        lastTimelineScrollTop = el.timelinePane.scrollTop;
+      }
+    }
+  } finally {
+    loadingEarlierEvents = false;
+    renderEarlierEventsPill();
+  }
+}
+
 async function refreshSelectedJob(): Promise<void> {
   if (!selectedJobId) return;
   const requestedId = selectedJobId;
+  const isInitialFetch = loadedEvents.length === 0 && nextSeq === 0;
+  const getJobArgs: Record<string, unknown> = {
+    job_id: requestedId,
+    since_seq: nextSeq,
+  };
+  if (isInitialFetch) {
+    getJobArgs.limit = 120;
+  }
+  if (selectedTranscriptVersion) {
+    getJobArgs.known_version = selectedTranscriptVersion;
+  }
+  const data = await callAppTool<{
+    job?: JobDetail;
+    events?: StreamEvent[];
+    next_seq?: number;
+    total_events?: number;
+    earliest_seq?: number | null;
+    has_more_before?: boolean;
+    transcript?: TranscriptInfo;
+    reset_events?: boolean;
+  }>('app_get_job', getJobArgs);
+  if (selectedJobId !== requestedId || !data?.job) return;
+  selectedDetail = data.job;
+  selectedTranscript = data.transcript ?? null;
+  selectedTranscriptVersion = data.transcript?.version ?? null;
+  if (typeof data.total_events === 'number') {
+    totalJobEvents = data.total_events;
+  }
+  renderDetailChrome(data.job);
+  if (data.reset_events || isInitialFetch) {
+    loadedEvents = Array.isArray(data.events) ? [...data.events] : [];
+    nextSeq = typeof data.next_seq === 'number' ? data.next_seq : loadedEvents.length;
+    earliestLoadedSeq = data.earliest_seq ?? (loadedEvents[0]?.seq ?? null);
+    hasMoreEarlierEvents = Boolean(data.has_more_before);
+    if (data.reset_events) lastRenderedSignature = '';
+  } else {
+    if (Array.isArray(data.events) && data.events.length > 0) {
+      const existingSeqs = new Set(loadedEvents.map((e) => e.seq));
+      for (const ev of data.events) {
+        if (!existingSeqs.has(ev.seq)) {
+          existingSeqs.add(ev.seq);
+          loadedEvents.push(ev);
+        }
+      }
+      if (earliestLoadedSeq === null && loadedEvents.length > 0) {
+        earliestLoadedSeq = loadedEvents[0].seq;
+      }
+    }
+    if (typeof data.next_seq === 'number') {
+      nextSeq = Math.max(nextSeq, data.next_seq);
+    }
+  }
+  renderEarlierEventsPill();
+  chainTurnCache.set(data.job.job_id, { detail: data.job, events: [...loadedEvents] });
+
+  // Only load prior chain turns that do NOT share the same CLI-backed session_id
+  // (a live CLI transcript already contains all turns for that session_id).
   const chain = findChainForJob(requestedId);
+  const isCliBacked = data.transcript?.source === 'cli' && Boolean(data.job.session_id);
   if (chain.length > 1) {
-    // Load any uncached prior turns sequentially to stay well below the 4-concurrent-call host limit.
     for (const entry of chain) {
       if (entry.job_id === requestedId) continue;
+      if (isCliBacked && entry.session_id && entry.session_id === data.job.session_id) {
+        continue;
+      }
       const cached = chainTurnCache.get(entry.job_id);
       const cachedTerminal =
         cached && cached.detail.status !== 'running' && cached.detail.status !== 'queued';
@@ -3431,45 +3691,6 @@ async function refreshSelectedJob(): Promise<void> {
       }
     }
   }
-
-  const getJobArgs: Record<string, unknown> = {
-    job_id: requestedId,
-    since_seq: nextSeq,
-  };
-  if (selectedTranscriptVersion) {
-    getJobArgs.known_version = selectedTranscriptVersion;
-  }
-  const data = await callAppTool<{
-    job?: JobDetail;
-    events?: StreamEvent[];
-    next_seq?: number;
-    transcript?: TranscriptInfo;
-    reset_events?: boolean;
-  }>('app_get_job', getJobArgs);
-  if (selectedJobId !== requestedId || !data?.job) return;
-  selectedDetail = data.job;
-  selectedTranscript = data.transcript ?? null;
-  selectedTranscriptVersion = data.transcript?.version ?? null;
-  renderDetailChrome(data.job);
-  if (data.reset_events) {
-    loadedEvents = Array.isArray(data.events) ? [...data.events] : [];
-    nextSeq = typeof data.next_seq === 'number' ? data.next_seq : loadedEvents.length;
-    lastRenderedSignature = '';
-  } else {
-    if (Array.isArray(data.events) && data.events.length > 0) {
-      const existingSeqs = new Set(loadedEvents.map((e) => e.seq));
-      for (const ev of data.events) {
-        if (!existingSeqs.has(ev.seq)) {
-          existingSeqs.add(ev.seq);
-          loadedEvents.push(ev);
-        }
-      }
-    }
-    if (typeof data.next_seq === 'number') {
-      nextSeq = Math.max(nextSeq, data.next_seq);
-    }
-  }
-  chainTurnCache.set(data.job.job_id, { detail: data.job, events: [...loadedEvents] });
   renderThread(data.job);
 }
 
@@ -3495,6 +3716,9 @@ function applyJobList(nextJobs: JobSummary[]): void {
         el.topbarJobTitle.hidden = true;
         el.moreActionsMenu.hidden = true;
         el.cancelBtn.hidden = true;
+        el.topbarRewindBtn.hidden = true;
+        el.topbarForkBtn.hidden = true;
+        el.topbarDeleteBtn.hidden = true;
       }
     } else {
       // If a newer turn (steer/resume) joined the currently viewed session chain, follow it seamlessly.
@@ -5584,6 +5808,12 @@ document.addEventListener('click', (e) => {
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     el.moreActionsMenu.open = false;
+    closeSessionOpsPanel();
+    disarmQuickRewind();
+    disarmRefreshConfirm();
+    disarmClearConfirm();
+    disarmResetConfirm();
+    disarmAllInlineConfirms();
   }
 });
 
@@ -5679,9 +5909,21 @@ el.timelinePane.addEventListener('scroll', () => {
   lastTimelineScrollTop = top;
   const dir = delta < -2 ? 'up' : delta > 2 ? 'down' : undefined;
   syncScrollButtons(dir);
+  if (top <= 140 && dir === 'up' && hasMoreEarlierEvents && !loadingEarlierEvents) {
+    void loadEarlierEvents();
+  }
 });
 
-el.jumpTopBtn.addEventListener('click', () => scrollToTop(true));
+el.loadEarlierBtn.addEventListener('click', () => {
+  void loadEarlierEvents();
+});
+
+el.jumpTopBtn.addEventListener('click', () => {
+  scrollToTop(true);
+  if (hasMoreEarlierEvents && !loadingEarlierEvents) {
+    void loadEarlierEvents();
+  }
+});
 el.jumpBottomBtn.addEventListener('click', () => scrollToBottom(true));
 function disarmRefreshConfirm(): void {
   refreshConfirmArmed = false;
@@ -5755,8 +5997,88 @@ el.clearBtn.addEventListener('click', async () => {
   await refreshAll();
 });
 
-async function cancelSelectedJob(): Promise<void> {
+interface ArmedConfirmEntry {
+  timer: number;
+  originalNodes: Node[];
+  originalTitle: string;
+  originalAriaLabel: string | null;
+}
+
+const armedInlineConfirms = new Map<HTMLElement, ArmedConfirmEntry>();
+
+function disarmInlineConfirm(btn: HTMLElement): void {
+  const entry = armedInlineConfirms.get(btn);
+  if (!entry) return;
+  window.clearTimeout(entry.timer);
+  armedInlineConfirms.delete(btn);
+  btn.replaceChildren(...entry.originalNodes);
+  btn.title = entry.originalTitle;
+  if (entry.originalAriaLabel !== null) btn.setAttribute('aria-label', entry.originalAriaLabel);
+  btn.classList.remove('inline-confirm-armed');
+}
+
+function disarmAllInlineConfirms(): void {
+  for (const btn of [...armedInlineConfirms.keys()]) {
+    disarmInlineConfirm(btn);
+  }
+}
+
+/**
+ * Natural inline two-click confirmation for any UI action that interrupts the
+ * Orchestrator/subagent workflow or mutates/deletes session or workspace state.
+ * First click arms the button in place for 4s with a clear impact hint;
+ * second click within 4s disarms and returns `true` to proceed.
+ */
+function confirmInlineAction(
+  btn: HTMLElement,
+  options: {
+    confirmLabel: string;
+    hint: string;
+    feedback?: boolean;
+    durationMs?: number;
+  },
+): boolean {
+  if (armedInlineConfirms.has(btn)) {
+    disarmInlineConfirm(btn);
+    return true;
+  }
+  // Disarm other stale armed buttons so only one confirmation is active at a time.
+  disarmAllInlineConfirms();
+  const originalNodes = Array.from(btn.childNodes);
+  const originalTitle = btn.title;
+  const originalAriaLabel = btn.getAttribute('aria-label');
+  const durationMs = options.durationMs ?? 4000;
+  const timer = window.setTimeout(() => {
+    disarmInlineConfirm(btn);
+  }, durationMs);
+  armedInlineConfirms.set(btn, {
+    timer,
+    originalNodes,
+    originalTitle,
+    originalAriaLabel,
+  });
+  btn.textContent = options.confirmLabel;
+  btn.title = options.hint;
+  btn.classList.add('inline-confirm-armed');
+  if (options.feedback && !el.steerBar.hidden) {
+    showSteerFeedback(options.hint, 'info');
+  }
+  announce(options.hint);
+  return false;
+}
+
+async function cancelSelectedJob(triggerBtn: HTMLElement): Promise<void> {
   if (!selectedJobId || !selectedDetail || selectedDetail.job_id !== selectedJobId) return;
+  const isComposer = triggerBtn === el.composerStopBtn;
+  if (
+    !confirmInlineAction(triggerBtn, {
+      confirmLabel: isComposer ? 'Stop?' : 'Stop worker?',
+      hint: 'Stops the active worker immediately and interrupts its workflow — click again within 4s to confirm.',
+      feedback: true,
+    })
+  ) {
+    return;
+  }
   const targetJobId = selectedJobId;
   el.cancelBtn.disabled = true;
   el.composerStopBtn.disabled = true;
@@ -5773,12 +6095,67 @@ async function cancelSelectedJob(): Promise<void> {
 }
 
 el.cancelBtn.addEventListener('click', () => {
-  void cancelSelectedJob();
+  void cancelSelectedJob(el.cancelBtn);
 });
 
 el.composerStopBtn.addEventListener('click', () => {
-  void cancelSelectedJob();
+  void cancelSelectedJob(el.composerStopBtn);
 });
+
+async function deleteSelectedSession(triggerBtn: HTMLElement, closeMenuOnConfirm: boolean): Promise<void> {
+  if (!selectedJobId || !selectedDetail || selectedDetail.job_id !== selectedJobId) return;
+  const deletesCliToo =
+    Boolean(selectedDetail.session_id) &&
+    selectedTranscript?.source === 'cli' &&
+    selectedTranscript.capabilities.delete !== false;
+  if (
+    !confirmInlineAction(triggerBtn, {
+      confirmLabel: deletesCliToo ? 'Delete CLI + history?' : 'Delete session?',
+      hint: deletesCliToo
+        ? 'Permanently deletes this session from Monitor AND deletes the CLI transcript on disk — click again within 4s to confirm.'
+        : 'Permanently removes this session from Monitor history — click again within 4s to confirm.',
+      feedback: true,
+    })
+  ) {
+    return;
+  }
+  if (closeMenuOnConfirm) el.moreActionsMenu.open = false;
+  const targetJobId = selectedJobId;
+  el.topbarDeleteBtn.disabled = true;
+  el.deleteSessionBtn.disabled = true;
+  try {
+    const res = await callAppTool<{
+      ok?: boolean;
+      removed_job_ids?: string[];
+      cli_deleted?: boolean;
+      deleted_paths?: string[];
+    }>('app_delete_session', {
+      job_id: targetJobId,
+      delete_cli_files: true,
+    });
+    if (res?.ok) {
+      closeSessionOpsPanel();
+      chainTurnCache.clear();
+      lastRailRenderKey = '';
+      announce(
+        res.cli_deleted
+          ? 'Deleted session from Monitor and CLI storage'
+          : 'Deleted session from Monitor history',
+      );
+      await refreshAll();
+    }
+  } finally {
+    el.topbarDeleteBtn.disabled = false;
+    el.deleteSessionBtn.disabled = false;
+  }
+}
+
+el.topbarRewindBtn.addEventListener('click', () => openSessionOpsPanel('rewind'));
+el.topbarForkBtn.addEventListener('click', () => openSessionOpsPanel('fork'));
+el.topbarDeleteBtn.addEventListener('click', () => void deleteSelectedSession(el.topbarDeleteBtn, false));
+el.inlineRewindBtn.addEventListener('click', () => openSessionOpsPanel('rewind'));
+el.inlineForkBtn.addEventListener('click', () => openSessionOpsPanel('fork'));
+el.deleteSessionBtn.addEventListener('click', () => void deleteSelectedSession(el.deleteSessionBtn, true));
 
 async function writeClipboardText(text: string): Promise<boolean> {
   if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -5967,6 +6344,12 @@ el.forkSessionBtn.addEventListener('click', () => {
 el.sessionOpsClose.addEventListener('click', () => closeSessionOpsPanel());
 el.sessionOpsCancel.addEventListener('click', () => closeSessionOpsPanel());
 el.sessionOpsTarget.addEventListener('change', () => syncSessionOpsFields());
+el.sessionOpsPrompt.addEventListener('input', () => {
+  if (sessionOpsMode !== 'fork') return;
+  disarmInlineConfirm(el.sessionOpsSubmit);
+  const hasPrompt = el.sessionOpsPrompt.value.trim().length > 0;
+  el.sessionOpsSubmit.textContent = hasPrompt ? 'Fork & Run' : 'Fork Session';
+});
 
 el.detailRewindErrorBtn.addEventListener('click', async () => {
   if (!selectedDetail) return;
@@ -6056,7 +6439,18 @@ el.sessionOpsSubmit.addEventListener('click', async () => {
   const label = el.sessionOpsLabel.value.trim();
   if (label) args.label = label;
   const prompt = el.sessionOpsPrompt.value.trim();
-  if (prompt) args.prompt = prompt;
+  if (prompt) {
+    if (
+      !confirmInlineAction(el.sessionOpsSubmit, {
+        confirmLabel: 'Confirm Fork & Run?',
+        hint: 'Forks the session and immediately starts a new worker with your prompt — click again within 4s to confirm.',
+        feedback: true,
+      })
+    ) {
+      return;
+    }
+    args.prompt = prompt;
+  }
 
   el.sessionOpsSubmit.disabled = true;
   try {
@@ -6110,9 +6504,18 @@ el.inlineExportBtn.addEventListener('click', () => {
   exportCurrentMarkdown(el.inlineExportBtn);
 });
 
-async function sendCurrentToChat(): Promise<void> {
+async function sendCurrentToChat(triggerBtn: HTMLElement, closeMenuOnConfirm: boolean): Promise<void> {
   if (!selectedDetail || !canSendChat) return;
-  el.moreActionsMenu.open = false;
+  if (
+    !confirmInlineAction(triggerBtn, {
+      confirmLabel: triggerBtn === el.inlineSendBtn ? 'Send?' : 'Confirm Send to Chat?',
+      hint: 'Sends this summary to the main agent conversation (may wake/interrupt the Orchestrator) — click again within 4s to confirm.',
+      feedback: true,
+    })
+  ) {
+    return;
+  }
+  if (closeMenuOnConfirm) el.moreActionsMenu.open = false;
   const summary = `Worker ${selectedDetail.label || selectedDetail.job_id} (${selectedDetail.model}, status=${selectedDetail.status}${selectedDetail.session_id ? `, session_id=${selectedDetail.session_id}` : ''}):\n\n${(selectedDetail.final_output || selectedDetail.error || '').slice(0, 3000)}`;
   try {
     await app.sendMessage({ role: 'user', content: [{ type: 'text', text: summary }] });
@@ -6123,11 +6526,11 @@ async function sendCurrentToChat(): Promise<void> {
 }
 
 el.sendChatBtn.addEventListener('click', () => {
-  void sendCurrentToChat();
+  void sendCurrentToChat(el.sendChatBtn, true);
 });
 
 el.inlineSendBtn.addEventListener('click', () => {
-  void sendCurrentToChat();
+  void sendCurrentToChat(el.inlineSendBtn, false);
 });
 
 function toggleChangesCardFiles(): void {
@@ -6177,6 +6580,15 @@ el.wtDiffBtn.addEventListener('click', async (e) => {
 el.wtApplyBtn.addEventListener('click', async (e) => {
   e.stopPropagation();
   if (!selectedJobId || !selectedDetail || selectedDetail.job_id !== selectedJobId) return;
+  if (
+    !confirmInlineAction(el.wtApplyBtn, {
+      confirmLabel: 'Confirm apply?',
+      hint: 'Applies worktree changes directly into your main workspace — click again within 4s to confirm.',
+      feedback: true,
+    })
+  ) {
+    return;
+  }
   const targetJobId = selectedJobId;
   el.wtApplyBtn.disabled = true;
   el.wtApplyBtn.textContent = 'Applying...';
@@ -6232,6 +6644,15 @@ el.wtApplyBtn.addEventListener('click', async (e) => {
 el.wtRemoveBtn.addEventListener('click', async (e) => {
   e.stopPropagation();
   if (!selectedJobId || !selectedDetail || selectedDetail.job_id !== selectedJobId) return;
+  if (
+    !confirmInlineAction(el.wtRemoveBtn, {
+      confirmLabel: 'Confirm discard?',
+      hint: 'Permanently deletes this isolated worktree and all uncommitted changes inside it — click again within 4s to confirm.',
+      feedback: true,
+    })
+  ) {
+    return;
+  }
   const targetJobId = selectedJobId;
   el.wtRemoveBtn.disabled = true;
   try {
@@ -6570,6 +6991,15 @@ function renderSteerQueue(job: JobDetail): void {
     removeBtn.setAttribute('aria-label', `Remove queued follow-up ${posLabel}`);
     removeBtn.title = 'Remove from queue';
     removeBtn.addEventListener('click', () => {
+      if (
+        !confirmInlineAction(removeBtn, {
+          confirmLabel: 'Remove?',
+          hint: `Removes queued follow-up ${posLabel} — click again within 4s to confirm.`,
+          feedback: true,
+        })
+      ) {
+        return;
+      }
       void mutateQueueItem(
         job.job_id,
         { mode: 'remove_followup', followup_id: item.followup_id },
@@ -6648,10 +7078,12 @@ function renderSteerBar(job: JobDetail): void {
     el.steerFollowupBtn.hidden = !hasDraft;
     el.steerLiveBtn.hidden = !hasDraft;
     el.steerLiveBtn.disabled = false;
-    el.steerLiveBtn.textContent = isLiveSteerable ? 'Steer live' : 'Queue next';
-    el.steerLiveBtn.title = isLiveSteerable
-      ? 'Inject instruction live at the next tool boundary without stopping this turn'
-      : 'Insert instruction at the front of the follow-up queue';
+    if (!armedInlineConfirms.has(el.steerLiveBtn)) {
+      el.steerLiveBtn.textContent = isLiveSteerable ? 'Steer live' : 'Queue next';
+      el.steerLiveBtn.title = isLiveSteerable
+        ? 'Inject instruction live at the next tool boundary without stopping this turn'
+        : 'Insert instruction at the front of the follow-up queue';
+    }
     el.steerInterruptBtn.hidden = !hasDraft;
     // Keep topbar clean when composer stop square is already visible
     el.cancelBtn.hidden = true;
@@ -6680,6 +7112,15 @@ el.steerQueuedPill.addEventListener('click', () => {
 el.steerClearQueueBtn.addEventListener('click', async () => {
   const targetJobId = selectedJobId;
   if (!targetJobId) return;
+  if (
+    !confirmInlineAction(el.steerClearQueueBtn, {
+      confirmLabel: 'Clear queue?',
+      hint: 'Discards all queued follow-up instructions on this worker — click again within 4s to confirm.',
+      feedback: true,
+    })
+  ) {
+    return;
+  }
   el.steerClearQueueBtn.disabled = true;
   try {
     const raw = await app.callServerTool({
@@ -6790,6 +7231,9 @@ el.steerInput.addEventListener('compositionend', (e) => {
 });
 
 el.steerInput.addEventListener('input', () => {
+  disarmInlineConfirm(el.steerFollowupBtn);
+  disarmInlineConfirm(el.steerLiveBtn);
+  disarmInlineConfirm(el.steerInterruptBtn);
   if (selectedDetail) renderSteerBar(selectedDetail);
 });
 
@@ -6809,14 +7253,56 @@ el.steerInput.addEventListener('keydown', (e) => {
 
 el.steerForm.addEventListener('submit', (e) => {
   e.preventDefault();
+  if (!selectedDetail) return;
+  const isActive = selectedDetail.status === 'running' || selectedDetail.status === 'queued';
+  if (isActive && el.steerInput.value.trim()) {
+    if (
+      !confirmInlineAction(el.steerFollowupBtn, {
+        confirmLabel: 'Queue?',
+        hint: 'Worker is currently active (Orchestrator may be waiting on it) — click again or press Enter again within 4s to queue this follow-up.',
+        feedback: true,
+      })
+    ) {
+      return;
+    }
+  }
   void submitSteer('followup');
 });
 
 el.steerLiveBtn.addEventListener('click', () => {
+  if (!selectedDetail || !el.steerInput.value.trim()) {
+    void submitSteer('steer');
+    return;
+  }
+  const isLiveSteerable = selectedDetail.status === 'running' && selectedDetail.live_steerable === true;
+  if (
+    !confirmInlineAction(el.steerLiveBtn, {
+      confirmLabel: isLiveSteerable ? 'Inject live?' : 'Queue next?',
+      hint: isLiveSteerable
+        ? 'Injects your instruction live mid-turn into the running worker — click again within 4s to confirm.'
+        : 'Inserts your instruction at the front of the active worker follow-up queue — click again within 4s to confirm.',
+      feedback: true,
+    })
+  ) {
+    return;
+  }
   void submitSteer('steer');
 });
 
 el.steerInterruptBtn.addEventListener('click', () => {
+  if (!selectedDetail || !el.steerInput.value.trim()) {
+    void submitSteer('interrupt');
+    return;
+  }
+  if (
+    !confirmInlineAction(el.steerInterruptBtn, {
+      confirmLabel: 'Confirm interrupt?',
+      hint: 'Aborts the worker’s current turn mid-flight and redirects it — click again within 4s to confirm.',
+      feedback: true,
+    })
+  ) {
+    return;
+  }
   void submitSteer('interrupt');
 });
 

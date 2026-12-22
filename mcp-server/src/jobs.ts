@@ -1678,6 +1678,35 @@ export class JobManager {
     return false;
   }
 
+  deleteJobs(jobIds: readonly string[]): string[] {
+    const removedIds: string[] = [];
+    const candidateSessionIds = new Set<string>();
+    for (const rawId of jobIds) {
+      if (typeof rawId !== "string" || !rawId) continue;
+      const jobId = rawId;
+      if (removedIds.includes(jobId)) continue;
+      const job = this.jobs.get(jobId);
+      if (!job) continue;
+      if (!isTerminalStatus(job.status) || this.activeRuns.has(jobId)) continue;
+      this.jobs.delete(jobId);
+      removedIds.push(jobId);
+      if (job.session_id) candidateSessionIds.add(job.session_id);
+    }
+    for (const sessionId of candidateSessionIds) {
+      let stillReferenced = false;
+      for (const job of this.jobs.values()) {
+        if (job.session_id === sessionId) {
+          stillReferenced = true;
+          break;
+        }
+      }
+      if (!stillReferenced) this.sessions.delete(sessionId);
+    }
+    this.persistHistorySoon(removedIds);
+    this.flushHistory();
+    return removedIds;
+  }
+
   clearFinished(): number {
     let removed = 0;
     const removedIds: string[] = [];

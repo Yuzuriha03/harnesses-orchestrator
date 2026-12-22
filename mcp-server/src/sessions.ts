@@ -69,6 +69,10 @@ export class SessionStore {
     }
   }
 
+  delete(sessionId: string): boolean {
+    return this.records.delete(sessionId);
+  }
+
   get(sessionId: string): SessionRecord | undefined {
     const existing = this.records.get(sessionId);
     if (!existing) return undefined;

@@ -109,6 +109,7 @@ export interface TranscriptCapabilities {
   read: boolean;
   rewind: boolean;
   fork: boolean;
+  delete: boolean;
 }
 
 export interface RewindPoint {

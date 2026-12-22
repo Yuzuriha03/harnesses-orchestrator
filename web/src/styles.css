@@ -1357,6 +1357,43 @@
     color: var(--tone-success);
   }
 
+  .lineage-session-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-inline-start: auto;
+    flex-shrink: 0;
+  }
+
+  .lineage-action-btn {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    font-weight: 500;
+    cursor: pointer;
+    line-height: 1.5;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .lineage-action-btn:hover {
+    background: var(--surface-hover);
+    color: var(--text-primary);
+  }
+
+  .lineage-action-btn.danger {
+    color: var(--tone-error);
+    border-color: color-mix(in srgb, var(--tone-error) 30%, transparent);
+  }
+
+  .lineage-action-btn.danger:hover {
+    background: color-mix(in srgb, var(--tone-error) 12%, transparent);
+  }
+
   .session-ops-panel {
     display: flex;
     flex-direction: column;
@@ -1433,7 +1470,64 @@
     gap: 6px;
   }
 
+  .menu-item-danger {
+    color: var(--tone-error);
+  }
+
+  .inline-confirm-armed {
+    border-color: color-mix(in srgb, var(--tone-error) 55%, transparent) !important;
+    background: color-mix(in srgb, var(--tone-error) 16%, transparent) !important;
+    color: var(--tone-error) !important;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .icon-action-btn.inline-confirm-armed,
+  .composer-stop-btn.inline-confirm-armed,
+  .composer-send-btn.inline-confirm-armed {
+    width: auto !important;
+    min-width: 28px;
+    padding: 0 9px !important;
+    font-size: 11px;
+    border-radius: var(--radius-pill);
+  }
+
   /* ==================== AGY Source-Grounded Collapsible, Rows & Shimmer ==================== */
+  .earlier-events-bar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px 0 8px;
+  }
+
+  .earlier-events-bar[hidden] {
+    display: none;
+  }
+
+  .earlier-events-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 11px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border-subtle);
+    background: var(--surface-elevated);
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .earlier-events-pill:hover:not(:disabled) {
+    background: var(--surface-hover);
+    color: var(--text-primary);
+  }
+
+  .earlier-events-pill:disabled {
+    opacity: 0.65;
+    cursor: default;
+  }
+
   .event-stream {
     display: flex;
     flex-direction: column;

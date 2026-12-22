@@ -264,6 +264,36 @@ const REWIND_SESSION_SCHEMA: Record<string, unknown> = {
   },
 };
 
+const DELETE_SESSION_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  properties: {
+    job_id: {
+      type: "string",
+      description: "Tracked job id to delete (alternative to session_id). Also removes the job from plugin history and Monitor live state.",
+    },
+    session_id: {
+      type: "string",
+      description: "Native CLI session id to delete (alternative to job_id). Removes all matching terminal jobs and native CLI session storage.",
+    },
+    backend: {
+      type: "string",
+      description: "Native CLI backend type. Inferred from the tracked job or session routing when omitted.",
+    },
+    harness: {
+      type: "string",
+      description: "Harness id override used to resolve backend and harness environment overrides.",
+    },
+    workdir: {
+      type: "string",
+      description: "Original working directory used to locate project-scoped session transcripts.",
+    },
+    delete_cli_files: {
+      type: "boolean",
+      description: "Also delete the native CLI's on-disk session files/database rows (default true). Set false to remove only plugin job/history tracking.",
+    },
+  },
+};
+
 const FORK_SESSION_SCHEMA: Record<string, unknown> = {
   type: "object",
   properties: {
@@ -567,6 +597,21 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     _meta: WORKER_CARD_META,
   },
   {
+    name: "DeleteSession",
+    title: "Delete session",
+    annotations: {
+      title: "Delete session",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    description:
+      "Permanently delete a native CLI session from both plugin tracking (terminal jobs, history.json, Monitor live state, SessionStore, and warm session pool) and the CLI's local on-disk session storage (transcript files, per-session directories, or SQLite rows). Refuses sessions or jobs that are still running or queued. Supports Claude, Codex, Pi, DSH, Copilot, Gemini, Qwen, Kimi, Droid, Cursor, OpenCode, and Goose.",
+    inputSchema: DELETE_SESSION_SCHEMA,
+    _meta: WORKER_CARD_META,
+  },
+  {
     name: "SteerTask",
     title: "Steer task",
     annotations: {
@@ -658,6 +703,17 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           type: "string",
           description: "Optional transcript version last seen by the client; when changed externally, returns full events with reset_events=true.",
         },
+        before_seq: {
+          type: "integer",
+          minimum: 1,
+          description: "Optional exclusive upper seq cursor to stream earlier events (seq < before_seq).",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 300,
+          description: "Maximum number of events to return per chunk (default 120 for initial/backward pages, up to 300).",
+        },
       },
       required: ["job_id"],
     },
@@ -722,6 +778,19 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     description:
       "App-only tool: fork a native CLI session transcript into a new session ID, optionally starting a prompt immediately.",
     inputSchema: FORK_SESSION_SCHEMA,
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_delete_session",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    description:
+      "App-only tool: permanently delete a native CLI session's native files/database rows and its plugin jobs, history.json entries, live signals, and cached session routing.",
+    inputSchema: DELETE_SESSION_SCHEMA,
     _meta: APP_ONLY_META,
   },
   {

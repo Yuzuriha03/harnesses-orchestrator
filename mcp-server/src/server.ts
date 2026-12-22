@@ -59,12 +59,15 @@ import type {
   PreparedRun,
   SandboxMode,
   SteerMode,
+  StreamEvent,
   ToolResult,
   TranscriptInfo,
 } from "./types.ts";
 import {
+  deleteCliSession,
   forkCliSession,
   getBackendTranscriptCapabilities,
+  isValidTranscriptSessionId,
   locateCliTranscript,
   readCliTranscript,
   rewindCliSession,
@@ -226,6 +229,67 @@ type WaitMode = "all" | "any";
 function clipWithEllipsis(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   return `${text.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+const MAX_APP_MESSAGE_TEXT = 8000;
+const MAX_APP_EVENT_TEXT = 1500;
+
+function clipMonitorEvent(event: StreamEvent): StreamEvent {
+  return {
+    ...event,
+    text: clipText(
+      event.text ?? "",
+      event.kind === "message" || event.kind === "error" ? MAX_APP_MESSAGE_TEXT : MAX_APP_EVENT_TEXT,
+    ),
+  };
+}
+
+function paginateEventsForMonitor(
+  allEvents: readonly StreamEvent[],
+  opts: {
+    sinceSeq: number;
+    beforeSeq: number | null;
+    limit: number | null;
+    resetEvents: boolean;
+    isCli: boolean;
+  },
+): {
+  events: StreamEvent[];
+  total_events: number;
+  earliest_seq: number | null;
+  latest_seq: number | null;
+  has_more_before: boolean;
+} {
+  const { beforeSeq, limit, resetEvents, isCli } = opts;
+  const effectiveSince = resetEvents ? 0 : opts.sinceSeq;
+  let page: readonly StreamEvent[];
+  let has_more_before: boolean;
+
+  if (beforeSeq !== null && !resetEvents) {
+    const pageLimit = limit ?? 120;
+    const older = allEvents.filter((e) => e.seq < beforeSeq);
+    page = older.slice(-pageLimit);
+    has_more_before = older.length > page.length;
+  } else if (effectiveSince === 0 || resetEvents) {
+    const pageLimit = limit ?? (isCli ? 120 : 300);
+    page = allEvents.slice(-pageLimit);
+    has_more_before = allEvents.length > page.length;
+  } else {
+    const pageLimit = limit ?? 300;
+    const newer = allEvents.filter((e) => e.seq > effectiveSince);
+    page = newer.slice(-pageLimit);
+    const firstReturned = page[0]?.seq ?? null;
+    has_more_before = firstReturned !== null && allEvents.length > 0 && allEvents[0]!.seq < firstReturned;
+  }
+
+  const events = page.map(clipMonitorEvent);
+  return {
+    events,
+    total_events: allEvents.length,
+    earliest_seq: events[0]?.seq ?? null,
+    latest_seq: events[events.length - 1]?.seq ?? null,
+    has_more_before,
+  };
 }
 
 function waitForJobsDone(
@@ -2838,13 +2902,27 @@ export class OrchestratorServer {
       typeof args.since_seq === "number" && Number.isFinite(args.since_seq)
         ? Math.max(0, args.since_seq)
         : 0;
+    const beforeSeq =
+      typeof args.before_seq === "number" && Number.isFinite(args.before_seq) && args.before_seq > 0
+        ? Math.floor(args.before_seq)
+        : null;
+    const explicitLimit =
+      typeof args.limit === "number" && Number.isFinite(args.limit) && args.limit > 0
+        ? Math.min(300, Math.max(1, Math.floor(args.limit)))
+        : null;
+
     const live = this.resolveLiveJobTranscript(job);
     if (live) {
       const resetEvents =
         typeof args.known_version === "string" &&
         args.known_version !== live.version;
-      const effectiveSince = resetEvents ? 0 : sinceSeq;
-      const events = live.events.filter((event) => event.seq > effectiveSince);
+      const page = paginateEventsForMonitor(live.events, {
+        sinceSeq,
+        beforeSeq,
+        limit: explicitLimit,
+        resetEvents,
+        isCli: true,
+      });
       const detail = job.detail() as unknown as Record<string, unknown>;
       detail.event_count = live.events.length;
       if (live.final_output !== null || !live.has_trailing_error) {
@@ -2859,20 +2937,34 @@ export class OrchestratorServer {
       const transcript = transcriptInfoFromRead(live);
       const structured: Record<string, unknown> = {
         job: detail,
-        events: events as unknown as unknown[],
+        events: page.events as unknown as unknown[],
         next_seq: live.events.length,
+        total_events: page.total_events,
+        earliest_seq: page.earliest_seq,
+        latest_seq: page.latest_seq,
+        has_more_before: page.has_more_before,
         transcript: transcript as unknown as Record<string, unknown>,
         reset_events: resetEvents,
       };
       return textResult(formatJsonText(structured), structured);
     }
 
-    const events = job.events.filter((event) => event.seq > sinceSeq);
+    const page = paginateEventsForMonitor(job.events, {
+      sinceSeq,
+      beforeSeq,
+      limit: explicitLimit,
+      resetEvents: false,
+      isCli: false,
+    });
     const transcript = this.pluginTranscriptInfo(job);
     const structured: Record<string, unknown> = {
       job: job.detail() as unknown as Record<string, unknown>,
-      events: events as unknown as unknown[],
+      events: page.events as unknown as unknown[],
       next_seq: job.lastSeq,
+      total_events: page.total_events,
+      earliest_seq: page.earliest_seq,
+      latest_seq: page.latest_seq,
+      has_more_before: page.has_more_before,
       transcript: transcript as unknown as Record<string, unknown>,
       reset_events: false,
     };
@@ -2998,6 +3090,110 @@ export class OrchestratorServer {
     };
     return textResult(
       `Rewound ${ctx.backend} session ${ctx.sessionId} from ${rewound.lines_before} to ${rewound.lines_after} lines (backup: ${rewound.backup_path}).`,
+      structured,
+    );
+  }
+
+  private async appDeleteSession(args: Record<string, unknown>): Promise<ToolResult> {
+    const jobIdArg = typeof args.job_id === "string" ? args.job_id.trim() : "";
+    const explicitSessionId = typeof args.session_id === "string" ? args.session_id.trim() : "";
+    let targetJob: Job | undefined;
+    if (jobIdArg) {
+      targetJob = this.manager.get(jobIdArg);
+      if (!targetJob) throw new Error(`Job not found: ${jobIdArg}`);
+    }
+    if (targetJob && (!isTerminalStatus(targetJob.status) || this.manager.isJobActive(targetJob.job_id))) {
+      throw new Error(
+        `Refusing to delete session: target is active job ${targetJob.job_id} (${targetJob.status}); wait for it to finish or cancel it first.`,
+      );
+    }
+
+    const sessionId = explicitSessionId || targetJob?.session_id || "";
+    let backend = typeof args.backend === "string" ? args.backend.trim() : "";
+    let cliDeleted = false;
+    let deletedPaths: string[] = [];
+
+    if (sessionId) {
+      if (!isValidTranscriptSessionId(sessionId)) {
+        throw new Error("Invalid or unsafe session_id for native transcript deletion.");
+      }
+      this.assertSessionNotActive(sessionId);
+
+      let ctx: ReturnType<OrchestratorServer["resolveSessionOperationContext"]> | null = null;
+      try {
+        ctx = this.resolveSessionOperationContext({ ...args, session_id: sessionId });
+      } catch (error) {
+        if (args.delete_cli_files !== false) throw error;
+      }
+      const sessionRecord = this.manager.sessions.get(sessionId);
+      if (ctx) {
+        backend = ctx.backend || backend;
+        const harnessIds = [...new Set([
+          ctx.harnessId,
+          ctx.backend,
+          ctx.job?.harness_id ?? "",
+          targetJob?.harness_id ?? "",
+          sessionRecord?.harness_id ?? "",
+          typeof args.harness === "string" ? args.harness : "",
+        ].filter(Boolean))];
+        await Promise.all(
+          harnessIds.map((id) =>
+            this.manager.sessionPool.evict(id, sessionId).catch(() => undefined),
+          ),
+        );
+      }
+
+      if (args.delete_cli_files !== false) {
+        const env = ctx?.env ?? { ...this.env };
+        const workdir = ctx?.workdir ?? (typeof args.workdir === "string" && args.workdir.trim() ? args.workdir.trim() : targetJob?.worktree ?? targetJob?.workdir ?? null);
+        const deleteBackend = ctx?.backend || backend;
+        if (!deleteBackend) throw new Error("'backend' is required to delete native CLI session files.");
+        const deleted = deleteCliSession(deleteBackend, sessionId, {
+          env,
+          cwd: workdir,
+          workdir,
+        });
+        cliDeleted = deleted.cli_deleted;
+        deletedPaths = deleted.deleted_paths;
+        backend = deleted.backend || backend;
+      }
+    } else {
+      backend = backend || targetJob?.backend || "";
+    }
+
+    const targetJobIds: string[] = [];
+    if (sessionId) {
+      for (const candidate of this.manager.jobs.values()) {
+        if (candidate.session_id !== sessionId) continue;
+        if (!isTerminalStatus(candidate.status) || this.manager.isJobActive(candidate.job_id)) continue;
+        targetJobIds.push(candidate.job_id);
+      }
+    } else if (targetJob) {
+      targetJobIds.push(targetJob.job_id);
+    }
+
+    const removedJobIds = this.manager.deleteJobs(targetJobIds);
+    const liveDir = this.liveSignals?.dir ?? path.join(this.configStore.dataDir, LIVE_SIGNALS_DIRNAME);
+    for (const removedId of removedJobIds) {
+      try {
+        fs.rmSync(path.join(liveDir, `${removedId}.json`), { force: true });
+      } catch {
+        // Live signal cleanup is best-effort.
+      }
+    }
+    if (sessionId) this.manager.sessions.delete(sessionId);
+
+    const structured: Record<string, unknown> = {
+      ok: true,
+      backend,
+      session_id: sessionId || null,
+      removed_job_ids: removedJobIds,
+      cli_deleted: cliDeleted,
+      deleted_paths: deletedPaths,
+    };
+    const summaryLabel = sessionId || targetJob?.job_id || "session";
+    return textResult(
+      `Deleted session ${summaryLabel}: removed ${removedJobIds.length} tracked job(s), native_cli_deleted=${cliDeleted}.\n${formatJsonText(structured)}`,
       structured,
     );
   }
@@ -4265,6 +4461,10 @@ export class OrchestratorServer {
         case "RewindSession":
         case "app_rewind_session":
           result = await this.appRewindSession(args);
+          break;
+        case "DeleteSession":
+        case "app_delete_session":
+          result = await this.appDeleteSession(args);
           break;
         case "ForkSession":
         case "app_fork_session":

@@ -31,6 +31,9 @@
         </div>
         <div class="topbar-right">
           <button type="button" id="cancel-btn" class="danger-btn compact-btn" hidden>Stop</button>
+          <button type="button" id="topbar-rewind-btn" class="ghost-btn compact-btn" title="Rewind CLI session transcript" hidden>Rewind</button>
+          <button type="button" id="topbar-fork-btn" class="ghost-btn compact-btn" title="Fork CLI session into a new session ID" hidden>Fork</button>
+          <button type="button" id="topbar-delete-btn" class="ghost-btn compact-btn" title="Delete session (also removes CLI transcript)" hidden>Delete</button>
           <button type="button" id="refresh-btn" class="ghost-btn compact-btn" title="Refresh">Refresh</button>
           <button type="button" id="clear-btn" class="ghost-btn compact-btn" title="Clear finished sessions" hidden>Clear</button>
           <details id="more-actions-menu" class="menu-dropdown" hidden>
@@ -39,6 +42,7 @@
               <button type="button" id="copy-session-btn" class="menu-item mono" role="menuitem" hidden>Copy Session ID</button>
               <button type="button" id="rewind-session-btn" class="menu-item" role="menuitem" hidden>Rewind Session…</button>
               <button type="button" id="fork-session-btn" class="menu-item" role="menuitem" hidden>Fork Session…</button>
+              <button type="button" id="delete-session-btn" class="menu-item menu-item-danger" role="menuitem" hidden>Delete Session…</button>
               <button type="button" id="export-md-btn" class="menu-item" role="menuitem">Export Markdown</button>
               <button type="button" id="send-chat-btn" class="menu-item" role="menuitem" hidden>Send to Chat</button>
             </div>
@@ -177,6 +181,11 @@
                         </div>
                       </div>
 
+                      <!-- Subtle AGY-style upward progressive history loader pill -->
+                      <div id="earlier-events-bar" class="earlier-events-bar" hidden>
+                        <button type="button" id="load-earlier-btn" class="earlier-events-pill mono">↑ Load earlier</button>
+                      </div>
+
                       <!-- AGY 3-level collapsed work progress + borderless Assistant prose -->
                       <div id="event-stream" class="event-stream"></div>
 
@@ -230,6 +239,22 @@
                           <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                             <path d="M9.5 3.5L13 7l-3.5 3.5"></path>
                             <path d="M13 7H6.5A3.5 3.5 0 0 0 3 10.5v2"></path>
+                          </svg>
+                        </button>
+                        <button type="button" id="inline-rewind-btn" class="subtle-action-btn icon-action-btn" title="Rewind CLI session" aria-label="Rewind CLI session" hidden>
+                          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M3.25 6.25H7.25"></path>
+                            <path d="M3.25 6.25V2.75"></path>
+                            <path d="M3.7 6.25A5 5 0 1 1 4.2 11.2"></path>
+                          </svg>
+                        </button>
+                        <button type="button" id="inline-fork-btn" class="subtle-action-btn icon-action-btn" title="Fork CLI session" aria-label="Fork CLI session" hidden>
+                          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <circle cx="5" cy="3.5" r="1.5"></circle>
+                            <circle cx="11" cy="3.5" r="1.5"></circle>
+                            <circle cx="8" cy="12.5" r="1.5"></circle>
+                            <path d="M5 5v1.5A2.5 2.5 0 0 0 7.5 9h1A2.5 2.5 0 0 0 11 6.5V5"></path>
+                            <path d="M8 9v2"></path>
                           </svg>
                         </button>
                         <span id="response-meta-tail" class="response-meta-tail"></span>

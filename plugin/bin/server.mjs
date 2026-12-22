@@ -557,6 +557,35 @@ var REWIND_SESSION_SCHEMA = {
     }
   }
 };
+var DELETE_SESSION_SCHEMA = {
+  type: "object",
+  properties: {
+    job_id: {
+      type: "string",
+      description: "Tracked job id to delete (alternative to session_id). Also removes the job from plugin history and Monitor live state."
+    },
+    session_id: {
+      type: "string",
+      description: "Native CLI session id to delete (alternative to job_id). Removes all matching terminal jobs and native CLI session storage."
+    },
+    backend: {
+      type: "string",
+      description: "Native CLI backend type. Inferred from the tracked job or session routing when omitted."
+    },
+    harness: {
+      type: "string",
+      description: "Harness id override used to resolve backend and harness environment overrides."
+    },
+    workdir: {
+      type: "string",
+      description: "Original working directory used to locate project-scoped session transcripts."
+    },
+    delete_cli_files: {
+      type: "boolean",
+      description: "Also delete the native CLI's on-disk session files/database rows (default true). Set false to remove only plugin job/history tracking."
+    }
+  }
+};
 var FORK_SESSION_SCHEMA = {
   type: "object",
   properties: {
@@ -838,6 +867,20 @@ var TOOL_DEFINITIONS = [
     _meta: WORKER_CARD_META
   },
   {
+    name: "DeleteSession",
+    title: "Delete session",
+    annotations: {
+      title: "Delete session",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false
+    },
+    description: "Permanently delete a native CLI session from both plugin tracking (terminal jobs, history.json, Monitor live state, SessionStore, and warm session pool) and the CLI's local on-disk session storage (transcript files, per-session directories, or SQLite rows). Refuses sessions or jobs that are still running or queued. Supports Claude, Codex, Pi, DSH, Copilot, Gemini, Qwen, Kimi, Droid, Cursor, OpenCode, and Goose.",
+    inputSchema: DELETE_SESSION_SCHEMA,
+    _meta: WORKER_CARD_META
+  },
+  {
     name: "SteerTask",
     title: "Steer task",
     annotations: {
@@ -923,6 +966,17 @@ var TOOL_DEFINITIONS = [
         known_version: {
           type: "string",
           description: "Optional transcript version last seen by the client; when changed externally, returns full events with reset_events=true."
+        },
+        before_seq: {
+          type: "integer",
+          minimum: 1,
+          description: "Optional exclusive upper seq cursor to stream earlier events (seq < before_seq)."
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 300,
+          description: "Maximum number of events to return per chunk (default 120 for initial/backward pages, up to 300)."
         }
       },
       required: ["job_id"]
@@ -984,6 +1038,18 @@ var TOOL_DEFINITIONS = [
     },
     description: "App-only tool: fork a native CLI session transcript into a new session ID, optionally starting a prompt immediately.",
     inputSchema: FORK_SESSION_SCHEMA,
+    _meta: APP_ONLY_META
+  },
+  {
+    name: "app_delete_session",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false
+    },
+    description: "App-only tool: permanently delete a native CLI session's native files/database rows and its plugin jobs, history.json entries, live signals, and cached session routing.",
+    inputSchema: DELETE_SESSION_SCHEMA,
     _meta: APP_ONLY_META
   },
   {
@@ -1428,6 +1494,9 @@ var SessionStore = class {
       if (oldest === void 0) break;
       this.records.delete(oldest);
     }
+  }
+  delete(sessionId) {
+    return this.records.delete(sessionId);
   }
   get(sessionId) {
     const existing = this.records.get(sessionId);
@@ -17919,6 +17988,34 @@ var JobManager = class _JobManager {
     }
     return false;
   }
+  deleteJobs(jobIds) {
+    const removedIds = [];
+    const candidateSessionIds = /* @__PURE__ */ new Set();
+    for (const rawId of jobIds) {
+      if (typeof rawId !== "string" || !rawId) continue;
+      const jobId = rawId;
+      if (removedIds.includes(jobId)) continue;
+      const job = this.jobs.get(jobId);
+      if (!job) continue;
+      if (!isTerminalStatus(job.status) || this.activeRuns.has(jobId)) continue;
+      this.jobs.delete(jobId);
+      removedIds.push(jobId);
+      if (job.session_id) candidateSessionIds.add(job.session_id);
+    }
+    for (const sessionId of candidateSessionIds) {
+      let stillReferenced = false;
+      for (const job of this.jobs.values()) {
+        if (job.session_id === sessionId) {
+          stillReferenced = true;
+          break;
+        }
+      }
+      if (!stillReferenced) this.sessions.delete(sessionId);
+    }
+    this.persistHistorySoon(removedIds);
+    this.flushHistory();
+    return removedIds;
+  }
   clearFinished() {
     let removed = 0;
     const removedIds = [];
@@ -23136,10 +23233,12 @@ import fs17 from "node:fs";
 import os8 from "node:os";
 import path19 from "node:path";
 import zlib from "node:zlib";
+import { StringDecoder as StringDecoder3 } from "node:string_decoder";
 import { randomUUID as randomUUID2 } from "node:crypto";
 import { createRequire } from "node:module";
 var requireBuiltin = createRequire(import.meta.url);
 var MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
+var MAX_STREAMED_JSONL_BYTES = 64 * 1024 * 1024;
 var TRANSCRIPT_CACHE_LIMIT = 32;
 var MAX_SCAN_ENTRIES = 2e4;
 function zstdApi() {
@@ -23162,6 +23261,17 @@ function assertValidSessionId(value) {
     throw new Error("Invalid or unsafe session_id for native transcript access.");
   }
 }
+var cachedSqliteSupport;
+function hasSqliteSupport() {
+  if (cachedSqliteSupport !== void 0) return cachedSqliteSupport;
+  try {
+    const mod = requireBuiltin("node:sqlite");
+    cachedSqliteSupport = typeof mod.DatabaseSync === "function";
+  } catch {
+    cachedSqliteSupport = false;
+  }
+  return cachedSqliteSupport;
+}
 function getBackendTranscriptCapabilities(backend) {
   switch (backend) {
     case "claude":
@@ -23172,26 +23282,27 @@ function getBackendTranscriptCapabilities(backend) {
     case "kimi":
     case "droid":
     case "cursor":
-      return { read: true, rewind: true, fork: true };
+      return { read: true, rewind: true, fork: true, delete: true };
     case "codex":
     case "dsh":
-      return { read: true, rewind: true, fork: true };
+      return { read: true, rewind: true, fork: true, delete: true };
     case "opencode":
     case "goose":
-      return { read: true, rewind: true, fork: true };
+      return { read: true, rewind: true, fork: true, delete: true };
     default:
-      return { read: false, rewind: false, fork: false };
+      return { read: false, rewind: false, fork: false, delete: false };
   }
 }
 function capsForFile(backend, filePath, format) {
-  if (format === "sqlite") return { read: true, rewind: false, fork: false };
+  if (format === "sqlite") return { read: true, rewind: false, fork: false, delete: hasSqliteSupport() };
   const base = getBackendTranscriptCapabilities(backend);
   if (isZstdFile(filePath)) {
     const canZstd = hasZstdRead() && zstdWriteAvailable();
     return {
       read: hasZstdRead(),
       rewind: base.rewind && canZstd,
-      fork: base.fork && canZstd
+      fork: base.fork && canZstd,
+      delete: base.delete
     };
   }
   return base;
@@ -23507,14 +23618,14 @@ function locateCliTranscript(backend, sessionId, inputOptions) {
         if (isExistingDir(legacyDir) && safeReaddir(legacyDir).some((entry) => entry.isFile() && entry.name.endsWith(".json"))) {
           return makeLocation(backend, sessionId, legacyDir, "opencode-dir", {
             dataDir,
-            capabilities: { read: true, rewind: true, fork: true }
+            capabilities: { read: true, rewind: true, fork: true, delete: true }
           });
         }
         const dbPath = path19.join(dataDir, "opencode.db");
         if (isExistingFile(dbPath) && sqliteTranscriptDbUsable(dbPath, "opencode")) {
           return makeLocation(backend, sessionId, dbPath, "sqlite", {
             dataDir,
-            capabilities: { read: true, rewind: false, fork: false }
+            capabilities: { read: true, rewind: false, fork: false, delete: hasSqliteSupport() }
           });
         }
       }
@@ -23526,14 +23637,14 @@ function locateCliTranscript(backend, sessionId, inputOptions) {
         if (isExistingFile(legacy)) {
           return makeLocation(backend, sessionId, legacy, "jsonl", {
             dataDir,
-            capabilities: { read: true, rewind: true, fork: true }
+            capabilities: { read: true, rewind: true, fork: true, delete: true }
           });
         }
         const dbPath = path19.join(dataDir, "sessions", "sessions.db");
         if (isExistingFile(dbPath) && sqliteTranscriptDbUsable(dbPath, "goose")) {
           return makeLocation(backend, sessionId, dbPath, "sqlite", {
             dataDir,
-            capabilities: { read: true, rewind: false, fork: false }
+            capabilities: { read: true, rewind: false, fork: false, delete: hasSqliteSupport() }
           });
         }
       }
@@ -24381,6 +24492,9 @@ function parseLocationPayload(location, maxBytes) {
       signature: `${location.path}\0${stat2?.mtimeMs ?? 0}\0${files}`
     };
   }
+  if (isPlainJsonlLocation(location)) {
+    return parsePlainJsonlStream(location, maxBytes);
+  }
   const stat = fs17.statSync(location.path);
   const raw = readBoundedBuffer(location.path, maxBytes);
   const { text, truncated } = decodeFileBuffer(location.path, raw, maxBytes);
@@ -24427,6 +24541,88 @@ function splitPhysicalLines(text) {
   const lines = text.split("\n");
   if (lines[lines.length - 1] === "") lines.pop();
   return lines;
+}
+var JSONL_STREAM_CHUNK_BYTES = 64 * 1024;
+function forEachJsonlLineSync(filePath, onLine, maxBytes = Number.POSITIVE_INFINITY) {
+  const fd = fs17.openSync(filePath, "r");
+  try {
+    const buffer = Buffer.allocUnsafe(JSONL_STREAM_CHUNK_BYTES);
+    const decoder = new StringDecoder3("utf8");
+    const byteLimit = Number.isFinite(maxBytes) ? Math.floor(maxBytes) : Number.POSITIVE_INFINITY;
+    let lineNumber = 0;
+    let pending = "";
+    let fileOffset = 0;
+    let reachedEof = false;
+    while (fileOffset < byteLimit) {
+      const readLength = Math.min(buffer.length, byteLimit - fileOffset);
+      const bytesRead = fs17.readSync(fd, buffer, 0, readLength, fileOffset);
+      if (bytesRead === 0) {
+        reachedEof = true;
+        break;
+      }
+      fileOffset += bytesRead;
+      pending += decoder.write(buffer.subarray(0, bytesRead));
+      let start = 0;
+      let newlineIndex = pending.indexOf("\n", start);
+      while (newlineIndex !== -1) {
+        lineNumber += 1;
+        const rawLine = pending.slice(start, newlineIndex);
+        onLine(rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine, lineNumber);
+        start = newlineIndex + 1;
+        newlineIndex = pending.indexOf("\n", start);
+      }
+      pending = pending.slice(start);
+    }
+    if (reachedEof) {
+      const tail = pending + decoder.end();
+      if (tail.length > 0) {
+        lineNumber += 1;
+        onLine(tail.endsWith("\r") ? tail.slice(0, -1) : tail, lineNumber);
+      }
+    }
+    return lineNumber;
+  } finally {
+    fs17.closeSync(fd);
+  }
+}
+function isPlainJsonlLocation(location) {
+  return location.format === "jsonl" && !location.compressed && !isZstdFile(location.path);
+}
+function parsePlainJsonlStream(location, maxBytes) {
+  const stat = fs17.statSync(location.path);
+  const version = `${stat.mtimeMs}:${stat.size}`;
+  const signature = `${location.path}\0${stat.mtimeMs}\0${stat.size}`;
+  const out = new EventCollector(stat.mtimeMs);
+  const codexState = { turnHasAssistantMessage: false };
+  let nonBlankCount = 0;
+  let firstLineObj = null;
+  const rawLineCount = forEachJsonlLineSync(location.path, (rawLineText, lineNumber) => {
+    if (!rawLineText.trim()) return;
+    nonBlankCount += 1;
+    let obj = null;
+    try {
+      obj = asRecord9(JSON.parse(rawLineText));
+    } catch {
+      obj = null;
+    }
+    if (!obj) return;
+    if (lineNumber === 1) firstLineObj = obj;
+    dispatchRecord(location.backend, obj, lineNumber, parseTimestamp(obj, stat.mtimeMs), out, codexState);
+  }, maxBytes);
+  if (firstLineObj && Array.isArray(firstLineObj.messages) && nonBlankCount === 1) {
+    return {
+      parsed: parseMonolithicJson(location.backend, firstLineObj, stat.mtimeMs),
+      version,
+      truncated: stat.size > maxBytes,
+      signature
+    };
+  }
+  return {
+    parsed: { events: out.events, rawLineCount },
+    version,
+    truncated: stat.size > maxBytes,
+    signature
+  };
 }
 function computeReadSummary(events, rawLineCount) {
   let finalOutput = null;
@@ -24538,7 +24734,8 @@ function resolveLocationInput(backendOrLocationOrOptions, sessionIdOrOptions, ma
 function readCliTranscript(backendOrLocation, sessionIdOrOptions, maybeOptions) {
   const location = resolveLocationInput(backendOrLocation, sessionIdOrOptions, maybeOptions);
   const opts = (sessionIdOrOptions && typeof sessionIdOrOptions === "object" ? sessionIdOrOptions : maybeOptions) ?? {};
-  const maxBytes = Math.max(1024, opts.maxBytes ?? MAX_TRANSCRIPT_BYTES);
+  const defaultMaxBytes = isPlainJsonlLocation(location) ? MAX_STREAMED_JSONL_BYTES : MAX_TRANSCRIPT_BYTES;
+  const maxBytes = Math.max(1024, opts.maxBytes ?? defaultMaxBytes);
   const stat = safeStat(location.path);
   const statVersion = stat ? `${stat.mtimeMs}:${stat.size}` : null;
   const fastKey = location.format === "sqlite" ? `${location.path}\0${stat?.mtimeMs ?? 0}\0${stat?.size ?? 0}\0${location.sessionId}` : location.format === "opencode-dir" ? null : `${location.path}\0${stat?.mtimeMs ?? 0}\0${stat?.size ?? 0}`;
@@ -25014,6 +25211,288 @@ function forkCliSession(backendOrOptions, sessionIdInput, optionsInput = {}) {
     transcript: transcriptInfoFromRead(afterRead)
   };
 }
+function removeFileIfPresent(targetPath, out) {
+  try {
+    const lst = fs17.lstatSync(targetPath);
+    if (lst.isDirectory() && !lst.isSymbolicLink()) return;
+  } catch {
+    return;
+  }
+  fs17.rmSync(targetPath, { force: true });
+  if (!out.includes(targetPath)) out.push(targetPath);
+}
+function removeSessionDirGuarded(dirPath, allowedBasenames, out) {
+  const resolved = path19.resolve(dirPath);
+  const base = path19.basename(resolved);
+  if (!allowedBasenames.includes(base)) return false;
+  const parent = path19.dirname(resolved);
+  if (!parent || parent === resolved) return false;
+  try {
+    const lst = fs17.lstatSync(resolved);
+    if (lst.isSymbolicLink()) {
+      fs17.unlinkSync(resolved);
+      if (!out.includes(resolved)) out.push(resolved);
+      return true;
+    }
+    if (!lst.isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  fs17.rmSync(resolved, { recursive: true, force: true });
+  if (!out.includes(resolved)) out.push(resolved);
+  return true;
+}
+function openSqliteReadWrite(dbPath) {
+  try {
+    const mod = requireBuiltin("node:sqlite");
+    if (!mod.DatabaseSync) return null;
+    return new mod.DatabaseSync(dbPath, { readOnly: false });
+  } catch {
+    return null;
+  }
+}
+function deleteSqliteSessionRows(backend, dbPath, sessionId) {
+  const db = openSqliteReadWrite(dbPath);
+  if (!db) {
+    throw new Error(`Cannot open SQLite database for ${backend} session deletion (node:sqlite unavailable): ${dbPath}`);
+  }
+  let totalChanges = 0;
+  try {
+    db.exec("BEGIN");
+    try {
+      const names = tableNames(db);
+      const lower = new Map(names.map((name) => [name.toLowerCase(), name]));
+      const runDelete = (sql, params) => {
+        const res = db.prepare(sql).run(...params);
+        return Number(res?.changes ?? 0);
+      };
+      if (backend === "opencode") {
+        const messageTable = lower.get("message") ?? lower.get("messages");
+        const partTable = lower.get("part") ?? lower.get("parts");
+        const sessionTable = lower.get("session") ?? lower.get("sessions");
+        const messageCols = messageTable ? tableColumns(db, messageTable) : [];
+        const messageSidCol = findColumn(messageCols, ["session_id", "sessionID", "sessionId"]);
+        const messageIdCol = findColumn(messageCols, ["id", "message_id", "messageID"]);
+        if (partTable) {
+          const partCols = tableColumns(db, partTable);
+          const partSidCol = findColumn(partCols, ["session_id", "sessionID", "sessionId"]);
+          const partMessageCol = findColumn(partCols, ["message_id", "messageID"]);
+          if (partMessageCol && messageTable && messageIdCol && messageSidCol) {
+            totalChanges += runDelete(
+              `DELETE FROM ${quoteIdent(partTable)} WHERE ${quoteIdent(partMessageCol)} IN (SELECT ${quoteIdent(messageIdCol)} FROM ${quoteIdent(messageTable)} WHERE ${quoteIdent(messageSidCol)} = ?)`,
+              [sessionId]
+            );
+          }
+          if (partSidCol) {
+            totalChanges += runDelete(
+              `DELETE FROM ${quoteIdent(partTable)} WHERE ${quoteIdent(partSidCol)} = ?`,
+              [sessionId]
+            );
+          }
+        }
+        if (messageTable && messageSidCol) {
+          totalChanges += runDelete(
+            `DELETE FROM ${quoteIdent(messageTable)} WHERE ${quoteIdent(messageSidCol)} = ?`,
+            [sessionId]
+          );
+        }
+        if (sessionTable) {
+          const sessionCols = tableColumns(db, sessionTable);
+          const sessionIdCol = findColumn(sessionCols, ["id", "session_id", "sessionId"]);
+          if (sessionIdCol) {
+            totalChanges += runDelete(
+              `DELETE FROM ${quoteIdent(sessionTable)} WHERE ${quoteIdent(sessionIdCol)} = ?`,
+              [sessionId]
+            );
+          }
+        }
+      } else {
+        const messageTable = lower.get("messages") ?? lower.get("message");
+        const sessionTable = lower.get("sessions") ?? lower.get("session");
+        if (messageTable) {
+          const messageCols = tableColumns(db, messageTable);
+          const sidCol = findColumn(messageCols, ["session_id", "sessionId"]);
+          if (sidCol) {
+            totalChanges += runDelete(
+              `DELETE FROM ${quoteIdent(messageTable)} WHERE ${quoteIdent(sidCol)} = ?`,
+              [sessionId]
+            );
+          }
+        }
+        if (sessionTable) {
+          const sessionCols = tableColumns(db, sessionTable);
+          const idCol = findColumn(sessionCols, ["id", "session_id", "sessionId"]);
+          if (idCol) {
+            totalChanges += runDelete(
+              `DELETE FROM ${quoteIdent(sessionTable)} WHERE ${quoteIdent(idCol)} = ?`,
+              [sessionId]
+            );
+          }
+        }
+      }
+      db.exec("COMMIT");
+    } catch (error) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+      }
+      throw error;
+    }
+  } finally {
+    try {
+      db.close();
+    } catch {
+    }
+  }
+  return totalChanges;
+}
+function deleteCliSession(backendOrOptions, sessionIdInput, optionsInput = {}) {
+  let backend;
+  let sessionId;
+  let options;
+  if (typeof backendOrOptions === "object" && backendOrOptions !== null) {
+    options = backendOrOptions;
+    backend = options.backend ?? "";
+    sessionId = options.session_id ?? options.sessionId ?? "";
+  } else {
+    backend = typeof backendOrOptions === "string" ? backendOrOptions : "";
+    sessionId = typeof sessionIdInput === "string" ? sessionIdInput : "";
+    options = (typeof sessionIdInput === "object" && sessionIdInput !== null ? sessionIdInput : optionsInput) ?? {};
+  }
+  assertValidSessionId(sessionId);
+  const location = locateCliTranscript(backend, sessionId, options);
+  if (!location) {
+    return {
+      ok: true,
+      backend,
+      session_id: sessionId,
+      cli_deleted: false,
+      deleted_paths: []
+    };
+  }
+  const deletedPaths = [];
+  const effectiveBackend = location.backend || backend;
+  const locPath = path19.resolve(location.path);
+  const bareSid = dshBareSid(sessionId);
+  if (location.format === "sqlite") {
+    const changes = deleteSqliteSessionRows(effectiveBackend, locPath, sessionId);
+    if (changes > 0) deletedPaths.push(locPath);
+    invalidateTranscriptCache(locPath);
+    return {
+      ok: true,
+      backend: effectiveBackend,
+      session_id: sessionId,
+      cli_deleted: deletedPaths.length > 0,
+      deleted_paths: deletedPaths
+    };
+  }
+  switch (effectiveBackend) {
+    case "claude": {
+      removeFileIfPresent(locPath, deletedPaths);
+      removeSessionDirGuarded(path19.join(path19.dirname(locPath), sessionId), [sessionId], deletedPaths);
+      break;
+    }
+    case "codex": {
+      let stem = locPath;
+      if (stem.endsWith(".jsonl.zst")) stem = stem.slice(0, -".jsonl.zst".length);
+      else if (stem.endsWith(".jsonl")) stem = stem.slice(0, -".jsonl".length);
+      removeFileIfPresent(`${stem}.jsonl`, deletedPaths);
+      removeFileIfPresent(`${stem}.jsonl.zst`, deletedPaths);
+      removeFileIfPresent(locPath, deletedPaths);
+      break;
+    }
+    case "pi": {
+      removeFileIfPresent(locPath, deletedPaths);
+      break;
+    }
+    case "dsh": {
+      const dir = path19.dirname(locPath);
+      const parentName = path19.basename(dir);
+      if (parentName === sessionId || parentName === `session-${bareSid}`) {
+        removeSessionDirGuarded(dir, [sessionId, `session-${bareSid}`], deletedPaths);
+      } else {
+        removeFileIfPresent(locPath, deletedPaths);
+      }
+      break;
+    }
+    case "copilot": {
+      const dir = path19.dirname(locPath);
+      if (path19.basename(locPath) === "events.jsonl" && path19.basename(dir) === sessionId) {
+        removeSessionDirGuarded(dir, [sessionId], deletedPaths);
+      } else {
+        removeFileIfPresent(locPath, deletedPaths);
+      }
+      break;
+    }
+    case "gemini":
+    case "qwen": {
+      removeFileIfPresent(locPath, deletedPaths);
+      break;
+    }
+    case "kimi": {
+      let cursor = path19.dirname(locPath);
+      for (let depth = 0; depth < 5 && path19.basename(cursor) !== sessionId; depth += 1) {
+        const parent = path19.dirname(cursor);
+        if (parent === cursor) break;
+        cursor = parent;
+      }
+      if (path19.basename(cursor) === sessionId && removeSessionDirGuarded(cursor, [sessionId], deletedPaths)) {
+      } else {
+        removeFileIfPresent(locPath, deletedPaths);
+      }
+      break;
+    }
+    case "droid": {
+      removeFileIfPresent(locPath, deletedPaths);
+      removeFileIfPresent(path19.join(path19.dirname(locPath), `${sessionId}.settings.json`), deletedPaths);
+      break;
+    }
+    case "cursor": {
+      const dir = path19.dirname(locPath);
+      if (path19.basename(dir) === sessionId && path19.basename(path19.dirname(dir)) === "agent-transcripts") {
+        removeSessionDirGuarded(dir, [sessionId], deletedPaths);
+      } else if (path19.basename(locPath) === `${sessionId}.jsonl` && path19.basename(dir) === "agent-transcripts") {
+        removeFileIfPresent(locPath, deletedPaths);
+        removeSessionDirGuarded(path19.join(dir, sessionId), [sessionId], deletedPaths);
+      } else {
+        removeFileIfPresent(locPath, deletedPaths);
+      }
+      break;
+    }
+    case "opencode": {
+      if (location.format === "opencode-dir") {
+        const dir = locPath;
+        removeSessionDirGuarded(dir, [sessionId], deletedPaths);
+        const storageDir = path19.dirname(path19.dirname(dir));
+        const sessionStorageRoot = path19.join(storageDir, "session");
+        const sessionContainers = [sessionStorageRoot, ...listImmediateSubdirs(sessionStorageRoot)];
+        for (const container of sessionContainers) {
+          removeFileIfPresent(path19.join(container, `${sessionId}.json`), deletedPaths);
+        }
+      } else {
+        removeFileIfPresent(locPath, deletedPaths);
+      }
+      break;
+    }
+    case "goose": {
+      removeFileIfPresent(locPath, deletedPaths);
+      break;
+    }
+    default: {
+      if (location.capabilities.delete) removeFileIfPresent(locPath, deletedPaths);
+      break;
+    }
+  }
+  invalidateTranscriptCache(location.path);
+  for (const p of deletedPaths) invalidateTranscriptCache(p);
+  return {
+    ok: true,
+    backend: effectiveBackend,
+    session_id: sessionId,
+    cli_deleted: deletedPaths.length > 0,
+    deleted_paths: deletedPaths
+  };
+}
 
 // mcp-server/src/server.ts
 var RpcError = class extends Error {
@@ -25125,6 +25604,47 @@ function formatJobBlock(job) {
 function clipWithEllipsis(text, maxChars) {
   if (text.length <= maxChars) return text;
   return `${text.slice(0, Math.max(0, maxChars - 1))}\u2026`;
+}
+var MAX_APP_MESSAGE_TEXT = 8e3;
+var MAX_APP_EVENT_TEXT = 1500;
+function clipMonitorEvent(event) {
+  return {
+    ...event,
+    text: clipText(
+      event.text ?? "",
+      event.kind === "message" || event.kind === "error" ? MAX_APP_MESSAGE_TEXT : MAX_APP_EVENT_TEXT
+    )
+  };
+}
+function paginateEventsForMonitor(allEvents, opts) {
+  const { beforeSeq, limit, resetEvents, isCli } = opts;
+  const effectiveSince = resetEvents ? 0 : opts.sinceSeq;
+  let page;
+  let has_more_before;
+  if (beforeSeq !== null && !resetEvents) {
+    const pageLimit = limit ?? 120;
+    const older = allEvents.filter((e) => e.seq < beforeSeq);
+    page = older.slice(-pageLimit);
+    has_more_before = older.length > page.length;
+  } else if (effectiveSince === 0 || resetEvents) {
+    const pageLimit = limit ?? (isCli ? 120 : 300);
+    page = allEvents.slice(-pageLimit);
+    has_more_before = allEvents.length > page.length;
+  } else {
+    const pageLimit = limit ?? 300;
+    const newer = allEvents.filter((e) => e.seq > effectiveSince);
+    page = newer.slice(-pageLimit);
+    const firstReturned = page[0]?.seq ?? null;
+    has_more_before = firstReturned !== null && allEvents.length > 0 && allEvents[0].seq < firstReturned;
+  }
+  const events = page.map(clipMonitorEvent);
+  return {
+    events,
+    total_events: allEvents.length,
+    earliest_seq: events[0]?.seq ?? null,
+    latest_seq: events[events.length - 1]?.seq ?? null,
+    has_more_before
+  };
 }
 function waitForJobsDone(jobs, timeoutMs, signal, mode = "all") {
   const active = jobs.filter((job) => !isTerminalStatus(job.status));
@@ -27212,11 +27732,18 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
     const job = this.manager.get(jobId);
     if (!job) return errorResult(`Job not found: ${jobId}`);
     const sinceSeq = typeof args.since_seq === "number" && Number.isFinite(args.since_seq) ? Math.max(0, args.since_seq) : 0;
+    const beforeSeq = typeof args.before_seq === "number" && Number.isFinite(args.before_seq) && args.before_seq > 0 ? Math.floor(args.before_seq) : null;
+    const explicitLimit = typeof args.limit === "number" && Number.isFinite(args.limit) && args.limit > 0 ? Math.min(300, Math.max(1, Math.floor(args.limit))) : null;
     const live = this.resolveLiveJobTranscript(job);
     if (live) {
       const resetEvents = typeof args.known_version === "string" && args.known_version !== live.version;
-      const effectiveSince = resetEvents ? 0 : sinceSeq;
-      const events2 = live.events.filter((event) => event.seq > effectiveSince);
+      const page2 = paginateEventsForMonitor(live.events, {
+        sinceSeq,
+        beforeSeq,
+        limit: explicitLimit,
+        resetEvents,
+        isCli: true
+      });
       const detail = job.detail();
       detail.event_count = live.events.length;
       if (live.final_output !== null || !live.has_trailing_error) {
@@ -27227,19 +27754,33 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       const transcript2 = transcriptInfoFromRead(live);
       const structured2 = {
         job: detail,
-        events: events2,
+        events: page2.events,
         next_seq: live.events.length,
+        total_events: page2.total_events,
+        earliest_seq: page2.earliest_seq,
+        latest_seq: page2.latest_seq,
+        has_more_before: page2.has_more_before,
         transcript: transcript2,
         reset_events: resetEvents
       };
       return textResult(formatJsonText(structured2), structured2);
     }
-    const events = job.events.filter((event) => event.seq > sinceSeq);
+    const page = paginateEventsForMonitor(job.events, {
+      sinceSeq,
+      beforeSeq,
+      limit: explicitLimit,
+      resetEvents: false,
+      isCli: false
+    });
     const transcript = this.pluginTranscriptInfo(job);
     const structured = {
       job: job.detail(),
-      events,
+      events: page.events,
       next_seq: job.lastSeq,
+      total_events: page.total_events,
+      earliest_seq: page.earliest_seq,
+      latest_seq: page.latest_seq,
+      has_more_before: page.has_more_before,
       transcript,
       reset_events: false
     };
@@ -27335,6 +27876,102 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
     };
     return textResult(
       `Rewound ${ctx.backend} session ${ctx.sessionId} from ${rewound.lines_before} to ${rewound.lines_after} lines (backup: ${rewound.backup_path}).`,
+      structured
+    );
+  }
+  async appDeleteSession(args) {
+    const jobIdArg = typeof args.job_id === "string" ? args.job_id.trim() : "";
+    const explicitSessionId = typeof args.session_id === "string" ? args.session_id.trim() : "";
+    let targetJob;
+    if (jobIdArg) {
+      targetJob = this.manager.get(jobIdArg);
+      if (!targetJob) throw new Error(`Job not found: ${jobIdArg}`);
+    }
+    if (targetJob && (!isTerminalStatus(targetJob.status) || this.manager.isJobActive(targetJob.job_id))) {
+      throw new Error(
+        `Refusing to delete session: target is active job ${targetJob.job_id} (${targetJob.status}); wait for it to finish or cancel it first.`
+      );
+    }
+    const sessionId = explicitSessionId || targetJob?.session_id || "";
+    let backend = typeof args.backend === "string" ? args.backend.trim() : "";
+    let cliDeleted = false;
+    let deletedPaths = [];
+    if (sessionId) {
+      if (!isValidTranscriptSessionId(sessionId)) {
+        throw new Error("Invalid or unsafe session_id for native transcript deletion.");
+      }
+      this.assertSessionNotActive(sessionId);
+      let ctx = null;
+      try {
+        ctx = this.resolveSessionOperationContext({ ...args, session_id: sessionId });
+      } catch (error) {
+        if (args.delete_cli_files !== false) throw error;
+      }
+      const sessionRecord = this.manager.sessions.get(sessionId);
+      if (ctx) {
+        backend = ctx.backend || backend;
+        const harnessIds = [...new Set([
+          ctx.harnessId,
+          ctx.backend,
+          ctx.job?.harness_id ?? "",
+          targetJob?.harness_id ?? "",
+          sessionRecord?.harness_id ?? "",
+          typeof args.harness === "string" ? args.harness : ""
+        ].filter(Boolean))];
+        await Promise.all(
+          harnessIds.map(
+            (id) => this.manager.sessionPool.evict(id, sessionId).catch(() => void 0)
+          )
+        );
+      }
+      if (args.delete_cli_files !== false) {
+        const env = ctx?.env ?? { ...this.env };
+        const workdir = ctx?.workdir ?? (typeof args.workdir === "string" && args.workdir.trim() ? args.workdir.trim() : targetJob?.worktree ?? targetJob?.workdir ?? null);
+        const deleteBackend = ctx?.backend || backend;
+        if (!deleteBackend) throw new Error("'backend' is required to delete native CLI session files.");
+        const deleted = deleteCliSession(deleteBackend, sessionId, {
+          env,
+          cwd: workdir,
+          workdir
+        });
+        cliDeleted = deleted.cli_deleted;
+        deletedPaths = deleted.deleted_paths;
+        backend = deleted.backend || backend;
+      }
+    } else {
+      backend = backend || targetJob?.backend || "";
+    }
+    const targetJobIds = [];
+    if (sessionId) {
+      for (const candidate of this.manager.jobs.values()) {
+        if (candidate.session_id !== sessionId) continue;
+        if (!isTerminalStatus(candidate.status) || this.manager.isJobActive(candidate.job_id)) continue;
+        targetJobIds.push(candidate.job_id);
+      }
+    } else if (targetJob) {
+      targetJobIds.push(targetJob.job_id);
+    }
+    const removedJobIds = this.manager.deleteJobs(targetJobIds);
+    const liveDir = this.liveSignals?.dir ?? path20.join(this.configStore.dataDir, LIVE_SIGNALS_DIRNAME);
+    for (const removedId of removedJobIds) {
+      try {
+        fs18.rmSync(path20.join(liveDir, `${removedId}.json`), { force: true });
+      } catch {
+      }
+    }
+    if (sessionId) this.manager.sessions.delete(sessionId);
+    const structured = {
+      ok: true,
+      backend,
+      session_id: sessionId || null,
+      removed_job_ids: removedJobIds,
+      cli_deleted: cliDeleted,
+      deleted_paths: deletedPaths
+    };
+    const summaryLabel = sessionId || targetJob?.job_id || "session";
+    return textResult(
+      `Deleted session ${summaryLabel}: removed ${removedJobIds.length} tracked job(s), native_cli_deleted=${cliDeleted}.
+${formatJsonText(structured)}`,
       structured
     );
   }
@@ -28366,6 +29003,10 @@ ${formatJsonText({ new_session_id: newSessionId, job_id: dispatchedJobId })}`,
         case "RewindSession":
         case "app_rewind_session":
           result = await this.appRewindSession(args);
+          break;
+        case "DeleteSession":
+        case "app_delete_session":
+          result = await this.appDeleteSession(args);
           break;
         case "ForkSession":
         case "app_fork_session":

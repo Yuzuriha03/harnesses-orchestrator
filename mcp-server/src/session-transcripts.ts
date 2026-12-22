@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
+import { StringDecoder } from "node:string_decoder";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { atomicWriteFileSync } from "./user-config.ts";
@@ -18,6 +19,7 @@ export type { RewindPoint, StreamEvent, TranscriptCapabilities, TranscriptInfo }
 const requireBuiltin = createRequire(import.meta.url);
 
 export const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
+export const MAX_STREAMED_JSONL_BYTES = 64 * 1024 * 1024;
 const TRANSCRIPT_CACHE_LIMIT = 32;
 const MAX_SCAN_ENTRIES = 20_000;
 
@@ -156,6 +158,18 @@ function assertValidSessionId(value: string): void {
   }
 }
 
+let cachedSqliteSupport: boolean | undefined;
+function hasSqliteSupport(): boolean {
+  if (cachedSqliteSupport !== undefined) return cachedSqliteSupport;
+  try {
+    const mod = requireBuiltin("node:sqlite") as { DatabaseSync?: unknown };
+    cachedSqliteSupport = typeof mod.DatabaseSync === "function";
+  } catch {
+    cachedSqliteSupport = false;
+  }
+  return cachedSqliteSupport;
+}
+
 export function getBackendTranscriptCapabilities(
   backend: string,
 ): TranscriptCapabilities {
@@ -168,20 +182,20 @@ export function getBackendTranscriptCapabilities(
     case "kimi":
     case "droid":
     case "cursor":
-      return { read: true, rewind: true, fork: true };
+      return { read: true, rewind: true, fork: true, delete: true };
     case "codex":
     case "dsh":
-      return { read: true, rewind: true, fork: true };
+      return { read: true, rewind: true, fork: true, delete: true };
     case "opencode":
     case "goose":
-      return { read: true, rewind: true, fork: true };
+      return { read: true, rewind: true, fork: true, delete: true };
     default:
-      return { read: false, rewind: false, fork: false };
+      return { read: false, rewind: false, fork: false, delete: false };
   }
 }
 
 function capsForFile(backend: string, filePath: string, format: TranscriptFormat): TranscriptCapabilities {
-  if (format === "sqlite") return { read: true, rewind: false, fork: false };
+  if (format === "sqlite") return { read: true, rewind: false, fork: false, delete: hasSqliteSupport() };
   const base = getBackendTranscriptCapabilities(backend);
   if (isZstdFile(filePath)) {
     const canZstd = hasZstdRead() && zstdWriteAvailable();
@@ -189,6 +203,7 @@ function capsForFile(backend: string, filePath: string, format: TranscriptFormat
       read: hasZstdRead(),
       rewind: base.rewind && canZstd,
       fork: base.fork && canZstd,
+      delete: base.delete,
     };
   }
   return base;
@@ -581,14 +596,14 @@ export function locateCliTranscript(
         if (isExistingDir(legacyDir) && safeReaddir(legacyDir).some((entry) => entry.isFile() && entry.name.endsWith(".json"))) {
           return makeLocation(backend, sessionId, legacyDir, "opencode-dir", {
             dataDir,
-            capabilities: { read: true, rewind: true, fork: true },
+            capabilities: { read: true, rewind: true, fork: true, delete: true },
           });
         }
         const dbPath = path.join(dataDir, "opencode.db");
         if (isExistingFile(dbPath) && sqliteTranscriptDbUsable(dbPath, "opencode")) {
           return makeLocation(backend, sessionId, dbPath, "sqlite", {
             dataDir,
-            capabilities: { read: true, rewind: false, fork: false },
+            capabilities: { read: true, rewind: false, fork: false, delete: hasSqliteSupport() },
           });
         }
       }
@@ -601,14 +616,14 @@ export function locateCliTranscript(
         if (isExistingFile(legacy)) {
           return makeLocation(backend, sessionId, legacy, "jsonl", {
             dataDir,
-            capabilities: { read: true, rewind: true, fork: true },
+            capabilities: { read: true, rewind: true, fork: true, delete: true },
           });
         }
         const dbPath = path.join(dataDir, "sessions", "sessions.db");
         if (isExistingFile(dbPath) && sqliteTranscriptDbUsable(dbPath, "goose")) {
           return makeLocation(backend, sessionId, dbPath, "sqlite", {
             dataDir,
-            capabilities: { read: true, rewind: false, fork: false },
+            capabilities: { read: true, rewind: false, fork: false, delete: hasSqliteSupport() },
           });
         }
       }
@@ -1573,6 +1588,9 @@ function parseLocationPayload(location: CliTranscriptLocation, maxBytes: number)
       signature: `${location.path}\0${stat?.mtimeMs ?? 0}\0${files}`,
     };
   }
+  if (isPlainJsonlLocation(location)) {
+    return parsePlainJsonlStream(location, maxBytes);
+  }
   const stat = fs.statSync(location.path);
   const raw = readBoundedBuffer(location.path, maxBytes);
   const { text, truncated } = decodeFileBuffer(location.path, raw, maxBytes);
@@ -1622,6 +1640,107 @@ function splitPhysicalLines(text: string): string[] {
   const lines = text.split("\n");
   if (lines[lines.length - 1] === "") lines.pop();
   return lines;
+}
+
+const JSONL_STREAM_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * Streams a plain UTF-8 JSONL file in 64 KB chunks without loading the whole file
+ * into memory. Preserves exact 1-based physical line numbering (including blank
+ * lines) and decodes multi-byte characters split across chunk boundaries cleanly.
+ * Returns the total number of physical lines processed.
+ */
+export function forEachJsonlLineSync(
+  filePath: string,
+  onLine: (line: string, lineNumber: number) => void,
+  maxBytes: number = Number.POSITIVE_INFINITY,
+): number {
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const buffer = Buffer.allocUnsafe(JSONL_STREAM_CHUNK_BYTES);
+    const decoder = new StringDecoder("utf8");
+    const byteLimit = Number.isFinite(maxBytes) ? Math.floor(maxBytes) : Number.POSITIVE_INFINITY;
+    let lineNumber = 0;
+    let pending = "";
+    let fileOffset = 0;
+    let reachedEof = false;
+
+    while (fileOffset < byteLimit) {
+      const readLength = Math.min(buffer.length, byteLimit - fileOffset);
+      const bytesRead = fs.readSync(fd, buffer, 0, readLength, fileOffset);
+      if (bytesRead === 0) {
+        reachedEof = true;
+        break;
+      }
+      fileOffset += bytesRead;
+      pending += decoder.write(buffer.subarray(0, bytesRead));
+      let start = 0;
+      let newlineIndex = pending.indexOf("\n", start);
+      while (newlineIndex !== -1) {
+        lineNumber += 1;
+        const rawLine = pending.slice(start, newlineIndex);
+        onLine(rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine, lineNumber);
+        start = newlineIndex + 1;
+        newlineIndex = pending.indexOf("\n", start);
+      }
+      pending = pending.slice(start);
+    }
+
+    if (reachedEof) {
+      const tail = pending + decoder.end();
+      if (tail.length > 0) {
+        lineNumber += 1;
+        onLine(tail.endsWith("\r") ? tail.slice(0, -1) : tail, lineNumber);
+      }
+    }
+
+    return lineNumber;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function isPlainJsonlLocation(location: CliTranscriptLocation): boolean {
+  return location.format === "jsonl" && !location.compressed && !isZstdFile(location.path);
+}
+
+function parsePlainJsonlStream(location: CliTranscriptLocation, maxBytes: number) {
+  const stat = fs.statSync(location.path);
+  const version = `${stat.mtimeMs}:${stat.size}`;
+  const signature = `${location.path}\0${stat.mtimeMs}\0${stat.size}`;
+  const out = new EventCollector(stat.mtimeMs);
+  const codexState = { turnHasAssistantMessage: false };
+  let nonBlankCount = 0;
+  let firstLineObj: AnyRecord | null = null;
+  const rawLineCount = forEachJsonlLineSync(location.path, (rawLineText, lineNumber) => {
+    if (!rawLineText.trim()) return;
+    nonBlankCount += 1;
+    let obj: AnyRecord | null = null;
+    try {
+      obj = asRecord(JSON.parse(rawLineText));
+    } catch {
+      obj = null;
+    }
+    if (!obj) return;
+    if (lineNumber === 1) firstLineObj = obj;
+    dispatchRecord(location.backend, obj, lineNumber, parseTimestamp(obj, stat.mtimeMs), out, codexState);
+  }, maxBytes);
+
+  if (firstLineObj && Array.isArray((firstLineObj as AnyRecord).messages) && nonBlankCount === 1) {
+    return {
+      parsed: parseMonolithicJson(location.backend, firstLineObj, stat.mtimeMs),
+      version,
+      truncated: stat.size > maxBytes,
+      signature,
+    };
+  }
+
+  return {
+    parsed: { events: out.events, rawLineCount },
+    version,
+    truncated: stat.size > maxBytes,
+    signature,
+  };
 }
 
 function computeReadSummary(events: StreamEvent[], rawLineCount: number): Omit<CliTranscriptReadResult, "backend" | "path" | "version" | "capabilities" | "raw_line_count" | "truncated"> {
@@ -1771,7 +1890,8 @@ export function readCliTranscript(
 ): CliTranscriptReadResult {
   const location = resolveLocationInput(backendOrLocation, sessionIdOrOptions, maybeOptions);
   const opts = (sessionIdOrOptions && typeof sessionIdOrOptions === "object" ? sessionIdOrOptions : maybeOptions) ?? {};
-  const maxBytes = Math.max(1024, opts.maxBytes ?? MAX_TRANSCRIPT_BYTES);
+  const defaultMaxBytes = isPlainJsonlLocation(location) ? MAX_STREAMED_JSONL_BYTES : MAX_TRANSCRIPT_BYTES;
+  const maxBytes = Math.max(1024, opts.maxBytes ?? defaultMaxBytes);
   const stat = safeStat(location.path);
   const statVersion = stat ? `${stat.mtimeMs}:${stat.size}` : null;
   const fastKey = location.format === "sqlite"
@@ -2304,5 +2424,351 @@ export function forkCliSession(
     source_path: location.path,
     lines_copied: location.format === "json" ? afterRead.raw_line_count : expectedCopied,
     transcript: transcriptInfoFromRead(afterRead),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Native session deletion
+// ---------------------------------------------------------------------------
+
+export interface DeleteCliSessionOptions extends TranscriptLocateOptions {
+  backend?: string;
+  session_id?: string;
+  sessionId?: string;
+}
+
+export interface DeleteCliSessionResult {
+  ok: true;
+  backend: string;
+  session_id: string;
+  cli_deleted: boolean;
+  deleted_paths: string[];
+}
+
+function removeFileIfPresent(targetPath: string, out: string[]): void {
+  try {
+    const lst = fs.lstatSync(targetPath);
+    if (lst.isDirectory() && !lst.isSymbolicLink()) return;
+  } catch {
+    return;
+  }
+  fs.rmSync(targetPath, { force: true });
+  if (!out.includes(targetPath)) out.push(targetPath);
+}
+
+/**
+ * Recursively remove a per-session directory ONLY after verifying its basename
+ * explicitly matches an expected session directory name (never a parent
+ * container like `projects/`, `sessions/`, `session-state/`, or `chats/`).
+ */
+function removeSessionDirGuarded(
+  dirPath: string,
+  allowedBasenames: readonly string[],
+  out: string[],
+): boolean {
+  const resolved = path.resolve(dirPath);
+  const base = path.basename(resolved);
+  if (!allowedBasenames.includes(base)) return false;
+  const parent = path.dirname(resolved);
+  if (!parent || parent === resolved) return false;
+  try {
+    const lst = fs.lstatSync(resolved);
+    if (lst.isSymbolicLink()) {
+      fs.unlinkSync(resolved);
+      if (!out.includes(resolved)) out.push(resolved);
+      return true;
+    }
+    if (!lst.isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  fs.rmSync(resolved, { recursive: true, force: true });
+  if (!out.includes(resolved)) out.push(resolved);
+  return true;
+}
+
+interface SqliteWritableDb {
+  exec: (sql: string) => void;
+  prepare: (sql: string) => {
+    run: (...args: unknown[]) => { changes?: number | bigint };
+    all: (...args: unknown[]) => unknown[];
+  };
+  close: () => void;
+}
+
+function openSqliteReadWrite(dbPath: string): SqliteWritableDb | null {
+  try {
+    const mod = requireBuiltin("node:sqlite") as {
+      DatabaseSync?: new (path: string, options?: Record<string, unknown>) => SqliteWritableDb;
+    };
+    if (!mod.DatabaseSync) return null;
+    return new mod.DatabaseSync(dbPath, { readOnly: false });
+  } catch {
+    return null;
+  }
+}
+
+function deleteSqliteSessionRows(backend: string, dbPath: string, sessionId: string): number {
+  const db = openSqliteReadWrite(dbPath);
+  if (!db) {
+    throw new Error(`Cannot open SQLite database for ${backend} session deletion (node:sqlite unavailable): ${dbPath}`);
+  }
+  let totalChanges = 0;
+  try {
+    db.exec("BEGIN");
+    try {
+      const names = tableNames(db);
+      const lower = new Map(names.map((name) => [name.toLowerCase(), name]));
+      const runDelete = (sql: string, params: unknown[]): number => {
+        const res = db.prepare(sql).run(...params);
+        return Number(res?.changes ?? 0);
+      };
+
+      if (backend === "opencode") {
+        const messageTable = lower.get("message") ?? lower.get("messages");
+        const partTable = lower.get("part") ?? lower.get("parts");
+        const sessionTable = lower.get("session") ?? lower.get("sessions");
+
+        const messageCols = messageTable ? tableColumns(db, messageTable) : [];
+        const messageSidCol = findColumn(messageCols, ["session_id", "sessionID", "sessionId"]);
+        const messageIdCol = findColumn(messageCols, ["id", "message_id", "messageID"]);
+
+        if (partTable) {
+          const partCols = tableColumns(db, partTable);
+          const partSidCol = findColumn(partCols, ["session_id", "sessionID", "sessionId"]);
+          const partMessageCol = findColumn(partCols, ["message_id", "messageID"]);
+          if (partMessageCol && messageTable && messageIdCol && messageSidCol) {
+            totalChanges += runDelete(
+              `DELETE FROM ${quoteIdent(partTable)} WHERE ${quoteIdent(partMessageCol)} IN (SELECT ${quoteIdent(messageIdCol)} FROM ${quoteIdent(messageTable)} WHERE ${quoteIdent(messageSidCol)} = ?)`,
+              [sessionId],
+            );
+          }
+          if (partSidCol) {
+            totalChanges += runDelete(
+              `DELETE FROM ${quoteIdent(partTable)} WHERE ${quoteIdent(partSidCol)} = ?`,
+              [sessionId],
+            );
+          }
+        }
+        if (messageTable && messageSidCol) {
+          totalChanges += runDelete(
+            `DELETE FROM ${quoteIdent(messageTable)} WHERE ${quoteIdent(messageSidCol)} = ?`,
+            [sessionId],
+          );
+        }
+        if (sessionTable) {
+          const sessionCols = tableColumns(db, sessionTable);
+          const sessionIdCol = findColumn(sessionCols, ["id", "session_id", "sessionId"]);
+          if (sessionIdCol) {
+            totalChanges += runDelete(
+              `DELETE FROM ${quoteIdent(sessionTable)} WHERE ${quoteIdent(sessionIdCol)} = ?`,
+              [sessionId],
+            );
+          }
+        }
+      } else {
+        // goose sessions.db
+        const messageTable = lower.get("messages") ?? lower.get("message");
+        const sessionTable = lower.get("sessions") ?? lower.get("session");
+        if (messageTable) {
+          const messageCols = tableColumns(db, messageTable);
+          const sidCol = findColumn(messageCols, ["session_id", "sessionId"]);
+          if (sidCol) {
+            totalChanges += runDelete(
+              `DELETE FROM ${quoteIdent(messageTable)} WHERE ${quoteIdent(sidCol)} = ?`,
+              [sessionId],
+            );
+          }
+        }
+        if (sessionTable) {
+          const sessionCols = tableColumns(db, sessionTable);
+          const idCol = findColumn(sessionCols, ["id", "session_id", "sessionId"]);
+          if (idCol) {
+            totalChanges += runDelete(
+              `DELETE FROM ${quoteIdent(sessionTable)} WHERE ${quoteIdent(idCol)} = ?`,
+              [sessionId],
+            );
+          }
+        }
+      }
+
+      db.exec("COMMIT");
+    } catch (error) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback failure
+      }
+      throw error;
+    }
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // ignore close failure
+    }
+  }
+  return totalChanges;
+}
+
+export function deleteCliSession(
+  backendOrOptions: string | (DeleteCliSessionOptions & { backend: string; session_id?: string; sessionId?: string }),
+  sessionIdInput?: string | DeleteCliSessionOptions,
+  optionsInput: DeleteCliSessionOptions = {},
+): DeleteCliSessionResult {
+  let backend: string;
+  let sessionId: string;
+  let options: DeleteCliSessionOptions;
+  if (typeof backendOrOptions === "object" && backendOrOptions !== null) {
+    options = backendOrOptions;
+    backend = options.backend ?? "";
+    sessionId = options.session_id ?? options.sessionId ?? "";
+  } else {
+    backend = typeof backendOrOptions === "string" ? backendOrOptions : "";
+    sessionId = typeof sessionIdInput === "string" ? sessionIdInput : "";
+    options = (typeof sessionIdInput === "object" && sessionIdInput !== null ? sessionIdInput : optionsInput) ?? {};
+  }
+
+  assertValidSessionId(sessionId);
+
+  const location = locateCliTranscript(backend, sessionId, options);
+  if (!location) {
+    return {
+      ok: true,
+      backend,
+      session_id: sessionId,
+      cli_deleted: false,
+      deleted_paths: [],
+    };
+  }
+
+  const deletedPaths: string[] = [];
+  const effectiveBackend = location.backend || backend;
+  const locPath = path.resolve(location.path);
+  const bareSid = dshBareSid(sessionId);
+
+  if (location.format === "sqlite") {
+    const changes = deleteSqliteSessionRows(effectiveBackend, locPath, sessionId);
+    if (changes > 0) deletedPaths.push(locPath);
+    invalidateTranscriptCache(locPath);
+    return {
+      ok: true,
+      backend: effectiveBackend,
+      session_id: sessionId,
+      cli_deleted: deletedPaths.length > 0,
+      deleted_paths: deletedPaths,
+    };
+  }
+
+  switch (effectiveBackend) {
+    case "claude": {
+      removeFileIfPresent(locPath, deletedPaths);
+      removeSessionDirGuarded(path.join(path.dirname(locPath), sessionId), [sessionId], deletedPaths);
+      break;
+    }
+    case "codex": {
+      let stem = locPath;
+      if (stem.endsWith(".jsonl.zst")) stem = stem.slice(0, -".jsonl.zst".length);
+      else if (stem.endsWith(".jsonl")) stem = stem.slice(0, -".jsonl".length);
+      removeFileIfPresent(`${stem}.jsonl`, deletedPaths);
+      removeFileIfPresent(`${stem}.jsonl.zst`, deletedPaths);
+      removeFileIfPresent(locPath, deletedPaths);
+      break;
+    }
+    case "pi": {
+      removeFileIfPresent(locPath, deletedPaths);
+      break;
+    }
+    case "dsh": {
+      const dir = path.dirname(locPath);
+      const parentName = path.basename(dir);
+      if (parentName === sessionId || parentName === `session-${bareSid}`) {
+        removeSessionDirGuarded(dir, [sessionId, `session-${bareSid}`], deletedPaths);
+      } else {
+        removeFileIfPresent(locPath, deletedPaths);
+      }
+      break;
+    }
+    case "copilot": {
+      const dir = path.dirname(locPath);
+      if (path.basename(locPath) === "events.jsonl" && path.basename(dir) === sessionId) {
+        removeSessionDirGuarded(dir, [sessionId], deletedPaths);
+      } else {
+        removeFileIfPresent(locPath, deletedPaths);
+      }
+      break;
+    }
+    case "gemini":
+    case "qwen": {
+      removeFileIfPresent(locPath, deletedPaths);
+      break;
+    }
+    case "kimi": {
+      let cursor = path.dirname(locPath);
+      for (let depth = 0; depth < 5 && path.basename(cursor) !== sessionId; depth += 1) {
+        const parent = path.dirname(cursor);
+        if (parent === cursor) break;
+        cursor = parent;
+      }
+      if (path.basename(cursor) === sessionId && removeSessionDirGuarded(cursor, [sessionId], deletedPaths)) {
+        // Removed whole per-session directory.
+      } else {
+        removeFileIfPresent(locPath, deletedPaths);
+      }
+      break;
+    }
+    case "droid": {
+      removeFileIfPresent(locPath, deletedPaths);
+      removeFileIfPresent(path.join(path.dirname(locPath), `${sessionId}.settings.json`), deletedPaths);
+      break;
+    }
+    case "cursor": {
+      const dir = path.dirname(locPath);
+      if (path.basename(dir) === sessionId && path.basename(path.dirname(dir)) === "agent-transcripts") {
+        removeSessionDirGuarded(dir, [sessionId], deletedPaths);
+      } else if (path.basename(locPath) === `${sessionId}.jsonl` && path.basename(dir) === "agent-transcripts") {
+        removeFileIfPresent(locPath, deletedPaths);
+        removeSessionDirGuarded(path.join(dir, sessionId), [sessionId], deletedPaths);
+      } else {
+        removeFileIfPresent(locPath, deletedPaths);
+      }
+      break;
+    }
+    case "opencode": {
+      if (location.format === "opencode-dir") {
+        const dir = locPath;
+        removeSessionDirGuarded(dir, [sessionId], deletedPaths);
+        // Also remove matching storage/session/*/<sid>.json metadata files.
+        const storageDir = path.dirname(path.dirname(dir));
+        const sessionStorageRoot = path.join(storageDir, "session");
+        const sessionContainers = [sessionStorageRoot, ...listImmediateSubdirs(sessionStorageRoot)];
+        for (const container of sessionContainers) {
+          removeFileIfPresent(path.join(container, `${sessionId}.json`), deletedPaths);
+        }
+      } else {
+        removeFileIfPresent(locPath, deletedPaths);
+      }
+      break;
+    }
+    case "goose": {
+      removeFileIfPresent(locPath, deletedPaths);
+      break;
+    }
+    default: {
+      // Unknown/unmanaged backends only remove the single located transcript file.
+      if (location.capabilities.delete) removeFileIfPresent(locPath, deletedPaths);
+      break;
+    }
+  }
+
+  invalidateTranscriptCache(location.path);
+  for (const p of deletedPaths) invalidateTranscriptCache(p);
+
+  return {
+    ok: true,
+    backend: effectiveBackend,
+    session_id: sessionId,
+    cli_deleted: deletedPaths.length > 0,
+    deleted_paths: deletedPaths,
   };
 }
