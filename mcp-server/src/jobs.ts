@@ -578,14 +578,21 @@ export class Job implements StreamSink {
   }
 
   historySnapshot(
-    options: { persistThinking?: boolean } = {},
+    options: {
+      persistThinking?: boolean;
+      omitEvents?: boolean;
+      transcriptSource?: "cli" | "plugin";
+    } = {},
   ): JobSnapshot {
     const persistThinking = options.persistThinking === true;
-    const snapshotEvents = persistThinking
-      ? this.events.map((event) => ({ ...event }))
-      : this.events
-          .filter((event) => event.kind !== "thinking")
-          .map((event) => ({ ...event }));
+    const omitEvents = options.omitEvents === true;
+    const snapshotEvents = omitEvents
+      ? undefined
+      : persistThinking
+        ? this.events.map((event) => ({ ...event }))
+        : this.events
+            .filter((event) => event.kind !== "thinking")
+            .map((event) => ({ ...event }));
     return {
       job_id: this.job_id,
       label: this.label,
@@ -608,6 +615,11 @@ export class Job implements StreamSink {
       final_output: this.final_output,
       error: this.error,
       events: snapshotEvents,
+      ...(options.transcriptSource !== undefined
+        ? { transcript_source: options.transcriptSource }
+        : omitEvents
+          ? { transcript_source: "cli" as const }
+          : {}),
       pending_followups: this.pendingFollowups.length,
       steered_to_job_id: this.steered_to_job_id,
       steered_from_job_id: this.steered_from_job_id,
@@ -725,6 +737,7 @@ export interface JobManagerOptions {
   maxHistoryJobs?: number;
   onJobTerminal?: (job: Job) => void;
   onJobStateChange?: (job: Job) => void;
+  hasCliTranscript?: (job: Job) => boolean;
 }
 
 export interface CreateJobParams {
@@ -819,6 +832,7 @@ export class JobManager {
   readonly maxStoredJobs: number;
   history: HistoryStore | undefined;
   readonly maxHistoryJobs: number;
+  hasCliTranscript?: (job: Job) => boolean;
 
   private readonly now: () => number;
   private readonly env: NodeJS.ProcessEnv;
@@ -851,6 +865,11 @@ export class JobManager {
     this.maxHistoryJobs = Math.max(1, options.maxHistoryJobs ?? MAX_HISTORY_JOBS);
     this.onJobTerminal = options.onJobTerminal;
     this.onJobStateChange = options.onJobStateChange;
+    this.hasCliTranscript = options.hasCliTranscript;
+  }
+
+  setHasCliTranscriptProvider(fn?: (job: Job) => boolean): void {
+    this.hasCliTranscript = fn;
   }
 
   setJobTerminalHandler(fn: ((job: Job) => void) | undefined): void {
@@ -1286,12 +1305,23 @@ export class JobManager {
         return bFinished - aFinished;
       })
       .slice(0, this.maxHistoryJobs)
-      .map((job) =>
-        redactSnapshotSecrets(
-          job.historySnapshot({ persistThinking }),
+      .map((job) => {
+        const omitEvents =
+          isTerminalStatus(job.status) &&
+          Boolean(job.session_id && job.session_id.trim()) &&
+          this.hasCliTranscript?.(job) === true;
+        return redactSnapshotSecrets(
+          job.historySnapshot({
+            persistThinking,
+            ...(omitEvents
+              ? { omitEvents: true, transcriptSource: "cli" as const }
+              : isTerminalStatus(job.status)
+                ? { transcriptSource: "plugin" as const }
+                : {}),
+          }),
           secrets,
-        ),
-      )
+        );
+      })
       .slice(0, Math.max(1, limit));
   }
 

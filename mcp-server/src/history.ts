@@ -70,6 +70,7 @@ export interface JobSnapshot {
   transport?: TransportMode | null;
   steered_live_count?: number;
   checkpoint?: boolean;
+  transcript_source?: "cli" | "plugin";
 }
 
 export function truncateHistoryText(

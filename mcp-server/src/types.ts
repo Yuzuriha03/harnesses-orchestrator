@@ -102,6 +102,32 @@ export interface StreamEvent {
   kind: EventKind;
   title: string;
   text: string;
+  raw_line?: number;
+}
+
+export interface TranscriptCapabilities {
+  read: boolean;
+  rewind: boolean;
+  fork: boolean;
+}
+
+export interface RewindPoint {
+  seq: number;
+  raw_line: number;
+  ts_ms: number;
+  kind: string;
+  label: string;
+}
+
+export interface TranscriptInfo {
+  source: "cli" | "plugin";
+  path: string | null;
+  version: string | null;
+  capabilities: TranscriptCapabilities;
+  raw_line_count: number;
+  has_trailing_error: boolean;
+  first_trailing_error_line: number | null;
+  rewind_points: RewindPoint[];
 }
 
 export interface FallbackCandidate {

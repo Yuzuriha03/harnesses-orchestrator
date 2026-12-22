@@ -53,13 +53,25 @@ import { SAFE_GIT_CONFIG_ARGS } from "./worktree.ts";
 import { computeUsageAnalytics } from "./usage-analytics.ts";
 import { discoverModels, type ModelDiscoveryResult } from "./model-discovery.ts";
 import type {
+  Backend,
   JobSummary,
   JsonRpcResponse,
   PreparedRun,
   SandboxMode,
   SteerMode,
   ToolResult,
+  TranscriptInfo,
 } from "./types.ts";
+import {
+  forkCliSession,
+  getBackendTranscriptCapabilities,
+  locateCliTranscript,
+  readCliTranscript,
+  rewindCliSession,
+  transcriptInfoFromRead,
+  type CliTranscriptLocation,
+  type CliTranscriptReadResult,
+} from "./session-transcripts.ts";
 import { compareEffort, VALID_REASONING_EFFORTS } from "./effort.ts";
 import type { ToolDefinition } from "./tool-definitions.ts";
 
@@ -674,6 +686,15 @@ export class OrchestratorServer {
         this.manager.loadHistory(historyStore.load());
       }
     }
+    this.manager.setHasCliTranscriptProvider((job) => {
+      if (!job.session_id || !isTerminalStatus(job.status)) return false;
+      try {
+        const location = this.locateJobCliTranscript(job);
+        return Boolean(location && location.capabilities.read);
+      } catch {
+        return false;
+      }
+    });
     this.manager.setJobTerminalHandler((job) => this.handleJobTerminal(job));
     this.manager.setJobStateChangeHandler((job) => {
       this.liveSignals?.writeJob(job);
@@ -744,6 +765,22 @@ export class OrchestratorServer {
       this.syncSemaphore(config.maxWorkers);
     }
     return config;
+  }
+
+  private configuredSecretValues(): string[] {
+    return this.collectActiveSecrets();
+  }
+
+  private locateJobCliTranscript(job: Job): CliTranscriptLocation | null {
+    if (!job.session_id) return null;
+    const config = this.currentConfig();
+    const harnessEnv = config.harnesses[job.harness_id]?.env ?? {};
+    const env = { ...this.env, ...harnessEnv };
+    return locateCliTranscript(job.backend, job.session_id, {
+      env,
+      cwd: job.worktree ?? job.workdir,
+      workdir: job.workdir,
+    });
   }
 
   private requestKey(id: string | number | null): string {
@@ -2629,7 +2666,10 @@ export class OrchestratorServer {
           redactedSummary[key] = redactTextSecrets(value, secrets);
         }
       }
-      const recent = job.events.slice(-tailEvents).map((event) => ({
+      const liveTail = isTerminalStatus(job.status)
+        ? this.resolveLiveJobTranscript(job)?.events
+        : undefined;
+      const recent = (liveTail ?? job.events).slice(-tailEvents).map((event) => ({
         seq: event.seq,
         ts_ms: event.ts_ms,
         kind: event.kind,
@@ -2638,6 +2678,7 @@ export class OrchestratorServer {
           redactTextSecrets(event.text ?? "", secrets),
           400,
         ),
+        ...(event.raw_line !== undefined ? { raw_line: event.raw_line } : {}),
       }));
       return {
         ...redactedSummary,
@@ -2758,6 +2799,35 @@ export class OrchestratorServer {
     return textResult(lines.join("\n"), structured);
   }
 
+  private resolveLiveJobTranscript(job: Job): CliTranscriptReadResult | null {
+    if (!isTerminalStatus(job.status)) return null;
+    if (!job.session_id || !job.session_id.trim()) return null;
+    try {
+      const location = this.locateJobCliTranscript(job);
+      if (!location || !location.capabilities.read) return null;
+      const read = readCliTranscript(location, {
+        env: { ...this.env, ...(this.currentConfig().harnesses[job.harness_id]?.env ?? {}) },
+        cwd: job.worktree ?? job.workdir,
+      });
+      return redactValueSecrets(read, this.configuredSecretValues());
+    } catch {
+      return null;
+    }
+  }
+
+  private pluginTranscriptInfo(job: Job): TranscriptInfo {
+    return {
+      source: "plugin",
+      path: null,
+      version: null,
+      capabilities: getBackendTranscriptCapabilities(job.backend),
+      raw_line_count: 0,
+      has_trailing_error: false,
+      first_trailing_error_line: null,
+      rewind_points: [],
+    };
+  }
+
   private appGetJob(args: Record<string, unknown>): ToolResult {
     const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
     if (!jobId) return errorResult("'job_id' is required.");
@@ -2765,14 +2835,317 @@ export class OrchestratorServer {
     if (!job) return errorResult(`Job not found: ${jobId}`);
 
     const sinceSeq =
-      typeof args.since_seq === "number" ? args.since_seq : 0;
+      typeof args.since_seq === "number" && Number.isFinite(args.since_seq)
+        ? Math.max(0, args.since_seq)
+        : 0;
+    const live = this.resolveLiveJobTranscript(job);
+    if (live) {
+      const resetEvents =
+        typeof args.known_version === "string" &&
+        args.known_version !== live.version;
+      const effectiveSince = resetEvents ? 0 : sinceSeq;
+      const events = live.events.filter((event) => event.seq > effectiveSince);
+      const detail = job.detail() as unknown as Record<string, unknown>;
+      detail.event_count = live.events.length;
+      if (live.final_output !== null || !live.has_trailing_error) {
+        detail.final_output = live.final_output;
+      }
+      if (live.last_activity) detail.last_activity = live.last_activity;
+      detail.error = live.has_trailing_error
+        ? live.last_error
+        : job.status === "error" && !live.has_trailing_error
+          ? null
+          : job.error;
+      const transcript = transcriptInfoFromRead(live);
+      const structured: Record<string, unknown> = {
+        job: detail,
+        events: events as unknown as unknown[],
+        next_seq: live.events.length,
+        transcript: transcript as unknown as Record<string, unknown>,
+        reset_events: resetEvents,
+      };
+      return textResult(formatJsonText(structured), structured);
+    }
+
     const events = job.events.filter((event) => event.seq > sinceSeq);
-    const structured = {
+    const transcript = this.pluginTranscriptInfo(job);
+    const structured: Record<string, unknown> = {
       job: job.detail() as unknown as Record<string, unknown>,
       events: events as unknown as unknown[],
       next_seq: job.lastSeq,
+      transcript: transcript as unknown as Record<string, unknown>,
+      reset_events: false,
     };
     return textResult(formatJsonText(structured), structured);
+  }
+
+  private resolveSessionOperationContext(args: Record<string, unknown>): {
+    sessionId: string;
+    backend: string;
+    harnessId: string;
+    job: Job | undefined;
+    env: NodeJS.ProcessEnv;
+    workdir: string | null;
+  } {
+    const config = this.currentConfig();
+    const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
+    let job = jobId ? this.manager.get(jobId) : undefined;
+    if (jobId && !job) throw new Error(`Job not found: ${jobId}`);
+
+    const explicitSessionId = typeof args.session_id === "string" ? args.session_id.trim() : "";
+    const sessionId = explicitSessionId || job?.session_id || "";
+    if (!sessionId) throw new Error("Provide 'job_id' (with a session) or a non-empty 'session_id'.");
+
+    const harnessArg = typeof args.harness === "string" && args.harness.trim() ? args.harness.trim() : "";
+    const backendArg = typeof args.backend === "string" && args.backend.trim() ? args.backend.trim() : "";
+    if (!job && explicitSessionId) {
+      const candidates = [...this.manager.jobs.values()]
+        .filter((candidate) => candidate.session_id === explicitSessionId)
+        .sort((a, b) => b.started_at_ms - a.started_at_ms);
+      job = candidates.find((candidate) =>
+        (!harnessArg || candidate.harness_id === harnessArg) &&
+        (!backendArg || candidate.backend === backendArg || candidate.harness_id === backendArg),
+      ) ?? candidates[0];
+    }
+
+    const sessionRecord = this.manager.sessions.get(sessionId);
+    const harnessId = harnessArg || job?.harness_id || sessionRecord?.harness_id || backendArg || sessionRecord?.backend || "";
+    const harnessCfg = harnessId ? config.harnesses[harnessId] : undefined;
+    const explicitBackendHarnessCfg = backendArg ? config.harnesses[backendArg] : undefined;
+    const backend =
+      backendArg && !explicitBackendHarnessCfg
+        ? backendArg
+        : explicitBackendHarnessCfg?.type ||
+          harnessCfg?.type ||
+          job?.backend ||
+          sessionRecord?.backend ||
+          "";
+    if (!backend) throw new Error("'backend' (or a tracked job_id/session_id with routing) is required.");
+    const effectiveHarnessId = harnessCfg ? harnessId : (job?.harness_id || harnessCfg?.id || backend);
+    const env = {
+      ...this.env,
+      ...(harnessCfg?.env ?? {}),
+      ...(config.harnesses[effectiveHarnessId]?.env ?? {}),
+    };
+    const explicitWorkdir = typeof args.workdir === "string" && args.workdir.trim() ? args.workdir.trim() : null;
+    return {
+      sessionId,
+      backend,
+      harnessId: effectiveHarnessId,
+      job,
+      env,
+      workdir: explicitWorkdir ?? job?.worktree ?? job?.workdir ?? null,
+    };
+  }
+
+  private assertSessionNotActive(sessionId: string): void {
+    for (const candidate of this.manager.jobs.values()) {
+      const active = !isTerminalStatus(candidate.status) || this.manager.isJobActive(candidate.job_id);
+      if (
+        active &&
+        (candidate.session_id === sessionId || candidate.intendedResumeSessionId === sessionId)
+      ) {
+        throw new Error(
+          `Session ${sessionId} is in use by active job ${candidate.job_id} (${candidate.status}); wait for it to finish or cancel it first.`,
+        );
+      }
+    }
+  }
+
+  private async appRewindSession(args: Record<string, unknown>): Promise<ToolResult> {
+    const ctx = this.resolveSessionOperationContext(args);
+    this.assertSessionNotActive(ctx.sessionId);
+
+    const harnessIds = [...new Set([
+      ctx.harnessId,
+      ctx.backend,
+      ctx.job?.harness_id ?? "",
+      typeof args.harness === "string" ? args.harness : "",
+    ].filter(Boolean))];
+    await Promise.all(
+      harnessIds.map((id) =>
+        this.manager.sessionPool.evict(id, ctx.sessionId).catch(() => undefined),
+      ),
+    );
+
+    const mode = typeof args.mode === "string" ? args.mode as "before_error" | "to_line" | "to_seq" | "drop_last_turns" : undefined;
+    const rewound = rewindCliSession(ctx.backend, ctx.sessionId, {
+      env: ctx.env,
+      cwd: ctx.workdir,
+      workdir: ctx.workdir,
+      ...(mode ? { mode } : {}),
+      ...(typeof args.to_line === "number" ? { to_line: args.to_line } : {}),
+      ...(typeof args.to_seq === "number" ? { to_seq: args.to_seq } : {}),
+      ...(typeof args.drop_turns === "number" ? { drop_turns: args.drop_turns } : {}),
+      backupDir: path.join(this.configStore.dataDir, "session-backups"),
+    });
+
+    for (const candidate of this.manager.jobs.values()) {
+      if (candidate.session_id !== ctx.sessionId) continue;
+      if (!isTerminalStatus(candidate.status)) continue;
+      candidate.error = rewound.has_trailing_error ? rewound.last_error : null;
+      if (rewound.final_output !== null || !rewound.has_trailing_error) {
+        candidate.final_output = rewound.final_output;
+      }
+      if (rewound.last_activity) candidate.last_activity = rewound.last_activity;
+    }
+    this.manager.persistHistorySoon();
+    this.manager.flushHistory();
+
+    const structured: Record<string, unknown> = {
+      ...rewound,
+      job_id: ctx.job?.job_id ?? null,
+    };
+    return textResult(
+      `Rewound ${ctx.backend} session ${ctx.sessionId} from ${rewound.lines_before} to ${rewound.lines_after} lines (backup: ${rewound.backup_path}).`,
+      structured,
+    );
+  }
+
+  private async appForkSession(
+    args: Record<string, unknown>,
+    isAppTool: boolean,
+    inflight?: InflightRequest,
+  ): Promise<ToolResult> {
+    const ctx = this.resolveSessionOperationContext(args);
+    const forked = forkCliSession(ctx.backend, ctx.sessionId, {
+      env: ctx.env,
+      cwd: ctx.workdir,
+      workdir: ctx.workdir,
+      ...(typeof args.before_error === "boolean" ? { before_error: args.before_error } : {}),
+      ...(typeof args.to_line === "number" ? { to_line: args.to_line } : {}),
+      ...(typeof args.to_seq === "number" ? { to_seq: args.to_seq } : {}),
+    });
+
+    const newSessionId = forked.new_session_id;
+    const config = this.currentConfig();
+    const sessionRecord = this.manager.sessions.get(ctx.sessionId);
+    const source = ctx.job;
+    const backend = (source?.backend ?? (ctx.backend as Backend)) as Backend;
+    const harnessId = source?.harness_id || ctx.harnessId || backend;
+    const defaultModel = config.models.find((profile) => profile.harness === harnessId)?.model ?? "";
+    const model = source?.model || sessionRecord?.model || defaultModel;
+    const sandbox = source?.originSandbox ?? sessionRecord?.sandbox ?? undefined;
+
+    this.manager.sessions.set(newSessionId, {
+      backend,
+      model,
+      harness_id: harnessId,
+      reasoning_effort: source?.reasoning_effort ?? sessionRecord?.reasoning_effort ?? null,
+      sandbox,
+      role: source?.role ?? sessionRecord?.role ?? null,
+      worktree: source?.worktree ?? sessionRecord?.worktree ?? null,
+      origin_worktree: source?.originWorktreeFlag ?? sessionRecord?.origin_worktree,
+      agent_name: source?.agent_name ?? sessionRecord?.agent_name ?? null,
+      conversation_id: source?.conversation_id ?? sessionRecord?.conversation_id ?? null,
+      conversation_title: source?.conversation_title ?? sessionRecord?.conversation_title ?? null,
+    });
+
+    const label =
+      typeof args.label === "string" && args.label.trim()
+        ? args.label.trim()
+        : source?.label
+          ? `${source.label} (Fork)`
+          : "Forked session";
+
+    const prompt = typeof args.prompt === "string" && args.prompt.trim() ? args.prompt.trim() : null;
+    if (prompt) {
+      const resumeArgs: Record<string, unknown> = {
+        prompt,
+        session_id: newSessionId,
+        harness: harnessId,
+        label,
+      };
+      if (model) resumeArgs.model = model;
+      if (sandbox) resumeArgs.sandbox = sandbox;
+      if (ctx.workdir) resumeArgs.workdir = ctx.workdir;
+      if (source?.reasoning_effort) resumeArgs.reasoning_effort = source.reasoning_effort;
+      if (source?.conversation_id) resumeArgs.conversation_id = source.conversation_id;
+      if (source?.conversation_title) resumeArgs.conversation_title = source.conversation_title;
+
+      const runResult = !isAppTool && args.async === false
+        ? await this.resumeJobSync(resumeArgs, inflight)
+        : this.startResumeAsync(resumeArgs, inflight);
+      const dispatchedJobId = typeof runResult.structuredContent?.job_id === "string"
+        ? runResult.structuredContent.job_id
+        : this.findLatestJobForSession(newSessionId)?.job_id ?? null;
+      const structured: Record<string, unknown> = {
+        ...(runResult.structuredContent ?? {}),
+        ok: true,
+        backend: forked.backend,
+        source_session_id: forked.source_session_id,
+        new_session_id: newSessionId,
+        path: forked.path,
+        source_path: forked.source_path,
+        lines_copied: forked.lines_copied,
+        transcript: forked.transcript,
+        job_id: dispatchedJobId,
+        forked_job_id: dispatchedJobId,
+      };
+      return textResult(
+        `Forked session ${ctx.sessionId} -> ${newSessionId}${dispatchedJobId ? ` (job ${dispatchedJobId})` : ""}.\n${formatJsonText({ new_session_id: newSessionId, job_id: dispatchedJobId })}`,
+        structured,
+      );
+    }
+
+    const placeholder = this.manager.createJob(
+      {
+        prompt: label,
+        label,
+        backend,
+        harness_id: harnessId,
+        model,
+        reasoning_effort: source?.reasoning_effort ?? sessionRecord?.reasoning_effort ?? null,
+        workdir: source?.workdir ?? ctx.workdir,
+        worktree: source?.worktree ?? null,
+        originSandbox: sandbox,
+        effectiveSandbox: source?.effectiveSandbox ?? sandbox,
+        originWorktreeFlag: source?.originWorktreeFlag ?? false,
+        intendedResumeSessionId: newSessionId,
+        conversation_id: source?.conversation_id ?? sessionRecord?.conversation_id ?? null,
+        conversation_title: source?.conversation_title ?? sessionRecord?.conversation_title ?? null,
+        role: source?.role ?? sessionRecord?.role ?? null,
+        agent_name: source?.agent_name ?? sessionRecord?.agent_name ?? null,
+      },
+      source ? { protectJobIds: [source.job_id] } : undefined,
+    );
+    placeholder.steered_from_job_id = source?.job_id ?? null;
+    placeholder.setSessionId(newSessionId);
+    placeholder.status = "done";
+    placeholder.finished_at_ms = Date.now();
+    placeholder.resolveDone();
+    this.manager.sessions.set(newSessionId, {
+      backend,
+      model,
+      harness_id: harnessId,
+      reasoning_effort: placeholder.reasoning_effort,
+      sandbox,
+      role: placeholder.role,
+      worktree: placeholder.worktree,
+      origin_worktree: placeholder.originWorktreeFlag,
+      agent_name: placeholder.agent_name,
+      conversation_id: placeholder.conversation_id,
+      conversation_title: placeholder.conversation_title,
+    });
+    this.manager.persistHistorySoon();
+
+    const structured: Record<string, unknown> = {
+      ok: true,
+      backend: forked.backend,
+      source_session_id: forked.source_session_id,
+      new_session_id: newSessionId,
+      path: forked.path,
+      source_path: forked.source_path,
+      lines_copied: forked.lines_copied,
+      transcript: forked.transcript,
+      job_id: placeholder.job_id,
+      forked_job_id: placeholder.job_id,
+      job: placeholder.summary() as unknown as Record<string, unknown>,
+    };
+    return textResult(
+      `Forked session ${ctx.sessionId} -> ${newSessionId} (${placeholder.job_id}).`,
+      structured,
+    );
   }
 
   private appCancelJob(args: Record<string, unknown>): ToolResult {
@@ -3888,6 +4261,18 @@ export class OrchestratorServer {
           break;
         case "app_get_job":
           result = this.appGetJob(args);
+          break;
+        case "RewindSession":
+        case "app_rewind_session":
+          result = await this.appRewindSession(args);
+          break;
+        case "ForkSession":
+        case "app_fork_session":
+          result = await this.appForkSession(
+            args,
+            name === "app_fork_session",
+            inflight,
+          );
           break;
         case "app_cancel_job":
           result = this.appCancelJob(args);

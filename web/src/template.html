@@ -37,6 +37,8 @@
             <summary class="ghost-btn compact-btn menu-trigger" aria-label="More actions" title="More actions">⋮</summary>
             <div class="menu-popover" role="menu">
               <button type="button" id="copy-session-btn" class="menu-item mono" role="menuitem" hidden>Copy Session ID</button>
+              <button type="button" id="rewind-session-btn" class="menu-item" role="menuitem" hidden>Rewind Session…</button>
+              <button type="button" id="fork-session-btn" class="menu-item" role="menuitem" hidden>Fork Session…</button>
               <button type="button" id="export-md-btn" class="menu-item" role="menuitem">Export Markdown</button>
               <button type="button" id="send-chat-btn" class="menu-item" role="menuitem" hidden>Send to Chat</button>
             </div>
@@ -131,10 +133,48 @@
                         </div>
                       </div>
 
-                      <!-- Optional status warning banners (only when idle >= 60s or fallback triggered) -->
+                      <!-- Optional status warning banners (only when idle >= 60s, fallback, or CLI rewindable error) -->
                       <div id="detail-alerts" class="detail-alerts" hidden>
                         <span id="detail-idle" class="inline-pill warn mono" hidden></span>
                         <span id="detail-fallback" class="inline-pill info mono" hidden></span>
+                        <button type="button" id="detail-rewind-error-btn" class="inline-pill inline-pill-btn warn mono" hidden>Rewind before error</button>
+                      </div>
+
+                      <!-- Compact inline Rewind / Fork session drawer -->
+                      <div id="session-ops-panel" class="session-ops-panel" hidden>
+                        <div class="session-ops-head">
+                          <span id="session-ops-title" class="session-ops-title">Rewind Session</span>
+                          <button type="button" id="session-ops-close" class="ghost-btn compact-btn" aria-label="Close">×</button>
+                        </div>
+                        <div class="session-ops-body">
+                          <label class="session-ops-field">
+                            <span id="session-ops-target-label">Target</span>
+                            <select id="session-ops-target"></select>
+                          </label>
+                          <label id="session-ops-line-wrap" class="session-ops-field" hidden>
+                            <span>Line # (1-based)</span>
+                            <input id="session-ops-line" type="number" min="1" step="1" />
+                          </label>
+                          <label id="session-ops-turns-wrap" class="session-ops-field" hidden>
+                            <span>Drop turns</span>
+                            <input id="session-ops-turns" type="number" min="1" step="1" value="1" />
+                          </label>
+                          <label id="session-ops-label-wrap" class="session-ops-field" hidden>
+                            <span>Fork label (optional)</span>
+                            <input id="session-ops-label" type="text" placeholder="e.g. Retry without bash loop" />
+                          </label>
+                          <label id="session-ops-prompt-wrap" class="session-ops-field" hidden>
+                            <span>Follow-up prompt (optional — leave blank to fork only)</span>
+                            <textarea id="session-ops-prompt" rows="2" placeholder="Optional prompt to run immediately on the forked session…"></textarea>
+                          </label>
+                        </div>
+                        <div class="session-ops-foot">
+                          <span id="session-ops-hint" class="session-ops-hint"></span>
+                          <div class="session-ops-actions">
+                            <button type="button" id="session-ops-cancel" class="ghost-btn compact-btn">Cancel</button>
+                            <button type="button" id="session-ops-submit" class="primary-btn compact-btn">Apply</button>
+                          </div>
+                        </div>
                       </div>
 
                       <!-- AGY 3-level collapsed work progress + borderless Assistant prose -->

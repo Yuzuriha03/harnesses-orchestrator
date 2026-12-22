@@ -218,6 +218,105 @@ const WORKER_STEER_SCHEMA: Record<string, unknown> = {
   required: ["job_id"],
 };
 
+const REWIND_SESSION_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  properties: {
+    job_id: {
+      type: "string",
+      description: "Tracked job id whose native CLI session should be rewound (alternative to session_id).",
+    },
+    session_id: {
+      type: "string",
+      description: "Native CLI session id to rewind (alternative to job_id).",
+    },
+    backend: {
+      type: "string",
+      description: "Native CLI backend type (claude, codex, pi, dsh, etc.). Inferred from the tracked job when omitted.",
+    },
+    harness: {
+      type: "string",
+      description: "Harness id override used to resolve backend and harness environment overrides.",
+    },
+    workdir: {
+      type: "string",
+      description: "Original working directory used to locate project-scoped session transcripts.",
+    },
+    mode: {
+      type: "string",
+      enum: ["before_error", "to_line", "to_seq", "drop_last_turns"],
+      description: "Rewind mode. Defaults to before_error when the transcript ends in an error, otherwise drop_last_turns.",
+    },
+    to_line: {
+      type: "integer",
+      minimum: 1,
+      description: "For mode='to_line', keep native lines 1..to_line (inclusive).",
+    },
+    to_seq: {
+      type: "integer",
+      minimum: 1,
+      description: "For mode='to_seq', keep lines through the native line containing StreamEvent.seq.",
+    },
+    drop_turns: {
+      type: "integer",
+      minimum: 1,
+      description: "For mode='drop_last_turns', number of trailing user turns to drop (default 1).",
+    },
+  },
+};
+
+const FORK_SESSION_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  properties: {
+    job_id: {
+      type: "string",
+      description: "Tracked job id whose native CLI session should be forked (alternative to session_id).",
+    },
+    session_id: {
+      type: "string",
+      description: "Native CLI session id to fork (alternative to job_id).",
+    },
+    backend: {
+      type: "string",
+      description: "Native CLI backend type. Inferred from the tracked job or session routing when omitted.",
+    },
+    harness: {
+      type: "string",
+      description: "Harness id override used to resolve backend and harness environment overrides.",
+    },
+    workdir: {
+      type: "string",
+      description: "Original working directory used to locate project-scoped session transcripts.",
+    },
+    before_error: {
+      type: "boolean",
+      default: false,
+      description: "When true, fork only the clean history strictly before the trailing error block.",
+    },
+    to_line: {
+      type: "integer",
+      minimum: 1,
+      description: "Fork only native lines 1..to_line.",
+    },
+    to_seq: {
+      type: "integer",
+      minimum: 1,
+      description: "Fork only history through StreamEvent.seq.",
+    },
+    prompt: {
+      type: "string",
+      description: "Optional follow-up prompt to immediately run on the forked session.",
+    },
+    async: {
+      type: "boolean",
+      description: "Run the optional prompt asynchronously (default true). When false, run synchronously and return the completed job.",
+    },
+    label: {
+      type: "string",
+      description: "Optional label for the forked session/job.",
+    },
+  },
+};
+
 export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "RunTask",
@@ -438,6 +537,36 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     _meta: WORKER_CARD_META,
   },
   {
+    name: "RewindSession",
+    title: "Rewind session",
+    annotations: {
+      title: "Rewind session",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    description:
+      "Truncate a native CLI session transcript (before a trailing error, to a line/event, or by dropping trailing user turns) with an automatic .bak backup before mutation. Refuses sessions with active jobs and evicts warm pooled sessions first. Supports Claude, Codex, Pi, DeepSeek Harness, Copilot, Gemini, Qwen, Kimi, Droid, Cursor, OpenCode (legacy JSON), and Goose (legacy JSONL).",
+    inputSchema: REWIND_SESSION_SCHEMA,
+    _meta: WORKER_CARD_META,
+  },
+  {
+    name: "ForkSession",
+    title: "Fork session",
+    annotations: {
+      title: "Fork session",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    description:
+      "Clone a native CLI session transcript into a brand-new session ID (optionally truncated before an error or to a line/event), register routing metadata, and optionally run a follow-up prompt on the fork.",
+    inputSchema: FORK_SESSION_SCHEMA,
+    _meta: WORKER_CARD_META,
+  },
+  {
     name: "SteerTask",
     title: "Steer task",
     annotations: {
@@ -525,6 +654,10 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           minimum: 0,
           description: "Return events with seq greater than this cursor. Defaults to 0.",
         },
+        known_version: {
+          type: "string",
+          description: "Optional transcript version last seen by the client; when changed externally, returns full events with reset_events=true.",
+        },
       },
       required: ["job_id"],
     },
@@ -563,6 +696,32 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     description:
       "App-only tool: steer a running, queued, or finished worker job with modes followup, steer, interrupt, clear_queue, edit_followup, remove_followup, or replace_queue.",
     inputSchema: WORKER_STEER_SCHEMA,
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_rewind_session",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    description:
+      "App-only tool: rewind a native CLI session transcript with automatic backup and Monitor timeline refresh.",
+    inputSchema: REWIND_SESSION_SCHEMA,
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_fork_session",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    description:
+      "App-only tool: fork a native CLI session transcript into a new session ID, optionally starting a prompt immediately.",
+    inputSchema: FORK_SESSION_SCHEMA,
     _meta: APP_ONLY_META,
   },
   {
