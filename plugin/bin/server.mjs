@@ -17031,6 +17031,38 @@ function hydrateHistoryJob(job, snapshot, options = {}) {
     );
   }
 }
+var RETRY_SESSION_WORK_EVENT_KINDS = /* @__PURE__ */ new Set([
+  "tool_call",
+  "tool_result",
+  "thinking",
+  "command"
+]);
+function computeAttemptWorkScore(job, attemptSeqStart) {
+  const outputTokens = job.final_attempt_usage?.output_tokens ?? 0;
+  let substantiveEvents = 0;
+  for (const event of job.events) {
+    if (event.seq <= attemptSeqStart) continue;
+    if (RETRY_SESSION_WORK_EVENT_KINDS.has(event.kind)) {
+      substantiveEvents += 1;
+    }
+  }
+  return outputTokens * 1e3 + substantiveEvents;
+}
+function recordFailedAttemptSession(job, outcome, attemptSeqStart, best) {
+  if (outcome.isError !== true) return best;
+  const sessionId = job.session_id;
+  if (typeof sessionId !== "string" || !sessionId.trim()) return best;
+  const score = computeAttemptWorkScore(job, attemptSeqStart);
+  if (!best || best.harnessId !== job.harness_id || best.model !== job.model || score > best.workScore) {
+    return {
+      sessionId,
+      harnessId: job.harness_id,
+      model: job.model,
+      workScore: score
+    };
+  }
+  return best;
+}
 var JobManager = class _JobManager {
   jobs = /* @__PURE__ */ new Map();
   semaphore;
@@ -17464,15 +17496,23 @@ var JobManager = class _JobManager {
         );
         this.emitJobStateChange(job);
         let activePrep = prep;
+        let bestFailedSameWorkerSession = null;
         const runOptions = {
           sessionPool: this.sessionPool,
           preserveSessionOnAbort: () => job.interruptingPreserveSession
         };
+        let attemptSeqStart = job.lastSeq;
         let outcome = await runPreparedJob(
           job,
           activePrep,
           this.env,
           runOptions
+        );
+        bestFailedSameWorkerSession = recordFailedAttemptSession(
+          job,
+          outcome,
+          attemptSeqStart,
+          bestFailedSameWorkerSession
         );
         const maxRetries = Math.max(
           0,
@@ -17512,6 +17552,7 @@ var JobManager = class _JobManager {
               await this.sessionPool.evict(job.harness_id, job.session_id);
               job.fallback_used = true;
               job.fallback_from = fallbackFrom;
+              bestFailedSameWorkerSession = null;
               job.session_id = null;
               job.addEvent(
                 "status",
@@ -17526,11 +17567,18 @@ var JobManager = class _JobManager {
               job.originSandbox = nextPrep.originSandbox ?? nextPrep.sandbox;
               job.effectiveSandbox = nextPrep.sandbox;
               activePrep = nextPrep;
+              attemptSeqStart = job.lastSeq;
               outcome = await runPreparedJob(
                 job,
                 activePrep,
                 this.env,
                 runOptions
+              );
+              bestFailedSameWorkerSession = recordFailedAttemptSession(
+                job,
+                outcome,
+                attemptSeqStart,
+                bestFailedSameWorkerSession
               );
               if (job.status === "cancelled") return;
               continue;
@@ -17547,15 +17595,41 @@ var JobManager = class _JobManager {
             `Worker (${job.harness_id} \xB7 ${job.model}) failed: ${outcome.error ?? "Worker failed."}. Retrying (${attempt}/${maxRetries})\u2026`
           );
           job.beginNewAttempt(this.now());
+          attemptSeqStart = job.lastSeq;
           outcome = await runPreparedJob(
             job,
             activePrep,
             this.env,
             runOptions
           );
+          bestFailedSameWorkerSession = recordFailedAttemptSession(
+            job,
+            outcome,
+            attemptSeqStart,
+            bestFailedSameWorkerSession
+          );
           if (job.status === "cancelled") return;
         }
         if (job.status === "cancelled") return;
+        if (outcome.isError === true && bestFailedSameWorkerSession !== null && bestFailedSameWorkerSession.harnessId === job.harness_id && bestFailedSameWorkerSession.model === job.model && job.session_id !== bestFailedSameWorkerSession.sessionId) {
+          const preserved = bestFailedSameWorkerSession;
+          job.session_id = preserved.sessionId;
+          this.sessions.set(preserved.sessionId, {
+            backend: job.backend,
+            model: job.model,
+            harness_id: job.harness_id,
+            reasoning_effort: job.reasoning_effort,
+            sandbox: job.originSandbox,
+            role: job.role,
+            worktree: job.worktree,
+            agent_name: job.agent_name
+          });
+          job.addEvent(
+            "status",
+            "Session preserved",
+            `Restored earlier productive session ${preserved.sessionId} after retry failed without further progress.`
+          );
+        }
         this.finishJob(job, outcome);
         this.notifyJobTerminal(job);
       } catch (error) {

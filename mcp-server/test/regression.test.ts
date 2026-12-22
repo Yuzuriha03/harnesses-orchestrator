@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { PassThrough } from "node:stream";
 import { OrchestratorServer, attachStdio } from "../src/server.ts";
-import { JobManager } from "../src/jobs.ts";
+import { JobManager, computeAttemptWorkScore } from "../src/jobs.ts";
 import { runPreparedJob } from "../src/runner.ts";
 import { spawnProcess, terminateChild, resolveWindowsShim } from "../src/process-utils.ts";
 import {
@@ -29,7 +29,7 @@ import {
 } from "../src/user-config.ts";
 import { CodexStreamParser } from "../src/backends/codex.ts";
 import { Semaphore } from "../src/semaphore.ts";
-import { PROTOCOL_VERSION } from "../src/config.ts";
+import { MAX_EVENTS_PER_JOB, PROTOCOL_VERSION } from "../src/config.ts";
 import { getToolDefinition } from "../src/tool-definitions.ts";
 import type { Job } from "../src/jobs.ts";
 import type { EventKind, PreparedRun, StreamSink } from "../src/types.ts";
@@ -2058,4 +2058,293 @@ test("app_get_config/app_save_config optimistic revision and reset() backup to c
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function piSessionAttemptScript(opts: {
+  sessionId?: string;
+  toolCalls?: number;
+  outputTokens?: number;
+  fail?: boolean;
+}): string {
+  const lines: Record<string, unknown>[] = [];
+  if (opts.sessionId) {
+    lines.push({ type: "session", id: opts.sessionId });
+  }
+  for (let i = 0; i < (opts.toolCalls ?? 0); i += 1) {
+    lines.push({
+      type: "tool_execution_start",
+      toolCallId: `tc-${i}`,
+      toolName: "bash",
+      args: { command: "echo progress" },
+    });
+  }
+  if (opts.outputTokens !== undefined || !opts.fail) {
+    lines.push({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: opts.fail ? "partial work" : "completed" }],
+        stopReason: "stop",
+        usage: { input: 20, output: opts.outputTokens ?? 4 },
+      },
+    });
+  }
+  if (!opts.fail) {
+    lines.push({ type: "agent_end" });
+  }
+  const payload = JSON.stringify(lines);
+  if (opts.fail) {
+    return `
+for (const line of ${payload}) process.stdout.write(JSON.stringify(line) + "\\n");
+process.stderr.write("HTTP 500 internal server error / overloaded\\n");
+process.exit(1);
+`;
+  }
+  return `
+for (const line of ${payload}) process.stdout.write(JSON.stringify(line) + "\\n");
+process.exit(0);
+`;
+}
+
+function scriptedRetryPrep(
+  scripts: string[],
+  overrides: Partial<PreparedRun> = {},
+): PreparedRun & { calls: () => number } {
+  let calls = 0;
+  const base = fakePrep(scripts[0] ?? "process.exit(1);", "pi");
+  const prep: PreparedRun & { calls: () => number } = {
+    ...base,
+    model: "model-a",
+    maxRetries: 1,
+    ...overrides,
+    createCommand: () => {
+      const index = Math.min(calls, scripts.length - 1);
+      calls += 1;
+      return [process.execPath, "-e", scripts[index]!];
+    },
+    calls: () => calls,
+  };
+  return prep;
+}
+
+function createRetryJob(manager: JobManager): Job {
+  return manager.createJob({
+    prompt: "retry session preservation test",
+    label: null,
+    backend: "pi",
+    harness_id: "pi",
+    model: "model-a",
+    reasoning_effort: null,
+    workdir: null,
+    worktree: null,
+  });
+}
+
+test("startJob restores productive session when same-worker retry fails with an empty stub session", async () => {
+  const manager = new JobManager({ env: {}, maxWorkers: 1 });
+  const job = createRetryJob(manager);
+  const prep = scriptedRetryPrep([
+    piSessionAttemptScript({
+      sessionId: "sess-productive",
+      toolCalls: 2,
+      outputTokens: 12,
+      fail: true,
+    }),
+    piSessionAttemptScript({
+      sessionId: "sess-empty-stub",
+      fail: true,
+    }),
+  ]);
+
+  await manager.startJob(job, prep);
+
+  assert.equal(prep.calls(), 2);
+  assert.equal(job.status, "error");
+  assert.equal(job.session_id, "sess-productive");
+  const preserved = job.events.filter(
+    (event) => event.kind === "status" && event.title === "Session preserved",
+  );
+  assert.equal(preserved.length, 1);
+  assert.match(preserved[0]!.text, /sess-productive/);
+  assert.equal(
+    job.historySnapshot().session_id,
+    "sess-productive",
+    "history snapshot must keep the resumable session",
+  );
+  const sessionRecord = manager.sessions.get("sess-productive");
+  assert.ok(sessionRecord, "session store must retain routing for restored session");
+  assert.equal(sessionRecord!.model, "model-a");
+  assert.equal(sessionRecord!.harness_id, undefined);
+});
+
+test("startJob prefers failed attempt with more work, breaks ties by earlier attempt, and ignores empty retries", async () => {
+  const manager = new JobManager({ env: {}, maxWorkers: 1 });
+
+  // Attempt 0 has 0 work, Retry 1 has substantive work, Retry 2 is an empty stub.
+  const job1 = createRetryJob(manager);
+  const prep1 = scriptedRetryPrep(
+    [
+      piSessionAttemptScript({
+        sessionId: "sess-empty-1",
+        fail: true,
+      }),
+      piSessionAttemptScript({
+        sessionId: "sess-more-work",
+        toolCalls: 1,
+        outputTokens: 3,
+        fail: true,
+      }),
+      piSessionAttemptScript({
+        sessionId: "sess-empty-2",
+        fail: true,
+      }),
+    ],
+    { maxRetries: 2 },
+  );
+  await manager.startJob(job1, prep1);
+  assert.equal(prep1.calls(), 3);
+  assert.equal(job1.status, "error");
+  assert.equal(job1.session_id, "sess-more-work");
+  assert.equal(
+    job1.events.filter((e) => e.title === "Session preserved").length,
+    1,
+  );
+
+  // Equal work score must keep the earlier session (strictly greater rule).
+  const job2 = createRetryJob(manager);
+  const prep2 = scriptedRetryPrep([
+    piSessionAttemptScript({
+      sessionId: "sess-first-equal",
+      toolCalls: 1,
+      fail: true,
+    }),
+    piSessionAttemptScript({
+      sessionId: "sess-second-equal",
+      toolCalls: 1,
+      fail: true,
+    }),
+  ]);
+  await manager.startJob(job2, prep2);
+  assert.equal(job2.session_id, "sess-first-equal");
+
+  // Retry emitting no session_id at all (null) must also preserve the earlier session.
+  const job3 = createRetryJob(manager);
+  const prep3 = scriptedRetryPrep([
+    piSessionAttemptScript({
+      sessionId: "sess-with-null-retry",
+      toolCalls: 1,
+      fail: true,
+    }),
+    piSessionAttemptScript({
+      fail: true,
+    }),
+  ]);
+  await manager.startJob(job3, prep3);
+  assert.equal(job3.session_id, "sess-with-null-retry");
+});
+
+test("startJob keeps the successful retry's session and does not emit Session preserved", async () => {
+  const manager = new JobManager({ env: {}, maxWorkers: 1 });
+  const job = createRetryJob(manager);
+  const prep = scriptedRetryPrep([
+    piSessionAttemptScript({
+      sessionId: "sess-productive",
+      toolCalls: 2,
+      outputTokens: 30,
+      fail: true,
+    }),
+    piSessionAttemptScript({
+      sessionId: "sess-success",
+      outputTokens: 8,
+      fail: false,
+    }),
+  ]);
+
+  await manager.startJob(job, prep);
+
+  assert.equal(prep.calls(), 2);
+  assert.equal(job.status, "done");
+  assert.equal(job.session_id, "sess-success");
+  assert.equal(job.final_output, "completed");
+  assert.ok(!job.events.some((event) => event.title === "Session preserved"));
+});
+
+test("startJob never restores a prior harness session after automatic fallback", async () => {
+  for (const fallbackSessionId of [null, "sess-harness-b"] as const) {
+    const manager = new JobManager({ env: {}, maxWorkers: 1 });
+    const job = manager.createJob({
+      prompt: "fallback must not cross-restore session",
+      label: null,
+      backend: "pi",
+      harness_id: "pi",
+      model: "model-a",
+      reasoning_effort: null,
+      workdir: null,
+      worktree: null,
+    });
+    const fallbackScript = `
+${fallbackSessionId ? `process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: ${JSON.stringify(fallbackSessionId)} }) + "\\n");` : ""}
+process.stderr.write("HTTP 503 fallback overloaded\\n");
+process.exit(1);
+`;
+    const fallbackPrep: PreparedRun = {
+      ...fakePrep(fallbackScript, "codex"),
+      harness_id: "codex",
+      model: "model-b",
+      originSandbox: "danger-full-access",
+    };
+    const primary = scriptedRetryPrep(
+      [
+        piSessionAttemptScript({
+          sessionId: "sess-harness-a",
+          toolCalls: 3,
+          outputTokens: 25,
+          fail: true,
+        }),
+      ],
+      { maxRetries: 2, fallbackPrep: () => fallbackPrep },
+    );
+
+    await manager.startJob(job, primary);
+
+    assert.equal(job.fallback_used, true);
+    assert.equal(job.status, "error");
+    assert.equal(job.harness_id, "codex");
+    assert.equal(job.model, "model-b");
+    assert.equal(job.session_id, fallbackSessionId);
+    assert.notEqual(job.session_id, "sess-harness-a");
+    assert.ok(!job.events.some((event) => event.title === "Session preserved"));
+    const primaryRecord = manager.sessions.get("sess-harness-a");
+    assert.ok(primaryRecord);
+    assert.equal(primaryRecord!.model, "model-a");
+  }
+});
+
+test("computeAttemptWorkScore counts only substantive kinds after attemptSeqStart across event trimming", () => {
+  const manager = new JobManager({ env: {}, maxWorkers: 1 });
+  const job = createRetryJob(manager);
+  job.status = "running";
+  // Fill the event buffer before capturing seqStart so front-eviction shifts indices.
+  for (let i = 0; i < 10; i += 1) {
+    job.addEvent("status", "pre", `pre-attempt ${i}`);
+  }
+  const attemptSeqStart = job.lastSeq;
+  job.setUsage({ input_tokens: 50, output_tokens: 3 });
+  // Emit non-substantive noise first to push subsequent substantive events into a
+  // position where array-index slicing (events.length before cap) would miss them.
+  for (let i = 0; i < MAX_EVENTS_PER_JOB; i += 1) {
+    job.addEvent(i % 2 === 0 ? "error" : "message", "noise", `n${i}`);
+  }
+  job.addEvent("tool_call", "Tool call", "ls");
+  job.addEvent("tool_result", "Tool result", "ok");
+  job.addEvent("thinking", "Thinking", "thinking about next step");
+  job.addEvent("error", "Worker error", "HTTP 500");
+  job.addEvent("status", "Failed", "failed");
+
+  assert.ok(job.events.length <= MAX_EVENTS_PER_JOB, "event cap trims array");
+  assert.equal(job.events[0]!.seq > attemptSeqStart + 1, true);
+  assert.equal(
+    computeAttemptWorkScore(job, attemptSeqStart),
+    3 * 1000 + 3,
+  );
 });
