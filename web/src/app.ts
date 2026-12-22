@@ -195,6 +195,7 @@ interface HarnessDiscoverySummary {
   count: number;
   sources: string[];
   error: string | null;
+  authoritativeCatalog?: boolean;
 }
 
 interface ModelDiscoveryResult {
@@ -3542,6 +3543,8 @@ function isModelDetectedLocally(m: ModelProfile): boolean {
 
 function isModelMissingFromLocalCatalog(m: ModelProfile): boolean {
   if (!discoveryLoaded) return false;
+  const summary = discoveredHarnesses.find((h) => h.harness === m.harness);
+  if (summary && summary.authoritativeCatalog === false) return false;
   const harnessModels = discoveredModels.filter((d) => d.harness === m.harness);
   if (harnessModels.length === 0) return false;
   const candidates = new Set<string>([

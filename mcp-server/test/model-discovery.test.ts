@@ -18,8 +18,10 @@ import {
   parseCodexModelCatalog,
   parseDshPatchYaml,
   parseOpenCodeModelsOutput,
+  parsePiAuthProviderNames,
   parsePiListModelsOutput,
   parsePiModelsJson,
+  parsePiSettingsJson,
   type DiscoveredModel,
   type ModelDiscoveryResult,
 } from "../src/model-discovery.ts";
@@ -204,10 +206,13 @@ test("Pi discovery parses models.json (null thinkingLevelMap entries filtered) a
     assert.equal(result.harnesses.length, 1);
     assert.equal(result.harnesses[0]?.error, null);
     assert.equal(result.harnesses[0]?.count, 4);
+    assert.equal(result.harnesses[0]?.authoritativeCatalog, true);
     assert.deepEqual(result.harnesses[0]?.sources, [
       "~/.pi/agent/models.json",
       "pi --list-models",
     ]);
+    // Env-var providers listed by pi --list-models are not blocked by models.json.
+    assert.ok(result.models.some((model) => model.model === "acme/text-only"));
 
     const bySlug = new Map(result.models.map((model) => [model.model, model]));
     assert.equal(bySlug.size, 4);
@@ -256,6 +261,178 @@ test("Pi discovery parses models.json (null thinkingLevelMap entries filtered) a
     );
     assert.equal(listed.length, 1);
     assert.deepEqual(listed[0]?.supportedEfforts, ["low", "medium", "high"]);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Pi discovery keeps env-var list providers, reads auth provider names safely, and applies settings.enabledModels", async () => {
+  const home = tmpDir("harnesses-disc-pi-settings-");
+  try {
+    const env = isolatedEnv(home);
+    const agentDir = path.join(home, ".pi", "agent");
+    fs.mkdirSync(agentDir, { recursive: true });
+    const modelsSecret = "pi-models-secret-marker";
+    const authSecret = "pi-auth-secret-marker";
+    fs.writeFileSync(
+      path.join(agentDir, "models.json"),
+      JSON.stringify({
+        providers: {
+          magpie: {
+            apiKey: modelsSecret,
+            models: [
+              { id: "deepseek-flash", name: "DeepSeek Flash", reasoning: true },
+            ],
+          },
+        },
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(agentDir, "auth.json"),
+      JSON.stringify(
+        {
+          magpie: { token: authSecret },
+          acme: { apiKey: "acme-auth-secret-marker" },
+          emptyProvider: "",
+          nullProvider: null,
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(agentDir, "settings.json"),
+      JSON.stringify(
+        {
+          defaultProvider: "magpie",
+          defaultModel: "magpie/deepseek-flash",
+          // Case-insensitive glob on full slug + exact match on model part.
+          enabledModels: ["MAGPIE/*", "text-only"],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const fakePi = createFakeCli(
+      path.join(home, "bin"),
+      "pi",
+      `process.stdout.write(${JSON.stringify(
+        [
+          "provider  model  context  max-out  thinking  images",
+          "magpie  deepseek-flash  128k  8k  yes  no",
+          "magpie  list-only  128k  8k  yes  no",
+          "acme  text-only  64k  4k  no  yes",
+          "google  gemini-2.5-pro  1m  64k  yes  yes",
+          "",
+        ].join("\n"),
+      )});\n`,
+    );
+
+    const config = configWithHarnesses(env, {
+      pi: {
+        id: "pi",
+        type: "pi",
+        displayName: "Pi CLI",
+        enabled: true,
+        command: fakePi,
+      },
+    });
+
+    const result = await discoverModels(config, {
+      harnessIds: ["pi"],
+      env,
+    });
+    assert.equal(result.harnesses[0]?.error, null);
+    assert.equal(result.harnesses[0]?.authoritativeCatalog, true);
+    assert.deepEqual(result.harnesses[0]?.sources, [
+      "~/.pi/agent/models.json",
+      "pi --list-models",
+    ]);
+    const slugs = result.models.map((model) => model.model).sort();
+    assert.deepEqual(slugs, [
+      "acme/text-only",
+      "magpie/deepseek-flash",
+      "magpie/list-only",
+    ]);
+    // Provider from auth.json is not blocked just because models.json exists.
+    assert.ok(slugs.includes("acme/text-only"));
+    // enabledModels filters out non-matching providers (google/*).
+    assert.ok(!slugs.includes("google/gemini-2.5-pro"));
+
+    const serialized = JSON.stringify(result);
+    assert.ok(!serialized.includes(modelsSecret));
+    assert.ok(!serialized.includes(authSecret));
+    assert.ok(!serialized.includes("acme-auth-secret-marker"));
+
+    // Pure parser helpers for auth provider names and settings metadata.
+    assert.deepEqual(
+      parsePiAuthProviderNames(
+        JSON.stringify({
+          magpie: { token: authSecret },
+          acme: { apiKey: "k" },
+          empty: "",
+          nulled: null,
+        }),
+      ).sort(),
+      ["acme", "magpie"],
+    );
+    assert.deepEqual(
+      parsePiSettingsJson(
+        JSON.stringify({
+          defaultProvider: "magpie",
+          defaultModel: "magpie/deepseek-flash",
+          enabledModels: ["magpie/*", "  ", 42],
+          apiKey: "ignored-secret",
+        }),
+      ),
+      {
+        defaultProvider: "magpie",
+        defaultModel: "magpie/deepseek-flash",
+        enabledModels: ["magpie/*"],
+      },
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Pi discovery falls back to all pi --list-models candidates when no Pi config files exist", async () => {
+  const home = tmpDir("harnesses-disc-pi-env-only-");
+  try {
+    const env = isolatedEnv(home);
+    const fakePi = createFakeCli(
+      path.join(home, "bin"),
+      "pi",
+      `process.stdout.write(${JSON.stringify(
+        [
+          "provider  model  context  max-out  thinking  images",
+          "google  gemini-2.5-pro  1m  64k  yes  yes",
+          "openai  gpt-5  200k  32k  yes  yes",
+          "",
+        ].join("\n"),
+      )});\n`,
+    );
+    const config = configWithHarnesses(env, {
+      pi: {
+        id: "pi",
+        type: "pi",
+        displayName: "Pi CLI",
+        enabled: true,
+        command: fakePi,
+      },
+    });
+    const result = await discoverModels(config, { harnessIds: ["pi"], env });
+    assert.equal(result.harnesses[0]?.error, null);
+    assert.equal(result.harnesses[0]?.authoritativeCatalog, true);
+    assert.deepEqual(result.harnesses[0]?.sources, ["pi --list-models"]);
+    assert.deepEqual(
+      result.models.map((model) => model.model).sort(),
+      ["google/gemini-2.5-pro", "openai/gpt-5"],
+    );
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -360,7 +537,8 @@ test("Codex discovery parses config.toml, catalog JSON, hidden entries, active m
       env,
     });
     assert.equal(result.harnesses[0]?.error, null);
-    assert.equal(result.harnesses[0]?.count, 2);
+    assert.equal(result.harnesses[0]?.count, 1);
+    assert.equal(result.harnesses[0]?.authoritativeCatalog, true);
     assert.ok(
       result.harnesses[0]?.sources.includes("~/.codex/config.toml"),
     );
@@ -369,13 +547,15 @@ test("Codex discovery parses config.toml, catalog JSON, hidden entries, active m
         "~/.codex/combined-model-catalog.json",
       ),
     );
+    // Explicit model_catalog_json wins exclusively: stale cache/models ignored.
     assert.ok(
-      result.harnesses[0]?.sources.includes("~/.codex/models_cache.json"),
+      !result.harnesses[0]?.sources.includes("~/.codex/models_cache.json"),
     );
 
     const bySlug = new Map(result.models.map((model) => [model.model, model]));
     assert.ok(!bySlug.has("hidden-hide"));
     assert.ok(!bySlug.has("hidden-upper"));
+    assert.ok(!bySlug.has("cache-model"));
     assert.equal(
       result.models.filter((model) => model.model === "gpt-6.3-astra").length,
       1,
@@ -389,18 +569,10 @@ test("Codex discovery parses config.toml, catalog JSON, hidden entries, active m
       "medium",
       "high",
       "max",
-      "xhigh",
     ]);
     assert.equal(astra.defaultEffort, "medium");
     assert.equal(astra.source, "~/.codex/combined-model-catalog.json");
     assert.equal(astra.alreadyConfigured, false);
-
-    const cache = bySlug.get("cache-model");
-    assert.ok(cache);
-    assert.equal(cache.label, "Codex · Cache Model");
-    assert.deepEqual(cache.supportedEfforts, ["low", "high"]);
-    assert.equal(cache.defaultEffort, "high");
-    assert.equal(cache.source, "~/.codex/models_cache.json");
     assert.ok(!JSON.stringify(result).includes(secretMarker));
 
     // Active config model is included when no catalog lists it.
@@ -423,6 +595,61 @@ test("Codex discovery parses config.toml, catalog JSON, hidden entries, active m
     assert.equal(active.label, "Codex · active-only");
     assert.equal(active.defaultEffort, "max");
     assert.equal(active.source, "~/codex-alt/config.toml");
+    assert.equal(result2.harnesses[0]?.authoritativeCatalog, false);
+
+    // Without model_catalog_json, discovery falls back to models_cache.json and models.json.
+    const codexHome3 = path.join(home, "codex-fallback");
+    fs.mkdirSync(codexHome3, { recursive: true });
+    fs.writeFileSync(
+      path.join(codexHome3, "config.toml"),
+      ['model = "active-fallback"', ""].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(codexHome3, "models_cache.json"),
+      JSON.stringify(
+        {
+          models: [
+            {
+              slug: "cached-fallback",
+              display_name: "Cached Fallback",
+              supported_reasoning_levels: ["low", "high"],
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(codexHome3, "models.json"),
+      JSON.stringify(
+        {
+          models: [
+            {
+              slug: "json-fallback",
+              display_name: "JSON Fallback",
+              supported_reasoning_levels: ["medium", "high"],
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    const result3 = await discoverModels(config, {
+      harnessIds: ["codex"],
+      env: { ...env, CODEX_HOME: codexHome3 },
+    });
+    const bySlug3 = new Map(result3.models.map((model) => [model.model, model]));
+    assert.ok(bySlug3.has("active-fallback"));
+    assert.ok(bySlug3.has("cached-fallback"));
+    assert.ok(bySlug3.has("json-fallback"));
+    assert.equal(bySlug3.get("cached-fallback")?.source, "~/codex-fallback/models_cache.json");
+    assert.equal(bySlug3.get("json-fallback")?.source, "~/codex-fallback/models.json");
+    assert.equal(result3.harnesses[0]?.authoritativeCatalog, true);
 
     // Pure parser helper checks.
     assert.deepEqual(
@@ -649,7 +876,7 @@ test("DSH discovery falls back to deepseek-official/deepseek-chat when patch fil
 // Claude discovery
 // ---------------------------------------------------------------------------
 
-test("Claude discovery reads only model/availableModels/env.ANTHROPIC_MODEL and never leaks API keys", async () => {
+test("Claude discovery returns only configured models, falls back to aliases when unconfigured, and never leaks API keys", async () => {
   const home = tmpDir("harnesses-disc-claude-");
   try {
     const env = isolatedEnv(home);
@@ -657,8 +884,9 @@ test("Claude discovery reads only model/availableModels/env.ANTHROPIC_MODEL and 
     fs.mkdirSync(claudeDir, { recursive: true });
     const apiKeyMarker = "sk-ant-secret-marker";
     const otherEnvMarker = "other-claude-secret-marker";
+    const settingsPath = path.join(claudeDir, "settings.json");
     fs.writeFileSync(
-      path.join(claudeDir, "settings.json"),
+      settingsPath,
       JSON.stringify(
         {
           model: "opus",
@@ -667,6 +895,7 @@ test("Claude discovery reads only model/availableModels/env.ANTHROPIC_MODEL and 
             ANTHROPIC_API_KEY: apiKeyMarker,
             ANTHROPIC_AUTH_TOKEN: otherEnvMarker,
             ANTHROPIC_MODEL: "claude-opus-4-1",
+            ANTHROPIC_DEFAULT_HAIKU_MODEL: "claude-haiku-4-5",
           },
         },
         null,
@@ -689,28 +918,27 @@ test("Claude discovery reads only model/availableModels/env.ANTHROPIC_MODEL and 
       env,
     });
     assert.equal(result.harnesses[0]?.error, null);
+    assert.equal(result.harnesses[0]?.authoritativeCatalog, true);
+    assert.deepEqual(result.harnesses[0]?.sources, ["~/.claude/settings.json"]);
     const bySlug = new Map(result.models.map((model) => [model.model, model]));
-    assert.ok(bySlug.has("opus"));
-    assert.ok(bySlug.has("sonnet"));
-    assert.ok(bySlug.has("haiku"));
-    assert.ok(bySlug.has("claude-sonnet-4-5"));
-    assert.ok(bySlug.has("claude-opus-4-1"));
+    assert.deepEqual(
+      result.models.map((model) => model.model).sort(),
+      [
+        "claude-haiku-4-5",
+        "claude-opus-4-1",
+        "claude-sonnet-4-5",
+        "opus",
+      ],
+    );
+    // Configured models must not get unconfigured hardcoded aliases appended.
+    assert.ok(!bySlug.has("sonnet"));
+    assert.ok(!bySlug.has("haiku"));
     assert.equal(
       result.models.filter((model) => model.model === "opus").length,
       1,
     );
-
-    const sonnet = bySlug.get("sonnet");
-    assert.ok(sonnet);
-    assert.equal(sonnet.label, "Claude · Sonnet");
-    assert.deepEqual(sonnet.supportedEfforts, [
-      "low",
-      "medium",
-      "high",
-      "max",
-    ]);
-    assert.equal(sonnet.source, "claude aliases");
-    assert.equal(sonnet.alreadyConfigured, true);
+    assert.equal(bySlug.get("opus")?.source, "~/.claude/settings.json");
+    assert.equal(bySlug.get("opus")?.label, "Claude · Opus");
 
     for (const model of result.models) {
       assert.deepEqual(model.supportedEfforts, [
@@ -727,6 +955,42 @@ test("Claude discovery reads only model/availableModels/env.ANTHROPIC_MODEL and 
     assert.ok(!serialized.includes(otherEnvMarker));
     assert.ok(!serialized.includes("ANTHROPIC_API_KEY"));
     assert.ok(!serialized.includes("ANTHROPIC_AUTH_TOKEN"));
+
+    // Settings with only a single active model returns only that model and is
+    // not treated as an authoritative catalog.
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({ model: "opus" }, null, 2),
+      "utf8",
+    );
+    const singleActive = await discoverModels(config, {
+      harnessIds: ["claude"],
+      env,
+    });
+    assert.deepEqual(
+      singleActive.models.map((model) => model.model),
+      ["opus"],
+    );
+    assert.equal(singleActive.harnesses[0]?.authoritativeCatalog, false);
+    assert.deepEqual(singleActive.harnesses[0]?.sources, [
+      "~/.claude/settings.json",
+    ]);
+
+    // settings.json exists with no model fields: standard aliases fall back.
+    fs.writeFileSync(settingsPath, JSON.stringify({}, null, 2), "utf8");
+    const emptySettings = await discoverModels(config, {
+      harnessIds: ["claude"],
+      env,
+    });
+    assert.deepEqual(
+      emptySettings.models.map((model) => model.model).sort(),
+      ["haiku", "opus", "sonnet"],
+    );
+    assert.equal(emptySettings.harnesses[0]?.authoritativeCatalog, false);
+    assert.deepEqual(emptySettings.harnesses[0]?.sources, [
+      "~/.claude/settings.json",
+      "claude aliases",
+    ]);
 
     // Installed binary without settings still exposes standard aliases.
     const home2 = tmpDir("harnesses-disc-claude-bin-");
@@ -749,9 +1013,148 @@ test("Claude discovery reads only model/availableModels/env.ANTHROPIC_MODEL and 
         result2.models.map((model) => model.model).sort(),
         ["haiku", "opus", "sonnet"],
       );
+      assert.equal(result2.harnesses[0]?.authoritativeCatalog, false);
     } finally {
       fs.rmSync(home2, { recursive: true, force: true });
     }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Claude discovery parses modelPicker options, modelSettings effortLevel, and replaceBuiltInOptions", async () => {
+  const home = tmpDir("harnesses-disc-claude-picker-");
+  try {
+    const env = isolatedEnv(home);
+    const claudeDir = path.join(home, ".claude");
+    fs.mkdirSync(claudeDir, { recursive: true });
+    const settingsPath = path.join(claudeDir, "settings.json");
+    const secretMarker = "sk-ant-picker-secret-marker";
+    const pickerOptions = [
+      {
+        model: "claude-opus-5-6",
+        label: "Claude Opus 5.6",
+        description: "Most capable",
+      },
+      {
+        model: "claude-sonnet-5-6",
+        label: "Claude Sonnet 5.6",
+        description: "Balanced",
+      },
+      {
+        model: "claude-fable-5-2",
+        label: "Claude Fable 5.2",
+        description: "Creative",
+      },
+      {
+        model: "auto/claude-haiku-5-5",
+        label: "Claude Haiku 5.5",
+        description: "Fast",
+      },
+    ];
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify(
+        {
+          model: "opus",
+          modelPicker: {
+            replaceBuiltInOptions: true,
+            options: pickerOptions,
+          },
+          modelSettings: {
+            "claude-opus-5-6": { effortLevel: "high" },
+            // Case-insensitive key fallback for modelSettings lookup.
+            "CLAUDE-SONNET-5-6": { effortLevel: "low" },
+          },
+          env: {
+            ANTHROPIC_API_KEY: secretMarker,
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const config = configWithHarnesses(env, {
+      claude: {
+        id: "claude",
+        type: "claude",
+        displayName: "Claude Code",
+        enabled: false,
+        command: missingCommand(home, "claude"),
+      },
+    });
+    const result = await discoverModels(config, {
+      harnessIds: ["claude"],
+      env,
+    });
+    assert.equal(result.harnesses[0]?.error, null);
+    assert.equal(result.harnesses[0]?.authoritativeCatalog, true);
+    assert.deepEqual(result.harnesses[0]?.sources, ["~/.claude/settings.json"]);
+    const bySlug = new Map(result.models.map((model) => [model.model, model]));
+    // Bare built-in "opus" from data.model is skipped because picker replaces built-ins.
+    assert.deepEqual(
+      result.models.map((model) => model.model).sort(),
+      [
+        "auto/claude-haiku-5-5",
+        "claude-fable-5-2",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+      ],
+    );
+    assert.ok(!bySlug.has("opus"));
+    assert.ok(!bySlug.has("sonnet"));
+    assert.ok(!bySlug.has("haiku"));
+    assert.equal(bySlug.get("claude-opus-5-6")?.label, "Claude · Opus 5.6");
+    assert.equal(bySlug.get("claude-opus-5-6")?.defaultEffort, "high");
+    assert.equal(bySlug.get("claude-sonnet-5-6")?.label, "Claude · Sonnet 5.6");
+    assert.equal(bySlug.get("claude-sonnet-5-6")?.defaultEffort, "low");
+    assert.equal(bySlug.get("claude-fable-5-2")?.label, "Claude · Fable 5.2");
+    assert.equal(bySlug.get("claude-fable-5-2")?.defaultEffort, "medium");
+    assert.equal(
+      bySlug.get("auto/claude-haiku-5-5")?.label,
+      "Claude · Haiku 5.5",
+    );
+    assert.ok(!JSON.stringify(result).includes(secretMarker));
+
+    // replaceBuiltInOptions false keeps data.model alongside picker options.
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify(
+        {
+          model: "opus",
+          modelPicker: {
+            replaceBuiltInOptions: false,
+            options: pickerOptions,
+          },
+          modelSettings: {
+            "claude-opus-5-6": { effortLevel: "high" },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    const keepBuiltIn = await discoverModels(config, {
+      harnessIds: ["claude"],
+      env,
+    });
+    assert.equal(keepBuiltIn.harnesses[0]?.authoritativeCatalog, true);
+    assert.deepEqual(
+      keepBuiltIn.models.map((model) => model.model).sort(),
+      [
+        "auto/claude-haiku-5-5",
+        "claude-fable-5-2",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "opus",
+      ],
+    );
+    // Still no fallback aliases appended beyond configured data.model.
+    assert.ok(!keepBuiltIn.models.some((model) => model.model === "sonnet"));
+    assert.ok(!keepBuiltIn.models.some((model) => model.model === "haiku"));
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

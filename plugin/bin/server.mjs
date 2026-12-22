@@ -20588,10 +20588,90 @@ function parsePiListModelsOutput(output, options = {}) {
   }
   return results;
 }
+function parsePiAuthProviderNames(text) {
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  if (!isPlainObject4(data)) return [];
+  const names = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const [key, value] of Object.entries(data)) {
+    if (value === null || value === void 0) continue;
+    if (typeof value === "string" && value.trim() === "") continue;
+    if (Array.isArray(value) && value.length === 0) continue;
+    if (isPlainObject4(value) && Object.keys(value).length === 0) continue;
+    const provider = key.trim();
+    if (!provider || !isSafeProviderToken(provider)) continue;
+    const lower = provider.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    names.push(provider);
+  }
+  return names;
+}
+function parsePiSettingsJson(text) {
+  const empty = {
+    defaultProvider: null,
+    defaultModel: null,
+    enabledModels: []
+  };
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return empty;
+  }
+  if (!isPlainObject4(data)) return empty;
+  const defaultProvider = typeof data.defaultProvider === "string" && data.defaultProvider.trim() ? data.defaultProvider.trim() : null;
+  const defaultModel = typeof data.defaultModel === "string" && data.defaultModel.trim() ? data.defaultModel.trim() : null;
+  const enabledModels = [];
+  if (Array.isArray(data.enabledModels)) {
+    const seen = /* @__PURE__ */ new Set();
+    for (const item of data.enabledModels) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      enabledModels.push(trimmed);
+    }
+  }
+  return { defaultProvider, defaultModel, enabledModels };
+}
+function globToRegExp(pattern) {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp(`^${escaped}$`, "i");
+}
+function piEnabledModelsMatch(model, enabledModels) {
+  const full = model.trim().toLowerCase();
+  const slash = full.indexOf("/");
+  const modelPart = slash >= 0 ? full.slice(slash + 1) : full;
+  for (const entry of enabledModels) {
+    const pattern = entry.trim().toLowerCase();
+    if (!pattern) continue;
+    if (pattern === full || pattern === modelPart) return true;
+    if (pattern.includes("*")) {
+      const re = globToRegExp(pattern);
+      if (re.test(full) || re.test(modelPart)) return true;
+    }
+  }
+  return false;
+}
 async function discoverPi(harness, env, home) {
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
+  const configuredProviders = /* @__PURE__ */ new Set();
+  let settings = {
+    defaultProvider: null,
+    defaultModel: null,
+    enabledModels: []
+  };
+  let authoritativeCatalog = false;
   const agentDir = resolveDirectorySetting(
     env.PI_CODING_AGENT_DIR,
     home,
@@ -20602,8 +20682,15 @@ async function discoverPi(harness, env, home) {
   const file = readTextFile(modelsPath);
   if (file.exists && file.text !== null) {
     sources.push(modelsSource);
+    authoritativeCatalog = true;
     try {
-      JSON.parse(file.text);
+      const parsed = JSON.parse(file.text);
+      if (isPlainObject4(parsed) && isPlainObject4(parsed.providers)) {
+        for (const providerName of Object.keys(parsed.providers)) {
+          const trimmed = providerName.trim();
+          if (trimmed) configuredProviders.add(trimmed.toLowerCase());
+        }
+      }
     } catch (error) {
       errors.push(`Failed to parse ${modelsSource}: ${errorMessage(error)}`);
     }
@@ -20613,6 +20700,37 @@ async function discoverPi(harness, env, home) {
     }
   } else if (file.error) {
     errors.push(`Failed to read ${modelsSource}: ${file.error}`);
+  }
+  const authPath = path18.join(agentDir, "auth.json");
+  const authSource = displayPath(authPath, home);
+  const authFile = readTextFile(authPath);
+  if (authFile.exists && authFile.text !== null) {
+    try {
+      JSON.parse(authFile.text);
+    } catch (error) {
+      errors.push(`Failed to parse ${authSource}: ${errorMessage(error)}`);
+    }
+    for (const providerName of parsePiAuthProviderNames(authFile.text)) {
+      configuredProviders.add(providerName.toLowerCase());
+    }
+  } else if (authFile.error) {
+    errors.push(`Failed to read ${authSource}: ${authFile.error}`);
+  }
+  const settingsPath = path18.join(agentDir, "settings.json");
+  const settingsSource = displayPath(settingsPath, home);
+  const settingsFile = readTextFile(settingsPath);
+  if (settingsFile.exists && settingsFile.text !== null) {
+    try {
+      JSON.parse(settingsFile.text);
+    } catch (error) {
+      errors.push(`Failed to parse ${settingsSource}: ${errorMessage(error)}`);
+    }
+    settings = parsePiSettingsJson(settingsFile.text);
+    if (settings.defaultProvider) {
+      configuredProviders.add(settings.defaultProvider.toLowerCase());
+    }
+  } else if (settingsFile.error) {
+    errors.push(`Failed to read ${settingsSource}: ${settingsFile.error}`);
   }
   const resolved = harnessCommand(harness, env);
   if (resolved) {
@@ -20627,17 +20745,28 @@ async function discoverPi(harness, env, home) {
     }
     if (capture.stdout.trim()) {
       const secrets = Object.values(harness.env ?? {}).filter(Boolean);
-      sources.push("pi --list-models");
+      let acceptedFromList = 0;
       for (const candidate of parsePiListModelsOutput(capture.stdout, {
         source: "pi --list-models"
       })) {
         if (containsAnySecret(candidate, secrets)) continue;
+        acceptedFromList += 1;
         const key = candidate.model.toLowerCase();
         if (!modelsByKey.has(key)) modelsByKey.set(key, candidate);
       }
+      if (acceptedFromList > 0) {
+        sources.push("pi --list-models");
+        authoritativeCatalog = true;
+      }
     }
   }
-  return { models: [...modelsByKey.values()], sources, errors };
+  let models = [...modelsByKey.values()];
+  if (settings.enabledModels.length > 0) {
+    models = models.filter(
+      (candidate) => piEnabledModelsMatch(candidate.model, settings.enabledModels)
+    );
+  }
+  return { models, sources, errors, authoritativeCatalog };
 }
 function parseTomlStringValue(raw) {
   const value = raw.trim();
@@ -20777,15 +20906,19 @@ async function discoverCodex(harness, env, home) {
     if (catalogPaths.some((existing) => path18.resolve(existing) === resolved)) return;
     catalogPaths.push(resolved);
   };
+  let explicitCatalogConfigured = false;
   if (configSummary.modelCatalogJson) {
     const expanded = expandHomePath(configSummary.modelCatalogJson, home);
     const resolved = path18.isAbsolute(expanded) ? path18.resolve(expanded) : path18.resolve(codexHome, expanded);
     if (fs16.existsSync(resolved) && fs16.statSync(resolved).isFile()) {
       addCatalogPath(resolved);
+      explicitCatalogConfigured = true;
     }
   }
-  addCatalogPath(path18.join(codexHome, "models_cache.json"));
-  addCatalogPath(path18.join(codexHome, "models.json"));
+  if (!explicitCatalogConfigured) {
+    addCatalogPath(path18.join(codexHome, "models_cache.json"));
+    addCatalogPath(path18.join(codexHome, "models.json"));
+  }
   const mergeCandidate = (candidate) => {
     const key = candidate.model.toLowerCase();
     const existing = modelsByKey.get(key);
@@ -20806,6 +20939,7 @@ async function discoverCodex(harness, env, home) {
       if (candidate.label) existing.label = candidate.label;
     }
   };
+  let loadedCatalog = false;
   for (const catalogPath of catalogPaths) {
     const catalogSource = displayPath(catalogPath, home);
     const file = readTextFile(catalogPath);
@@ -20813,6 +20947,7 @@ async function discoverCodex(harness, env, home) {
       if (file.error) errors.push(`Failed to read ${catalogSource}: ${file.error}`);
       continue;
     }
+    loadedCatalog = true;
     sources.push(catalogSource);
     try {
       JSON.parse(file.text);
@@ -20840,7 +20975,12 @@ async function discoverCodex(harness, env, home) {
       source: configFile.exists ? configSource : "codex config.toml"
     });
   }
-  return { models: [...modelsByKey.values()], sources, errors };
+  return {
+    models: [...modelsByKey.values()],
+    sources,
+    errors,
+    authoritativeCatalog: loadedCatalog
+  };
 }
 function leadingIndent2(raw) {
   let count = 0;
@@ -21308,6 +21448,7 @@ async function discoverDsh(harness, env, home) {
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
+  let authoritativeCatalog = false;
   const dshHome = resolveDirectorySetting(
     env.DSH_HOME,
     home,
@@ -21325,6 +21466,7 @@ async function discoverDsh(harness, env, home) {
       continue;
     }
     sources.push(source);
+    authoritativeCatalog = true;
     mergeParsedModels(
       modelsByKey,
       parseDshPatchYaml(file.text, { source })
@@ -21339,8 +21481,14 @@ async function discoverDsh(harness, env, home) {
       source: "dsh default"
     });
     sources.push("dsh default");
+    authoritativeCatalog = false;
   }
-  return { models: [...modelsByKey.values()], sources, errors };
+  return {
+    models: [...modelsByKey.values()],
+    sources,
+    errors,
+    authoritativeCatalog
+  };
 }
 var CLAUDE_STANDARD_EFFORTS = ["low", "medium", "high", "max"];
 var CLAUDE_ALIASES = ["opus", "sonnet", "haiku"];
@@ -21353,47 +21501,132 @@ function claudeLabel(model) {
   const friendly = CLAUDE_ALIAS_LABELS[model.toLowerCase()];
   return `Claude \xB7 ${friendly ?? model}`;
 }
-function claudeCandidate(model, source, defaultCandidate = "medium") {
+function claudeCandidate(model, source, defaultCandidate = "medium", labelOverride) {
   const supportedEfforts = [...CLAUDE_STANDARD_EFFORTS];
   return {
     model,
-    label: claudeLabel(model),
+    label: labelOverride ?? claudeLabel(model),
     supportedEfforts,
     defaultEffort: normalizeDefaultEffort(defaultCandidate, supportedEfforts),
     source
   };
 }
-function parseClaudeSettingsJson(text, options = {}) {
-  const source = sourceFromOption(options, "~/.claude/settings.json");
+function parseClaudeSettingsDetail(text, source) {
   let data;
   try {
     data = JSON.parse(text);
   } catch {
-    return [];
+    return {
+      models: [],
+      hasExplicitAvailableModels: false,
+      hasModelPickerOptions: false
+    };
   }
-  if (!isPlainObject4(data)) return [];
-  const names = [];
-  const addName = (value) => {
+  if (!isPlainObject4(data)) {
+    return {
+      models: [],
+      hasExplicitAvailableModels: false,
+      hasModelPickerOptions: false
+    };
+  }
+  const entries = [];
+  const seen = /* @__PURE__ */ new Set();
+  const addEntry = (value, label) => {
     if (typeof value !== "string") return;
     const trimmed = value.trim();
-    if (trimmed) names.push(trimmed);
+    if (!trimmed) return;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    entries.push({ model: trimmed, label });
   };
-  addName(data.model);
-  if (Array.isArray(data.availableModels)) {
-    for (const item of data.availableModels) addName(item);
+  const modelPicker = isPlainObject4(data.modelPicker) ? data.modelPicker : null;
+  const rawPickerOptions = modelPicker && Array.isArray(modelPicker.options) ? modelPicker.options : null;
+  const hasModelPickerOptions = rawPickerOptions !== null && rawPickerOptions.length > 0;
+  const replaceBuiltInOptions = modelPicker?.replaceBuiltInOptions === true;
+  const pickerEntries = [];
+  const pickerSeen = /* @__PURE__ */ new Set();
+  if (rawPickerOptions) {
+    for (const option of rawPickerOptions) {
+      if (!isPlainObject4(option)) continue;
+      if (typeof option.model !== "string") continue;
+      const model = option.model.trim();
+      if (!model) continue;
+      const key = model.toLowerCase();
+      if (pickerSeen.has(key)) continue;
+      pickerSeen.add(key);
+      const label = typeof option.label === "string" && option.label.trim() ? option.label.trim() : void 0;
+      pickerEntries.push({ model, label });
+    }
+  }
+  const hasValidPickerOptions = pickerEntries.length > 0;
+  for (const entry of pickerEntries) addEntry(entry.model, entry.label);
+  const availableModels = Array.isArray(data.availableModels) ? data.availableModels : null;
+  const hasExplicitAvailableModels = availableModels !== null && availableModels.length > 0;
+  const explicitAliasExempt = /* @__PURE__ */ new Set();
+  if (replaceBuiltInOptions && hasValidPickerOptions) {
+    for (const entry of pickerEntries) {
+      explicitAliasExempt.add(entry.model.toLowerCase());
+    }
+    if (availableModels) {
+      for (const item of availableModels) {
+        if (typeof item === "string" && item.trim()) {
+          explicitAliasExempt.add(item.trim().toLowerCase());
+        }
+      }
+    }
+  }
+  const skipBareModel = (value) => {
+    if (!replaceBuiltInOptions || !hasValidPickerOptions) return false;
+    if (typeof value !== "string") return false;
+    const trimmed = value.trim().toLowerCase();
+    if (!trimmed) return false;
+    return CLAUDE_ALIASES.includes(trimmed) && !explicitAliasExempt.has(trimmed);
+  };
+  if (!skipBareModel(data.model)) addEntry(data.model);
+  if (availableModels) {
+    for (const item of availableModels) addEntry(item);
   }
   if (isPlainObject4(data.env)) {
-    addName(data.env.ANTHROPIC_MODEL);
+    addEntry(data.env.ANTHROPIC_MODEL);
+    addEntry(data.env.ANTHROPIC_DEFAULT_OPUS_MODEL);
+    addEntry(data.env.ANTHROPIC_DEFAULT_SONNET_MODEL);
+    addEntry(data.env.ANTHROPIC_DEFAULT_HAIKU_MODEL);
   }
+  const modelSettings = isPlainObject4(data.modelSettings) ? data.modelSettings : null;
+  const effortForModel = (slug) => {
+    if (!modelSettings) return void 0;
+    let entry = modelSettings[slug];
+    if (entry === void 0) {
+      const target = slug.toLowerCase();
+      for (const [key, value] of Object.entries(modelSettings)) {
+        if (key.toLowerCase() === target) {
+          entry = value;
+          break;
+        }
+      }
+    }
+    if (!isPlainObject4(entry)) return void 0;
+    const effort = entry.effortLevel;
+    return typeof effort === "string" && effort.trim() ? effort.trim() : void 0;
+  };
   const results = [];
-  const seen = /* @__PURE__ */ new Set();
-  for (const name of names) {
-    const key = name.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    results.push(claudeCandidate(name, source));
+  for (const entry of entries) {
+    let labelOverride;
+    if (entry.label) {
+      const cleaned = entry.label.replace(/^Claude\s+/i, "").trim();
+      if (cleaned) labelOverride = `Claude \xB7 ${cleaned}`;
+    }
+    results.push(
+      claudeCandidate(
+        entry.model,
+        source,
+        effortForModel(entry.model),
+        labelOverride
+      )
+    );
   }
-  return results;
+  return { models: results, hasExplicitAvailableModels, hasModelPickerOptions };
 }
 function claudeAliasModels(source = "claude aliases") {
   return CLAUDE_ALIASES.map((alias) => claudeCandidate(alias, source));
@@ -21402,6 +21635,8 @@ async function discoverClaude(harness, env, home) {
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
+  let hasExplicitAvailableModels = false;
+  let hasModelPickerOptions = false;
   const settingsPath = path18.join(home, ".claude", "settings.json");
   const settingsSource = displayPath(settingsPath, home);
   const settingsFile = readTextFile(settingsPath);
@@ -21413,14 +21648,14 @@ async function discoverClaude(harness, env, home) {
     } catch (error) {
       errors.push(`Failed to parse ${settingsSource}: ${errorMessage(error)}`);
     }
-    mergeParsedModels(
-      modelsByKey,
-      parseClaudeSettingsJson(settingsFile.text, { source: settingsSource })
-    );
+    const detail = parseClaudeSettingsDetail(settingsFile.text, settingsSource);
+    hasExplicitAvailableModels = detail.hasExplicitAvailableModels;
+    hasModelPickerOptions = detail.hasModelPickerOptions;
+    mergeParsedModels(modelsByKey, detail.models);
   } else if (settingsFile.error) {
     errors.push(`Failed to read ${settingsSource}: ${settingsFile.error}`);
   }
-  if (settingsExists || isHarnessInstalled(harness, env)) {
+  if (modelsByKey.size === 0 && !hasModelPickerOptions && (settingsExists || isHarnessInstalled(harness, env))) {
     const aliasSource = "claude aliases";
     const aliases = claudeAliasModels(aliasSource);
     for (const alias of aliases) {
@@ -21430,7 +21665,12 @@ async function discoverClaude(harness, env, home) {
     }
     if (aliases.length > 0) sources.push(aliasSource);
   }
-  return { models: [...modelsByKey.values()], sources, errors };
+  return {
+    models: [...modelsByKey.values()],
+    sources,
+    errors,
+    authoritativeCatalog: hasExplicitAvailableModels || hasModelPickerOptions
+  };
 }
 var GEMINI_STANDARD_EFFORTS = ["low", "medium", "high"];
 var GEMINI_PRESETS = [
@@ -21507,7 +21747,12 @@ async function discoverGemini(harness, env, home) {
     }
     if (presets.length > 0) sources.push(presetSource);
   }
-  return { models: [...modelsByKey.values()], sources, errors };
+  return {
+    models: [...modelsByKey.values()],
+    sources,
+    errors,
+    authoritativeCatalog: false
+  };
 }
 var OPENCODE_STANDARD_EFFORTS = [];
 function opencodeCandidate(model, source) {
@@ -21595,6 +21840,7 @@ async function discoverOpencode(harness, env, home) {
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
+  let authoritativeCatalog = false;
   const configPaths = [path18.join(home, ".config", "opencode", "opencode.json")];
   if (process.platform === "win32" && env.APPDATA?.trim()) {
     const appDataConfig = path18.join(env.APPDATA.trim(), "opencode", "opencode.json");
@@ -21610,6 +21856,7 @@ async function discoverOpencode(harness, env, home) {
       continue;
     }
     sources.push(source);
+    authoritativeCatalog = true;
     try {
       JSON.parse(file.text);
     } catch (error) {
@@ -21638,12 +21885,18 @@ async function discoverOpencode(harness, env, home) {
         source: "opencode models"
       })) {
         if (containsAnySecret(candidate, secrets)) continue;
+        authoritativeCatalog = true;
         const key = candidate.model.toLowerCase();
         if (!modelsByKey.has(key)) modelsByKey.set(key, candidate);
       }
     }
   }
-  return { models: [...modelsByKey.values()], sources, errors };
+  return {
+    models: [...modelsByKey.values()],
+    sources,
+    errors,
+    authoritativeCatalog
+  };
 }
 var JSON_MODEL_KEYS = [
   "model",
@@ -21884,7 +22137,12 @@ async function discoverCopilot(harness, env, home) {
     sources,
     modelsByKey
   );
-  return { models: [...modelsByKey.values()], sources, errors };
+  return {
+    models: [...modelsByKey.values()],
+    sources,
+    errors,
+    authoritativeCatalog: configFound
+  };
 }
 async function discoverCursor(harness, env, home) {
   const sources = [];
@@ -21919,7 +22177,12 @@ async function discoverCursor(harness, env, home) {
     sources,
     modelsByKey
   );
-  return { models: [...modelsByKey.values()], sources, errors };
+  return {
+    models: [...modelsByKey.values()],
+    sources,
+    errors,
+    authoritativeCatalog: configFound
+  };
 }
 async function discoverQwen(harness, env, home) {
   const sources = [];
@@ -21950,7 +22213,12 @@ async function discoverQwen(harness, env, home) {
     sources,
     modelsByKey
   );
-  return { models: [...modelsByKey.values()], sources, errors };
+  return {
+    models: [...modelsByKey.values()],
+    sources,
+    errors,
+    authoritativeCatalog: configFound
+  };
 }
 async function discoverKimi(harness, env, home) {
   const sources = [];
@@ -21981,7 +22249,12 @@ async function discoverKimi(harness, env, home) {
     sources,
     modelsByKey
   );
-  return { models: [...modelsByKey.values()], sources, errors };
+  return {
+    models: [...modelsByKey.values()],
+    sources,
+    errors,
+    authoritativeCatalog: configFound
+  };
 }
 async function discoverDroid(harness, env, home) {
   const sources = [];
@@ -22020,7 +22293,12 @@ async function discoverDroid(harness, env, home) {
     sources,
     modelsByKey
   );
-  return { models: [...modelsByKey.values()], sources, errors };
+  return {
+    models: [...modelsByKey.values()],
+    sources,
+    errors,
+    authoritativeCatalog: configFound
+  };
 }
 async function discoverAmp(harness, env, home) {
   const sources = [];
@@ -22059,7 +22337,12 @@ async function discoverAmp(harness, env, home) {
     sources,
     modelsByKey
   );
-  return { models: [...modelsByKey.values()], sources, errors };
+  return {
+    models: [...modelsByKey.values()],
+    sources,
+    errors,
+    authoritativeCatalog: configFound
+  };
 }
 async function discoverGoose(harness, env, home) {
   const sources = [];
@@ -22103,7 +22386,12 @@ async function discoverGoose(harness, env, home) {
     sources,
     modelsByKey
   );
-  return { models: [...modelsByKey.values()], sources, errors };
+  return {
+    models: [...modelsByKey.values()],
+    sources,
+    errors,
+    authoritativeCatalog: configFound
+  };
 }
 function isAlreadyConfigured(config, harnessId, model) {
   const target = model.trim().toLowerCase();
@@ -22137,7 +22425,8 @@ async function discoverHarness(harness, env, home) {
         return {
           rawModels: result.models,
           sources: result.sources,
-          error: errors.length > 0 ? errors.join("; ") : null
+          error: errors.length > 0 ? errors.join("; ") : null,
+          authoritativeCatalog: result.authoritativeCatalog ?? false
         };
       }
       case "codex": {
@@ -22146,7 +22435,8 @@ async function discoverHarness(harness, env, home) {
         return {
           rawModels: result.models,
           sources: result.sources,
-          error: errors.length > 0 ? errors.join("; ") : null
+          error: errors.length > 0 ? errors.join("; ") : null,
+          authoritativeCatalog: result.authoritativeCatalog ?? false
         };
       }
       case "dsh": {
@@ -22155,7 +22445,8 @@ async function discoverHarness(harness, env, home) {
         return {
           rawModels: result.models,
           sources: result.sources,
-          error: errors.length > 0 ? errors.join("; ") : null
+          error: errors.length > 0 ? errors.join("; ") : null,
+          authoritativeCatalog: result.authoritativeCatalog ?? false
         };
       }
       case "claude": {
@@ -22164,7 +22455,8 @@ async function discoverHarness(harness, env, home) {
         return {
           rawModels: result.models,
           sources: result.sources,
-          error: errors.length > 0 ? errors.join("; ") : null
+          error: errors.length > 0 ? errors.join("; ") : null,
+          authoritativeCatalog: result.authoritativeCatalog ?? false
         };
       }
       case "gemini": {
@@ -22173,7 +22465,8 @@ async function discoverHarness(harness, env, home) {
         return {
           rawModels: result.models,
           sources: result.sources,
-          error: errors.length > 0 ? errors.join("; ") : null
+          error: errors.length > 0 ? errors.join("; ") : null,
+          authoritativeCatalog: result.authoritativeCatalog ?? false
         };
       }
       case "opencode": {
@@ -22182,7 +22475,8 @@ async function discoverHarness(harness, env, home) {
         return {
           rawModels: result.models,
           sources: result.sources,
-          error: errors.length > 0 ? errors.join("; ") : null
+          error: errors.length > 0 ? errors.join("; ") : null,
+          authoritativeCatalog: result.authoritativeCatalog ?? false
         };
       }
       case "copilot": {
@@ -22191,7 +22485,8 @@ async function discoverHarness(harness, env, home) {
         return {
           rawModels: result.models,
           sources: result.sources,
-          error: errors.length > 0 ? errors.join("; ") : null
+          error: errors.length > 0 ? errors.join("; ") : null,
+          authoritativeCatalog: result.authoritativeCatalog ?? false
         };
       }
       case "cursor": {
@@ -22200,7 +22495,8 @@ async function discoverHarness(harness, env, home) {
         return {
           rawModels: result.models,
           sources: result.sources,
-          error: errors.length > 0 ? errors.join("; ") : null
+          error: errors.length > 0 ? errors.join("; ") : null,
+          authoritativeCatalog: result.authoritativeCatalog ?? false
         };
       }
       case "qwen": {
@@ -22209,7 +22505,8 @@ async function discoverHarness(harness, env, home) {
         return {
           rawModels: result.models,
           sources: result.sources,
-          error: errors.length > 0 ? errors.join("; ") : null
+          error: errors.length > 0 ? errors.join("; ") : null,
+          authoritativeCatalog: result.authoritativeCatalog ?? false
         };
       }
       case "kimi": {
@@ -22218,7 +22515,8 @@ async function discoverHarness(harness, env, home) {
         return {
           rawModels: result.models,
           sources: result.sources,
-          error: errors.length > 0 ? errors.join("; ") : null
+          error: errors.length > 0 ? errors.join("; ") : null,
+          authoritativeCatalog: result.authoritativeCatalog ?? false
         };
       }
       case "droid": {
@@ -22227,7 +22525,8 @@ async function discoverHarness(harness, env, home) {
         return {
           rawModels: result.models,
           sources: result.sources,
-          error: errors.length > 0 ? errors.join("; ") : null
+          error: errors.length > 0 ? errors.join("; ") : null,
+          authoritativeCatalog: result.authoritativeCatalog ?? false
         };
       }
       case "amp": {
@@ -22236,7 +22535,8 @@ async function discoverHarness(harness, env, home) {
         return {
           rawModels: result.models,
           sources: result.sources,
-          error: errors.length > 0 ? errors.join("; ") : null
+          error: errors.length > 0 ? errors.join("; ") : null,
+          authoritativeCatalog: result.authoritativeCatalog ?? false
         };
       }
       case "goose": {
@@ -22245,7 +22545,8 @@ async function discoverHarness(harness, env, home) {
         return {
           rawModels: result.models,
           sources: result.sources,
-          error: errors.length > 0 ? errors.join("; ") : null
+          error: errors.length > 0 ? errors.join("; ") : null,
+          authoritativeCatalog: result.authoritativeCatalog ?? false
         };
       }
       case "acp":
@@ -22377,7 +22678,8 @@ async function discoverModels(config, options = {}) {
       enabled,
       count: cleanedModels.length,
       sources,
-      error: internal.error
+      error: internal.error,
+      authoritativeCatalog: internal.authoritativeCatalog ?? false
     });
   }
   return { models, harnesses: summaries };
