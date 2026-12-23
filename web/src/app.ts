@@ -340,11 +340,6 @@ let selectedJobId: string | null = null;
 let selectedDetail: JobDetail | null = null;
 let selectedTranscript: TranscriptInfo | null = null;
 let selectedTranscriptVersion: string | null = null;
-let sessionOpsMode: 'rewind' | 'fork' | null = null;
-let quickRewindArmed = false;
-let quickRewindTimer: number | null = null;
-let opsRewindArmed = false;
-let opsRewindTimer: number | null = null;
 let loadedEvents: StreamEvent[] = [];
 let nextSeq = 0;
 let earliestLoadedSeq: number | null = null;
@@ -440,9 +435,6 @@ const el = {
   refreshBtn: document.getElementById('refresh-btn') as HTMLButtonElement,
   clearBtn: document.getElementById('clear-btn') as HTMLButtonElement,
   cancelBtn: document.getElementById('cancel-btn') as HTMLButtonElement,
-  topbarRewindBtn: document.getElementById('topbar-rewind-btn') as HTMLButtonElement,
-  topbarForkBtn: document.getElementById('topbar-fork-btn') as HTMLButtonElement,
-  topbarDeleteBtn: document.getElementById('topbar-delete-btn') as HTMLButtonElement,
   moreActionsMenu: document.getElementById('more-actions-menu') as HTMLDetailsElement,
   copySessionBtn: document.getElementById('copy-session-btn') as HTMLButtonElement,
   rewindSessionBtn: document.getElementById('rewind-session-btn') as HTMLButtonElement,
@@ -470,29 +462,13 @@ const el = {
   promptBubbleFoot: document.getElementById('prompt-bubble-foot') as HTMLDivElement,
   promptTime: document.getElementById('prompt-time') as HTMLSpanElement,
   copyPromptBtn: document.getElementById('copy-prompt-btn') as HTMLButtonElement,
+  rewindPromptBtn: document.getElementById('rewind-prompt-btn') as HTMLButtonElement,
   contextFilesBar: document.getElementById('context-files-bar') as HTMLDivElement,
   detailAlerts: document.getElementById('detail-alerts') as HTMLDivElement,
   detailIdle: document.getElementById('detail-idle') as HTMLSpanElement,
   detailFallback: document.getElementById('detail-fallback') as HTMLSpanElement,
-  detailRewindErrorBtn: document.getElementById('detail-rewind-error-btn') as HTMLButtonElement,
   earlierEventsBar: document.getElementById('earlier-events-bar') as HTMLDivElement,
   loadEarlierBtn: document.getElementById('load-earlier-btn') as HTMLButtonElement,
-  sessionOpsPanel: document.getElementById('session-ops-panel') as HTMLDivElement,
-  sessionOpsTitle: document.getElementById('session-ops-title') as HTMLSpanElement,
-  sessionOpsClose: document.getElementById('session-ops-close') as HTMLButtonElement,
-  sessionOpsTargetLabel: document.getElementById('session-ops-target-label') as HTMLSpanElement,
-  sessionOpsTarget: document.getElementById('session-ops-target') as HTMLSelectElement,
-  sessionOpsLineWrap: document.getElementById('session-ops-line-wrap') as HTMLLabelElement,
-  sessionOpsLine: document.getElementById('session-ops-line') as HTMLInputElement,
-  sessionOpsTurnsWrap: document.getElementById('session-ops-turns-wrap') as HTMLLabelElement,
-  sessionOpsTurns: document.getElementById('session-ops-turns') as HTMLInputElement,
-  sessionOpsLabelWrap: document.getElementById('session-ops-label-wrap') as HTMLLabelElement,
-  sessionOpsLabel: document.getElementById('session-ops-label') as HTMLInputElement,
-  sessionOpsPromptWrap: document.getElementById('session-ops-prompt-wrap') as HTMLLabelElement,
-  sessionOpsPrompt: document.getElementById('session-ops-prompt') as HTMLTextAreaElement,
-  sessionOpsHint: document.getElementById('session-ops-hint') as HTMLSpanElement,
-  sessionOpsCancel: document.getElementById('session-ops-cancel') as HTMLButtonElement,
-  sessionOpsSubmit: document.getElementById('session-ops-submit') as HTMLButtonElement,
   worktreeBar: document.getElementById('worktree-bar') as HTMLDivElement,
   changesCardHeader: document.getElementById('changes-card-header') as HTMLDivElement,
   detailWorktree: document.getElementById('detail-worktree') as HTMLSpanElement,
@@ -507,7 +483,6 @@ const el = {
   copyOutputBtn: document.getElementById('copy-output-btn') as HTMLButtonElement,
   inlineExportBtn: document.getElementById('inline-export-btn') as HTMLButtonElement,
   inlineSendBtn: document.getElementById('inline-send-btn') as HTMLButtonElement,
-  inlineRewindBtn: document.getElementById('inline-rewind-btn') as HTMLButtonElement,
   inlineForkBtn: document.getElementById('inline-fork-btn') as HTMLButtonElement,
   responseMetaTail: document.getElementById('response-meta-tail') as HTMLSpanElement,
   timelinePane: document.getElementById('timeline-pane') as HTMLDivElement,
@@ -1479,9 +1454,10 @@ function buildAssistantTurn(text: string): HTMLElement {
 /* ==================== AGY 3-Level Thread Blocks ==================== */
 
 type ThreadBlock =
+  | { kind: 'user'; seq: number; rawLine?: number; tsMs: number; text: string }
   | { kind: 'work'; key: string; steps: AgyStep[]; startMs: number; endMs: number }
-  | { kind: 'message'; seq: number; text: string }
-  | { kind: 'error'; seq: number; text: string };
+  | { kind: 'message'; seq: number; rawLine?: number; tsMs: number; text: string }
+  | { kind: 'error'; seq: number; rawLine?: number; text: string };
 
 function buildThreadBlocks(events: StreamEvent[], job: JobDetail): ThreadBlock[] {
   const blocks: ThreadBlock[] = [];
@@ -1521,7 +1497,7 @@ function buildThreadBlocks(events: StreamEvent[], job: JobDetail): ThreadBlock[]
       if (!txt) continue;
       if (currentSteps.length > 0) endMs = Math.max(endMs, ev.ts_ms);
       flushWork();
-      blocks.push({ kind: 'message', seq: ev.seq, text: txt });
+      blocks.push({ kind: 'message', seq: ev.seq, rawLine: ev.raw_line, tsMs: ev.ts_ms, text: txt });
       continue;
     }
 
@@ -1529,7 +1505,7 @@ function buildThreadBlocks(events: StreamEvent[], job: JobDetail): ThreadBlock[]
       const txt = (ev.text || ev.title || '').trim();
       if (!txt) continue;
       flushWork();
-      blocks.push({ kind: 'error', seq: ev.seq, text: txt });
+      blocks.push({ kind: 'error', seq: ev.seq, rawLine: ev.raw_line, text: txt });
       continue;
     }
 
@@ -1635,6 +1611,20 @@ function buildThreadBlocks(events: StreamEvent[], job: JobDetail): ThreadBlock[]
     }
 
     if (ev.kind === 'status') {
+      if (ev.title === 'User prompt') {
+        const promptTxt = stripContextHeader(ev.text || '');
+        if (promptTxt) {
+          flushWork();
+          blocks.push({
+            kind: 'user',
+            seq: ev.seq,
+            rawLine: ev.raw_line,
+            tsMs: ev.ts_ms,
+            text: promptTxt,
+          });
+        }
+        continue;
+      }
       const t = (ev.title || '').toLowerCase();
       if (t.includes('fallback') || t.includes('worktree')) {
         if (!currentKey) {
@@ -1733,32 +1723,95 @@ function appendHighlightedShellCommand(container: HTMLElement, command: string):
   }
 }
 
-function createCopyIconSvg(copied = false): SVGSVGElement {
+function createCopyIconSvg(copied = false, size = 15): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 16 16');
-  svg.setAttribute('width', '13');
-  svg.setAttribute('height', '13');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
   svg.setAttribute('fill', 'none');
   svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '1.5');
+  svg.setAttribute('stroke-width', '1.8');
   svg.setAttribute('stroke-linecap', 'round');
   svg.setAttribute('stroke-linejoin', 'round');
   svg.setAttribute('aria-hidden', 'true');
   if (copied) {
     const p = document.createElementNS(SVG_NS, 'path');
-    p.setAttribute('d', 'M3.5 8.5L6.5 11.5L12.5 4.5');
+    p.setAttribute('d', 'M5 12.5L9.5 17L19 7');
     svg.append(p);
   } else {
     const r = document.createElementNS(SVG_NS, 'rect');
-    r.setAttribute('x', '5.5');
-    r.setAttribute('y', '5.5');
-    r.setAttribute('width', '7.5');
-    r.setAttribute('height', '7.5');
-    r.setAttribute('rx', '1.4');
+    r.setAttribute('x', '8.5');
+    r.setAttribute('y', '3');
+    r.setAttribute('width', '11');
+    r.setAttribute('height', '14');
+    r.setAttribute('rx', '1.75');
     const p = document.createElementNS(SVG_NS, 'path');
-    p.setAttribute('d', 'M10.5 5.5V4a1.4 1.4 0 0 0-1.4-1.4H4A1.4 1.4 0 0 0 2.6 4v5.1A1.4 1.4 0 0 0 4 10.5h1.5');
+    p.setAttribute('d', 'M5 7v12.25A1.75 1.75 0 0 0 6.75 21H16');
     svg.append(r, p);
   }
+  return svg;
+}
+
+function createRewindIconSvg(size = 15): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.85');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const p1 = document.createElementNS(SVG_NS, 'path');
+  p1.setAttribute('d', 'M9 6L5 10L9 14');
+  const p2 = document.createElementNS(SVG_NS, 'path');
+  p2.setAttribute('d', 'M5.5 10H14.5a4.5 4.5 0 0 1 0 9H8');
+  svg.append(p1, p2);
+  return svg;
+}
+
+function createForkIconSvg(size = 16): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.9');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const p1 = document.createElementNS(SVG_NS, 'path');
+  p1.setAttribute('d', 'M14.5 20V4.5');
+  const p2 = document.createElementNS(SVG_NS, 'path');
+  p2.setAttribute('d', 'M11 8L14.5 4.5L18 8');
+  const p3 = document.createElementNS(SVG_NS, 'path');
+  p3.setAttribute('d', 'M14.5 16.5C14.5 13.7 12.6 12 9.75 12H5.5');
+  const p4 = document.createElementNS(SVG_NS, 'path');
+  p4.setAttribute('d', 'M9 8.5L5.5 12L9 15.5');
+  svg.append(p1, p2, p3, p4);
+  return svg;
+}
+
+function createTrashIconSvg(size = 13): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.4');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const p1 = document.createElementNS(SVG_NS, 'path');
+  p1.setAttribute('d', 'M2.75 4.25h10.5');
+  const p2 = document.createElementNS(SVG_NS, 'path');
+  p2.setAttribute('d', 'M6 4.25V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.25');
+  const p3 = document.createElementNS(SVG_NS, 'path');
+  p3.setAttribute('d', 'M4.25 4.25l.65 8.5a1.2 1.2 0 0 0 1.2 1.1h3.8a1.2 1.2 0 0 0 1.2-1.1l.65-8.5');
+  svg.append(p1, p2, p3);
   return svg;
 }
 
@@ -2224,9 +2277,17 @@ function updateLiveTimers(job: JobDetail): void {
   }
 }
 
-function buildUserBubbleElement(job: JobDetail): HTMLElement | null {
-  const cleanPrompt = stripContextHeader(job.prompt || job.prompt_preview || '');
-  const ctxFiles = Array.isArray(job.context_files) ? job.context_files : [];
+interface UserPromptBubbleOptions {
+  key: string;
+  text: string;
+  tsMs: number;
+  ctxFiles?: string[];
+  rewindBeforeLine?: number | null;
+}
+
+function buildUserPromptBubble(opts: UserPromptBubbleOptions): HTMLElement | null {
+  const cleanPrompt = opts.text;
+  const ctxFiles = Array.isArray(opts.ctxFiles) ? opts.ctxFiles : [];
   if (!cleanPrompt && ctxFiles.length === 0) return null;
 
   const wrap = document.createElement('div');
@@ -2239,7 +2300,7 @@ function buildUserBubbleElement(job: JobDetail): HTMLElement | null {
   textEl.className = 'user-bubble-text';
   textEl.textContent = cleanPrompt;
 
-  const isExpanded = expandedTurnPrompts.has(job.job_id);
+  const isExpanded = expandedTurnPrompts.has(opts.key);
   const applyClampState = (expanded: boolean): void => {
     if (expanded) {
       textEl.classList.remove('clamped');
@@ -2252,7 +2313,7 @@ function buildUserBubbleElement(job: JobDetail): HTMLElement | null {
       textEl.classList.remove('expanded');
       textEl.classList.add('clamped');
       requestAnimationFrame(() => {
-        if (expandedTurnPrompts.has(job.job_id)) return;
+        if (expandedTurnPrompts.has(opts.key)) return;
         const overflows = textEl.scrollHeight > textEl.clientHeight + 2;
         if (overflows) {
           textEl.classList.add('clamped');
@@ -2274,9 +2335,9 @@ function buildUserBubbleElement(job: JobDetail): HTMLElement | null {
 
   const toggleExpand = (): void => {
     if (bubble.getAttribute('data-expandable') !== 'true') return;
-    if (expandedTurnPrompts.has(job.job_id)) expandedTurnPrompts.delete(job.job_id);
-    else expandedTurnPrompts.add(job.job_id);
-    applyClampState(expandedTurnPrompts.has(job.job_id));
+    if (expandedTurnPrompts.has(opts.key)) expandedTurnPrompts.delete(opts.key);
+    else expandedTurnPrompts.add(opts.key);
+    applyClampState(expandedTurnPrompts.has(opts.key));
   };
 
   bubble.addEventListener('click', (e) => {
@@ -2312,13 +2373,15 @@ function buildUserBubbleElement(job: JobDetail): HTMLElement | null {
 
   const meta = document.createElement('div');
   meta.className = 'user-bubble-meta';
+  meta.setAttribute('role', 'toolbar');
+  meta.setAttribute('aria-label', 'Prompt actions');
   const timeSpan = document.createElement('span');
-  timeSpan.textContent = formatRelativeTime(job.started_at_ms);
+  timeSpan.textContent = formatRelativeTime(opts.tsMs);
   const copyBtn = document.createElement('button');
   copyBtn.type = 'button';
   copyBtn.className = 'subtle-action-btn icon-action-btn';
-  copyBtn.title = 'Copy prompt';
-  copyBtn.setAttribute('aria-label', 'Copy prompt');
+  copyBtn.dataset.tooltip = 'Copy';
+  copyBtn.setAttribute('aria-label', 'Copy');
   copyBtn.append(createCopyIconSvg(false));
   copyBtn.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -2326,8 +2389,140 @@ function buildUserBubbleElement(job: JobDetail): HTMLElement | null {
   });
   meta.append(timeSpan, copyBtn);
 
+  if (typeof opts.rewindBeforeLine === 'number' && opts.rewindBeforeLine >= 1) {
+    const targetLine = opts.rewindBeforeLine;
+    const rewindBtn = document.createElement('button');
+    rewindBtn.type = 'button';
+    rewindBtn.className = 'subtle-action-btn icon-action-btn';
+    rewindBtn.dataset.tooltip = 'Undo to this point';
+    rewindBtn.setAttribute('aria-label', 'Undo to this point');
+    rewindBtn.append(createRewindIconSvg(15));
+    rewindBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void rewindSessionAt(rewindBtn, {
+        mode: 'to_line',
+        toLine: targetLine,
+        restorePrompt: cleanPrompt,
+        confirmLabel: 'Undo?',
+        hint: 'Rewinds this CLI session to before this prompt (auto-saves .bak) and restores it into the composer — click again within 4s to confirm.',
+      });
+    });
+    meta.append(rewindBtn);
+  }
+
   wrap.append(bubble, meta);
   return wrap;
+}
+
+function buildUserBubbleElement(job: JobDetail): HTMLElement | null {
+  return buildUserPromptBubble({
+    key: job.job_id,
+    text: stripContextHeader(job.prompt || job.prompt_preview || ''),
+    tsMs: job.started_at_ms,
+    ctxFiles: Array.isArray(job.context_files) ? job.context_files : [],
+  });
+}
+
+function buildTurnActionsBar(options: {
+  text: string;
+  msgSeq: number;
+  tsMs: number;
+  canFork: boolean;
+}): HTMLElement {
+  const bar = document.createElement('div');
+  bar.className = 'turn-actions';
+  bar.setAttribute('role', 'toolbar');
+  bar.setAttribute('aria-label', 'Message actions');
+
+  const copyBtn = document.createElement('button');
+  copyBtn.type = 'button';
+  copyBtn.className = 'subtle-action-btn icon-action-btn';
+  copyBtn.dataset.tooltip = 'Copy';
+  copyBtn.setAttribute('aria-label', 'Copy');
+  copyBtn.append(createCopyIconSvg(false));
+  copyBtn.addEventListener('click', () => {
+    if (options.text) void copyText(options.text, copyBtn, 'Message');
+  });
+  bar.append(copyBtn);
+
+  if (options.canFork) {
+    const forkBtn = document.createElement('button');
+    forkBtn.type = 'button';
+    forkBtn.className = 'subtle-action-btn icon-action-btn';
+    forkBtn.dataset.tooltip = 'Fork Conversation';
+    forkBtn.setAttribute('aria-label', 'Fork Conversation');
+    forkBtn.append(createForkIconSvg(16));
+    forkBtn.addEventListener('click', () => {
+      void forkSessionAt(forkBtn, { toSeq: options.msgSeq });
+    });
+    bar.append(forkBtn);
+  }
+
+  if (options.tsMs > 0) {
+    const timeEl = document.createElement('span');
+    timeEl.className = 'turn-actions-time';
+    timeEl.textContent = formatRelativeTime(options.tsMs);
+    bar.append(timeEl);
+  }
+
+  return bar;
+}
+
+function buildErrorCalloutElement(text: string, showRewindBeforeError: boolean): HTMLElement {
+  if (!showRewindBeforeError) {
+    const errDiv = document.createElement('div');
+    errDiv.className = 'error-callout';
+    errDiv.textContent = text;
+    return errDiv;
+  }
+  const wrap = document.createElement('div');
+  wrap.className = 'error-callout-wrap';
+  const errDiv = document.createElement('div');
+  errDiv.className = 'error-callout';
+  errDiv.textContent = text;
+  const actions = document.createElement('div');
+  actions.className = 'error-callout-actions';
+  const rwBtn = document.createElement('button');
+  rwBtn.type = 'button';
+  rwBtn.className = 'error-rewind-btn';
+  rwBtn.title = 'Truncate CLI session right before this error (auto-saves .bak backup)';
+  rwBtn.append(createRewindIconSvg(13));
+  const lbl = document.createElement('span');
+  lbl.textContent = 'Rewind before error';
+  rwBtn.append(lbl);
+  rwBtn.addEventListener('click', () => {
+    void rewindSessionAt(rwBtn, {
+      mode: 'before_error',
+      confirmLabel: 'Confirm rewind?',
+      hint: 'Truncates the CLI session right before this trailing error (auto-saves .bak) — click again within 4s to confirm.',
+    });
+  });
+  actions.append(rwBtn);
+  wrap.append(errDiv, actions);
+  return wrap;
+}
+
+interface ParsedTurnSlice {
+  user?: Extract<ThreadBlock, { kind: 'user' }>;
+  blocks: Array<Exclude<ThreadBlock, { kind: 'user' }>>;
+}
+
+function splitBlocksIntoTurns(blocks: ThreadBlock[]): ParsedTurnSlice[] {
+  const turns: ParsedTurnSlice[] = [];
+  let current: ParsedTurnSlice | null = null;
+  for (const block of blocks) {
+    if (block.kind === 'user') {
+      current = { user: block, blocks: [] };
+      turns.push(current);
+      continue;
+    }
+    if (!current) {
+      current = { blocks: [] };
+      turns.push(current);
+    }
+    current.blocks.push(block);
+  }
+  return turns;
 }
 
 function appendTurnAssistantNodes(
@@ -2335,56 +2530,132 @@ function appendTurnAssistantNodes(
   job: JobDetail,
   events: StreamEvent[],
   animateNew: boolean,
-): { blocks: ThreadBlock[]; hasMessage: boolean; hasError: boolean } {
+  isPrimaryThread = true,
+): { blocks: ThreadBlock[]; hasMessage: boolean; hasError: boolean; hasUserBubble: boolean } {
   const isActive = job.status === 'running' || job.status === 'queued';
   const blocks = buildThreadBlocks(events, job);
   const lastRawEvent = events.at(-1);
   const idleLabel = lastRawEvent?.kind === 'thinking' ? 'Thinking' : 'Working';
 
+  const canCliSessionAct =
+    isPrimaryThread &&
+    !isActive &&
+    Boolean(job.session_id) &&
+    selectedTranscript?.source === 'cli' &&
+    selectedDetail?.job_id === job.job_id;
+  const canRewind = canCliSessionAct && Boolean(selectedTranscript?.capabilities.rewind);
+  const canFork = canCliSessionAct && Boolean(selectedTranscript?.capabilities.fork);
+  const hasTrailingError = Boolean(selectedTranscript?.has_trailing_error);
+
   let hasMessage = false;
   let hasError = false;
+  let hasUserBubble = false;
 
-  if (isActive) {
-    blocks.forEach((block, idx) => {
-      if (block.kind === 'work') {
-        const isLiveTail = idx === blocks.length - 1;
-        target.append(buildToolGroupElement(block, job, isLiveTail, isLiveTail, idleLabel, animateNew));
-      } else if (block.kind === 'message') {
-        hasMessage = true;
-        target.append(buildAssistantTurn(block.text));
-      } else if (block.kind === 'error') {
-        hasError = true;
-        const errDiv = document.createElement('div');
-        errDiv.className = 'error-callout';
-        errDiv.textContent = block.text;
-        target.append(errDiv);
+  const turns = splitBlocksIntoTurns(blocks);
+  const hasAnyUserBlock = turns.some((t) => Boolean(t.user));
+
+  // Locate the very last message block across the whole thread so we don't render
+  // a duplicate action toolbar right above the bottom #response-actions bar.
+  let finalMessageSeq: number | null = null;
+  if (isPrimaryThread && !isActive) {
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      if (blocks[i].kind === 'message') {
+        finalMessageSeq = (blocks[i] as Extract<ThreadBlock, { kind: 'message' }>).seq;
+        break;
       }
-    });
-
-    if (blocks.length === 0) {
-      const line = document.createElement('div');
-      line.className = 'agy-thinking';
-      line.dataset.thinkingStatus = job.status === 'queued' ? 'queued' : 'running';
-      const elapsedStr = formatLiveDuration(job.elapsed_seconds);
-      line.append(
-        createShimmer(
-          job.status === 'queued'
-            ? `Waiting for a worker slot · ${elapsedStr}`
-            : `Thinking for ${elapsedStr}`,
-          true,
-        ),
-      );
-      target.append(line);
     }
-  } else {
-    let bodyBlocks = blocks;
-    let tailMessage: string | null = null;
-    if (blocks.length > 0 && blocks[blocks.length - 1].kind === 'message') {
-      tailMessage = (blocks[blocks.length - 1] as Extract<ThreadBlock, { kind: 'message' }>).text;
-      bodyBlocks = blocks.slice(0, -1);
+  }
+
+  let lastErrorSeq: number | null = null;
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    if (blocks[i].kind === 'error') {
+      lastErrorSeq = (blocks[i] as Extract<ThreadBlock, { kind: 'error' }>).seq;
+      break;
+    }
+  }
+
+  const renderMessageNode = (
+    dest: DocumentFragment | HTMLElement,
+    msgBlock: Extract<ThreadBlock, { kind: 'message' }>,
+    allowInlineActions: boolean,
+  ): void => {
+    hasMessage = true;
+    dest.append(buildAssistantTurn(msgBlock.text));
+    if (allowInlineActions) {
+      const isFinalBottomMsg = isPrimaryThread && finalMessageSeq !== null && msgBlock.seq === finalMessageSeq;
+      if (!isFinalBottomMsg) {
+        dest.append(
+          buildTurnActionsBar({
+            text: msgBlock.text,
+            msgSeq: msgBlock.seq,
+            tsMs: msgBlock.tsMs,
+            canFork,
+          }),
+        );
+      }
+    }
+  };
+
+  const renderSingleTurnBody = (
+    dest: DocumentFragment | HTMLElement,
+    turnBlocks: Array<Exclude<ThreadBlock, { kind: 'user' }>>,
+    turnKey: string,
+    turnLive: boolean,
+    turnDurationSec: number,
+    isLastTurn: boolean,
+  ): void => {
+    if (turnLive) {
+      turnBlocks.forEach((block, idx) => {
+        if (block.kind === 'work') {
+          const isLiveTail = idx === turnBlocks.length - 1;
+          dest.append(buildToolGroupElement(block, job, isLiveTail, isLiveTail, idleLabel, animateNew));
+        } else if (block.kind === 'message') {
+          renderMessageNode(dest, block, false);
+        } else if (block.kind === 'error') {
+          hasError = true;
+          dest.append(buildErrorCalloutElement(block.text, false));
+        }
+      });
+
+      if (turnBlocks.length === 0) {
+        const line = document.createElement('div');
+        line.className = 'agy-thinking';
+        line.dataset.thinkingStatus = job.status === 'queued' ? 'queued' : 'running';
+        const elapsedStr = formatLiveDuration(job.elapsed_seconds);
+        line.append(
+          createShimmer(
+            job.status === 'queued'
+              ? `Waiting for a worker slot · ${elapsedStr}`
+              : `Thinking for ${elapsedStr}`,
+            true,
+          ),
+        );
+        dest.append(line);
+      }
+      return;
+    }
+
+    let bodyBlocks = turnBlocks;
+    let tailMsgBlock: Extract<ThreadBlock, { kind: 'message' }> | null = null;
+    let tailFallbackText: string | null = null;
+    let trailingErrors: Array<Extract<ThreadBlock, { kind: 'error' }>> = [];
+
+    // Pull trailing errors out so they render visibly below the collapsed "Worked for …" group
+    let cutIdx = bodyBlocks.length;
+    while (cutIdx > 0 && bodyBlocks[cutIdx - 1].kind === 'error') {
+      cutIdx -= 1;
+    }
+    if (cutIdx < bodyBlocks.length) {
+      trailingErrors = bodyBlocks.slice(cutIdx) as Array<Extract<ThreadBlock, { kind: 'error' }>>;
+      bodyBlocks = bodyBlocks.slice(0, cutIdx);
+    }
+
+    if (bodyBlocks.length > 0 && bodyBlocks[bodyBlocks.length - 1].kind === 'message') {
+      tailMsgBlock = bodyBlocks[bodyBlocks.length - 1] as Extract<ThreadBlock, { kind: 'message' }>;
+      bodyBlocks = bodyBlocks.slice(0, -1);
       hasMessage = true;
-    } else if (job.final_output?.trim()) {
-      tailMessage = job.final_output.trim();
+    } else if (isLastTurn && !hasAnyUserBlock && job.final_output?.trim()) {
+      tailFallbackText = job.final_output.trim();
       hasMessage = true;
     }
 
@@ -2402,24 +2673,21 @@ function appendTurnAssistantNodes(
         if (block.kind === 'work') {
           turnBody.append(buildToolGroupElement(block, job, false, idx === lastWorkIdx, idleLabel, animateNew));
         } else if (block.kind === 'message') {
-          hasMessage = true;
-          turnBody.append(buildAssistantTurn(block.text));
+          renderMessageNode(turnBody, block, !isActive);
         } else if (block.kind === 'error') {
           hasError = true;
-          const errDiv = document.createElement('div');
-          errDiv.className = 'error-callout';
-          errDiv.textContent = block.text;
-          turnBody.append(errDiv);
+          turnBody.append(buildErrorCalloutElement(block.text, false));
         }
       });
 
       const workedLbl = document.createElement('span');
       workedLbl.className = 'agy-trigger-label';
-      workedLbl.textContent = `Worked for ${formatWorkedDuration(job.elapsed_seconds)}`;
+      workedLbl.textContent =
+        turnDurationSec > 0 ? `Worked for ${formatWorkedDuration(turnDurationSec)}` : 'Worked';
 
-      target.append(
+      dest.append(
         buildCollapsible({
-          key: `turn:${job.job_id}`,
+          key: turnKey,
           defaultOpen: false,
           testId: 'turn-worked-for',
           triggerContent: [workedLbl, createAgyChevron()],
@@ -2428,25 +2696,104 @@ function appendTurnAssistantNodes(
       );
     }
 
-    if (tailMessage) {
-      target.append(buildAssistantTurn(tailMessage));
+    if (tailMsgBlock) {
+      renderMessageNode(dest, tailMsgBlock, !isActive);
+    } else if (tailFallbackText) {
+      dest.append(buildAssistantTurn(tailFallbackText));
     }
-    if (!hasError && job.error?.trim()) {
+
+    for (const errBlock of trailingErrors) {
       hasError = true;
-      const errDiv = document.createElement('div');
-      errDiv.className = 'error-callout';
-      errDiv.textContent = job.error.trim();
-      target.append(errDiv);
+      const isTrailingRewindTarget =
+        isPrimaryThread &&
+        canRewind &&
+        hasTrailingError &&
+        lastErrorSeq !== null &&
+        errBlock.seq === lastErrorSeq;
+      dest.append(buildErrorCalloutElement(errBlock.text, isTrailingRewindTarget));
     }
+
+    if (isLastTurn && !hasError && job.error?.trim()) {
+      hasError = true;
+      dest.append(
+        buildErrorCalloutElement(
+          job.error.trim(),
+          isPrimaryThread && canRewind && hasTrailingError,
+        ),
+      );
+    }
+  };
+
+  if (hasAnyUserBlock) {
+    turns.forEach((turn, idx) => {
+      const isLastTurn = idx === turns.length - 1;
+      const turnEl = document.createElement('div');
+      turnEl.className = 'thread-turn';
+
+      if (turn.user) {
+        hasUserBubble = true;
+        const rawLine = turn.user.rawLine;
+        const canRewindBefore =
+          canRewind &&
+          typeof rawLine === 'number' &&
+          rawLine > 1;
+        const bubble = buildUserPromptBubble({
+          key: `${job.job_id}:u-${turn.user.seq}`,
+          text: turn.user.text,
+          tsMs: turn.user.tsMs,
+          rewindBeforeLine: canRewindBefore ? rawLine - 1 : null,
+        });
+        if (bubble) turnEl.append(bubble);
+      }
+
+      let durSec = 0;
+      const workBlocks = turn.blocks.filter((b): b is Extract<ThreadBlock, { kind: 'work' }> => b.kind === 'work');
+      if (workBlocks.length > 0) {
+        const minStart = Math.min(...workBlocks.map((b) => b.startMs));
+        const maxEnd = Math.max(...workBlocks.map((b) => b.endMs));
+        durSec = Math.max(0, Math.round((maxEnd - minStart) / 1000));
+      }
+      if (durSec === 0 && turns.length === 1) {
+        durSec = job.elapsed_seconds;
+      }
+
+      renderSingleTurnBody(
+        turnEl,
+        turn.blocks,
+        `turn:${job.job_id}:${turn.user?.seq ?? idx}`,
+        isActive && isLastTurn,
+        durSec,
+        isLastTurn,
+      );
+      target.append(turnEl);
+    });
+  } else {
+    const singleBlocks = turns[0]?.blocks ?? [];
+    renderSingleTurnBody(
+      target,
+      singleBlocks,
+      `turn:${job.job_id}`,
+      isActive,
+      job.elapsed_seconds,
+      true,
+    );
   }
 
-  return { blocks, hasMessage, hasError };
+  return { blocks, hasMessage, hasError, hasUserBubble };
 }
 
 function renderThread(job: JobDetail, force = false): void {
+  if (!force && [...armedInlineConfirms.keys()].some((btn) => el.eventStream.contains(btn))) {
+    updateLiveTimers(job);
+    return;
+  }
   const isActive = job.status === 'running' || job.status === 'queued';
   const chain = findChainForJob(job.job_id);
-  const isMultiTurn = chain.length > 1;
+  const isUnifiedCliThread =
+    selectedTranscript?.source === 'cli' &&
+    Boolean(job.session_id) &&
+    chain.every((entry) => entry.session_id === job.session_id);
+  const isMultiTurn = chain.length > 1 && !isUnifiedCliThread;
   const priorTurns = isMultiTurn
     ? chain
         .filter((entry) => entry.job_id !== job.job_id)
@@ -2457,7 +2804,8 @@ function renderThread(job: JobDetail, force = false): void {
   const priorSig = priorTurns
     .map((t) => `${t.detail.job_id}:${t.detail.status}:${t.events.length}:${t.detail.final_output?.length ?? 0}`)
     .join('|');
-  const sig = `${priorSig}||${job.job_id}:${job.status}:${loadedEvents.length}:${job.final_output?.length ?? 0}:${job.error ?? ''}`;
+  const transcriptSig = `${selectedTranscript?.version ?? ''}:${selectedTranscript?.capabilities.rewind ? 'r' : ''}${selectedTranscript?.capabilities.fork ? 'f' : ''}:${selectedTranscript?.has_trailing_error ? 'e' : ''}:${hasMoreEarlierEvents ? 'm' : ''}`;
+  const sig = `${priorSig}||${job.job_id}:${job.status}:${loadedEvents.length}:${job.final_output?.length ?? 0}:${job.error ?? ''}|${transcriptSig}`;
   if (!force && sig === lastRenderedSignature) {
     updateLiveTimers(job);
     return;
@@ -2471,6 +2819,7 @@ function renderThread(job: JobDetail, force = false): void {
   let latestBlocks: ThreadBlock[] = [];
   let hasMessage = false;
   let hasError = false;
+  let hasUserBubble = false;
 
   if (isMultiTurn) {
     // Render all turns of this session vertically inside one continuous conversation thread.
@@ -2491,7 +2840,13 @@ function renderThread(job: JobDetail, force = false): void {
       turnEl.className = 'thread-turn';
       const bubble = buildUserBubbleElement(turn.detail);
       if (bubble) turnEl.append(bubble);
-      const outcome = appendTurnAssistantNodes(turnEl, turn.detail, turn.events, turn.isCurrent && animateNew);
+      const outcome = appendTurnAssistantNodes(
+        turnEl,
+        turn.detail,
+        turn.events,
+        turn.isCurrent && animateNew,
+        turn.isCurrent,
+      );
       if (turn.isCurrent) {
         latestBlocks = outcome.blocks;
         hasMessage = outcome.hasMessage;
@@ -2500,10 +2855,19 @@ function renderThread(job: JobDetail, force = false): void {
       frag.append(turnEl);
     }
   } else {
-    const outcome = appendTurnAssistantNodes(frag, job, loadedEvents, animateNew);
+    const outcome = appendTurnAssistantNodes(frag, job, loadedEvents, animateNew, true);
     latestBlocks = outcome.blocks;
     hasMessage = outcome.hasMessage;
     hasError = outcome.hasError;
+    hasUserBubble = outcome.hasUserBubble;
+
+    const cleanPrompt = stripContextHeader(job.prompt || job.prompt_preview || '');
+    const ctxFiles = Array.isArray(job.context_files) ? job.context_files : [];
+    const totalUserPrompts = (selectedTranscript?.rewind_points ?? []).filter((p) => p.kind === 'user').length;
+    el.promptBubble.hidden =
+      hasUserBubble ||
+      (hasMoreEarlierEvents && totalUserPrompts > 1) ||
+      (!cleanPrompt && ctxFiles.length === 0);
   }
 
   el.eventStream.replaceChildren(frag);
@@ -2676,9 +3040,6 @@ function switchTab(next: MainTab): void {
   el.clearBtn.hidden = !isWorkers || finishedCount === 0;
   if (!isWorkers) {
     el.cancelBtn.hidden = true;
-    el.topbarRewindBtn.hidden = true;
-    el.topbarForkBtn.hidden = true;
-    el.topbarDeleteBtn.hidden = true;
   } else if (selectedDetail) {
     renderDetailChrome(selectedDetail);
     renderSteerBar(selectedDetail);
@@ -2856,11 +3217,16 @@ function findChainForJob(jobId: string | null): JobSummary[] {
   return allChains.find((c) => c.some((j) => j.job_id === jobId)) ?? [];
 }
 
-function buildRailItemButton(
+function buildRailItemElement(
   chain: JobSummary[],
   options: { showRole?: boolean } = {},
-): HTMLButtonElement {
+): HTMLElement {
   const job = chainRepresentative(chain);
+  const isRunning = job.status === 'running' || job.status === 'queued';
+
+  const row = document.createElement('div');
+  row.className = 'job-card-row';
+
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = 'job-card';
@@ -2902,7 +3268,6 @@ function buildRailItemButton(
   textWrap.append(title, sub);
   left.append(textWrap);
 
-  const isRunning = job.status === 'running' || job.status === 'queued';
   const displaySeconds = isRunning
     ? job.elapsed_seconds
     : chain.reduce((sum, entry) => sum + (entry.elapsed_seconds || 0), 0);
@@ -2911,7 +3276,28 @@ function buildRailItemButton(
   elapsed.textContent = formatShortDuration(displaySeconds);
 
   btn.append(left, elapsed);
-  return btn;
+  row.append(btn);
+
+  if (!isRunning) {
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'rail-delete-btn';
+    const hasCliSession = Boolean(job.session_id);
+    delBtn.title = hasCliSession
+      ? 'Delete session (Monitor + CLI transcript)'
+      : 'Delete session from Monitor';
+    delBtn.setAttribute('aria-label', `Delete ${displayName}`);
+    delBtn.append(createTrashIconSvg(13));
+    delBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void deleteSessionByJobId(job.job_id, delBtn, {
+        deletesCliToo: hasCliSession,
+      });
+    });
+    row.append(delBtn);
+  }
+
+  return row;
 }
 
 function appendChainsToList(
@@ -2923,7 +3309,7 @@ function appendChainsToList(
   for (const chain of chains) {
     if (chain.length === 0) continue;
     const li = document.createElement('li');
-    li.append(buildRailItemButton(chain, { showRole: options.showRole }));
+    li.append(buildRailItemElement(chain, { showRole: options.showRole }));
     target.append(li);
   }
 }
@@ -3103,9 +3489,6 @@ function renderOrgTree(visible: JobSummary[]): void {
 }
 
 function renderDetailLineage(job: JobSummary): void {
-  if ([...armedInlineConfirms.keys()].some((btn) => el.detailLineage.contains(btn))) {
-    return;
-  }
   el.detailLineage.replaceChildren();
 
   const convId = job.conversation_id?.trim() || null;
@@ -3171,61 +3554,15 @@ function renderDetailLineage(job: JobSummary): void {
     }
   }
 
-  const isActiveLineage = job.status === 'running' || job.status === 'queued';
-  if (!isActiveLineage && selectedDetail?.job_id === job.job_id) {
-    const canRewindLineage =
-      Boolean(job.session_id) &&
-      selectedTranscript?.source === 'cli' &&
-      Boolean(selectedTranscript.capabilities.rewind);
-    const canForkLineage =
-      Boolean(job.session_id) &&
-      selectedTranscript?.source === 'cli' &&
-      Boolean(selectedTranscript.capabilities.fork);
-    const deletesCliLineage =
-      Boolean(job.session_id) &&
-      selectedTranscript?.source === 'cli' &&
-      selectedTranscript.capabilities.delete !== false;
-
-    const actionsWrap = document.createElement('span');
-    actionsWrap.className = 'lineage-session-actions';
-
-    if (canRewindLineage) {
-      const rwBtn = document.createElement('button');
-      rwBtn.type = 'button';
-      rwBtn.className = 'lineage-action-btn';
-      rwBtn.textContent = 'Rewind';
-      rwBtn.title = 'Rewind CLI session transcript (auto-saves .bak backup)';
-      rwBtn.addEventListener('click', () => openSessionOpsPanel('rewind'));
-      actionsWrap.append(rwBtn);
-    }
-    if (canForkLineage) {
-      const fkBtn = document.createElement('button');
-      fkBtn.type = 'button';
-      fkBtn.className = 'lineage-action-btn';
-      fkBtn.textContent = 'Fork';
-      fkBtn.title = 'Fork CLI session into a new session ID';
-      fkBtn.addEventListener('click', () => openSessionOpsPanel('fork'));
-      actionsWrap.append(fkBtn);
-    }
-    const delBtn = document.createElement('button');
-    delBtn.type = 'button';
-    delBtn.className = 'lineage-action-btn danger';
-    delBtn.textContent = 'Delete';
-    delBtn.title = deletesCliLineage
-      ? 'Delete this session from Monitor AND permanently delete the CLI transcript on disk'
-      : 'Delete this session from Monitor history';
-    delBtn.addEventListener('click', () => void deleteSelectedSession(delBtn, false));
-    actionsWrap.append(delBtn);
-
-    el.detailLineage.append(actionsWrap);
-  }
-
   el.detailLineage.hidden = false;
 }
 
 function renderJobList(): void {
   const finishedCount = jobs.filter((j) => j.status !== 'running' && j.status !== 'queued').length;
   el.clearBtn.hidden = activeTab !== 'workers' || finishedCount === 0;
+  if ([...armedInlineConfirms.keys()].some((btn) => el.jobListScroll.contains(btn))) {
+    return;
+  }
 
   const visible = jobs.filter(matchesSearch);
   el.emptyList.hidden = visible.length > 0;
@@ -3335,33 +3672,32 @@ function renderDetailChrome(job: JobDetail): void {
     selectedTranscript?.source === 'cli' &&
     selectedTranscript.capabilities.delete !== false;
   const showQuickRewindError = canRewind && Boolean(selectedTranscript?.has_trailing_error);
+  const userRewindPts = (selectedTranscript?.rewind_points ?? []).filter((p) => p.kind === 'user');
+  const firstUserRewindPt = userRewindPts[0] ?? null;
+  const lastUserRewindPt = userRewindPts.at(-1) ?? null;
+  const canRewindLastTurn =
+    canRewind &&
+    (showQuickRewindError || (lastUserRewindPt !== null && lastUserRewindPt.raw_line > 1));
+  const canRewindStaticPrompt =
+    canRewind && firstUserRewindPt !== null && firstUserRewindPt.raw_line > 1;
 
-  el.detailRewindErrorBtn.hidden = !showQuickRewindError;
-  if (!showQuickRewindError) disarmQuickRewind();
-  el.detailAlerts.hidden = !isIdleWarning && !job.fallback_used && !showQuickRewindError;
+  el.detailAlerts.hidden = !isIdleWarning && !job.fallback_used;
 
-  el.topbarRewindBtn.hidden = !isWorkers || !canRewind;
-  el.topbarForkBtn.hidden = !isWorkers || !canFork;
-  el.topbarDeleteBtn.hidden = !isWorkers || !canDelete;
-  if (!armedInlineConfirms.has(el.topbarDeleteBtn)) {
-    el.topbarDeleteBtn.title = deletesCliToo
-      ? 'Delete this session from Monitor AND permanently delete the CLI transcript on disk'
-      : 'Delete this session from Monitor history';
-  }
-
-  el.inlineRewindBtn.hidden = !canRewind;
+  el.rewindPromptBtn.hidden = !canRewindStaticPrompt;
   el.inlineForkBtn.hidden = !canFork;
 
-  el.rewindSessionBtn.hidden = !canRewind;
+  el.rewindSessionBtn.hidden = !canRewindLastTurn;
+  if (!armedInlineConfirms.has(el.rewindSessionBtn)) {
+    el.rewindSessionBtn.textContent = showQuickRewindError
+      ? 'Undo before error'
+      : 'Undo last turn';
+  }
   el.forkSessionBtn.hidden = !canFork;
   el.deleteSessionBtn.hidden = !canDelete;
   if (!armedInlineConfirms.has(el.deleteSessionBtn)) {
     el.deleteSessionBtn.textContent = deletesCliToo
       ? 'Delete Session (CLI + History)…'
       : 'Delete Session…';
-  }
-  if ((!canRewind && sessionOpsMode === 'rewind') || (!canFork && sessionOpsMode === 'fork')) {
-    closeSessionOpsPanel();
   }
 
   if (job.session_id) {
@@ -3456,8 +3792,6 @@ async function selectJob(jobId: string): Promise<void> {
     selectedDetail = null;
     selectedTranscript = null;
     selectedTranscriptVersion = null;
-    closeSessionOpsPanel();
-    disarmQuickRewind();
     disarmAllInlineConfirms();
     loadedEvents = [];
     nextSeq = 0;
@@ -5808,8 +6142,6 @@ document.addEventListener('click', (e) => {
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     el.moreActionsMenu.open = false;
-    closeSessionOpsPanel();
-    disarmQuickRewind();
     disarmRefreshConfirm();
     disarmClearConfirm();
     disarmResetConfirm();
@@ -6102,27 +6434,29 @@ el.composerStopBtn.addEventListener('click', () => {
   void cancelSelectedJob(el.composerStopBtn);
 });
 
-async function deleteSelectedSession(triggerBtn: HTMLElement, closeMenuOnConfirm: boolean): Promise<void> {
-  if (!selectedJobId || !selectedDetail || selectedDetail.job_id !== selectedJobId) return;
-  const deletesCliToo =
-    Boolean(selectedDetail.session_id) &&
-    selectedTranscript?.source === 'cli' &&
-    selectedTranscript.capabilities.delete !== false;
+async function deleteSessionByJobId(
+  targetJobId: string,
+  triggerBtn: HTMLButtonElement,
+  options: { deletesCliToo?: boolean; closeMenuOnConfirm?: boolean } = {},
+): Promise<void> {
+  if (!targetJobId) return;
+  const deletesCliToo = Boolean(options.deletesCliToo);
+  const isMenuItem = triggerBtn.classList.contains('menu-item');
   if (
     !confirmInlineAction(triggerBtn, {
-      confirmLabel: deletesCliToo ? 'Delete CLI + history?' : 'Delete session?',
+      confirmLabel: isMenuItem
+        ? (deletesCliToo ? 'Delete CLI + history?' : 'Delete session?')
+        : 'Delete?',
       hint: deletesCliToo
         ? 'Permanently deletes this session from Monitor AND deletes the CLI transcript on disk — click again within 4s to confirm.'
         : 'Permanently removes this session from Monitor history — click again within 4s to confirm.',
-      feedback: true,
+      feedback: targetJobId === selectedJobId,
     })
   ) {
     return;
   }
-  if (closeMenuOnConfirm) el.moreActionsMenu.open = false;
-  const targetJobId = selectedJobId;
-  el.topbarDeleteBtn.disabled = true;
-  el.deleteSessionBtn.disabled = true;
+  if (options.closeMenuOnConfirm) el.moreActionsMenu.open = false;
+  triggerBtn.disabled = true;
   try {
     const res = await callAppTool<{
       ok?: boolean;
@@ -6134,9 +6468,14 @@ async function deleteSelectedSession(triggerBtn: HTMLElement, closeMenuOnConfirm
       delete_cli_files: true,
     });
     if (res?.ok) {
-      closeSessionOpsPanel();
       chainTurnCache.clear();
       lastRailRenderKey = '';
+      if (selectedJobId === targetJobId) {
+        selectedJobId = null;
+        selectedDetail = null;
+        selectedTranscript = null;
+        selectedTranscriptVersion = null;
+      }
       announce(
         res.cli_deleted
           ? 'Deleted session from Monitor and CLI storage'
@@ -6145,17 +6484,161 @@ async function deleteSelectedSession(triggerBtn: HTMLElement, closeMenuOnConfirm
       await refreshAll();
     }
   } finally {
-    el.topbarDeleteBtn.disabled = false;
-    el.deleteSessionBtn.disabled = false;
+    triggerBtn.disabled = false;
   }
 }
 
-el.topbarRewindBtn.addEventListener('click', () => openSessionOpsPanel('rewind'));
-el.topbarForkBtn.addEventListener('click', () => openSessionOpsPanel('fork'));
-el.topbarDeleteBtn.addEventListener('click', () => void deleteSelectedSession(el.topbarDeleteBtn, false));
-el.inlineRewindBtn.addEventListener('click', () => openSessionOpsPanel('rewind'));
-el.inlineForkBtn.addEventListener('click', () => openSessionOpsPanel('fork'));
-el.deleteSessionBtn.addEventListener('click', () => void deleteSelectedSession(el.deleteSessionBtn, true));
+async function rewindSessionAt(
+  triggerBtn: HTMLButtonElement,
+  options: {
+    mode: 'before_error' | 'to_seq' | 'to_line' | 'drop_last_turns';
+    toSeq?: number;
+    toLine?: number;
+    dropTurns?: number;
+    restorePrompt?: string;
+    confirmLabel: string;
+    hint: string;
+    closeMenuOnConfirm?: boolean;
+  },
+): Promise<void> {
+  if (!selectedDetail) return;
+  if (
+    !confirmInlineAction(triggerBtn, {
+      confirmLabel: options.confirmLabel,
+      hint: options.hint,
+      feedback: true,
+    })
+  ) {
+    return;
+  }
+  if (options.closeMenuOnConfirm) el.moreActionsMenu.open = false;
+  const targetJobId = selectedDetail.job_id;
+  const args: Record<string, unknown> = { job_id: targetJobId, mode: options.mode };
+  if (options.mode === 'to_seq' && typeof options.toSeq === 'number') args.to_seq = options.toSeq;
+  if (options.mode === 'to_line' && typeof options.toLine === 'number') args.to_line = options.toLine;
+  if (options.mode === 'drop_last_turns') args.drop_turns = Math.max(1, options.dropTurns ?? 1);
+
+  triggerBtn.disabled = true;
+  try {
+    const res = await callAppTool<{ ok?: boolean; lines_before?: number; lines_after?: number }>(
+      'app_rewind_session',
+      args,
+    );
+    if (res?.ok) {
+      loadedEvents = [];
+      nextSeq = 0;
+      earliestLoadedSeq = null;
+      hasMoreEarlierEvents = false;
+      selectedTranscriptVersion = null;
+      lastRenderedSignature = '';
+      chainTurnCache.clear();
+      announce(`Rewound session (${res.lines_before} → ${res.lines_after} lines).`);
+      await refreshAll();
+      if (options.restorePrompt && !el.steerBar.hidden) {
+        el.steerInput.value = options.restorePrompt;
+        el.steerInput.focus();
+      }
+    }
+  } finally {
+    triggerBtn.disabled = false;
+  }
+}
+
+async function forkSessionAt(
+  triggerBtn: HTMLButtonElement,
+  options: { toSeq?: number; closeMenuOnConfirm?: boolean } = {},
+): Promise<void> {
+  if (!selectedDetail) return;
+  if (options.closeMenuOnConfirm) el.moreActionsMenu.open = false;
+  const args: Record<string, unknown> = { job_id: selectedDetail.job_id };
+  if (typeof options.toSeq === 'number') {
+    args.to_seq = options.toSeq;
+  }
+  triggerBtn.disabled = true;
+  try {
+    const res = await callAppTool<{
+      ok?: boolean;
+      new_session_id?: string;
+      forked_job_id?: string;
+      job_id?: string;
+    }>('app_fork_session', args);
+    if (res?.ok) {
+      announce(`Forked session → ${(res.new_session_id || '').slice(0, 8)}`);
+      await refreshAll();
+      const nextId = res.forked_job_id || res.job_id;
+      if (nextId) {
+        await selectJob(nextId);
+        if (!el.steerBar.hidden) {
+          el.steerInput.focus();
+        }
+      }
+    }
+  } finally {
+    triggerBtn.disabled = false;
+  }
+}
+
+function latestUserPromptText(): string {
+  for (let i = loadedEvents.length - 1; i >= 0; i -= 1) {
+    const ev = loadedEvents[i];
+    if (ev.kind === 'status' && ev.title === 'User prompt') {
+      const cleaned = stripContextHeader(ev.text || '');
+      if (cleaned) return cleaned;
+    }
+  }
+  return currentCleanPrompt;
+}
+
+function triggerDefaultRewind(triggerBtn: HTMLButtonElement, closeMenuOnConfirm: boolean): void {
+  const hasTrailingError = Boolean(selectedTranscript?.has_trailing_error);
+  if (hasTrailingError) {
+    void rewindSessionAt(triggerBtn, {
+      mode: 'before_error',
+      confirmLabel: closeMenuOnConfirm ? 'Confirm rewind?' : 'Rewind?',
+      hint: 'Truncates the CLI session right before the trailing error (auto-saves .bak) — click again within 4s to confirm.',
+      closeMenuOnConfirm,
+    });
+    return;
+  }
+  void rewindSessionAt(triggerBtn, {
+    mode: 'drop_last_turns',
+    dropTurns: 1,
+    restorePrompt: latestUserPromptText(),
+    confirmLabel: closeMenuOnConfirm ? 'Confirm rewind turn?' : 'Rewind turn?',
+    hint: 'Rewinds the last turn from this CLI session (auto-saves .bak) and restores its prompt into the composer — click again within 4s to confirm.',
+    closeMenuOnConfirm,
+  });
+}
+
+el.rewindPromptBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const firstUserPt = (selectedTranscript?.rewind_points ?? []).find((p) => p.kind === 'user');
+  if (!firstUserPt || firstUserPt.raw_line <= 1) return;
+  void rewindSessionAt(el.rewindPromptBtn, {
+    mode: 'to_line',
+    toLine: firstUserPt.raw_line - 1,
+    restorePrompt: currentCleanPrompt,
+    confirmLabel: 'Undo?',
+    hint: 'Rewinds this CLI session to before this prompt (auto-saves .bak) and restores it into the composer — click again within 4s to confirm.',
+  });
+});
+
+el.inlineForkBtn.addEventListener('click', () => void forkSessionAt(el.inlineForkBtn));
+el.forkSessionBtn.addEventListener('click', () => {
+  void forkSessionAt(el.forkSessionBtn, { closeMenuOnConfirm: true });
+});
+el.rewindSessionBtn.addEventListener('click', () => triggerDefaultRewind(el.rewindSessionBtn, true));
+el.deleteSessionBtn.addEventListener('click', () => {
+  if (!selectedJobId || !selectedDetail) return;
+  const deletesCliToo =
+    Boolean(selectedDetail.session_id) &&
+    selectedTranscript?.source === 'cli' &&
+    selectedTranscript.capabilities.delete !== false;
+  void deleteSessionByJobId(selectedJobId, el.deleteSessionBtn, {
+    deletesCliToo,
+    closeMenuOnConfirm: true,
+  });
+});
 
 async function writeClipboardText(text: string): Promise<boolean> {
   if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -6194,7 +6677,11 @@ async function copyText(text: string, btn: HTMLButtonElement, label: string): Pr
       window.clearTimeout(existingTimer);
     }
     if (btn.classList.contains('icon-action-btn')) {
-      if (btn.dataset.origTitle === undefined) {
+      const usesDataTooltip = btn.dataset.tooltip !== undefined;
+      if (usesDataTooltip && btn.dataset.origTooltip === undefined) {
+        btn.dataset.origTooltip = btn.dataset.tooltip ?? '';
+      }
+      if (!usesDataTooltip && btn.dataset.origTitle === undefined) {
         btn.dataset.origTitle = btn.title;
       }
       if (btn.dataset.origAria === undefined) {
@@ -6207,7 +6694,8 @@ async function copyText(text: string, btn: HTMLButtonElement, label: string): Pr
         checkIcon.dataset.checkIcon = '1';
         existingIcon.replaceWith(checkIcon);
       }
-      btn.title = 'Copied';
+      if (usesDataTooltip) btn.dataset.tooltip = 'Copied';
+      else btn.title = 'Copied';
       btn.setAttribute('aria-label', 'Copied');
       const timer = window.setTimeout(() => {
         copyResetTimers.delete(btn);
@@ -6216,7 +6704,8 @@ async function copyText(text: string, btn: HTMLButtonElement, label: string): Pr
         if (origIcon && curIcon && curIcon.dataset.checkIcon) {
           curIcon.replaceWith(origIcon);
         }
-        btn.title = btn.dataset.origTitle ?? '';
+        if (usesDataTooltip) btn.dataset.tooltip = btn.dataset.origTooltip ?? '';
+        else btn.title = btn.dataset.origTitle ?? '';
         if (btn.dataset.origAria) btn.setAttribute('aria-label', btn.dataset.origAria);
         else btn.removeAttribute('aria-label');
       }, 1200);
@@ -6241,235 +6730,6 @@ el.copySessionBtn.addEventListener('click', () => {
   const sid = el.copySessionBtn.dataset.sessionId;
   if (sid) void copyText(sid, el.copySessionBtn, 'Session ID');
   el.moreActionsMenu.open = false;
-});
-
-function disarmQuickRewind(): void {
-  quickRewindArmed = false;
-  if (quickRewindTimer !== null) {
-    window.clearTimeout(quickRewindTimer);
-    quickRewindTimer = null;
-  }
-  el.detailRewindErrorBtn.textContent = 'Rewind before error';
-  el.detailRewindErrorBtn.classList.remove('danger-btn');
-}
-
-function disarmOpsRewind(): void {
-  opsRewindArmed = false;
-  if (opsRewindTimer !== null) {
-    window.clearTimeout(opsRewindTimer);
-    opsRewindTimer = null;
-  }
-  if (sessionOpsMode === 'rewind') {
-    el.sessionOpsSubmit.textContent = 'Rewind';
-    el.sessionOpsSubmit.classList.remove('danger-btn');
-  }
-}
-
-function closeSessionOpsPanel(): void {
-  sessionOpsMode = null;
-  disarmOpsRewind();
-  el.sessionOpsPanel.hidden = true;
-}
-
-function syncSessionOpsFields(): void {
-  const val = el.sessionOpsTarget.value;
-  el.sessionOpsLineWrap.hidden = val !== 'to_line';
-  el.sessionOpsTurnsWrap.hidden = val !== 'drop_last_turns';
-  disarmOpsRewind();
-}
-
-function openSessionOpsPanel(mode: 'rewind' | 'fork'): void {
-  if (!selectedDetail || !selectedTranscript) return;
-  sessionOpsMode = mode;
-  disarmOpsRewind();
-  el.sessionOpsTitle.textContent = mode === 'rewind' ? 'Rewind CLI Session' : 'Fork CLI Session';
-  el.sessionOpsTargetLabel.textContent = mode === 'rewind' ? 'Rewind target' : 'History slice to inherit';
-  el.sessionOpsTarget.replaceChildren();
-
-  const addOpt = (value: string, label: string): void => {
-    const opt = document.createElement('option');
-    opt.value = value;
-    opt.textContent = label;
-    el.sessionOpsTarget.append(opt);
-  };
-
-  if (mode === 'fork') {
-    addOpt('full', `Full history (${selectedTranscript.raw_line_count} lines)`);
-  }
-  if (selectedTranscript.has_trailing_error && selectedTranscript.first_trailing_error_line) {
-    addOpt(
-      'before_error',
-      `Before trailing error (keep lines 1–${Math.max(1, selectedTranscript.first_trailing_error_line - 1)})`,
-    );
-  }
-  for (const pt of selectedTranscript.rewind_points || []) {
-    addOpt(`seq:${pt.seq}`, `Line ${pt.raw_line} · ${pt.label}`);
-  }
-  if (mode === 'rewind') {
-    addOpt('drop_last_turns', 'Drop last N user turns…');
-  }
-  addOpt('to_line', 'Exact line number…');
-
-  el.sessionOpsLine.max = String(Math.max(1, selectedTranscript.raw_line_count));
-  el.sessionOpsLine.value = String(
-    selectedTranscript.first_trailing_error_line
-      ? Math.max(1, selectedTranscript.first_trailing_error_line - 1)
-      : Math.max(1, selectedTranscript.raw_line_count - 1),
-  );
-  el.sessionOpsTurns.value = '1';
-  el.sessionOpsLabel.value = selectedDetail.label ? `${selectedDetail.label} (Fork)` : '';
-  el.sessionOpsPrompt.value = '';
-  el.sessionOpsLabelWrap.hidden = mode !== 'fork';
-  el.sessionOpsPromptWrap.hidden = mode !== 'fork';
-  el.sessionOpsSubmit.textContent = mode === 'rewind' ? 'Rewind' : 'Fork Session';
-  el.sessionOpsSubmit.classList.remove('danger-btn');
-  el.sessionOpsHint.textContent =
-    mode === 'rewind'
-      ? 'An automatic .bak backup is saved before truncating the CLI transcript.'
-      : 'Creates a brand-new CLI session ID without modifying the original transcript.';
-  syncSessionOpsFields();
-  el.sessionOpsPanel.hidden = false;
-}
-
-el.rewindSessionBtn.addEventListener('click', () => {
-  el.moreActionsMenu.open = false;
-  openSessionOpsPanel('rewind');
-});
-
-el.forkSessionBtn.addEventListener('click', () => {
-  el.moreActionsMenu.open = false;
-  openSessionOpsPanel('fork');
-});
-
-el.sessionOpsClose.addEventListener('click', () => closeSessionOpsPanel());
-el.sessionOpsCancel.addEventListener('click', () => closeSessionOpsPanel());
-el.sessionOpsTarget.addEventListener('change', () => syncSessionOpsFields());
-el.sessionOpsPrompt.addEventListener('input', () => {
-  if (sessionOpsMode !== 'fork') return;
-  disarmInlineConfirm(el.sessionOpsSubmit);
-  const hasPrompt = el.sessionOpsPrompt.value.trim().length > 0;
-  el.sessionOpsSubmit.textContent = hasPrompt ? 'Fork & Run' : 'Fork Session';
-});
-
-el.detailRewindErrorBtn.addEventListener('click', async () => {
-  if (!selectedDetail) return;
-  if (!quickRewindArmed) {
-    quickRewindArmed = true;
-    el.detailRewindErrorBtn.textContent = 'Confirm Rewind?';
-    el.detailRewindErrorBtn.classList.add('danger-btn');
-    announce('Click again within 4s to rewind CLI session before trailing error (a .bak backup will be saved).');
-    quickRewindTimer = window.setTimeout(() => disarmQuickRewind(), 4000);
-    return;
-  }
-  disarmQuickRewind();
-  el.detailRewindErrorBtn.disabled = true;
-  try {
-    const res = await callAppTool<{ ok?: boolean; lines_before?: number; lines_after?: number; backup_path?: string }>(
-      'app_rewind_session',
-      { job_id: selectedDetail.job_id, mode: 'before_error' },
-    );
-    if (res?.ok) {
-      loadedEvents = [];
-      nextSeq = 0;
-      selectedTranscriptVersion = null;
-      lastRenderedSignature = '';
-      announce(`Rewound session (${res.lines_before} → ${res.lines_after} lines).`);
-      await refreshAll();
-    }
-  } finally {
-    el.detailRewindErrorBtn.disabled = false;
-  }
-});
-
-el.sessionOpsSubmit.addEventListener('click', async () => {
-  if (!selectedDetail || !sessionOpsMode) return;
-  const target = el.sessionOpsTarget.value;
-  if (sessionOpsMode === 'rewind') {
-    if (!opsRewindArmed) {
-      opsRewindArmed = true;
-      el.sessionOpsSubmit.textContent = 'Confirm Rewind';
-      el.sessionOpsSubmit.classList.add('danger-btn');
-      opsRewindTimer = window.setTimeout(() => disarmOpsRewind(), 4000);
-      return;
-    }
-    disarmOpsRewind();
-    const args: Record<string, unknown> = { job_id: selectedDetail.job_id };
-    if (target === 'before_error') {
-      args.mode = 'before_error';
-    } else if (target === 'drop_last_turns') {
-      args.mode = 'drop_last_turns';
-      args.drop_turns = Math.max(1, Number(el.sessionOpsTurns.value) || 1);
-    } else if (target === 'to_line') {
-      args.mode = 'to_line';
-      args.to_line = Math.max(1, Number(el.sessionOpsLine.value) || 1);
-    } else if (target.startsWith('seq:')) {
-      args.mode = 'to_seq';
-      args.to_seq = Number(target.slice(4));
-    }
-    el.sessionOpsSubmit.disabled = true;
-    try {
-      const res = await callAppTool<{ ok?: boolean; lines_before?: number; lines_after?: number }>(
-        'app_rewind_session',
-        args,
-      );
-      if (res?.ok) {
-        closeSessionOpsPanel();
-        loadedEvents = [];
-        nextSeq = 0;
-        selectedTranscriptVersion = null;
-        lastRenderedSignature = '';
-        announce(`Rewound session (${res.lines_before} → ${res.lines_after} lines).`);
-        await refreshAll();
-      }
-    } finally {
-      el.sessionOpsSubmit.disabled = false;
-    }
-    return;
-  }
-
-  // Fork mode
-  const args: Record<string, unknown> = { job_id: selectedDetail.job_id };
-  if (target === 'before_error') {
-    args.before_error = true;
-  } else if (target === 'to_line') {
-    args.to_line = Math.max(1, Number(el.sessionOpsLine.value) || 1);
-  } else if (target.startsWith('seq:')) {
-    args.to_seq = Number(target.slice(4));
-  }
-  const label = el.sessionOpsLabel.value.trim();
-  if (label) args.label = label;
-  const prompt = el.sessionOpsPrompt.value.trim();
-  if (prompt) {
-    if (
-      !confirmInlineAction(el.sessionOpsSubmit, {
-        confirmLabel: 'Confirm Fork & Run?',
-        hint: 'Forks the session and immediately starts a new worker with your prompt — click again within 4s to confirm.',
-        feedback: true,
-      })
-    ) {
-      return;
-    }
-    args.prompt = prompt;
-  }
-
-  el.sessionOpsSubmit.disabled = true;
-  try {
-    const res = await callAppTool<{ ok?: boolean; new_session_id?: string; forked_job_id?: string; job_id?: string }>(
-      'app_fork_session',
-      args,
-    );
-    if (res?.ok) {
-      closeSessionOpsPanel();
-      announce(`Forked session → ${(res.new_session_id || '').slice(0, 8)}`);
-      await refreshAll();
-      const nextId = res.forked_job_id || res.job_id;
-      if (nextId) {
-        await selectJob(nextId);
-      }
-    }
-  } finally {
-    el.sessionOpsSubmit.disabled = false;
-  }
 });
 
 el.copyOutputBtn.addEventListener('click', () => {

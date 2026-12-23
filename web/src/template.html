@@ -31,20 +31,17 @@
         </div>
         <div class="topbar-right">
           <button type="button" id="cancel-btn" class="danger-btn compact-btn" hidden>Stop</button>
-          <button type="button" id="topbar-rewind-btn" class="ghost-btn compact-btn" title="Rewind CLI session transcript" hidden>Rewind</button>
-          <button type="button" id="topbar-fork-btn" class="ghost-btn compact-btn" title="Fork CLI session into a new session ID" hidden>Fork</button>
-          <button type="button" id="topbar-delete-btn" class="ghost-btn compact-btn" title="Delete session (also removes CLI transcript)" hidden>Delete</button>
           <button type="button" id="refresh-btn" class="ghost-btn compact-btn" title="Refresh">Refresh</button>
           <button type="button" id="clear-btn" class="ghost-btn compact-btn" title="Clear finished sessions" hidden>Clear</button>
           <details id="more-actions-menu" class="menu-dropdown" hidden>
             <summary class="ghost-btn compact-btn menu-trigger" aria-label="More actions" title="More actions">⋮</summary>
             <div class="menu-popover" role="menu">
               <button type="button" id="copy-session-btn" class="menu-item mono" role="menuitem" hidden>Copy Session ID</button>
-              <button type="button" id="rewind-session-btn" class="menu-item" role="menuitem" hidden>Rewind Session…</button>
-              <button type="button" id="fork-session-btn" class="menu-item" role="menuitem" hidden>Fork Session…</button>
-              <button type="button" id="delete-session-btn" class="menu-item menu-item-danger" role="menuitem" hidden>Delete Session…</button>
+              <button type="button" id="fork-session-btn" class="menu-item" role="menuitem" hidden>Fork Conversation</button>
+              <button type="button" id="rewind-session-btn" class="menu-item" role="menuitem" hidden>Undo last turn</button>
               <button type="button" id="export-md-btn" class="menu-item" role="menuitem">Export Markdown</button>
               <button type="button" id="send-chat-btn" class="menu-item" role="menuitem" hidden>Send to Chat</button>
+              <button type="button" id="delete-session-btn" class="menu-item menu-item-danger" role="menuitem" hidden>Delete Session…</button>
             </div>
           </details>
         </div>
@@ -126,59 +123,27 @@
                             <div id="context-files-bar" class="bubble-files" hidden></div>
                           </div>
                         </div>
-                        <div id="prompt-meta" class="user-bubble-meta">
+                        <div id="prompt-meta" class="user-bubble-meta" role="toolbar" aria-label="Prompt actions">
                           <span id="prompt-time"></span>
-                          <button type="button" id="copy-prompt-btn" class="subtle-action-btn icon-action-btn" title="Copy prompt" aria-label="Copy prompt">
-                            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                              <rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5"></rect>
-                              <path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"></path>
+                          <button type="button" id="copy-prompt-btn" class="subtle-action-btn icon-action-btn" data-tooltip="Copy" aria-label="Copy">
+                            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                              <rect x="8.5" y="3" width="11" height="14" rx="1.75"></rect>
+                              <path d="M5 7v12.25A1.75 1.75 0 0 0 6.75 21H16"></path>
+                            </svg>
+                          </button>
+                          <button type="button" id="rewind-prompt-btn" class="subtle-action-btn icon-action-btn" data-tooltip="Undo to this point" aria-label="Undo to this point" hidden>
+                            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                              <path d="M9 6L5 10L9 14"></path>
+                              <path d="M5.5 10H14.5a4.5 4.5 0 0 1 0 9H8"></path>
                             </svg>
                           </button>
                         </div>
                       </div>
 
-                      <!-- Optional status warning banners (only when idle >= 60s, fallback, or CLI rewindable error) -->
+                      <!-- Optional status warning banners (only when idle >= 60s or fallback) -->
                       <div id="detail-alerts" class="detail-alerts" hidden>
                         <span id="detail-idle" class="inline-pill warn mono" hidden></span>
                         <span id="detail-fallback" class="inline-pill info mono" hidden></span>
-                        <button type="button" id="detail-rewind-error-btn" class="inline-pill inline-pill-btn warn mono" hidden>Rewind before error</button>
-                      </div>
-
-                      <!-- Compact inline Rewind / Fork session drawer -->
-                      <div id="session-ops-panel" class="session-ops-panel" hidden>
-                        <div class="session-ops-head">
-                          <span id="session-ops-title" class="session-ops-title">Rewind Session</span>
-                          <button type="button" id="session-ops-close" class="ghost-btn compact-btn" aria-label="Close">×</button>
-                        </div>
-                        <div class="session-ops-body">
-                          <label class="session-ops-field">
-                            <span id="session-ops-target-label">Target</span>
-                            <select id="session-ops-target"></select>
-                          </label>
-                          <label id="session-ops-line-wrap" class="session-ops-field" hidden>
-                            <span>Line # (1-based)</span>
-                            <input id="session-ops-line" type="number" min="1" step="1" />
-                          </label>
-                          <label id="session-ops-turns-wrap" class="session-ops-field" hidden>
-                            <span>Drop turns</span>
-                            <input id="session-ops-turns" type="number" min="1" step="1" value="1" />
-                          </label>
-                          <label id="session-ops-label-wrap" class="session-ops-field" hidden>
-                            <span>Fork label (optional)</span>
-                            <input id="session-ops-label" type="text" placeholder="e.g. Retry without bash loop" />
-                          </label>
-                          <label id="session-ops-prompt-wrap" class="session-ops-field" hidden>
-                            <span>Follow-up prompt (optional — leave blank to fork only)</span>
-                            <textarea id="session-ops-prompt" rows="2" placeholder="Optional prompt to run immediately on the forked session…"></textarea>
-                          </label>
-                        </div>
-                        <div class="session-ops-foot">
-                          <span id="session-ops-hint" class="session-ops-hint"></span>
-                          <div class="session-ops-actions">
-                            <button type="button" id="session-ops-cancel" class="ghost-btn compact-btn">Cancel</button>
-                            <button type="button" id="session-ops-submit" class="primary-btn compact-btn">Apply</button>
-                          </div>
-                        </div>
                       </div>
 
                       <!-- Subtle AGY-style upward progressive history loader pill -->
@@ -220,41 +185,33 @@
                         </details>
                       </div>
 
-                      <!-- Subtle AGY message action bar below response (icon-only Copy / Export / Send to Chat + meta tail) -->
-                      <div id="response-actions" class="response-actions" hidden>
-                        <button type="button" id="copy-output-btn" class="subtle-action-btn icon-action-btn" title="Copy output" aria-label="Copy output">
-                          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                            <rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5"></rect>
-                            <path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"></path>
+                      <!-- Subtle AGY message action bar below final response (icon-only Copy / Fork Conversation / Export / Send to Chat + meta tail) -->
+                      <div id="response-actions" class="response-actions" role="toolbar" aria-label="Response actions" hidden>
+                        <button type="button" id="copy-output-btn" class="subtle-action-btn icon-action-btn" data-tooltip="Copy" aria-label="Copy">
+                          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <rect x="8.5" y="3" width="11" height="14" rx="1.75"></rect>
+                            <path d="M5 7v12.25A1.75 1.75 0 0 0 6.75 21H16"></path>
                           </svg>
                         </button>
-                        <button type="button" id="inline-export-btn" class="subtle-action-btn icon-action-btn" title="Export Markdown" aria-label="Export Markdown">
-                          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                            <path d="M8 2.5v7.5"></path>
-                            <path d="M5 7l3 3 3-3"></path>
-                            <path d="M3 12.5h10"></path>
+                        <button type="button" id="inline-fork-btn" class="subtle-action-btn icon-action-btn" data-tooltip="Fork Conversation" aria-label="Fork Conversation" hidden>
+                          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M14.5 20V4.5"></path>
+                            <path d="M11 8L14.5 4.5L18 8"></path>
+                            <path d="M14.5 16.5C14.5 13.7 12.6 12 9.75 12H5.5"></path>
+                            <path d="M9 8.5L5.5 12L9 15.5"></path>
                           </svg>
                         </button>
-                        <button type="button" id="inline-send-btn" class="subtle-action-btn icon-action-btn" title="Send summary to chat" aria-label="Send summary to chat" hidden>
-                          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                            <path d="M9.5 3.5L13 7l-3.5 3.5"></path>
-                            <path d="M13 7H6.5A3.5 3.5 0 0 0 3 10.5v2"></path>
+                        <button type="button" id="inline-export-btn" class="subtle-action-btn icon-action-btn" data-tooltip="Export Markdown" aria-label="Export Markdown">
+                          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M12 4v11"></path>
+                            <path d="M7.5 10.5L12 15l4.5-4.5"></path>
+                            <path d="M5 19h14"></path>
                           </svg>
                         </button>
-                        <button type="button" id="inline-rewind-btn" class="subtle-action-btn icon-action-btn" title="Rewind CLI session" aria-label="Rewind CLI session" hidden>
-                          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                            <path d="M3.25 6.25H7.25"></path>
-                            <path d="M3.25 6.25V2.75"></path>
-                            <path d="M3.7 6.25A5 5 0 1 1 4.2 11.2"></path>
-                          </svg>
-                        </button>
-                        <button type="button" id="inline-fork-btn" class="subtle-action-btn icon-action-btn" title="Fork CLI session" aria-label="Fork CLI session" hidden>
-                          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                            <circle cx="5" cy="3.5" r="1.5"></circle>
-                            <circle cx="11" cy="3.5" r="1.5"></circle>
-                            <circle cx="8" cy="12.5" r="1.5"></circle>
-                            <path d="M5 5v1.5A2.5 2.5 0 0 0 7.5 9h1A2.5 2.5 0 0 0 11 6.5V5"></path>
-                            <path d="M8 9v2"></path>
+                        <button type="button" id="inline-send-btn" class="subtle-action-btn icon-action-btn" data-tooltip="Send to Chat" aria-label="Send to Chat" hidden>
+                          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M14.5 5.5L19.5 10.5L14.5 15.5"></path>
+                            <path d="M19.5 10.5H9.5a5 5 0 0 0-5 5V19"></path>
                           </svg>
                         </button>
                         <span id="response-meta-tail" class="response-meta-tail"></span>
