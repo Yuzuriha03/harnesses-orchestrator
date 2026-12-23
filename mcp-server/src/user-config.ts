@@ -117,6 +117,8 @@ export interface UserConfig {
   persistHistory: boolean;
   persistThinking?: boolean;
   defaultSandbox?: SandboxMode;
+  /** Optional manual UI language override; undefined means Auto (follow Antigravity host locale). */
+  uiLocale?: string;
   policy: DispatchPolicy;
   harnesses: Record<string, HarnessConfig>;
   models: ModelProfile[];
@@ -471,6 +473,9 @@ export function cloneUserConfig(config: UserConfig): UserConfig {
   if (config.defaultSandbox !== undefined) {
     copy.defaultSandbox = config.defaultSandbox;
   }
+  if (config.uiLocale !== undefined) {
+    copy.uiLocale = config.uiLocale;
+  }
   if (config.fallbackExecutionProfile !== undefined) {
     copy.fallbackExecutionProfile = config.fallbackExecutionProfile;
   }
@@ -541,6 +546,38 @@ export const getDefaultConfig = defaultUserConfig;
 
 function schemaError(pathLabel: string, detail: string): never {
   throw new Error(`Invalid user config at '${pathLabel}': ${detail}`);
+}
+
+export const UI_LOCALE_PATTERN =
+  /^[A-Za-z0-9]{2,8}(?:-[A-Za-z0-9]{2,8}){0,2}$/;
+
+/**
+ * Normalize an optional uiLocale value. `undefined`, `null`, empty/whitespace
+ * strings, and `'auto'` (case-insensitive) mean Auto / follow host locale.
+ * Invalid values throw unless lenient mode is requested (legacy load path).
+ */
+function normalizeUiLocale(
+  raw: unknown,
+  options: { lenient?: boolean } = {},
+): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "string") {
+    if (options.lenient) return undefined;
+    schemaError(
+      "uiLocale",
+      "expected a string locale such as 'en', 'zh-CN', or 'es-419'.",
+    );
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === "auto") return undefined;
+  if (!UI_LOCALE_PATTERN.test(trimmed)) {
+    if (options.lenient) return undefined;
+    schemaError(
+      "uiLocale",
+      "expected a locale like 'en', 'zh-CN', 'zh-TW', 'es-419', 'pt-BR', 'fil', or 'kk' (or 'auto' to follow the host locale).",
+    );
+  }
+  return trimmed;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -1070,7 +1107,10 @@ function validateModelProfile(
 /**
  * Strictly validate an untrusted JSON value as a UserConfig.
  */
-export function validateUserConfig(value: unknown): UserConfig {
+export function validateUserConfig(
+  value: unknown,
+  options: { lenientUiLocale?: boolean } = {},
+): UserConfig {
   const root = assertObject(value, "$");
   rejectUnknownKeys(
     root,
@@ -1088,6 +1128,7 @@ export function validateUserConfig(value: unknown): UserConfig {
       "persistHistory",
       "persistThinking",
       "defaultSandbox",
+      "uiLocale",
       "policy",
       "harnesses",
       "models",
@@ -1155,6 +1196,9 @@ export function validateUserConfig(value: unknown): UserConfig {
     }
     defaultSandbox = rawSandbox;
   }
+  const uiLocale = normalizeUiLocale(root.uiLocale, {
+    lenient: options.lenientUiLocale === true,
+  });
   const policy = validateDispatchPolicy(root.policy, "policy");
 
   const harnessesRaw = assertObject(root.harnesses, "harnesses");
@@ -1240,10 +1284,16 @@ export function validateUserConfig(value: unknown): UserConfig {
   if (fallbackAdvisorProfile !== undefined) {
     normalized.fallbackAdvisorProfile = fallbackAdvisorProfile;
   }
+  if (uiLocale !== undefined) {
+    normalized.uiLocale = uiLocale;
+  }
   return normalized;
 }
 
-export function parseUserConfigJson(text: string): UserConfig {
+export function parseUserConfigJson(
+  text: string,
+  options: { lenientUiLocale?: boolean } = {},
+): UserConfig {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -1251,7 +1301,7 @@ export function parseUserConfigJson(text: string): UserConfig {
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(`Invalid user config JSON: ${detail}`);
   }
-  return validateUserConfig(parsed);
+  return validateUserConfig(parsed, options);
 }
 
 export function loadUserConfig(
@@ -1269,7 +1319,9 @@ export function loadUserConfig(
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(`Failed to read user config at '${configPath}': ${detail}`);
   }
-  return parseUserConfigJson(text);
+  // Legacy configs may carry an invalid uiLocale; drop it on load instead of
+  // rejecting the whole configuration.
+  return parseUserConfigJson(text, { lenientUiLocale: true });
 }
 
 const SENSITIVE_ENV_KEY_PATTERN =
@@ -1581,7 +1633,9 @@ export class ConfigStore {
       this.lastStamp = stampResult.status === "ok" ? stampResult.stamp : null;
       return cloneUserConfig(this.current);
     }
-    const parsed = parseUserConfigJson(snapshot.text);
+    const parsed = parseUserConfigJson(snapshot.text, {
+      lenientUiLocale: true,
+    });
     this.current = parsed;
     this.loadedFromFile = true;
     this.lastError = null;
@@ -1637,7 +1691,9 @@ export class ConfigStore {
     }
 
     try {
-      const parsed = parseUserConfigJson(snapshot.text);
+      const parsed = parseUserConfigJson(snapshot.text, {
+        lenientUiLocale: true,
+      });
       this.current = parsed;
       this.loadedFromFile = true;
       this.lastError = null;

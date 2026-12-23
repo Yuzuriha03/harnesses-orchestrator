@@ -15,14 +15,14 @@
       <!-- Ultra-slim single-row AGY top bar -->
       <header class="topbar">
         <div class="topbar-left">
-          <div class="main-tablist" role="tablist" aria-label="Monitor views">
-            <button type="button" id="tab-workers" class="main-tab" role="tab" aria-selected="true" tabindex="0">
+          <div class="main-tablist" role="tablist" aria-label="Monitor views" data-i18n-aria-label="nav.monitor_views">
+            <button type="button" id="tab-workers" class="main-tab" role="tab" aria-selected="true" tabindex="0" data-i18n="nav.workers">
               Workers
             </button>
-            <button type="button" id="tab-usage" class="main-tab" role="tab" aria-selected="false" tabindex="-1">
+            <button type="button" id="tab-usage" class="main-tab" role="tab" aria-selected="false" tabindex="-1" data-i18n="nav.usage">
               Usage
             </button>
-            <button type="button" id="tab-settings" class="main-tab" role="tab" aria-selected="false" tabindex="-1">
+            <button type="button" id="tab-settings" class="main-tab" role="tab" aria-selected="false" tabindex="-1" data-i18n="nav.settings">
               Settings
             </button>
           </div>
@@ -30,18 +30,18 @@
           <span id="topbar-job-title" class="topbar-job-title" hidden></span>
         </div>
         <div class="topbar-right">
-          <button type="button" id="cancel-btn" class="danger-btn compact-btn" hidden>Stop</button>
-          <button type="button" id="refresh-btn" class="ghost-btn compact-btn" title="Refresh">Refresh</button>
-          <button type="button" id="clear-btn" class="ghost-btn compact-btn" title="Clear finished sessions" hidden>Clear</button>
+          <button type="button" id="cancel-btn" class="danger-btn compact-btn" hidden data-i18n="btn.stop">Stop</button>
+          <button type="button" id="refresh-btn" class="ghost-btn compact-btn" title="Refresh" data-i18n="btn.refresh" data-i18n-title="btn.refresh">Refresh</button>
+          <button type="button" id="clear-btn" class="ghost-btn compact-btn" title="Clear finished sessions" hidden data-i18n="btn.clear" data-i18n-title="btn.clear_finished_title">Clear</button>
           <details id="more-actions-menu" class="menu-dropdown" hidden>
-            <summary class="ghost-btn compact-btn menu-trigger" aria-label="More actions" title="More actions">⋮</summary>
+            <summary class="ghost-btn compact-btn menu-trigger" aria-label="More actions" title="More actions" data-i18n-aria-label="btn.more_actions" data-i18n-title="btn.more_actions">⋮</summary>
             <div class="menu-popover" role="menu">
-              <button type="button" id="copy-session-btn" class="menu-item mono" role="menuitem" hidden>Copy Session ID</button>
-              <button type="button" id="fork-session-btn" class="menu-item" role="menuitem" hidden>Fork Conversation</button>
-              <button type="button" id="rewind-session-btn" class="menu-item" role="menuitem" hidden>Undo last turn</button>
-              <button type="button" id="export-md-btn" class="menu-item" role="menuitem">Export Markdown</button>
-              <button type="button" id="send-chat-btn" class="menu-item" role="menuitem" hidden>Send to Chat</button>
-              <button type="button" id="delete-session-btn" class="menu-item menu-item-danger" role="menuitem" hidden>Delete Session…</button>
+              <button type="button" id="copy-session-btn" class="menu-item mono" role="menuitem" hidden data-i18n="menu.copy_session_id">Copy Session ID</button>
+              <button type="button" id="fork-session-btn" class="menu-item" role="menuitem" hidden data-i18n="menu.fork_conversation">Fork Conversation</button>
+              <button type="button" id="rewind-session-btn" class="menu-item" role="menuitem" hidden data-i18n="menu.undo_last_turn">Undo last turn</button>
+              <button type="button" id="export-md-btn" class="menu-item" role="menuitem" data-i18n="menu.export_markdown">Export Markdown</button>
+              <button type="button" id="send-chat-btn" class="menu-item" role="menuitem" hidden data-i18n="menu.send_to_chat">Send to Chat</button>
+              <button type="button" id="delete-session-btn" class="menu-item menu-item-danger" role="menuitem" hidden data-i18n="menu.delete_session">Delete Session…</button>
             </div>
           </details>
         </div>
@@ -52,11 +52,11 @@
         <div id="panel-workers" class="tabpanel" role="tabpanel" aria-labelledby="tab-workers">
           <div class="workspace">
             <!-- Right Rail (AGY Subagents / Background Tasks style; collapses to top on narrow panes) -->
-            <aside class="sidebar" aria-label="Worker sessions">
+            <aside class="sidebar" aria-label="Worker sessions" data-i18n-aria-label="rail.aria_sessions">
               <div class="sidebar-controls">
                 <div class="sidebar-controls-row">
                   <search class="search-box">
-                    <label for="job-search" class="visually-hidden">Search workers</label>
+                    <label for="job-search" class="visually-hidden" data-i18n="rail.search_label">Search workers</label>
                     <svg class="search-icon" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5">
                       <circle cx="7" cy="7" r="4.5"></circle>
                       <path d="M10.5 10.5L14 14" stroke-linecap="round"></path>
@@ -65,15 +65,16 @@
                       id="job-search"
                       name="job-search"
                       type="search"
-                      placeholder="Search..."
+                      placeholder="Search…"
+                      data-i18n-placeholder="rail.search_placeholder"
                       autocorrect="off"
                       autocapitalize="none"
                       spellcheck="false"
                     />
                   </search>
-                  <div class="rail-view-toggle" role="group" aria-label="Sidebar view">
-                    <button type="button" id="rail-view-tree" class="rail-view-btn" aria-pressed="true" title="Agents & sessions hierarchy">Tree</button>
-                    <button type="button" id="rail-view-list" class="rail-view-btn" aria-pressed="false" title="Flat timeline list">List</button>
+                  <div class="rail-view-toggle" role="group" aria-label="Sidebar view" data-i18n-aria-label="rail.view_aria">
+                    <button type="button" id="rail-view-tree" class="rail-view-btn" aria-pressed="true" title="Agents & sessions hierarchy" data-i18n="rail.view_tree" data-i18n-title="rail.view_tree_title">Tree</button>
+                    <button type="button" id="rail-view-list" class="rail-view-btn" aria-pressed="false" title="Flat timeline list" data-i18n="rail.view_list" data-i18n-title="rail.view_list_title">List</button>
                   </div>
                 </div>
               </div>
@@ -81,30 +82,30 @@
                 <div id="org-tree-section" class="org-tree-section"></div>
                 <div id="active-section" class="rail-section" hidden>
                   <div class="rail-heading">
-                    <span>Active</span>
+                    <span data-i18n="rail.active">Active</span>
                     <span id="active-count-badge" class="rail-count">0</span>
                   </div>
                   <ul id="active-job-list" class="rail-list" role="list"></ul>
                 </div>
                 <div id="recent-section" class="rail-section" hidden>
                   <div class="rail-heading">
-                    <span>Recent</span>
+                    <span data-i18n="rail.recent">Recent</span>
                     <span id="recent-count-badge" class="rail-count">0</span>
                   </div>
                   <ul id="recent-job-list" class="rail-list" role="list"></ul>
                 </div>
                 <div id="empty-list" class="empty-state" hidden>
-                  <p class="empty-title">No workers yet</p>
-                  <p class="empty-hint">Delegated tasks appear here automatically.</p>
+                  <p class="empty-title" data-i18n="rail.empty_title">No workers yet</p>
+                  <p class="empty-hint" data-i18n="rail.empty_hint">Delegated tasks appear here automatically.</p>
                 </div>
               </div>
             </aside>
 
             <!-- Main Conversation Canvas -->
-            <section class="detail" aria-label="Selected worker">
+            <section class="detail" aria-label="Selected worker" data-i18n-aria-label="detail.aria_selected">
               <div id="detail-empty" class="empty-state detail-empty">
-                <p class="empty-title">Select a worker</p>
-                <p class="empty-hint">Live progress, file edits, and responses appear here.</p>
+                <p class="empty-title" data-i18n="detail.empty_title">Select a worker</p>
+                <p class="empty-hint" data-i18n="detail.empty_hint">Live progress, file edits, and responses appear here.</p>
               </div>
 
               <div id="detail-body" class="detail-body" hidden>
@@ -113,7 +114,7 @@
                   <div id="timeline-pane" class="stream-pane">
                     <div class="thread-container">
                       <!-- Selected worker hierarchy & session lineage breadcrumb -->
-                      <nav id="detail-lineage" class="detail-lineage" aria-label="Agent and session hierarchy" hidden></nav>
+                      <nav id="detail-lineage" class="detail-lineage" aria-label="Agent and session hierarchy" data-i18n-aria-label="detail.lineage_aria" hidden></nav>
 
                       <!-- User prompt bubble (right-aligned, borderless AGY pill) -->
                       <div id="prompt-bubble" class="user-bubble-wrap" hidden>
@@ -123,15 +124,15 @@
                             <div id="context-files-bar" class="bubble-files" hidden></div>
                           </div>
                         </div>
-                        <div id="prompt-meta" class="user-bubble-meta" role="toolbar" aria-label="Prompt actions">
+                        <div id="prompt-meta" class="user-bubble-meta" role="toolbar" aria-label="Prompt actions" data-i18n-aria-label="action.prompt_actions">
                           <span id="prompt-time"></span>
-                          <button type="button" id="copy-prompt-btn" class="subtle-action-btn icon-action-btn" data-tooltip="Copy" aria-label="Copy">
+                          <button type="button" id="copy-prompt-btn" class="subtle-action-btn icon-action-btn" data-tooltip="Copy" aria-label="Copy" data-i18n-tooltip="action.copy" data-i18n-aria-label="action.copy">
                             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                               <rect x="8.5" y="3" width="11" height="14" rx="1.75"></rect>
                               <path d="M5 7v12.25A1.75 1.75 0 0 0 6.75 21H16"></path>
                             </svg>
                           </button>
-                          <button type="button" id="rewind-prompt-btn" class="subtle-action-btn icon-action-btn" data-tooltip="Undo to this point" aria-label="Undo to this point" hidden>
+                          <button type="button" id="rewind-prompt-btn" class="subtle-action-btn icon-action-btn" data-tooltip="Undo to this point" aria-label="Undo to this point" data-i18n-tooltip="action.undo_to_point" data-i18n-aria-label="action.undo_to_point" hidden>
                             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                               <path d="M9 6L5 10L9 14"></path>
                               <path d="M5.5 10H14.5a4.5 4.5 0 0 1 0 9H8"></path>
@@ -148,7 +149,7 @@
 
                       <!-- Subtle AGY-style upward progressive history loader pill -->
                       <div id="earlier-events-bar" class="earlier-events-bar" hidden>
-                        <button type="button" id="load-earlier-btn" class="earlier-events-pill mono">↑ Load earlier</button>
+                        <button type="button" id="load-earlier-btn" class="earlier-events-pill mono" data-i18n="detail.load_earlier">↑ Load earlier</button>
                       </div>
 
                       <!-- AGY 3-level collapsed work progress + borderless Assistant prose -->
@@ -158,7 +159,7 @@
                       <div id="worktree-bar" class="changes-card" data-open="false" hidden>
                         <div id="changes-card-header" class="changes-card-header" role="button" tabindex="0" aria-expanded="false">
                           <div class="changes-card-left">
-                            <span id="detail-worktree" class="changes-card-label">Worktree changes</span>
+                            <span id="detail-worktree" class="changes-card-label" data-i18n="worktree.changes">Worktree changes</span>
                             <span id="changes-card-diff" class="changes-card-diff" hidden></span>
                             <svg viewBox="0 0 16 16" width="14" height="14" class="agy-chevron" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                               <path d="M6 3.75L10.25 8L6 12.25"></path>
@@ -172,28 +173,28 @@
                                 <path d="M3 5v8.5h7.5"></path>
                                 <path d="M7.5 7.5h3.5M7.5 9.5h2.2"></path>
                               </svg>
-                              <span>Review</span>
+                              <span data-i18n="btn.review">Review</span>
                             </button>
-                            <button type="button" id="wt-apply-btn" class="card-btn card-btn-accent">Apply</button>
-                            <button type="button" id="wt-remove-btn" class="card-btn card-btn-danger">Discard</button>
+                            <button type="button" id="wt-apply-btn" class="card-btn card-btn-accent" data-i18n="btn.apply">Apply</button>
+                            <button type="button" id="wt-remove-btn" class="card-btn card-btn-danger" data-i18n="btn.discard">Discard</button>
                           </div>
                         </div>
                         <div id="changes-card-files" class="changes-card-files" hidden></div>
                         <details id="wt-diff-details" class="wt-diff-drawer" hidden>
-                          <summary class="wt-diff-summary">Changes preview</summary>
+                          <summary class="wt-diff-summary" data-i18n="worktree.changes_preview">Changes preview</summary>
                           <pre id="wt-diff-pre" class="wt-diff-pre"></pre>
                         </details>
                       </div>
 
                       <!-- Subtle AGY message action bar below final response (icon-only Copy / Fork Conversation / Export / Send to Chat + meta tail) -->
-                      <div id="response-actions" class="response-actions" role="toolbar" aria-label="Response actions" hidden>
-                        <button type="button" id="copy-output-btn" class="subtle-action-btn icon-action-btn" data-tooltip="Copy" aria-label="Copy">
+                      <div id="response-actions" class="response-actions" role="toolbar" aria-label="Response actions" data-i18n-aria-label="action.response_actions" hidden>
+                        <button type="button" id="copy-output-btn" class="subtle-action-btn icon-action-btn" data-tooltip="Copy" aria-label="Copy" data-i18n-tooltip="action.copy" data-i18n-aria-label="action.copy">
                           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                             <rect x="8.5" y="3" width="11" height="14" rx="1.75"></rect>
                             <path d="M5 7v12.25A1.75 1.75 0 0 0 6.75 21H16"></path>
                           </svg>
                         </button>
-                        <button type="button" id="inline-fork-btn" class="subtle-action-btn icon-action-btn" data-tooltip="Fork Conversation" aria-label="Fork Conversation" hidden>
+                        <button type="button" id="inline-fork-btn" class="subtle-action-btn icon-action-btn" data-tooltip="Fork Conversation" aria-label="Fork Conversation" data-i18n-tooltip="action.fork_conversation" data-i18n-aria-label="action.fork_conversation" hidden>
                           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                             <path d="M14.5 20V4.5"></path>
                             <path d="M11 8L14.5 4.5L18 8"></path>
@@ -201,14 +202,14 @@
                             <path d="M9 8.5L5.5 12L9 15.5"></path>
                           </svg>
                         </button>
-                        <button type="button" id="inline-export-btn" class="subtle-action-btn icon-action-btn" data-tooltip="Export Markdown" aria-label="Export Markdown">
+                        <button type="button" id="inline-export-btn" class="subtle-action-btn icon-action-btn" data-tooltip="Export Markdown" aria-label="Export Markdown" data-i18n-tooltip="action.export_markdown" data-i18n-aria-label="action.export_markdown">
                           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                             <path d="M12 4v11"></path>
                             <path d="M7.5 10.5L12 15l4.5-4.5"></path>
                             <path d="M5 19h14"></path>
                           </svg>
                         </button>
-                        <button type="button" id="inline-send-btn" class="subtle-action-btn icon-action-btn" data-tooltip="Send to Chat" aria-label="Send to Chat" hidden>
+                        <button type="button" id="inline-send-btn" class="subtle-action-btn icon-action-btn" data-tooltip="Send to Chat" aria-label="Send to Chat" data-i18n-tooltip="action.send_to_chat" data-i18n-aria-label="action.send_to_chat" hidden>
                           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                             <path d="M14.5 5.5L19.5 10.5L14.5 15.5"></path>
                             <path d="M19.5 10.5H9.5a5 5 0 0 0-5 5V19"></path>
@@ -224,6 +225,8 @@
                     class="jump-scroll-btn jump-top"
                     title="Scroll to oldest"
                     aria-label="Scroll to oldest"
+                    data-i18n-title="detail.scroll_oldest"
+                    data-i18n-aria-label="detail.scroll_oldest"
                     hidden
                   >
                     <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -236,6 +239,8 @@
                     class="jump-scroll-btn jump-bottom"
                     title="Scroll to latest"
                     aria-label="Scroll to latest"
+                    data-i18n-title="detail.scroll_latest"
+                    data-i18n-aria-label="detail.scroll_latest"
                     hidden
                   >
                     <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -258,7 +263,7 @@
                       >
                         0 queued
                       </button>
-                      <button type="button" id="steer-clear-queue-btn" class="subtle-link" title="Clear queued follow-ups without stopping this worker" hidden>Clear queue</button>
+                      <button type="button" id="steer-clear-queue-btn" class="subtle-link" title="Clear queued follow-ups without stopping this worker" data-i18n="composer.clear_queue" data-i18n-title="composer.clear_queue_title" hidden>Clear queue</button>
                       <button type="button" id="steer-from-btn" class="subtle-link mono" hidden></button>
                       <button type="button" id="steer-to-btn" class="subtle-link mono" hidden></button>
                       <span id="steer-feedback" class="steer-feedback" hidden></span>
@@ -267,13 +272,14 @@
                       <ol id="steer-queue-list" class="steer-queue-list" role="list"></ol>
                     </div>
                     <form id="steer-form" class="composer-card">
-                      <label for="steer-input" class="visually-hidden">Follow up or steer worker</label>
+                      <label for="steer-input" class="visually-hidden" data-i18n="composer.label">Follow up or steer worker</label>
                       <input
                         id="steer-input"
                         name="steer-input"
                         type="text"
                         class="composer-input"
-                        placeholder="Follow up with this worker..."
+                        placeholder="Follow up with this worker…"
+                        data-i18n-placeholder="composer.placeholder_followup"
                         autocomplete="off"
                         spellcheck="false"
                       />
@@ -282,14 +288,14 @@
                           <span id="composer-model-pill" class="composer-model-pill"></span>
                         </div>
                         <div class="composer-footer-right">
-                          <button type="button" id="steer-live-btn" class="ghost-btn compact-btn steer-live-btn" hidden>Steer live</button>
-                          <button type="button" id="steer-interrupt-btn" class="ghost-btn compact-btn" hidden>Interrupt</button>
-                          <button type="submit" id="steer-followup-btn" class="send-circle-btn" title="Send follow-up" aria-label="Send follow-up">
+                          <button type="button" id="steer-live-btn" class="ghost-btn compact-btn steer-live-btn" hidden data-i18n="composer.steer_live">Steer live</button>
+                          <button type="button" id="steer-interrupt-btn" class="ghost-btn compact-btn" hidden data-i18n="composer.interrupt">Interrupt</button>
+                          <button type="submit" id="steer-followup-btn" class="send-circle-btn" title="Send follow-up" aria-label="Send follow-up" data-i18n-title="composer.send_followup" data-i18n-aria-label="composer.send_followup">
                             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                               <path d="M3 8h10M9 4l4 4-4 4"></path>
                             </svg>
                           </button>
-                          <button type="button" id="composer-stop-btn" class="stop-circle-btn" title="Stop worker" aria-label="Stop worker" hidden>
+                          <button type="button" id="composer-stop-btn" class="stop-circle-btn" title="Stop worker" aria-label="Stop worker" data-i18n-title="composer.stop_worker" data-i18n-aria-label="composer.stop_worker" hidden>
                             <svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true">
                               <rect x="3.5" y="3.5" width="9" height="9" rx="1.8"></rect>
                             </svg>
@@ -310,65 +316,65 @@
             <div class="usage-inner">
               <div class="usage-top-bar">
                 <div class="usage-title-group">
-                  <h2 class="section-heading">Usage</h2>
-                  <span class="usage-scope-note">External CLI workers · separate from Antigravity quota</span>
+                  <h2 class="section-heading" data-i18n="usage.heading">Usage</h2>
+                  <span class="usage-scope-note" data-i18n="usage.scope_note">External CLI workers · separate from Antigravity quota</span>
                 </div>
-                <div class="usage-range-group" role="group" aria-label="Time range">
+                <div class="usage-range-group" role="group" aria-label="Time range" data-i18n-aria-label="usage.time_range">
                   <button type="button" class="usage-range-btn" data-range="24h" aria-pressed="false">24h</button>
                   <button type="button" class="usage-range-btn" data-range="7d" aria-pressed="false">7d</button>
                   <button type="button" class="usage-range-btn" data-range="30d" aria-pressed="false">30d</button>
-                  <button type="button" class="usage-range-btn" data-range="all" aria-pressed="true">All</button>
+                  <button type="button" class="usage-range-btn" data-range="all" aria-pressed="true" data-i18n="usage.range_all">All</button>
                 </div>
               </div>
 
-              <div id="usage-kpi-grid" class="usage-kpi-grid" aria-label="Summary metrics">
+              <div id="usage-kpi-grid" class="usage-kpi-grid" aria-label="Summary metrics" data-i18n-aria-label="usage.summary_metrics">
                 <div class="usage-kpi-tile">
-                  <span class="usage-kpi-label">Total tokens</span>
+                  <span class="usage-kpi-label" data-i18n="usage.total_tokens">Total tokens</span>
                   <span id="usage-kpi-tokens" class="usage-kpi-value mono">—</span>
-                  <span id="usage-kpi-tokens-sub" class="usage-kpi-sub">No runs recorded</span>
+                  <span id="usage-kpi-tokens-sub" class="usage-kpi-sub" data-i18n="usage.no_runs">No runs recorded</span>
                 </div>
                 <div class="usage-kpi-tile">
-                  <span class="usage-kpi-label">Cache hit</span>
+                  <span class="usage-kpi-label" data-i18n="usage.cache_hit">Cache hit</span>
                   <span id="usage-kpi-cache" class="usage-kpi-value mono">—</span>
                   <span id="usage-kpi-cache-sub" class="usage-kpi-sub">—</span>
                 </div>
                 <div class="usage-kpi-tile">
-                  <span class="usage-kpi-label">Avg speed</span>
+                  <span class="usage-kpi-label" data-i18n="usage.avg_speed">Avg speed</span>
                   <span id="usage-kpi-tps" class="usage-kpi-value mono">—</span>
                   <span id="usage-kpi-tps-sub" class="usage-kpi-sub">—</span>
                 </div>
                 <div class="usage-kpi-tile">
-                  <span class="usage-kpi-label">Avg TTFT</span>
+                  <span class="usage-kpi-label" data-i18n="usage.avg_ttft">Avg TTFT</span>
                   <span id="usage-kpi-ttft" class="usage-kpi-value mono">—</span>
                   <span id="usage-kpi-ttft-sub" class="usage-kpi-sub">—</span>
                 </div>
               </div>
 
               <div id="usage-empty" class="empty-state" hidden>
-                <p class="empty-title">No external worker runs in this range</p>
-                <p class="empty-hint">Token counts, cache hit rate, TTFT, and generation speed will appear here as external CLI workers run.</p>
+                <p class="empty-title" data-i18n="usage.empty_title">No external worker runs in this range</p>
+                <p class="empty-hint" data-i18n="usage.empty_hint">Token counts, cache hit rate, TTFT, and generation speed will appear here as external CLI workers run.</p>
               </div>
 
               <div id="usage-content" class="usage-sections">
-                <section class="pref-section" aria-label="Usage by model">
+                <section class="pref-section" aria-label="Usage by model" data-i18n-aria-label="usage.by_model">
                   <div class="pref-section-head">
-                    <h3 class="pref-heading">By Model</h3>
+                    <h3 class="pref-heading" data-i18n="usage.by_model">By Model</h3>
                     <span id="usage-models-summary" class="usage-section-meta"></span>
                   </div>
                   <div id="usage-models-list" class="usage-flat-list"></div>
                 </section>
 
-                <section class="pref-section" aria-label="Usage by main conversation">
+                <section class="pref-section" aria-label="Usage by main conversation" data-i18n-aria-label="usage.by_conversation">
                   <div class="pref-section-head">
-                    <h3 class="pref-heading">By Main Conversation</h3>
+                    <h3 class="pref-heading" data-i18n="usage.by_conversation">By Main Conversation</h3>
                     <span id="usage-convs-summary" class="usage-section-meta"></span>
                   </div>
                   <div id="usage-convs-list" class="usage-flat-list"></div>
                 </section>
 
-                <section class="pref-section" aria-label="Recent worker runs">
+                <section class="pref-section" aria-label="Recent worker runs" data-i18n-aria-label="usage.recent_runs">
                   <div class="pref-section-head">
-                    <h3 class="pref-heading">Recent Runs</h3>
+                    <h3 class="pref-heading" data-i18n="usage.recent_runs">Recent Runs</h3>
                     <span id="usage-runs-summary" class="usage-section-meta"></span>
                   </div>
                   <div id="usage-runs-list" class="usage-flat-list"></div>
@@ -385,22 +391,32 @@
 
             <form id="settings-form" class="settings-form" aria-labelledby="settings-heading">
               <div class="settings-top-bar">
-                <h2 id="settings-heading" class="section-heading">Settings</h2>
+                <h2 id="settings-heading" class="section-heading" data-i18n="settings.heading">Settings</h2>
                 <div class="settings-actions">
-                  <button type="button" id="probe-all-btn" class="ghost-btn">Probe CLIs</button>
-                  <button type="button" id="discover-models-btn" class="ghost-btn">Discover</button>
-                  <button type="submit" id="save-config-btn" class="primary-btn">Save</button>
+                  <button type="button" id="probe-all-btn" class="ghost-btn" data-i18n="btn.probe_clis">Probe CLIs</button>
+                  <button type="button" id="discover-models-btn" class="ghost-btn" data-i18n="btn.discover">Discover</button>
+                  <button type="submit" id="save-config-btn" class="primary-btn" data-i18n="btn.save">Save</button>
                 </div>
               </div>
 
               <!-- Flat Preference Rows: Defaults -->
-              <section class="pref-section" aria-label="Defaults">
-                <h3 class="pref-heading">Defaults</h3>
+              <section class="pref-section" aria-label="Defaults" data-i18n-aria-label="settings.defaults">
+                <h3 class="pref-heading" data-i18n="settings.defaults">Defaults</h3>
                 <div class="pref-list">
                   <div class="pref-row">
                     <div class="pref-info">
-                      <label for="cfg-default-exec" class="pref-label">Execution model</label>
-                      <span class="pref-desc">Default worker for implementation, fixes, and tests</span>
+                      <label for="cfg-ui-locale" class="pref-label" data-i18n="settings.language">Language</label>
+                      <span class="pref-desc" data-i18n="settings.language_desc">UI language for Monitor and Worker Cards (Auto follows Antigravity)</span>
+                    </div>
+                    <div class="pref-control">
+                      <select id="cfg-ui-locale" name="uiLocale"></select>
+                    </div>
+                  </div>
+
+                  <div class="pref-row">
+                    <div class="pref-info">
+                      <label for="cfg-default-exec" class="pref-label" data-i18n="settings.exec_model">Execution model</label>
+                      <span class="pref-desc" data-i18n="settings.exec_model_desc">Default worker for implementation, fixes, and tests</span>
                     </div>
                     <div class="pref-control">
                       <select id="cfg-default-exec" name="defaultExecutionProfile"></select>
@@ -409,8 +425,8 @@
 
                   <div class="pref-row">
                     <div class="pref-info">
-                      <label for="cfg-default-advisor" class="pref-label">Advisor model</label>
-                      <span class="pref-desc">Second-opinion model for reviews and escalations</span>
+                      <label for="cfg-default-advisor" class="pref-label" data-i18n="settings.advisor_model">Advisor model</label>
+                      <span class="pref-desc" data-i18n="settings.advisor_model_desc">Second-opinion model for reviews and escalations</span>
                     </div>
                     <div class="pref-control">
                       <select id="cfg-default-advisor" name="defaultAdvisorProfile"></select>
@@ -419,50 +435,50 @@
 
                   <div class="pref-row">
                     <div class="pref-info">
-                      <label for="pol-delegation-mode" class="pref-label">Delegation mode</label>
-                      <span class="pref-desc">How aggressively non-exempt coding &amp; audit fixes route to workers</span>
+                      <label for="pol-delegation-mode" class="pref-label" data-i18n="settings.delegation_mode">Delegation mode</label>
+                      <span class="pref-desc" data-i18n="settings.delegation_mode_desc">How aggressively non-exempt coding &amp; audit fixes route to workers</span>
                     </div>
                     <div class="pref-control">
                       <select id="pol-delegation-mode" name="delegationMode">
-                        <option value="on-demand">On demand (User request &amp; active flows)</option>
-                        <option value="prefer-workers">Prefer workers (Multi-file &amp; substantive work)</option>
-                        <option value="strict-workers">Strict workers (All non-exempt backend &amp; test edits)</option>
+                        <option value="on-demand" data-i18n="settings.del_on_demand">On demand (User request &amp; active flows)</option>
+                        <option value="prefer-workers" data-i18n="settings.del_prefer">Prefer workers (Multi-file &amp; substantive work)</option>
+                        <option value="strict-workers" data-i18n="settings.del_strict">Strict workers (All non-exempt backend &amp; test edits)</option>
                       </select>
                     </div>
                   </div>
 
                   <div class="pref-row">
                     <div class="pref-info">
-                      <label for="pol-review-mode" class="pref-label">Advisor reviews</label>
-                      <span class="pref-desc">When the orchestrator requests an independent audit</span>
+                      <label for="pol-review-mode" class="pref-label" data-i18n="settings.advisor_reviews">Advisor reviews</label>
+                      <span class="pref-desc" data-i18n="settings.advisor_reviews_desc">When the orchestrator requests an independent audit</span>
                     </div>
                     <div class="pref-control">
                       <select id="pol-review-mode" name="advisorReviewMode">
-                        <option value="selective">Selective (High-risk &amp; milestones)</option>
-                        <option value="always">Always</option>
-                        <option value="off">Off (Manual only)</option>
+                        <option value="selective" data-i18n="settings.rev_selective">Selective (High-risk &amp; milestones)</option>
+                        <option value="always" data-i18n="settings.rev_always">Always</option>
+                        <option value="off" data-i18n="settings.rev_off">Off (Manual only)</option>
                       </select>
                     </div>
                   </div>
 
                   <div class="pref-row">
                     <div class="pref-info">
-                      <label for="cfg-default-sandbox" class="pref-label">Default sandbox</label>
-                      <span class="pref-desc">Default permission level for execution tasks (Advisor defaults to read-only)</span>
+                      <label for="cfg-default-sandbox" class="pref-label" data-i18n="settings.default_sandbox">Default sandbox</label>
+                      <span class="pref-desc" data-i18n="settings.default_sandbox_desc">Default permission level for execution tasks (Advisor defaults to read-only)</span>
                     </div>
                     <div class="pref-control">
                       <select id="cfg-default-sandbox" name="defaultSandbox">
-                        <option value="workspace-write">Workspace write (Recommended)</option>
-                        <option value="read-only">Read only</option>
-                        <option value="danger-full-access">Full access (Bypass approvals)</option>
+                        <option value="workspace-write" data-i18n="settings.sb_workspace_write">Workspace write (Recommended)</option>
+                        <option value="read-only" data-i18n="settings.sb_read_only">Read only</option>
+                        <option value="danger-full-access" data-i18n="settings.sb_full_access">Full access (Bypass approvals)</option>
                       </select>
                     </div>
                   </div>
 
                   <div class="pref-row">
                     <div class="pref-info">
-                      <label for="cfg-max-workers" class="pref-label">Max parallel workers</label>
-                      <span class="pref-desc">Concurrent background CLI slots (1–32)</span>
+                      <label for="cfg-max-workers" class="pref-label" data-i18n="settings.max_workers">Max parallel workers</label>
+                      <span class="pref-desc" data-i18n="settings.max_workers_desc">Concurrent background CLI slots (1–32)</span>
                     </div>
                     <div class="pref-control pref-control-sm">
                       <input id="cfg-max-workers" name="maxWorkers" type="number" min="1" max="32" required />
@@ -472,22 +488,22 @@
 
                 <!-- Progressive Disclosure: Fallbacks & History -->
                 <details class="flat-disclosure">
-                  <summary class="flat-disclosure-summary">Fallbacks &amp; history</summary>
+                  <summary class="flat-disclosure-summary" data-i18n="settings.fallbacks_history">Fallbacks &amp; history</summary>
                   <div class="flat-disclosure-body">
                     <div class="grid-fields">
                       <div class="field field-wide">
-                        <label for="cfg-fallback-exec">Execution fallback</label>
+                        <label for="cfg-fallback-exec" data-i18n="settings.exec_fallback">Execution fallback</label>
                         <select id="cfg-fallback-exec" name="fallbackExecutionProfile"></select>
                       </div>
                       <div class="field field-wide">
-                        <label for="cfg-fallback-advisor">Advisor fallback</label>
+                        <label for="cfg-fallback-advisor" data-i18n="settings.advisor_fallback">Advisor fallback</label>
                         <select id="cfg-fallback-advisor" name="fallbackAdvisorProfile"></select>
                       </div>
                     </div>
                     <label class="inline-switch-row">
                       <span class="switch-text">
-                        <span class="switch-title">Save finished job history</span>
-                        <span class="switch-desc">Keep completed workers in history.json across reloads — turn Off for memory-only</span>
+                        <span class="switch-title" data-i18n="settings.persist_history">Save finished job history</span>
+                        <span class="switch-desc" data-i18n="settings.persist_history_desc">Keep completed workers in history.json across reloads — turn Off for memory-only</span>
                       </span>
                       <input id="cfg-persist-history" name="persistHistory" type="checkbox" class="toggle-switch" />
                     </label>
@@ -496,11 +512,11 @@
 
                 <!-- Progressive Disclosure: Dispatch Policy -->
                 <details class="flat-disclosure">
-                  <summary class="flat-disclosure-summary">Dispatch rules &amp; effort limits</summary>
+                  <summary class="flat-disclosure-summary" data-i18n="settings.dispatch_rules">Dispatch rules &amp; effort limits</summary>
                   <div class="flat-disclosure-body">
                     <div class="grid-fields">
                       <div class="field">
-                        <label for="pol-advisor-effort">Advisor default effort</label>
+                        <label for="pol-advisor-effort" data-i18n="settings.advisor_effort">Advisor default effort</label>
                         <select id="pol-advisor-effort" name="advisorDefaultEffort">
                           <option value="low">low</option>
                           <option value="medium">medium</option>
@@ -509,7 +525,7 @@
                         </select>
                       </div>
                       <div class="field">
-                        <label for="pol-advisor-max-effort">Max proactive effort</label>
+                        <label for="pol-advisor-max-effort" data-i18n="settings.advisor_max_effort">Max proactive effort</label>
                         <select id="pol-advisor-max-effort" name="advisorMaxProactiveEffort">
                           <option value="low">low</option>
                           <option value="medium">medium</option>
@@ -520,98 +536,99 @@
                         </select>
                       </div>
                       <div class="field">
-                        <label for="pol-exec-retries">Execution retries (0–3)</label>
-                        <input id="pol-exec-retries" name="executionMaxRetries" type="number" min="0" max="3" title="0 disables auto-retry and fallback for execution workers" required />
+                        <label for="pol-exec-retries" data-i18n="settings.exec_retries">Execution retries (0–3)</label>
+                        <input id="pol-exec-retries" name="executionMaxRetries" type="number" min="0" max="3" required />
                       </div>
                       <div class="field">
-                        <label for="pol-advisor-retries">Advisor retries (0–3)</label>
-                        <input id="pol-advisor-retries" name="advisorMaxRetries" type="number" min="0" max="3" title="0 disables auto-retry and fallback for advisor workers" required />
+                        <label for="pol-advisor-retries" data-i18n="settings.advisor_retries">Advisor retries (0–3)</label>
+                        <input id="pol-advisor-retries" name="advisorMaxRetries" type="number" min="0" max="3" required />
                       </div>
                       <div class="field field-wide">
-                        <label for="pol-gated-efforts">User-gated advisor efforts (require explicit user request)</label>
+                        <label for="pol-gated-efforts" data-i18n="settings.gated_efforts">User-gated advisor efforts (require explicit user request)</label>
                         <input id="pol-gated-efforts" name="advisorUserGatedEfforts" type="text" placeholder="max, ultra, persistent" autocapitalize="none" spellcheck="false" />
                       </div>
                     </div>
                     <div class="switch-stack">
                       <label class="inline-switch-row">
                         <span class="switch-text">
-                          <span class="switch-title">Auto-fallback inside worker (skip Orchestrator decision)</span>
-                          <span class="switch-desc">Off by default — on primary failure, the Orchestrator inspects the error and decides whether to retry or fallback while reporting to you</span>
+                          <span class="switch-title" data-i18n="settings.auto_fallback">Auto-fallback inside worker (skip Orchestrator decision)</span>
+                          <span class="switch-desc" data-i18n="settings.auto_fallback_desc">Off by default — on primary failure, the Orchestrator inspects the error and decides whether to retry or fallback while reporting to you</span>
                         </span>
                         <input id="pol-auto-fallback" name="autoFallback" type="checkbox" class="toggle-switch" />
                       </label>
                       <label class="inline-switch-row">
                         <span class="switch-text">
-                          <span class="switch-title">Run independent tasks in parallel</span>
-                          <span class="switch-desc">Allow multiple workers at once — turn Off to run strictly 1 worker at a time</span>
+                          <span class="switch-title" data-i18n="settings.enable_parallel">Run independent tasks in parallel</span>
+                          <span class="switch-desc" data-i18n="settings.enable_parallel_desc">Allow multiple workers at once — turn Off to run strictly 1 worker at a time</span>
                         </span>
                         <input id="pol-parallel" name="enableParallel" type="checkbox" class="toggle-switch" />
                       </label>
                       <label class="inline-switch-row">
                         <span class="switch-text">
-                          <span class="switch-title">Keep frontend / UI tasks in main chat</span>
-                          <span class="switch-desc">Main agent edits HTML/CSS/UI locally — turn Off to delegate frontend tasks to workers</span>
+                          <span class="switch-title" data-i18n="settings.skip_frontend">Keep frontend / UI tasks in main chat</span>
+                          <span class="switch-desc" data-i18n="settings.skip_frontend_desc">Main agent edits HTML/CSS/UI locally — turn Off to delegate frontend tasks to workers</span>
                         </span>
                         <input id="pol-skip-frontend" name="skipFrontend" type="checkbox" class="toggle-switch" />
                       </label>
                       <label class="inline-switch-row">
                         <span class="switch-text">
-                          <span class="switch-title">Keep docs &amp; pure text in main chat</span>
-                          <span class="switch-desc">Main agent writes READMEs, prose, and translations locally — turn Off to delegate to workers</span>
+                          <span class="switch-title" data-i18n="settings.skip_text">Keep docs &amp; pure text in main chat</span>
+                          <span class="switch-desc" data-i18n="settings.skip_text_desc">Main agent writes READMEs, prose, and translations locally — turn Off to delegate to workers</span>
                         </span>
                         <input id="pol-skip-text" name="skipPureText" type="checkbox" class="toggle-switch" />
                       </label>
                       <label class="inline-switch-row">
                         <span class="switch-text">
-                          <span class="switch-title">Keep Q&amp;A &amp; 1-line tweaks in main chat</span>
-                          <span class="switch-desc">Main agent handles questions and tiny edits locally — turn Off to delegate everything</span>
+                          <span class="switch-title" data-i18n="settings.skip_trivial">Keep Q&amp;A &amp; 1-line tweaks in main chat</span>
+                          <span class="switch-desc" data-i18n="settings.skip_trivial_desc">Main agent handles questions and tiny edits locally — turn Off to delegate everything</span>
                         </span>
                         <input id="pol-skip-trivial" name="skipTrivial" type="checkbox" class="toggle-switch" />
                       </label>
                     </div>
                     <div class="field field-spaced">
-                      <label for="pol-custom-notes">Custom dispatch notes</label>
-                      <textarea id="pol-custom-notes" name="customNotes" rows="3" placeholder="Optional extra instructions for the orchestrator..."></textarea>
+                      <label for="pol-custom-notes" data-i18n="settings.custom_notes">Custom dispatch notes</label>
+                      <textarea id="pol-custom-notes" name="customNotes" rows="3" placeholder="Optional extra instructions for the orchestrator…" data-i18n-placeholder="settings.custom_notes_placeholder"></textarea>
                     </div>
                   </div>
                 </details>
               </section>
 
               <!-- Flat Harnesses Section -->
-              <section class="pref-section" aria-label="CLI Harnesses">
+              <section class="pref-section" aria-label="CLI Harnesses" data-i18n-aria-label="settings.cli_harnesses">
                 <div class="pref-section-head">
-                  <h3 class="pref-heading">CLI Harnesses</h3>
+                  <h3 class="pref-heading" data-i18n="settings.cli_harnesses">CLI Harnesses</h3>
                   <div class="pref-head-actions">
-                    <label for="harness-preset-select" class="visually-hidden">Harness preset</label>
-                    <select id="harness-preset-select" class="compact-select" aria-label="Harness preset"></select>
-                    <button type="button" id="add-harness-btn" class="ghost-btn compact-btn">+ Add</button>
+                    <label for="harness-preset-select" class="visually-hidden" data-i18n="settings.harness_preset">Harness preset</label>
+                    <select id="harness-preset-select" class="compact-select" aria-label="Harness preset" data-i18n-aria-label="settings.harness_preset"></select>
+                    <button type="button" id="add-harness-btn" class="ghost-btn compact-btn" data-i18n="btn.add">+ Add</button>
                   </div>
                 </div>
                 <div id="harnesses-editor" class="flat-accordion-list"></div>
               </section>
 
               <!-- Flat Model Profiles Section -->
-              <section class="pref-section" aria-label="Model Profiles">
+              <section class="pref-section" aria-label="Model Profiles" data-i18n-aria-label="settings.model_profiles">
                 <div class="pref-section-head">
-                  <h3 class="pref-heading">Model Profiles</h3>
+                  <h3 class="pref-heading" data-i18n="settings.model_profiles">Model Profiles</h3>
                   <div class="pref-head-actions">
-                    <button type="button" id="discover-models-btn-inline" class="ghost-btn compact-btn">Discover</button>
-                    <button type="button" id="add-model-btn" class="ghost-btn compact-btn">+ Add profile</button>
+                    <button type="button" id="discover-models-btn-inline" class="ghost-btn compact-btn" data-i18n="btn.discover">Discover</button>
+                    <button type="button" id="add-model-btn" class="ghost-btn compact-btn" data-i18n="btn.add_profile">+ Add profile</button>
                   </div>
                 </div>
                 <div id="discover-panel" class="discover-panel" hidden>
                   <div class="discover-head">
                     <div class="discover-title-wrap">
-                      <strong id="discover-summary">Discovered Models</strong>
-                      <span id="discover-sub" class="muted">Select models to import</span>
+                      <strong id="discover-summary" data-i18n="settings.discovered_models">Discovered Models</strong>
+                      <span id="discover-sub" class="muted" data-i18n="settings.select_to_import">Select models to import</span>
                     </div>
-                    <button type="button" id="discover-close-btn" class="ghost-btn compact-btn">Close</button>
+                    <button type="button" id="discover-close-btn" class="ghost-btn compact-btn" data-i18n="btn.close">Close</button>
                   </div>
                   <div class="discover-toolbar">
                     <input
                       id="discover-search"
                       type="search"
-                      placeholder="Filter discovered models..."
+                      placeholder="Filter discovered models…"
+                      data-i18n-placeholder="settings.filter_discovered"
                       autocorrect="off"
                       autocapitalize="none"
                       spellcheck="false"
@@ -619,11 +636,11 @@
                     <div id="discover-harness-filters" class="filter-pills" role="group" aria-label="Filter discovered models by harness"></div>
                   </div>
                   <ul id="discover-list" class="discover-list" role="list"></ul>
-                  <div id="discover-empty" class="discover-empty" hidden>No matching models discovered.</div>
+                  <div id="discover-empty" class="discover-empty" hidden data-i18n="settings.no_discovered">No matching models discovered.</div>
                   <div class="discover-footer">
                     <div class="discover-footer-left">
-                      <button type="button" id="discover-select-new-btn" class="ghost-btn compact-btn">Select visible new</button>
-                      <button type="button" id="discover-clear-sel-btn" class="ghost-btn compact-btn">Clear</button>
+                      <button type="button" id="discover-select-new-btn" class="ghost-btn compact-btn" data-i18n="settings.select_visible_new">Select visible new</button>
+                      <button type="button" id="discover-clear-sel-btn" class="ghost-btn compact-btn" data-i18n="btn.clear">Clear</button>
                     </div>
                     <button type="button" id="discover-import-btn" class="primary-btn compact-btn" disabled>Import (0)</button>
                   </div>
@@ -634,14 +651,14 @@
               <!-- Advanced / Raw JSON -->
               <section class="pref-section">
                 <details class="flat-disclosure flat-disclosure-plain">
-                  <summary class="flat-disclosure-summary">Advanced &amp; config.json</summary>
+                  <summary class="flat-disclosure-summary" data-i18n="settings.advanced_json">Advanced &amp; config.json</summary>
                   <div class="flat-disclosure-body">
                     <p class="section-hint">
-                      Config file:
-                      <button type="button" id="copy-config-path-btn" class="inline-code-btn mono">loading...</button>
+                      <span data-i18n="settings.config_file">Config file:</span>
+                      <button type="button" id="copy-config-path-btn" class="inline-code-btn mono" data-i18n="settings.loading">loading…</button>
                     </p>
                     <div class="field field-spaced">
-                      <label for="raw-json-textarea">Raw JSON</label>
+                      <label for="raw-json-textarea" data-i18n="settings.raw_json">Raw JSON</label>
                       <textarea
                         id="raw-json-textarea"
                         name="rawJson"
@@ -653,8 +670,8 @@
                       ></textarea>
                     </div>
                     <div class="stack-footer stack-footer-between">
-                      <button type="button" id="apply-raw-json-btn" class="ghost-btn">Apply JSON &amp; Save</button>
-                      <button type="button" id="reset-config-btn" class="danger-btn">Reset Defaults</button>
+                      <button type="button" id="apply-raw-json-btn" class="ghost-btn" data-i18n="btn.apply_json_save">Apply JSON &amp; Save</button>
+                      <button type="button" id="reset-config-btn" class="danger-btn" data-i18n="btn.reset_defaults">Reset Defaults</button>
                     </div>
                   </div>
                 </details>

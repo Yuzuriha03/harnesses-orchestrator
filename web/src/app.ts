@@ -4,6 +4,15 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import { summarizeCommandStep, unwrapShellCommand } from './command-summary.ts';
+import {
+  applyStaticI18n,
+  formatRelativeTimeLocalized,
+  LOCALE_NATIVE_NAMES,
+  setLocale,
+  SUPPORTED_LOCALES,
+  t,
+  type SupportedLocale,
+} from './i18n/index.ts';
 
 type JobStatus = 'queued' | 'running' | 'done' | 'error' | 'cancelled';
 type HarnessType =
@@ -187,6 +196,7 @@ interface UserConfig {
   fallbackAdvisorProfile?: string;
   persistHistory: boolean;
   persistThinking?: boolean;
+  uiLocale?: string;
   policy: DispatchPolicy;
   harnesses: Record<string, HarnessConfig>;
   models: ModelProfile[];
@@ -524,6 +534,7 @@ const el = {
   discoverSelectNewBtn: document.getElementById('discover-select-new-btn') as HTMLButtonElement,
   discoverClearSelBtn: document.getElementById('discover-clear-sel-btn') as HTMLButtonElement,
   discoverImportBtn: document.getElementById('discover-import-btn') as HTMLButtonElement,
+  cfgUiLocale: document.getElementById('cfg-ui-locale') as HTMLSelectElement,
   cfgMaxWorkers: document.getElementById('cfg-max-workers') as HTMLInputElement,
   cfgDefaultSandbox: document.getElementById('cfg-default-sandbox') as HTMLSelectElement,
   cfgDefaultExec: document.getElementById('cfg-default-exec') as HTMLSelectElement,
@@ -606,14 +617,7 @@ function formatWorkedDuration(sec: number): string {
 }
 
 function formatRelativeTime(tsMs: number): string {
-  const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
-  if (diffSec < 60) return 'just now';
-  const m = Math.floor(diffSec / 60);
-  if (m < 60) return `${m}m ago`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h ago`;
-  const d = Math.floor(h / 24);
-  return `${d}d ago`;
+  return formatRelativeTimeLocalized(tsMs);
 }
 
 function formatCompactNumber(n: number): string {
@@ -930,11 +934,11 @@ interface AgyStep {
 }
 
 function presentVerb(category: StepCategory, fallback: string): string {
-  if (category === 'command') return 'Running';
-  if (category === 'read') return 'Analyzing';
-  if (category === 'edit') return 'Editing';
-  if (category === 'search') return 'Searching';
-  if (fallback === 'Listed') return 'Listing';
+  if (category === 'command') return t('step.running');
+  if (category === 'read') return t('step.analyzing');
+  if (category === 'edit') return t('step.editing');
+  if (category === 'search') return t('step.searching');
+  if (fallback === 'Listed' || fallback === t('step.listed')) return t('step.listing');
   return fallback;
 }
 
@@ -2168,8 +2172,8 @@ function renderChangesBar(job: JobDetail, blocks: ThreadBlock[]): void {
 
   el.worktreeBar.hidden = false;
   el.detailWorktree.textContent = editCount > 0
-    ? `${editCount} file${editCount === 1 ? '' : 's'} changed`
-    : 'Worktree changes';
+    ? (editCount === 1 ? t('worktree.file_changed_singular') : t('worktree.files_changed', { count: editCount }))
+    : t('worktree.changes');
   el.detailWorktree.title = job.worktree || '';
 
   el.changesCardDiff.replaceChildren();
@@ -2253,8 +2257,8 @@ function updateLiveTimers(job: JobDetail): void {
     const elapsedStr = formatLiveDuration(job.elapsed_seconds);
     const next =
       job.status === 'queued'
-        ? `Waiting for a worker slot · ${elapsedStr}`
-        : `Thinking for ${elapsedStr}`;
+        ? t('step.waiting_slot', { duration: elapsedStr })
+        : t('step.thinking_for', { duration: elapsedStr });
     const inner = thinkingEl.querySelector<HTMLElement>('.shimmer-text-content') || thinkingEl;
     if (inner.textContent !== next) inner.textContent = next;
   }
@@ -2374,18 +2378,18 @@ function buildUserPromptBubble(opts: UserPromptBubbleOptions): HTMLElement | nul
   const meta = document.createElement('div');
   meta.className = 'user-bubble-meta';
   meta.setAttribute('role', 'toolbar');
-  meta.setAttribute('aria-label', 'Prompt actions');
+  meta.setAttribute('aria-label', t('action.prompt_actions'));
   const timeSpan = document.createElement('span');
   timeSpan.textContent = formatRelativeTime(opts.tsMs);
   const copyBtn = document.createElement('button');
   copyBtn.type = 'button';
   copyBtn.className = 'subtle-action-btn icon-action-btn';
-  copyBtn.dataset.tooltip = 'Copy';
-  copyBtn.setAttribute('aria-label', 'Copy');
+  copyBtn.dataset.tooltip = t('action.copy');
+  copyBtn.setAttribute('aria-label', t('action.copy'));
   copyBtn.append(createCopyIconSvg(false));
   copyBtn.addEventListener('click', (e) => {
     e.stopPropagation();
-    if (cleanPrompt) void copyText(cleanPrompt, copyBtn, 'Prompt');
+    if (cleanPrompt) void copyText(cleanPrompt, copyBtn, t('action.copy'));
   });
   meta.append(timeSpan, copyBtn);
 
@@ -2394,8 +2398,8 @@ function buildUserPromptBubble(opts: UserPromptBubbleOptions): HTMLElement | nul
     const rewindBtn = document.createElement('button');
     rewindBtn.type = 'button';
     rewindBtn.className = 'subtle-action-btn icon-action-btn';
-    rewindBtn.dataset.tooltip = 'Undo to this point';
-    rewindBtn.setAttribute('aria-label', 'Undo to this point');
+    rewindBtn.dataset.tooltip = t('action.undo_to_point');
+    rewindBtn.setAttribute('aria-label', t('action.undo_to_point'));
     rewindBtn.append(createRewindIconSvg(15));
     rewindBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -2403,8 +2407,8 @@ function buildUserPromptBubble(opts: UserPromptBubbleOptions): HTMLElement | nul
         mode: 'to_line',
         toLine: targetLine,
         restorePrompt: cleanPrompt,
-        confirmLabel: 'Undo?',
-        hint: 'Rewinds this CLI session to before this prompt (auto-saves .bak) and restores it into the composer — click again within 4s to confirm.',
+        confirmLabel: t('confirm.undo'),
+        hint: t('confirm.undo_hint'),
       });
     });
     meta.append(rewindBtn);
@@ -2432,16 +2436,16 @@ function buildTurnActionsBar(options: {
   const bar = document.createElement('div');
   bar.className = 'turn-actions';
   bar.setAttribute('role', 'toolbar');
-  bar.setAttribute('aria-label', 'Message actions');
+  bar.setAttribute('aria-label', t('action.message_actions'));
 
   const copyBtn = document.createElement('button');
   copyBtn.type = 'button';
   copyBtn.className = 'subtle-action-btn icon-action-btn';
-  copyBtn.dataset.tooltip = 'Copy';
-  copyBtn.setAttribute('aria-label', 'Copy');
+  copyBtn.dataset.tooltip = t('action.copy');
+  copyBtn.setAttribute('aria-label', t('action.copy'));
   copyBtn.append(createCopyIconSvg(false));
   copyBtn.addEventListener('click', () => {
-    if (options.text) void copyText(options.text, copyBtn, 'Message');
+    if (options.text) void copyText(options.text, copyBtn, t('action.copy'));
   });
   bar.append(copyBtn);
 
@@ -2449,8 +2453,8 @@ function buildTurnActionsBar(options: {
     const forkBtn = document.createElement('button');
     forkBtn.type = 'button';
     forkBtn.className = 'subtle-action-btn icon-action-btn';
-    forkBtn.dataset.tooltip = 'Fork Conversation';
-    forkBtn.setAttribute('aria-label', 'Fork Conversation');
+    forkBtn.dataset.tooltip = t('action.fork_conversation');
+    forkBtn.setAttribute('aria-label', t('action.fork_conversation'));
     forkBtn.append(createForkIconSvg(16));
     forkBtn.addEventListener('click', () => {
       void forkSessionAt(forkBtn, { toSeq: options.msgSeq });
@@ -2485,16 +2489,16 @@ function buildErrorCalloutElement(text: string, showRewindBeforeError: boolean):
   const rwBtn = document.createElement('button');
   rwBtn.type = 'button';
   rwBtn.className = 'error-rewind-btn';
-  rwBtn.title = 'Truncate CLI session right before this error (auto-saves .bak backup)';
+  rwBtn.title = t('action.rewind_before_error_title');
   rwBtn.append(createRewindIconSvg(13));
   const lbl = document.createElement('span');
-  lbl.textContent = 'Rewind before error';
+  lbl.textContent = t('action.rewind_before_error');
   rwBtn.append(lbl);
   rwBtn.addEventListener('click', () => {
     void rewindSessionAt(rwBtn, {
       mode: 'before_error',
-      confirmLabel: 'Confirm rewind?',
-      hint: 'Truncates the CLI session right before this trailing error (auto-saves .bak) — click again within 4s to confirm.',
+      confirmLabel: t('confirm.rewind'),
+      hint: t('confirm.rewind_error_hint'),
     });
   });
   actions.append(rwBtn);
@@ -2625,8 +2629,8 @@ function appendTurnAssistantNodes(
         line.append(
           createShimmer(
             job.status === 'queued'
-              ? `Waiting for a worker slot · ${elapsedStr}`
-              : `Thinking for ${elapsedStr}`,
+              ? t('step.waiting_slot', { duration: elapsedStr })
+              : t('step.thinking_for', { duration: elapsedStr }),
             true,
           ),
         );
@@ -2683,7 +2687,9 @@ function appendTurnAssistantNodes(
       const workedLbl = document.createElement('span');
       workedLbl.className = 'agy-trigger-label';
       workedLbl.textContent =
-        turnDurationSec > 0 ? `Worked for ${formatWorkedDuration(turnDurationSec)}` : 'Worked';
+        turnDurationSec > 0
+          ? t('step.worked_for', { duration: formatWorkedDuration(turnDurationSec) })
+          : t('step.worked');
 
       dest.append(
         buildCollapsible({
@@ -3199,7 +3205,12 @@ function makeRolePill(role: 'execution' | 'advisor' | 'agent'): HTMLSpanElement 
   const pill = document.createElement('span');
   pill.className = 'org-role-pill';
   pill.dataset.role = role;
-  pill.textContent = role === 'advisor' ? 'Advisor' : role === 'execution' ? 'Exec' : 'Agent';
+  pill.textContent =
+    role === 'advisor'
+      ? t('rail.role_advisor')
+      : role === 'execution'
+        ? t('rail.role_exec')
+        : t('rail.role_agent');
   return pill;
 }
 
@@ -3256,9 +3267,9 @@ function buildRailItemElement(
   }
   const subParts = [job.model];
   if (job.worktree || chain.some((entry) => Boolean(entry.worktree))) subParts.push('wt');
-  if (job.fallback_used) subParts.push('fallback');
+  if (job.fallback_used) subParts.push(t('rail.fallback_tag'));
   else if (job.status === 'running' && (job.idle_seconds ?? 0) >= 60) {
-    subParts.push(`idle ${formatShortDuration(job.idle_seconds ?? 0)}`);
+    subParts.push(t('rail.idle_tag', { duration: formatShortDuration(job.idle_seconds ?? 0) }));
   }
   const metaText = document.createElement('span');
   metaText.className = 'job-card-sub';
@@ -3284,9 +3295,9 @@ function buildRailItemElement(
     delBtn.className = 'rail-delete-btn';
     const hasCliSession = Boolean(job.session_id);
     delBtn.title = hasCliSession
-      ? 'Delete session (Monitor + CLI transcript)'
-      : 'Delete session from Monitor';
-    delBtn.setAttribute('aria-label', `Delete ${displayName}`);
+      ? t('rail.delete_session_cli_title')
+      : t('rail.delete_session_title');
+    delBtn.setAttribute('aria-label', t('rail.delete_aria', { name: displayName }));
     delBtn.append(createTrashIconSvg(13));
     delBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -3340,11 +3351,11 @@ function groupByMainConversation(visible: JobSummary[]): ConversationGroup[] {
     let group = map.get(key);
     if (!group) {
       const title = convId
-        ? (job.conversation_title?.trim() || `Conversation ${convId.slice(0, 8)}`)
-        : wsName || 'Unlinked Workers';
+        ? (job.conversation_title?.trim() || t('rail.conversation_fallback', { id: convId.slice(0, 8) }))
+        : wsName || t('rail.unlinked_workers');
       const subtitle = convId
         ? [convId.slice(0, 8), wsName].filter(Boolean).join(' · ')
-        : 'Workspace · unlinked';
+        : t('rail.workspace_unlinked');
       group = {
         key,
         kind: convId ? 'chat' : 'folder',
@@ -3394,13 +3405,20 @@ function renderOrgTree(visible: JobSummary[]): void {
   rootIcon.append(createConvSvg('chat'));
   const rootTitle = document.createElement('span');
   rootTitle.className = 'org-root-title';
-  rootTitle.textContent = `${groups.length} Conversation${groups.length === 1 ? '' : 's'}`;
+  rootTitle.textContent =
+    groups.length === 1
+      ? t('rail.conversation_singular')
+      : t('rail.conversations_count', { count: groups.length });
   rootLeft.append(rootIcon, rootTitle);
 
   const rootMeta = document.createElement('span');
   rootMeta.className = 'org-root-meta mono';
   rootMeta.textContent =
-    activeTotal > 0 ? `${activeTotal}/${maxSlots} active` : `${totalChains} worker${totalChains === 1 ? '' : 's'}`;
+    activeTotal > 0
+      ? t('rail.active_slots', { active: activeTotal, max: maxSlots })
+      : totalChains === 1
+        ? t('rail.worker_singular')
+        : t('rail.workers_count', { count: totalChains });
   root.append(rootLeft, rootMeta);
   el.orgTreeSection.append(root);
 
@@ -3494,8 +3512,8 @@ function renderDetailLineage(job: JobSummary): void {
   const convId = job.conversation_id?.trim() || null;
   const wsName = workspaceBasename(job.workdir);
   const convLabel = convId
-    ? (job.conversation_title?.trim() || `Conversation ${convId.slice(0, 8)}`)
-    : wsName || 'Main Conversation';
+    ? (job.conversation_title?.trim() || t('rail.conversation_fallback', { id: convId.slice(0, 8) }))
+    : wsName || t('rail.main_conversation');
 
   const convNode = document.createElement('span');
   convNode.className = 'lineage-node';
@@ -3525,12 +3543,12 @@ function renderDetailLineage(job: JobSummary): void {
     sbPill.dataset.sandbox = job.sandbox;
     sbPill.textContent =
       job.sandbox === 'danger-full-access'
-        ? 'full-access'
+        ? t('detail.full_access')
         : job.sandbox;
     sbPill.title =
       job.sandbox === 'danger-full-access'
-        ? 'Sandbox: danger-full-access (headless CLI approvals bypassed)'
-        : `Sandbox: ${job.sandbox}`;
+        ? t('detail.sandbox_full_title')
+        : t('detail.sandbox_title', { sandbox: job.sandbox });
     el.detailLineage.append(sbPill);
   }
 
@@ -3540,16 +3558,15 @@ function renderDetailLineage(job: JobSummary): void {
     sep2.textContent = '›';
     const sess = document.createElement('span');
     sess.className = 'mono';
-    sess.textContent = `Session ${job.session_id.slice(0, 8)}`;
+    sess.textContent = t('detail.session_label', { id: job.session_id.slice(0, 8) });
     el.detailLineage.append(sep2, sess);
 
     if (selectedTranscript?.source === 'cli' && selectedDetail?.job_id === job.job_id) {
       const cliPill = document.createElement('span');
       cliPill.className = 'cli-source-pill mono';
-      cliPill.textContent = 'CLI live';
-      cliPill.title = selectedTranscript.path
-        ? `Reading live CLI transcript (${selectedTranscript.raw_line_count} lines): ${selectedTranscript.path}`
-        : `Reading live CLI transcript (${selectedTranscript.raw_line_count} lines)`;
+      cliPill.textContent = t('detail.cli_live');
+      const liveTitle = t('detail.cli_live_title', { lines: selectedTranscript.raw_line_count });
+      cliPill.title = selectedTranscript.path ? `${liveTitle}: ${selectedTranscript.path}` : liveTitle;
       el.detailLineage.append(cliPill);
     }
   }
@@ -3647,14 +3664,14 @@ function renderDetailChrome(job: JobDetail): void {
   const isIdleWarning = job.status === 'running' && (job.idle_seconds ?? 0) >= 60;
   el.detailIdle.hidden = !isIdleWarning;
   if (isIdleWarning) {
-    el.detailIdle.textContent = `Idle ${formatShortDuration(job.idle_seconds ?? 0)}`;
+    el.detailIdle.textContent = t('detail.idle_badge', { duration: formatShortDuration(job.idle_seconds ?? 0) });
   }
 
   el.detailFallback.hidden = !job.fallback_used;
   if (job.fallback_used) {
     el.detailFallback.textContent = job.fallback_from
-      ? `Fallback ← ${job.fallback_from}`
-      : 'Fallback model';
+      ? t('detail.fallback_from', { from: job.fallback_from })
+      : t('detail.fallback_model');
   }
   const canRewind =
     !isActive &&
@@ -3689,20 +3706,20 @@ function renderDetailChrome(job: JobDetail): void {
   el.rewindSessionBtn.hidden = !canRewindLastTurn;
   if (!armedInlineConfirms.has(el.rewindSessionBtn)) {
     el.rewindSessionBtn.textContent = showQuickRewindError
-      ? 'Undo before error'
-      : 'Undo last turn';
+      ? t('menu.undo_before_error')
+      : t('menu.undo_last_turn');
   }
   el.forkSessionBtn.hidden = !canFork;
   el.deleteSessionBtn.hidden = !canDelete;
   if (!armedInlineConfirms.has(el.deleteSessionBtn)) {
     el.deleteSessionBtn.textContent = deletesCliToo
-      ? 'Delete Session (CLI + History)…'
-      : 'Delete Session…';
+      ? t('menu.delete_session_cli')
+      : t('menu.delete_session');
   }
 
   if (job.session_id) {
     el.copySessionBtn.hidden = false;
-    el.copySessionBtn.textContent = `Copy Session (${job.session_id.slice(0, 8)}…)`;
+    el.copySessionBtn.textContent = t('menu.copy_session_short', { id: job.session_id.slice(0, 8) });
     el.copySessionBtn.dataset.sessionId = job.session_id;
   } else {
     el.copySessionBtn.hidden = true;
@@ -3847,10 +3864,10 @@ function renderEarlierEventsPill(): void {
   el.loadEarlierBtn.disabled = loadingEarlierEvents;
   const remaining = Math.max(0, totalJobEvents - loadedEvents.length);
   el.loadEarlierBtn.textContent = loadingEarlierEvents
-    ? 'Loading earlier…'
+    ? t('detail.loading_earlier')
     : remaining > 0
-      ? `↑ Load earlier (${remaining} more)`
-      : '↑ Load earlier';
+      ? t('detail.load_earlier_more', { count: remaining })
+      : t('detail.load_earlier');
 }
 
 async function loadEarlierEvents(): Promise<void> {
@@ -4354,7 +4371,7 @@ function renderProfileSelects(cfg: UserConfig): void {
     if (allowEmpty) {
       const noneOpt = document.createElement('option');
       noneOpt.value = '';
-      noneOpt.textContent = 'None';
+      noneOpt.textContent = t('settings.none');
       select.append(noneOpt);
     }
     const list = [...selectableModels];
@@ -4753,15 +4770,15 @@ function renderHarnessesEditor(cfg: UserConfig): void {
     };
 
     const cmdPlaceholder =
-      h.type === 'acp' ? 'e.g. gemini, opencode, or ACP binary' : 'Auto-detect if blank';
+      h.type === 'acp' ? t('settings.cmd_acp_placeholder') : t('settings.cmd_auto_detect');
     const argsPlaceholder =
       h.type === 'acp' ? 'e.g. --acp or acp' : '--flag value';
 
     grid.append(
-      makeTextField(`h-cmd-${h.id}`, 'Command override', h.command || '', cmdPlaceholder, (v) => {
+      makeTextField(`h-cmd-${h.id}`, t('settings.cmd_override'), h.command || '', cmdPlaceholder, (v) => {
         h.command = v.trim() || undefined;
       }),
-      makeTextField(`h-args-${h.id}`, 'Extra args', formatArgsText(h.extraArgs), argsPlaceholder, (v) => {
+      makeTextField(`h-args-${h.id}`, t('settings.extra_args'), formatArgsText(h.extraArgs), argsPlaceholder, (v) => {
         const parsed = parseArgsText(v);
         h.extraArgs = parsed.length ? parsed : undefined;
       }),
@@ -4772,13 +4789,13 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       transportField.className = 'field field-wide';
       const tl = document.createElement('label');
       tl.htmlFor = `h-transport-${h.id}`;
-      tl.textContent = 'Protocol transport';
+      tl.textContent = t('settings.transport');
       const tSel = document.createElement('select');
       tSel.id = `h-transport-${h.id}`;
       const transportOptions: Array<{ value: 'auto' | 'bidirectional' | 'oneshot'; label: string }> = [
-        { value: 'auto', label: 'Auto (Native bidirectional + one-shot fallback)' },
-        { value: 'bidirectional', label: 'Native bidirectional only' },
-        { value: 'oneshot', label: 'One-shot CLI only' },
+        { value: 'auto', label: t('settings.transport_auto') },
+        { value: 'bidirectional', label: t('settings.transport_bidi') },
+        { value: 'oneshot', label: t('settings.transport_oneshot') },
       ];
       for (const opt of transportOptions) {
         const o = document.createElement('option');
@@ -4798,10 +4815,10 @@ function renderHarnessesEditor(cfg: UserConfig): void {
 
     if (h.type === 'custom') {
       grid.append(
-        makeTextField(`h-tpl-${h.id}`, 'Args template', formatArgsText(h.argsTemplate), '--model {{model}} {{prompt}}', (v) => {
+        makeTextField(`h-tpl-${h.id}`, t('settings.args_template'), formatArgsText(h.argsTemplate), '--model {{model}} {{prompt}}', (v) => {
           h.argsTemplate = parseArgsText(v);
         }),
-        makeTextField(`h-rtpl-${h.id}`, 'Resume template', formatArgsText(h.resumeArgsTemplate), '--resume {{session_id}}', (v) => {
+        makeTextField(`h-rtpl-${h.id}`, t('settings.resume_template'), formatArgsText(h.resumeArgsTemplate), '--resume {{session_id}}', (v) => {
           const parsed = parseArgsText(v);
           h.resumeArgsTemplate = parsed.length ? parsed : undefined;
         }),
@@ -4811,7 +4828,7 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       modeField.className = 'field';
       const ml = document.createElement('label');
       ml.htmlFor = `h-pmode-${h.id}`;
-      ml.textContent = 'Prompt delivery';
+      ml.textContent = t('settings.prompt_delivery');
       const sel = document.createElement('select');
       sel.id = `h-pmode-${h.id}`;
       for (const optVal of ['stdin', 'arg'] as const) {
@@ -4831,7 +4848,7 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       outField.className = 'field';
       const ol = document.createElement('label');
       ol.htmlFor = `h-omode-${h.id}`;
-      ol.textContent = 'Output mode';
+      ol.textContent = t('settings.output_mode');
       const oSel = document.createElement('select');
       oSel.id = `h-omode-${h.id}`;
       for (const optVal of ['jsonl', 'text'] as const) {
@@ -4888,8 +4905,8 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       dshOpts.append(
         makeDshToggle(
           `h-dsh-creds-${h.id}`,
-          'Inherit local ~/.dsh credentials',
-          'Opt-in: enable local ~/.dsh/.credentials.yaml in headless DSH runs',
+          t('settings.dsh_creds'),
+          t('settings.dsh_creds_desc'),
           h.inheritLocalCredentials === true,
           (v) => {
             h.inheritLocalCredentials = v || undefined;
@@ -4897,8 +4914,8 @@ function renderHarnessesEditor(cfg: UserConfig): void {
         ),
         makeDshToggle(
           `h-dsh-desktop-${h.id}`,
-          'Inherit desktop llm-pi-ai providers',
-          'Opt-in: copy llm-pi-ai provider config from ~/.dsh/profiles/desktop/cordis.patch.yml',
+          t('settings.dsh_desktop'),
+          t('settings.dsh_desktop_desc'),
           h.inheritDesktopProviders === true,
           (v) => {
             h.inheritDesktopProviders = v || undefined;
@@ -4916,14 +4933,13 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       lbl.className = 'inline-switch-row';
       const txt = document.createElement('span');
       txt.className = 'switch-text';
-      const t = document.createElement('span');
-      t.className = 'switch-title';
-      t.textContent = 'Allow full-access mode (--dangerously-skip-permissions)';
-      const d = document.createElement('span');
-      d.className = 'switch-desc';
-      d.textContent =
-        'Off by default (Claude uses acceptEdits). Enable only if Auto Mode or Bash permission checks block headless execution (e.g. third-party API gateways).';
-      txt.append(t, d);
+      const tEl = document.createElement('span');
+      tEl.className = 'switch-title';
+      tEl.textContent = t('settings.claude_full_access');
+      const dEl = document.createElement('span');
+      dEl.className = 'switch-desc';
+      dEl.textContent = t('settings.claude_full_access_desc');
+      txt.append(tEl, dEl);
       const inp = document.createElement('input');
       inp.type = 'checkbox';
       inp.id = `h-claude-full-access-${h.id}`;
@@ -4946,14 +4962,13 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       lbl.className = 'inline-switch-row';
       const txt = document.createElement('span');
       txt.className = 'switch-text';
-      const t = document.createElement('span');
-      t.className = 'switch-title';
-      t.textContent = 'Map workspace-write to full-access on Windows';
-      const d = document.createElement('span');
-      d.className = 'switch-desc';
-      d.textContent =
-        'Off by default (Pi rejects explicit workspace-write and downgrades inherited defaults to read-only). When enabled on Windows (win32), non-advisor execution tasks with workspace-write run as danger-full-access (never escalated on fallback into Pi).';
-      txt.append(t, d);
+      const tEl = document.createElement('span');
+      tEl.className = 'switch-title';
+      tEl.textContent = t('settings.pi_win_full_access');
+      const dEl = document.createElement('span');
+      dEl.className = 'switch-desc';
+      dEl.textContent = t('settings.pi_win_full_access_desc');
+      txt.append(tEl, dEl);
       const inp = document.createElement('input');
       inp.type = 'checkbox';
       inp.id = `h-pi-win-full-access-${h.id}`;
@@ -4978,7 +4993,7 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       const isStockNative = STOCK_NATIVE_HARNESS_IDS.has(h.id) && h.type !== 'custom' && h.type !== 'acp';
       // Built-in CLIs are reset to their stock (disabled, undetected) state
       // instead of being deleted, so they reappear automatically once installed.
-      delBtn.textContent = 'Remove harness';
+      delBtn.textContent = t('settings.remove_harness');
       delBtn.addEventListener('click', () => {
         openHarnessIds.delete(h.id);
         if (isStockNative && cfg.models.some((m) => m.harness === h.id)) {
@@ -5099,8 +5114,9 @@ function renderModelsEditor(cfg: UserConfig): void {
       warnNote.hidden = !missing;
       if (missing) {
         const harnessLabel = cfg.harnesses[m.harness]?.displayName || m.harness;
-        warnBadge.title = `Model '${m.model}' was not found in the local ${harnessLabel} catalog during Discover.`;
-        warnNote.textContent = `Model "${m.model || '(empty)'}" was not found in ${harnessLabel}'s local catalog. Check the model slug or remove this profile.`;
+        const msg = t('settings.not_in_catalog_note', { model: m.model || '(empty)', harness: harnessLabel });
+        warnBadge.title = msg;
+        warnNote.textContent = msg;
       }
     };
     syncCatalogWarning();
@@ -5132,7 +5148,7 @@ function renderModelsEditor(cfg: UserConfig): void {
     harnessField.className = 'field';
     const hl = document.createElement('label');
     hl.htmlFor = `m-harness-${idx}`;
-    hl.textContent = 'Harness';
+    hl.textContent = t('settings.harness_label');
     const hSel = document.createElement('select');
     hSel.id = `m-harness-${idx}`;
     const harnessChoices = visibleHarnessIds.includes(m.harness)
@@ -5158,7 +5174,7 @@ function renderModelsEditor(cfg: UserConfig): void {
     roleField.className = 'field';
     const rl = document.createElement('label');
     rl.htmlFor = `m-role-${idx}`;
-    rl.textContent = 'Role';
+    rl.textContent = t('settings.role_label');
     const rSel = document.createElement('select');
     rSel.id = `m-role-${idx}`;
     for (const r of ['execution', 'advisor', 'both'] as const) {
@@ -5177,13 +5193,13 @@ function renderModelsEditor(cfg: UserConfig): void {
 
     let committedId = m.id;
     let defaultEffortInput: HTMLInputElement | null = null;
-    const defEffField = addInput('defeff', 'Default effort', m.defaultEffort || '', (v) => {
+    const defEffField = addInput('defeff', t('settings.default_effort'), m.defaultEffort || '', (v) => {
       m.defaultEffort = v.trim() || undefined;
     });
     defaultEffortInput = defEffField.querySelector('input');
 
     grid.append(
-      addInput('id', 'Profile ID', m.id, (v) => {
+      addInput('id', t('settings.profile_id'), m.id, (v) => {
         const prev = m.id;
         const next = v.trim();
         m.id = next;
@@ -5194,12 +5210,12 @@ function renderModelsEditor(cfg: UserConfig): void {
         }
         renderProfileSelects(cfg);
       }),
-      addInput('label', 'Label', m.label, (v) => {
+      addInput('label', t('settings.label'), m.label, (v) => {
         m.label = v;
         titleSpan.textContent = m.label || m.id;
       }),
       harnessField,
-      addInput('slug', 'Model slug', m.model, (v) => {
+      addInput('slug', t('settings.model_slug'), m.model, (v) => {
         m.model = v.trim();
         subSpan.textContent = m.model;
         syncCatalogWarning();
@@ -5207,7 +5223,7 @@ function renderModelsEditor(cfg: UserConfig): void {
         if (!el.discoverPanel.hidden) renderDiscoverPanel();
       }),
       roleField,
-      addInput('efforts', 'Efforts (CSV)', (m.supportedEfforts || []).join(', '), (v) => {
+      addInput('efforts', t('settings.efforts_csv'), (m.supportedEfforts || []).join(', '), (v) => {
         const list = parseCsv(v);
         m.supportedEfforts = list.length ? list : undefined;
         if (m.defaultEffort && list.length > 0 && !list.includes(m.defaultEffort)) {
@@ -5219,7 +5235,7 @@ function renderModelsEditor(cfg: UserConfig): void {
         }
       }),
       defEffField,
-      addInput('aliases', 'Aliases (CSV)', (m.aliases || []).join(', '), (v) => {
+      addInput('aliases', t('settings.aliases_csv'), (m.aliases || []).join(', '), (v) => {
         const list = parseCsv(v);
         m.aliases = list.length ? list : undefined;
         syncCatalogWarning();
@@ -5233,10 +5249,10 @@ function renderModelsEditor(cfg: UserConfig): void {
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
     delBtn.className = 'danger-btn';
-    delBtn.textContent = 'Delete profile';
+    delBtn.textContent = t('settings.delete_profile');
     delBtn.addEventListener('click', () => {
       if (cfg.models.length <= 1) {
-        showBanner('Cannot delete the last remaining model profile.', 'error');
+        showBanner(t('settings.cannot_delete_last_profile'), 'error');
         return;
       }
       openModelIds.delete(m.id);
@@ -5256,7 +5272,7 @@ function renderModelsEditor(cfg: UserConfig): void {
   if (hiddenModelCount > 0) {
     const note = document.createElement('p');
     note.className = 'hidden-summary-note';
-    note.textContent = 'Enable a CLI, Discover, or + Add profile';
+    note.textContent = t('settings.enable_cli_hint');
     el.modelsEditor.append(note);
   }
 }
@@ -5270,6 +5286,8 @@ function syncRawJson(): void {
 
 function syncFormScalarsToConfig(): void {
   if (!currentConfig) return;
+  const uiLocVal = el.cfgUiLocale.value;
+  currentConfig.uiLocale = !uiLocVal || uiLocVal === 'auto' ? undefined : uiLocVal;
   currentConfig.maxWorkers = Math.max(1, Math.min(32, Number(el.cfgMaxWorkers.value) || 10));
   currentConfig.defaultSandbox =
     (el.cfgDefaultSandbox.value as 'read-only' | 'workspace-write' | 'danger-full-access') || 'workspace-write';
@@ -5296,9 +5314,27 @@ function syncFormScalarsToConfig(): void {
   syncRawJson();
 }
 
+function renderLocaleSelect(cfg: UserConfig): void {
+  el.cfgUiLocale.replaceChildren();
+  const autoOpt = document.createElement('option');
+  autoOpt.value = 'auto';
+  autoOpt.textContent = t('settings.language_auto');
+  el.cfgUiLocale.append(autoOpt);
+  for (const loc of SUPPORTED_LOCALES) {
+    const opt = document.createElement('option');
+    opt.value = loc;
+    opt.textContent = LOCALE_NATIVE_NAMES[loc];
+    el.cfgUiLocale.append(opt);
+  }
+  const cur = cfg.uiLocale?.trim();
+  el.cfgUiLocale.value =
+    cur && SUPPORTED_LOCALES.includes(cur as SupportedLocale) ? cur : 'auto';
+}
+
 function renderSettings(cfg: UserConfig): void {
   settingsRendered = true;
   el.copyConfigPathBtn.textContent = currentConfigPath || 'config.json';
+  renderLocaleSelect(cfg);
   el.cfgMaxWorkers.value = String(cfg.maxWorkers);
   el.cfgDefaultSandbox.value = cfg.defaultSandbox || 'workspace-write';
   el.cfgPersistHistory.checked = Boolean(cfg.persistHistory);
@@ -5381,6 +5417,7 @@ async function loadSettings(options: { force?: boolean } = {}): Promise<void> {
     currentConfigPath = cfg.config_path || '';
     if (cfg.revision) currentConfigRevision = cfg.revision;
     renderSettings(currentConfig);
+    applyEffectiveLocale();
     savedConfigSnapshotJson = lastSyncedRawJson;
     disarmRefreshConfirm();
     if (cfg.config_error) {
@@ -5412,7 +5449,7 @@ async function loadSettings(options: { force?: boolean } = {}): Promise<void> {
 
 async function runProbes(): Promise<void> {
   el.probeAllBtn.disabled = true;
-  el.probeAllBtn.textContent = 'Probing...';
+  el.probeAllBtn.textContent = t('btn.probing');
   try {
     const data = await callAppTool<{ probes?: ProbeResult[] }>('app_probe_harnesses', {
       force: true,
@@ -5424,11 +5461,11 @@ async function runProbes(): Promise<void> {
       if (currentConfig) renderSettings(currentConfig);
       if (!el.discoverPanel.hidden) renderDiscoverPanel();
       const okCount = data.probes.filter((p) => p.installed).length;
-      showBanner(`Probed ${data.probes.length} harnesses: ${okCount} installed.`, 'info');
+      showBanner(t('settings.probed_summary', { total: data.probes.length, installed: okCount }), 'info');
     }
   } finally {
     el.probeAllBtn.disabled = false;
-    el.probeAllBtn.textContent = 'Probe CLIs';
+    el.probeAllBtn.textContent = t('btn.probe_clis');
   }
 }
 
@@ -5474,11 +5511,11 @@ function updateDiscoverImportButton(): void {
   const addCount = selectedDiscoveredKeys.size;
   const removeCount = deselectedDiscoveredKeys.size;
   if (addCount > 0 && removeCount > 0) {
-    el.discoverImportBtn.textContent = `Apply (+${addCount} / -${removeCount})`;
+    el.discoverImportBtn.textContent = t('settings.apply_counts', { add: addCount, remove: removeCount });
   } else if (removeCount > 0) {
-    el.discoverImportBtn.textContent = `Remove (${removeCount})`;
+    el.discoverImportBtn.textContent = t('settings.remove_count', { count: removeCount });
   } else {
-    el.discoverImportBtn.textContent = `Import (${addCount})`;
+    el.discoverImportBtn.textContent = t('settings.import_count', { count: addCount });
   }
   el.discoverImportBtn.disabled = addCount === 0 && removeCount === 0;
 }
@@ -5491,11 +5528,11 @@ function renderDiscoverPanel(): void {
   if (discoverHarnessFilter !== 'all' && !withModels.some((h) => h.harness === discoverHarnessFilter)) {
     discoverHarnessFilter = 'all';
   }
-  el.discoverSummary.textContent = `Discovered ${allVisibleDiscovered.length} models`;
+  el.discoverSummary.textContent = t('settings.discovered_count', { count: allVisibleDiscovered.length });
   el.discoverSub.textContent =
     withModels.length > 0
-      ? `Across ${withModels.length} enabled CLI harness${withModels.length === 1 ? '' : 'es'}`
-      : 'No local catalogs found for enabled CLIs';
+      ? t('settings.select_to_import')
+      : t('settings.no_discovered');
 
   const visibleKeySet = new Set(allVisibleDiscovered.map((m) => discoveredKey(m)));
   const configuredKeySet = new Set(
@@ -5640,13 +5677,13 @@ async function runModelDiscovery(): Promise<void> {
     deselectedDiscoveredKeys.clear();
     el.discoverPanel.hidden = false;
     renderDiscoverPanel();
-    showBanner('No enabled CLIs to discover models from. Enable a CLI first.', 'info');
+    showBanner(t('settings.no_enabled_clis'), 'info');
     return;
   }
   el.discoverModelsBtn.disabled = true;
   el.discoverModelsBtnInline.disabled = true;
-  el.discoverModelsBtn.textContent = 'Discovering...';
-  el.discoverModelsBtnInline.textContent = 'Discovering...';
+  el.discoverModelsBtn.textContent = t('btn.discovering');
+  el.discoverModelsBtnInline.textContent = t('btn.discovering');
   try {
     const args: Record<string, unknown> = { force: true };
     if (enabledHarnessIds.length > 0) args.harness_ids = enabledHarnessIds;
@@ -5686,8 +5723,8 @@ async function runModelDiscovery(): Promise<void> {
   } finally {
     el.discoverModelsBtn.disabled = false;
     el.discoverModelsBtnInline.disabled = false;
-    el.discoverModelsBtn.textContent = 'Discover';
-    el.discoverModelsBtnInline.textContent = 'Discover';
+    el.discoverModelsBtn.textContent = t('btn.discover');
+    el.discoverModelsBtnInline.textContent = t('btn.discover');
   }
 }
 
@@ -5711,7 +5748,7 @@ function importSelectedDiscoveredModels(): void {
     (m) => selectedDiscoveredKeys.has(discoveredKey(m)) && !isModelAlreadyConfigured(currentConfig, m),
   ).length;
   if (profilesToRemove.size > 0 && currentConfig.models.length - profilesToRemove.size + additionsCount <= 0) {
-    showBanner('Cannot remove all model profiles; keep at least one profile configured.', 'error');
+    showBanner(t('settings.cannot_remove_all_profiles'), 'error');
     return;
   }
 
@@ -5792,10 +5829,11 @@ async function saveConfig(cfg: UserConfig, options: { force?: boolean } = {}): P
       currentConfigPath = saved.config_path || currentConfigPath;
       if (saved.revision) currentConfigRevision = saved.revision;
       renderSettings(currentConfig);
+      applyEffectiveLocale();
       savedConfigSnapshotJson = lastSyncedRawJson;
       disarmRefreshConfirm();
       if (!el.discoverPanel.hidden) renderDiscoverPanel();
-      showBanner('Settings saved.', 'success');
+      showBanner(t('settings.saved'), 'success');
     }
   } finally {
     el.saveConfigBtn.disabled = false;
@@ -5897,43 +5935,46 @@ function renderUsageAnalytics(data: UsageAnalyticsResponse): void {
     btn.setAttribute('aria-pressed', String(btn.dataset.range === usageRange));
   }
 
-  const t = data.totals;
-  const hasRuns = t.job_count > 0;
+  const tot = data.totals;
+  const hasRuns = tot.job_count > 0;
 
   // KPI Strip
-  el.usageKpiTokens.textContent = hasRuns ? formatCompactNumber(t.total_tokens) : '—';
-  const uncachedIn = t.uncached_input_tokens ?? t.input_tokens;
+  el.usageKpiTokens.textContent = hasRuns ? formatCompactNumber(tot.total_tokens) : '—';
+  const uncachedIn = tot.uncached_input_tokens ?? tot.input_tokens;
   el.usageKpiTokensSub.textContent = hasRuns
-    ? `new ${formatCompactNumber(uncachedIn)} · out ${formatCompactNumber(t.output_tokens)} · ${t.job_count} run${t.job_count === 1 ? '' : 's'}`
-    : 'No runs recorded';
+    ? `${t('usage.new_in', { n: formatCompactNumber(uncachedIn) })} · ${t('usage.out_tok', { n: formatCompactNumber(tot.output_tokens) })} · ${tot.job_count === 1 ? t('usage.run_singular') : t('usage.runs_pill', { count: tot.job_count })}`
+    : t('usage.no_runs');
 
   el.usageKpiCache.textContent =
-    typeof t.cache_hit_pct === 'number' ? `${t.cache_hit_pct.toFixed(1)}%` : '—';
+    typeof tot.cache_hit_pct === 'number' ? `${tot.cache_hit_pct.toFixed(1)}%` : '—';
   el.usageKpiCacheSub.textContent =
-    t.cache_read_tokens > 0
-      ? `${formatCompactNumber(t.cache_read_tokens)} cached tok`
-      : 'No cache telemetry';
+    tot.cache_read_tokens > 0
+      ? t('usage.cached_tok', { n: formatCompactNumber(tot.cache_read_tokens) })
+      : t('usage.no_cache');
 
   el.usageKpiTps.textContent =
-    typeof t.avg_tps === 'number' ? `${t.avg_tps.toFixed(1)} tok/s` : '—';
+    typeof tot.avg_tps === 'number' ? `${tot.avg_tps.toFixed(1)} tok/s` : '—';
   el.usageKpiTpsSub.textContent =
-    t.tps_sample_count > 0
-      ? `${t.tps_sample_count} run${t.tps_sample_count === 1 ? '' : 's'} measured`
-      : 'No speed samples';
+    tot.tps_sample_count > 0
+      ? t('usage.runs_measured', { count: tot.tps_sample_count })
+      : t('usage.no_speed');
 
-  const avgTtftStr = formatTtft(t.avg_ttft_ms);
-  const medTtftStr = formatTtft(t.median_ttft_ms);
+  const avgTtftStr = formatTtft(tot.avg_ttft_ms);
+  const medTtftStr = formatTtft(tot.median_ttft_ms);
   el.usageKpiTtft.textContent = avgTtftStr || '—';
   el.usageKpiTtftSub.textContent = medTtftStr
-    ? `median ${medTtftStr} (${t.ttft_sample_count})`
-    : 'No TTFT samples';
+    ? t('usage.median_ttft', { ttft: medTtftStr, count: tot.ttft_sample_count })
+    : t('usage.no_ttft');
 
   el.usageEmpty.hidden = hasRuns;
   el.usageContent.hidden = !hasRuns;
   if (!hasRuns) return;
 
   // By Model
-  el.usageModelsSummary.textContent = `${data.by_model.length} model${data.by_model.length === 1 ? '' : 's'} · ${formatShortDuration(t.total_elapsed_seconds)} total`;
+  el.usageModelsSummary.textContent = t('usage.models_summary', {
+    count: data.by_model.length,
+    duration: formatShortDuration(tot.total_elapsed_seconds),
+  });
   el.usageModelsList.replaceChildren();
   const maxModelTokens = Math.max(1, ...data.by_model.map((m) => m.total_tokens || 0));
   for (const m of data.by_model) {
@@ -5953,19 +5994,19 @@ function renderUsageAnalytics(data: UsageAnalyticsResponse): void {
     harnessPill.textContent = m.harness_id || m.backend;
     const runPill = document.createElement('span');
     runPill.className = 'usage-pill';
-    runPill.textContent = `${m.job_count} run${m.job_count === 1 ? '' : 's'}`;
+    runPill.textContent = m.job_count === 1 ? t('usage.run_singular') : t('usage.runs_pill', { count: m.job_count });
     title.append(titleText, harnessPill, runPill);
 
     const metrics = document.createElement('div');
     metrics.className = 'usage-metrics-inline mono';
     const tokStrong = document.createElement('span');
     tokStrong.className = 'usage-metric-strong';
-    tokStrong.textContent = `${formatCompactNumber(m.total_tokens)} tok`;
+    tokStrong.textContent = t('usage.tok_short', { n: formatCompactNumber(m.total_tokens) });
     metrics.append(tokStrong);
     if (typeof m.cache_hit_pct === 'number') {
       const cPill = document.createElement('span');
       cPill.className = 'usage-pill usage-pill-cache';
-      cPill.textContent = `${m.cache_hit_pct.toFixed(1)}% cache`;
+      cPill.textContent = t('usage.cache_pct', { pct: m.cache_hit_pct.toFixed(1) });
       metrics.append(cPill);
     }
     const mTtft = formatTtft(m.avg_ttft_ms);
@@ -5995,9 +6036,9 @@ function renderUsageAnalytics(data: UsageAnalyticsResponse): void {
     sub.className = 'usage-row-sub mono';
     const modelUncached = m.uncached_input_tokens ?? m.input_tokens;
     const subParts = [
-      `new ${formatCompactNumber(modelUncached)}`,
-      m.cache_read_tokens > 0 ? `cache ${formatCompactNumber(m.cache_read_tokens)}` : null,
-      `out ${formatCompactNumber(m.output_tokens)}`,
+      t('usage.new_in', { n: formatCompactNumber(modelUncached) }),
+      m.cache_read_tokens > 0 ? t('usage.cache_tok', { n: formatCompactNumber(m.cache_read_tokens) }) : null,
+      t('usage.out_tok', { n: formatCompactNumber(m.output_tokens) }),
       m.reasoning_tokens > 0 ? `reasoning ${formatCompactNumber(m.reasoning_tokens)}` : null,
       formatShortDuration(m.total_elapsed_seconds),
     ].filter(Boolean);
@@ -6008,7 +6049,7 @@ function renderUsageAnalytics(data: UsageAnalyticsResponse): void {
   }
 
   // By Main Conversation
-  el.usageConvsSummary.textContent = `${data.by_conversation.length} conversation${data.by_conversation.length === 1 ? '' : 's'}`;
+  el.usageConvsSummary.textContent = t('usage.convs_summary', { count: data.by_conversation.length });
   el.usageConvsList.replaceChildren();
   data.by_conversation.forEach((conv, idx) => {
     const details = document.createElement('details');
@@ -6037,25 +6078,25 @@ function renderUsageAnalytics(data: UsageAnalyticsResponse): void {
     if (conv.conversation_title) {
       convName.textContent = conv.conversation_title;
     } else if (conv.conversation_id) {
-      convName.textContent = `Conversation ${conv.conversation_id.slice(0, 8)}`;
+      convName.textContent = t('rail.conversation_fallback', { id: conv.conversation_id.slice(0, 8) });
     } else if (conv.workdir) {
       const base = conv.workdir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || conv.workdir;
-      convName.textContent = `${base} · unlinked`;
+      convName.textContent = t('usage.unlinked_suffix', { name: base });
     } else {
-      convName.textContent = 'Unlinked sessions';
+      convName.textContent = t('usage.unlinked_sessions');
     }
     titleWrap.append(chevron, convName);
 
     if (conv.exec_count > 0) {
       const ep = document.createElement('span');
       ep.className = 'usage-pill';
-      ep.textContent = `${conv.exec_count} exec`;
+      ep.textContent = t('usage.exec_count', { count: conv.exec_count });
       titleWrap.append(ep);
     }
     if (conv.advisor_count > 0) {
       const ap = document.createElement('span');
       ap.className = 'usage-pill usage-pill-advisor';
-      ap.textContent = `${conv.advisor_count} advisor`;
+      ap.textContent = t('usage.advisor_count', { count: conv.advisor_count });
       titleWrap.append(ap);
     }
 
@@ -6063,12 +6104,12 @@ function renderUsageAnalytics(data: UsageAnalyticsResponse): void {
     metrics.className = 'usage-metrics-inline mono';
     const tokEl = document.createElement('span');
     tokEl.className = 'usage-metric-strong';
-    tokEl.textContent = `${formatCompactNumber(conv.total_tokens)} tok`;
+    tokEl.textContent = t('usage.tok_short', { n: formatCompactNumber(conv.total_tokens) });
     metrics.append(tokEl);
     if (typeof conv.cache_hit_pct === 'number') {
       const cp = document.createElement('span');
       cp.className = 'usage-pill usage-pill-cache';
-      cp.textContent = `${conv.cache_hit_pct.toFixed(0)}% cache`;
+      cp.textContent = t('usage.cache_pct', { pct: conv.cache_hit_pct.toFixed(0) });
       metrics.append(cp);
     }
     const cTps = formatTps(conv.avg_tps);
@@ -6094,7 +6135,7 @@ function renderUsageAnalytics(data: UsageAnalyticsResponse): void {
   });
 
   // Recent Runs
-  el.usageRunsSummary.textContent = `Latest ${data.recent_runs.length} run${data.recent_runs.length === 1 ? '' : 's'} · click to open`;
+  el.usageRunsSummary.textContent = t('usage.latest_runs', { count: data.recent_runs.length });
   el.usageRunsList.replaceChildren();
   for (const run of data.recent_runs) {
     el.usageRunsList.append(makeUsageRunRow(run, true));
@@ -6113,7 +6154,7 @@ async function loadUsageAnalytics(force = false): Promise<void> {
     if (!data || !data.totals) {
       lastUsageAnalytics = null;
       el.usageKpiTokens.textContent = '—';
-      el.usageKpiTokensSub.textContent = 'Failed to load usage analytics';
+      el.usageKpiTokensSub.textContent = t('usage.load_failed');
       el.usageKpiCache.textContent = '—';
       el.usageKpiCacheSub.textContent = '—';
       el.usageKpiTps.textContent = '—';
@@ -6263,8 +6304,8 @@ function disarmRefreshConfirm(): void {
     window.clearTimeout(refreshConfirmTimer);
     refreshConfirmTimer = null;
   }
-  el.refreshBtn.textContent = 'Refresh';
-  el.refreshBtn.title = 'Refresh';
+  el.refreshBtn.textContent = t('btn.refresh');
+  el.refreshBtn.title = t('btn.refresh');
   el.refreshBtn.classList.remove('danger-btn');
 }
 
@@ -6274,8 +6315,8 @@ function disarmClearConfirm(): void {
     window.clearTimeout(clearConfirmTimer);
     clearConfirmTimer = null;
   }
-  el.clearBtn.textContent = 'Clear';
-  el.clearBtn.title = 'Clear finished sessions';
+  el.clearBtn.textContent = t('btn.clear');
+  el.clearBtn.title = t('btn.clear_finished_title');
   el.clearBtn.classList.remove('danger-btn');
 }
 
@@ -6289,10 +6330,10 @@ el.refreshBtn.addEventListener('click', () => {
   if (activeTab === 'settings') {
     if (hasUnsavedSettingsChanges() && !refreshConfirmArmed) {
       refreshConfirmArmed = true;
-      el.refreshBtn.textContent = 'Discard & Refresh';
-      el.refreshBtn.title = 'Click again within 4s to discard unsaved Settings edits and reload';
+      el.refreshBtn.textContent = t('confirm.discard_refresh');
+      el.refreshBtn.title = t('confirm.discard_refresh_title');
       el.refreshBtn.classList.add('danger-btn');
-      showBanner('Unsaved Settings changes will be lost. Click "Discard & Refresh" within 4s to reload from disk.', 'info');
+      showBanner(t('confirm.discard_refresh_banner'), 'info');
       refreshConfirmTimer = window.setTimeout(() => {
         disarmRefreshConfirm();
       }, 4000);
@@ -6311,10 +6352,10 @@ el.clearBtn.addEventListener('click', async () => {
   const finishedCount = jobs.filter((j) => j.status !== 'running' && j.status !== 'queued').length;
   if (!clearConfirmArmed) {
     clearConfirmArmed = true;
-    el.clearBtn.textContent = finishedCount > 0 ? `Clear ${finishedCount}?` : 'Confirm Clear';
-    el.clearBtn.title = 'Click again within 4s to clear all finished sessions, history, and Usage data';
+    el.clearBtn.textContent = t('confirm.clear_n', { count: finishedCount });
+    el.clearBtn.title = t('confirm.clear_title');
     el.clearBtn.classList.add('danger-btn');
-    announce(`Click again within 4s to clear ${finishedCount} finished session${finishedCount === 1 ? '' : 's'} and persisted history.`);
+    announce(t('confirm.clear_announce', { count: finishedCount }));
     clearConfirmTimer = window.setTimeout(() => {
       disarmClearConfirm();
     }, 4000);
@@ -6325,7 +6366,7 @@ el.clearBtn.addEventListener('click', async () => {
   if (!res) return;
   chainTurnCache.clear();
   lastRailRenderKey = '';
-  announce('Cleared finished sessions');
+  announce(t('status.cleared_finished'));
   await refreshAll();
 });
 
@@ -6404,8 +6445,8 @@ async function cancelSelectedJob(triggerBtn: HTMLElement): Promise<void> {
   const isComposer = triggerBtn === el.composerStopBtn;
   if (
     !confirmInlineAction(triggerBtn, {
-      confirmLabel: isComposer ? 'Stop?' : 'Stop worker?',
-      hint: 'Stops the active worker immediately and interrupts its workflow — click again within 4s to confirm.',
+      confirmLabel: isComposer ? t('confirm.stop') : t('confirm.stop_worker'),
+      hint: t('confirm.stop_hint'),
       feedback: true,
     })
   ) {
@@ -6422,7 +6463,7 @@ async function cancelSelectedJob(triggerBtn: HTMLElement): Promise<void> {
     }
     return;
   }
-  announce('Cancellation requested');
+  announce(t('status.cancellation_requested'));
   await refreshAll();
 }
 
@@ -6445,11 +6486,11 @@ async function deleteSessionByJobId(
   if (
     !confirmInlineAction(triggerBtn, {
       confirmLabel: isMenuItem
-        ? (deletesCliToo ? 'Delete CLI + history?' : 'Delete session?')
-        : 'Delete?',
+        ? (deletesCliToo ? t('confirm.delete_cli_menu') : t('confirm.delete_session_menu'))
+        : t('confirm.delete'),
       hint: deletesCliToo
-        ? 'Permanently deletes this session from Monitor AND deletes the CLI transcript on disk — click again within 4s to confirm.'
-        : 'Permanently removes this session from Monitor history — click again within 4s to confirm.',
+        ? t('confirm.delete_cli_hint')
+        : t('confirm.delete_history_hint'),
       feedback: targetJobId === selectedJobId,
     })
   ) {
@@ -6478,8 +6519,8 @@ async function deleteSessionByJobId(
       }
       announce(
         res.cli_deleted
-          ? 'Deleted session from Monitor and CLI storage'
-          : 'Deleted session from Monitor history',
+          ? t('status.deleted_cli_history')
+          : t('status.deleted_history'),
       );
       await refreshAll();
     }
@@ -6532,7 +6573,7 @@ async function rewindSessionAt(
       selectedTranscriptVersion = null;
       lastRenderedSignature = '';
       chainTurnCache.clear();
-      announce(`Rewound session (${res.lines_before} → ${res.lines_after} lines).`);
+      announce(t('status.rewound_session', { before: res.lines_before ?? 0, after: res.lines_after ?? 0 }));
       await refreshAll();
       if (options.restorePrompt && !el.steerBar.hidden) {
         el.steerInput.value = options.restorePrompt;
@@ -6563,7 +6604,7 @@ async function forkSessionAt(
       job_id?: string;
     }>('app_fork_session', args);
     if (res?.ok) {
-      announce(`Forked session → ${(res.new_session_id || '').slice(0, 8)}`);
+      announce(t('status.forked_session', { id: (res.new_session_id || '').slice(0, 8) }));
       await refreshAll();
       const nextId = res.forked_job_id || res.job_id;
       if (nextId) {
@@ -6594,8 +6635,8 @@ function triggerDefaultRewind(triggerBtn: HTMLButtonElement, closeMenuOnConfirm:
   if (hasTrailingError) {
     void rewindSessionAt(triggerBtn, {
       mode: 'before_error',
-      confirmLabel: closeMenuOnConfirm ? 'Confirm rewind?' : 'Rewind?',
-      hint: 'Truncates the CLI session right before the trailing error (auto-saves .bak) — click again within 4s to confirm.',
+      confirmLabel: closeMenuOnConfirm ? t('confirm.rewind') : t('confirm.rewind_short'),
+      hint: t('confirm.rewind_error_hint'),
       closeMenuOnConfirm,
     });
     return;
@@ -6604,8 +6645,8 @@ function triggerDefaultRewind(triggerBtn: HTMLButtonElement, closeMenuOnConfirm:
     mode: 'drop_last_turns',
     dropTurns: 1,
     restorePrompt: latestUserPromptText(),
-    confirmLabel: closeMenuOnConfirm ? 'Confirm rewind turn?' : 'Rewind turn?',
-    hint: 'Rewinds the last turn from this CLI session (auto-saves .bak) and restores its prompt into the composer — click again within 4s to confirm.',
+    confirmLabel: closeMenuOnConfirm ? t('confirm.rewind_turn') : t('confirm.rewind_turn_short'),
+    hint: t('confirm.rewind_turn_hint'),
     closeMenuOnConfirm,
   });
 }
@@ -6618,8 +6659,8 @@ el.rewindPromptBtn.addEventListener('click', (e) => {
     mode: 'to_line',
     toLine: firstUserPt.raw_line - 1,
     restorePrompt: currentCleanPrompt,
-    confirmLabel: 'Undo?',
-    hint: 'Rewinds this CLI session to before this prompt (auto-saves .bak) and restores it into the composer — click again within 4s to confirm.',
+    confirmLabel: t('confirm.undo'),
+    hint: t('confirm.undo_hint'),
   });
 });
 
@@ -6671,7 +6712,7 @@ async function copyText(text: string, btn: HTMLButtonElement, label: string): Pr
   try {
     const copied = await writeClipboardText(text);
     if (!copied) throw new Error('clipboard unavailable');
-    announce(`${label} copied`);
+    announce(t('status.copied_item', { label }));
     const existingTimer = copyResetTimers.get(btn);
     if (existingTimer !== undefined) {
       window.clearTimeout(existingTimer);
@@ -6694,9 +6735,9 @@ async function copyText(text: string, btn: HTMLButtonElement, label: string): Pr
         checkIcon.dataset.checkIcon = '1';
         existingIcon.replaceWith(checkIcon);
       }
-      if (usesDataTooltip) btn.dataset.tooltip = 'Copied';
-      else btn.title = 'Copied';
-      btn.setAttribute('aria-label', 'Copied');
+      if (usesDataTooltip) btn.dataset.tooltip = t('action.copied');
+      else btn.title = t('action.copied');
+      btn.setAttribute('aria-label', t('action.copied'));
       const timer = window.setTimeout(() => {
         copyResetTimers.delete(btn);
         const origIcon = (btn as HTMLButtonElement & { _origIcon?: SVGElement })._origIcon;
@@ -6715,14 +6756,14 @@ async function copyText(text: string, btn: HTMLButtonElement, label: string): Pr
     if (btn.dataset.origLabel === undefined) {
       btn.dataset.origLabel = btn.textContent ?? '';
     }
-    btn.textContent = 'Copied';
+    btn.textContent = t('action.copied');
     const timer = window.setTimeout(() => {
       copyResetTimers.delete(btn);
       btn.textContent = btn.dataset.origLabel ?? '';
     }, 1200);
     copyResetTimers.set(btn, timer);
   } catch {
-    announce(`Could not copy ${label}`);
+    announce(t('status.copy_failed', { label }));
   }
 }
 
@@ -6768,8 +6809,8 @@ async function sendCurrentToChat(triggerBtn: HTMLElement, closeMenuOnConfirm: bo
   if (!selectedDetail || !canSendChat) return;
   if (
     !confirmInlineAction(triggerBtn, {
-      confirmLabel: triggerBtn === el.inlineSendBtn ? 'Send?' : 'Confirm Send to Chat?',
-      hint: 'Sends this summary to the main agent conversation (may wake/interrupt the Orchestrator) — click again within 4s to confirm.',
+      confirmLabel: triggerBtn === el.inlineSendBtn ? `${t('action.send_to_chat')}?` : `${t('menu.send_to_chat')}?`,
+      hint: t('confirm.send_chat_hint'),
       feedback: true,
     })
   ) {
@@ -6779,9 +6820,9 @@ async function sendCurrentToChat(triggerBtn: HTMLElement, closeMenuOnConfirm: bo
   const summary = `Worker ${selectedDetail.label || selectedDetail.job_id} (${selectedDetail.model}, status=${selectedDetail.status}${selectedDetail.session_id ? `, session_id=${selectedDetail.session_id}` : ''}):\n\n${(selectedDetail.final_output || selectedDetail.error || '').slice(0, 3000)}`;
   try {
     await app.sendMessage({ role: 'user', content: [{ type: 'text', text: summary }] });
-    announce('Sent worker summary to conversation');
+    announce(t('status.sent_to_chat'));
   } catch {
-    announce('Could not send message to conversation');
+    announce(t('status.send_chat_failed'));
   }
 }
 
@@ -6842,8 +6883,8 @@ el.wtApplyBtn.addEventListener('click', async (e) => {
   if (!selectedJobId || !selectedDetail || selectedDetail.job_id !== selectedJobId) return;
   if (
     !confirmInlineAction(el.wtApplyBtn, {
-      confirmLabel: 'Confirm apply?',
-      hint: 'Applies worktree changes directly into your main workspace — click again within 4s to confirm.',
+      confirmLabel: t('confirm.apply'),
+      hint: t('confirm.apply_hint'),
       feedback: true,
     })
   ) {
@@ -6851,7 +6892,7 @@ el.wtApplyBtn.addEventListener('click', async (e) => {
   }
   const targetJobId = selectedJobId;
   el.wtApplyBtn.disabled = true;
-  el.wtApplyBtn.textContent = 'Applying...';
+  el.wtApplyBtn.textContent = t('worktree.applying');
   try {
     const raw = await app.callServerTool({
       name: 'app_worktree_action',
@@ -6861,10 +6902,10 @@ el.wtApplyBtn.addEventListener('click', async (e) => {
     if (raw?.isError) {
       const errBlock = raw.content?.find((b) => b.type === 'text');
       const msg = errBlock && 'text' in errBlock ? String(errBlock.text) : 'Apply failed (conflict detected).';
-      el.wtDiffPre.textContent = `Apply aborted (workspace untouched):\n\n${msg}`;
+      el.wtDiffPre.textContent = `${t('worktree.apply_aborted')}\n\n${msg}`;
       el.wtDiffDetails.hidden = false;
       el.wtDiffDetails.open = true;
-      announce('Worktree apply failed due to conflict');
+      announce(t('worktree.apply_conflict'));
       return;
     }
     const res = (raw?.structuredContent as {
@@ -6891,7 +6932,7 @@ el.wtApplyBtn.addEventListener('click', async (e) => {
     announce(res.applied ? 'Worktree changes applied cleanly' : 'No worktree changes to apply');
     await refreshAll();
   } finally {
-    el.wtApplyBtn.textContent = 'Apply';
+    el.wtApplyBtn.textContent = t('btn.apply');
     el.wtApplyBtn.disabled = Boolean(
       !selectedDetail ||
       selectedDetail.job_id !== selectedJobId ||
@@ -6906,8 +6947,8 @@ el.wtRemoveBtn.addEventListener('click', async (e) => {
   if (!selectedJobId || !selectedDetail || selectedDetail.job_id !== selectedJobId) return;
   if (
     !confirmInlineAction(el.wtRemoveBtn, {
-      confirmLabel: 'Confirm discard?',
-      hint: 'Permanently deletes this isolated worktree and all uncommitted changes inside it — click again within 4s to confirm.',
+      confirmLabel: t('confirm.discard'),
+      hint: t('confirm.discard_hint'),
       feedback: true,
     })
   ) {
@@ -6924,7 +6965,7 @@ el.wtRemoveBtn.addEventListener('click', async (e) => {
     if (selectedJobId === targetJobId) {
       el.wtDiffDetails.hidden = true;
     }
-    announce('Worktree discarded');
+    announce(t('worktree.discarded'));
     await refreshAll();
   } finally {
     if (selectedJobId === targetJobId) el.wtRemoveBtn.disabled = false;
@@ -7306,7 +7347,7 @@ function renderSteerBar(job: JobDetail): void {
   el.steerClearQueueBtn.hidden = queued <= 0;
   if (queued > 0) {
     const arrow = queuePanelCollapsed ? '▸' : '▾';
-    el.steerQueuedPill.textContent = `${queued} queued ${arrow}`;
+    el.steerQueuedPill.textContent = t('composer.queued_count', { count: queued, arrow });
   }
   renderSteerQueue(job);
 
@@ -7329,20 +7370,20 @@ function renderSteerBar(job: JobDetail): void {
     const hasDraft = el.steerInput.value.trim().length > 0;
     const isLiveSteerable = job.status === 'running' && job.live_steerable === true;
     el.steerInput.placeholder = isLiveSteerable
-      ? 'Queue follow-up, steer live, or interrupt…'
-      : 'Queue follow-up or interrupt…';
-    el.steerFollowupBtn.title = 'Queue follow-up (runs after current turn)';
-    el.steerFollowupBtn.setAttribute('aria-label', 'Queue follow-up');
+      ? t('composer.placeholder_live')
+      : t('composer.placeholder_queue');
+    el.steerFollowupBtn.title = t('composer.queue_followup_title');
+    el.steerFollowupBtn.setAttribute('aria-label', t('composer.queue_followup'));
     el.composerStopBtn.hidden = hasDraft;
     el.composerStopBtn.disabled = false;
     el.steerFollowupBtn.hidden = !hasDraft;
     el.steerLiveBtn.hidden = !hasDraft;
     el.steerLiveBtn.disabled = false;
     if (!armedInlineConfirms.has(el.steerLiveBtn)) {
-      el.steerLiveBtn.textContent = isLiveSteerable ? 'Steer live' : 'Queue next';
+      el.steerLiveBtn.textContent = isLiveSteerable ? t('composer.steer_live') : t('composer.queue_next');
       el.steerLiveBtn.title = isLiveSteerable
-        ? 'Inject instruction live at the next tool boundary without stopping this turn'
-        : 'Insert instruction at the front of the follow-up queue';
+        ? t('composer.steer_live_title')
+        : t('composer.queue_next_title');
     }
     el.steerInterruptBtn.hidden = !hasDraft;
     // Keep topbar clean when composer stop square is already visible
@@ -7350,12 +7391,12 @@ function renderSteerBar(job: JobDetail): void {
     const waitingSession = job.status === 'running' && !job.session_id;
     el.steerInterruptBtn.disabled = waitingSession;
     el.steerInterruptBtn.title = waitingSession
-      ? 'Waiting for worker to emit session_id before interrupt-resume'
-      : 'Stop current turn and immediately resume with this instruction';
+      ? t('composer.waiting_session_title')
+      : t('composer.interrupt_title');
   } else if (canResume) {
-    el.steerInput.placeholder = 'Follow up with this worker…';
-    el.steerFollowupBtn.title = 'Send follow-up';
-    el.steerFollowupBtn.setAttribute('aria-label', 'Send follow-up');
+    el.steerInput.placeholder = t('composer.placeholder_followup');
+    el.steerFollowupBtn.title = t('composer.send_followup');
+    el.steerFollowupBtn.setAttribute('aria-label', t('composer.send_followup'));
     el.composerStopBtn.hidden = true;
     el.steerFollowupBtn.hidden = false;
     el.steerLiveBtn.hidden = true;
@@ -7374,8 +7415,8 @@ el.steerClearQueueBtn.addEventListener('click', async () => {
   if (!targetJobId) return;
   if (
     !confirmInlineAction(el.steerClearQueueBtn, {
-      confirmLabel: 'Clear queue?',
-      hint: 'Discards all queued follow-up instructions on this worker — click again within 4s to confirm.',
+      confirmLabel: t('confirm.clear_queue'),
+      hint: t('confirm.clear_queue_hint'),
       feedback: true,
     })
   ) {
@@ -7401,8 +7442,8 @@ el.steerClearQueueBtn.addEventListener('click', async () => {
     const count = typeof sc?.cleared_count === 'number' ? sc.cleared_count : 0;
     showSteerFeedback(
       count > 0
-        ? `Cleared ${count} queued follow-up${count === 1 ? '' : 's'}.`
-        : 'Follow-up queue is already empty.',
+        ? (count === 1 ? t('composer.cleared_queue_one') : t('composer.cleared_queue', { count }))
+        : t('composer.queue_already_empty'),
       'success',
     );
     await refreshAll();
@@ -7420,7 +7461,7 @@ async function submitSteer(mode: 'followup' | 'steer' | 'interrupt'): Promise<vo
   const targetJobId = selectedJobId;
   const prompt = el.steerInput.value.trim();
   if (!prompt) {
-    showSteerFeedback('Enter a message first.', 'error');
+    showSteerFeedback(t('composer.enter_message'), 'error');
     el.steerInput.focus();
     return;
   }
@@ -7448,27 +7489,27 @@ async function submitSteer(mode: 'followup' | 'steer' | 'interrupt'): Promise<vo
     if (data.status === 'steered_live') {
       await refreshAll();
       if (selectedJobId === targetJobId) {
-        showSteerFeedback('Injected live into active turn.', 'success');
+        showSteerFeedback(t('composer.injected_live'), 'success');
       }
     } else if (data.status === 'queued_front') {
       queuePanelCollapsed = false;
       lastQueueRenderKey = '';
       await refreshAll();
       if (selectedJobId === targetJobId) {
-        showSteerFeedback('Queued next (#1).', 'success');
+        showSteerFeedback(t('composer.queued_front'), 'success');
       }
     } else if (data.status === 'queued_followup') {
       queuePanelCollapsed = false;
       lastQueueRenderKey = '';
       await refreshAll();
       if (selectedJobId === targetJobId) {
-        showSteerFeedback(`Queued (#${data.queued_count ?? 1}).`, 'success');
+        showSteerFeedback(t('composer.queued_pos', { pos: data.queued_count ?? 1 }), 'success');
       }
     } else if (data.status === 'started' && data.job_id) {
       await refreshAll();
       if (selectedJobId === targetJobId) {
         await selectJob(data.job_id);
-        showSteerFeedback(`Continued in ${data.job_id}.`, 'success');
+        showSteerFeedback(t('composer.continued_in', { id: data.job_id }), 'success');
       }
     } else {
       await refreshAll();
@@ -7518,8 +7559,8 @@ el.steerForm.addEventListener('submit', (e) => {
   if (isActive && el.steerInput.value.trim()) {
     if (
       !confirmInlineAction(el.steerFollowupBtn, {
-        confirmLabel: 'Queue?',
-        hint: 'Worker is currently active (Orchestrator may be waiting on it) — click again or press Enter again within 4s to queue this follow-up.',
+        confirmLabel: t('confirm.queue'),
+        hint: t('confirm.queue_active_hint'),
         feedback: true,
       })
     ) {
@@ -7537,10 +7578,8 @@ el.steerLiveBtn.addEventListener('click', () => {
   const isLiveSteerable = selectedDetail.status === 'running' && selectedDetail.live_steerable === true;
   if (
     !confirmInlineAction(el.steerLiveBtn, {
-      confirmLabel: isLiveSteerable ? 'Inject live?' : 'Queue next?',
-      hint: isLiveSteerable
-        ? 'Injects your instruction live mid-turn into the running worker — click again within 4s to confirm.'
-        : 'Inserts your instruction at the front of the active worker follow-up queue — click again within 4s to confirm.',
+      confirmLabel: isLiveSteerable ? `${t('composer.steer_live')}?` : `${t('composer.queue_next')}?`,
+      hint: isLiveSteerable ? t('composer.steer_live_title') : t('composer.queue_next_title'),
       feedback: true,
     })
   ) {
@@ -7556,8 +7595,8 @@ el.steerInterruptBtn.addEventListener('click', () => {
   }
   if (
     !confirmInlineAction(el.steerInterruptBtn, {
-      confirmLabel: 'Confirm interrupt?',
-      hint: 'Aborts the worker’s current turn mid-flight and redirects it — click again within 4s to confirm.',
+      confirmLabel: t('confirm.interrupt'),
+      hint: t('confirm.interrupt_hint'),
       feedback: true,
     })
   ) {
@@ -7626,16 +7665,16 @@ function disarmResetConfirm(): void {
     window.clearTimeout(resetConfirmTimer);
     resetConfirmTimer = null;
   }
-  el.resetConfigBtn.textContent = 'Reset';
+  el.resetConfigBtn.textContent = t('btn.reset_defaults');
   el.resetConfigBtn.classList.remove('danger-btn');
 }
 
 el.resetConfigBtn.addEventListener('click', async () => {
   if (!resetConfirmArmed) {
     resetConfirmArmed = true;
-    el.resetConfigBtn.textContent = 'Click again to reset';
+    el.resetConfigBtn.textContent = t('confirm.reset');
     el.resetConfigBtn.classList.add('danger-btn');
-    showBanner('Click "Click again to reset" within 4s to confirm resetting config.json (a .bak backup will be created).', 'info');
+    showBanner(t('confirm.reset_banner'), 'info');
     resetConfirmTimer = window.setTimeout(() => {
       disarmResetConfirm();
     }, 4000);
@@ -7652,11 +7691,12 @@ el.resetConfigBtn.addEventListener('click', async () => {
     selectedDiscoveredKeys.clear();
     deselectedDiscoveredKeys.clear();
     renderSettings(currentConfig);
+    applyEffectiveLocale();
     savedConfigSnapshotJson = lastSyncedRawJson;
     disarmRefreshConfirm();
     if (!el.discoverPanel.hidden) renderDiscoverPanel();
-    const bakNote = res.backup_path ? ` Previous config backed up to ${res.backup_path}.` : '';
-    showBanner(`Reset to defaults.${bakNote}`, 'success');
+    const bakNote = res.backup_path ? ` (${res.backup_path})` : '';
+    showBanner(`${t('settings.reset_done')}${bakNote}`, 'success');
   }
 });
 
@@ -7744,6 +7784,11 @@ el.addModelBtn.addEventListener('click', () => {
   renderSettings(currentConfig);
 });
 
+el.cfgUiLocale.addEventListener('change', () => {
+  syncFormScalarsToConfig();
+  applyEffectiveLocale();
+});
+
 for (const scalarEl of [
   el.cfgMaxWorkers,
   el.cfgDefaultSandbox,
@@ -7820,10 +7865,49 @@ function syncHostTheme(theme: 'light' | 'dark'): void {
   document.documentElement.style.colorScheme = theme;
 }
 
+let hostLocaleRaw: string | null = null;
+
+function effectiveLocaleSource(): string {
+  const pref = currentConfig?.uiLocale?.trim();
+  if (pref && pref.toLowerCase() !== 'auto') return pref;
+  return hostLocaleRaw || navigator.language;
+}
+
+function applyEffectiveLocale(force = false): void {
+  const changed = setLocale(effectiveLocaleSource());
+  if (!changed && !force) return;
+  document.title = t('app.monitor_title');
+  applyStaticI18n();
+  lastRailRenderKey = '';
+  lastRenderedSignature = '';
+  lastQueueRenderKey = '';
+  renderJobList();
+  renderEarlierEventsPill();
+  if (selectedDetail) {
+    renderDetailChrome(selectedDetail);
+    renderThread(selectedDetail, true);
+  }
+  if (lastUsageAnalytics) {
+    renderUsageAnalytics(lastUsageAnalytics);
+  }
+  if (currentConfig && settingsRendered) {
+    renderSettings(currentConfig);
+    if (!el.discoverPanel.hidden) renderDiscoverPanel();
+  }
+}
+
 app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) syncHostTheme(ctx.theme);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (ctx.locale) {
+    hostLocaleRaw = ctx.locale;
+    applyEffectiveLocale();
+  }
 };
+
+window.addEventListener('languagechange', () => {
+  if (!hostLocaleRaw) applyEffectiveLocale();
+});
 
 el.railViewTree.addEventListener('click', () => {
   if (railViewMode !== 'tree') {
@@ -7846,6 +7930,7 @@ async function bootstrapLightConfig(): Promise<void> {
     currentConfig = structuredClone(data.config);
     currentConfigPath = data.config_path || '';
     if (data.revision) currentConfigRevision = data.revision;
+    applyEffectiveLocale();
     renderJobList();
     if (activeTab === 'settings' && !settingsRendered) {
       renderSettings(currentConfig);
@@ -7854,12 +7939,15 @@ async function bootstrapLightConfig(): Promise<void> {
 }
 
 async function init(): Promise<void> {
+  applyEffectiveLocale(true);
   await app.connect();
   const caps = app.getHostCapabilities();
   canSendChat = Boolean(caps?.message);
   const ctx = app.getHostContext();
   if (ctx?.theme) syncHostTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (ctx?.locale) hostLocaleRaw = ctx.locale;
+  applyEffectiveLocale(true);
   await Promise.allSettled([bootstrapLightConfig(), refreshAll()]);
 }
 

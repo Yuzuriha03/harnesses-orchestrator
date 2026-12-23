@@ -4,7 +4,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { prepareExec, prepareResume } from "../src/exec.ts";
-import { defaultUserConfig } from "../src/user-config.ts";
+import {
+  ConfigStore,
+  defaultUserConfig,
+  loadUserConfig,
+  validateUserConfig,
+} from "../src/user-config.ts";
+import { OrchestratorServer } from "../src/server.ts";
 import { discoverModels } from "../src/model-discovery.ts";
 
 function tmpDir(prefix: string): string {
@@ -413,5 +419,82 @@ test("Pi enabledModels preserves colon-tagged model IDs and strips later thinkin
     assert.equal(allColon.harnesses[0]?.authoritativeCatalog, true);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("uiLocale round-trips through ConfigStore and is exposed on app_get_job", async () => {
+  const dir = tmpDir("harnesses-ui-locale-");
+  const env = isolatedHomeEnv(dir);
+  const configPath = path.join(dir, "config.json");
+  try {
+    const store = new ConfigStore({ env, configPath });
+    for (const locale of ["zh-CN", "es-419", "fr"]) {
+      const saved = store.save({ ...defaultUserConfig(env), uiLocale: locale });
+      assert.equal(saved.uiLocale, locale);
+      assert.equal(loadUserConfig(env, configPath).uiLocale, locale);
+      assert.equal(
+        new ConfigStore({ env, configPath }).getConfig().uiLocale,
+        locale,
+      );
+      const persisted = JSON.parse(fs.readFileSync(configPath, "utf8"));
+      assert.equal(persisted.uiLocale, locale);
+    }
+
+    for (const value of ["auto", "AUTO", "", "   ", null, undefined]) {
+      const saved = store.save({ ...defaultUserConfig(env), uiLocale: value });
+      assert.equal(saved.uiLocale, undefined);
+      assert.equal(loadUserConfig(env, configPath).uiLocale, undefined);
+      const persisted = JSON.parse(fs.readFileSync(configPath, "utf8"));
+      assert.equal("uiLocale" in persisted, false);
+    }
+
+    for (const bad of ["../bad", "en US!", "toolongsegment", "zh_CN"]) {
+      assert.throws(
+        () => validateUserConfig({ ...defaultUserConfig(env), uiLocale: bad }),
+        /Invalid user config at 'uiLocale'/,
+      );
+    }
+
+    // Legacy configs with an invalid uiLocale drop the field instead of failing.
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ ...defaultUserConfig(env), uiLocale: "../bad" }),
+      "utf8",
+    );
+    assert.equal(loadUserConfig(env, configPath).uiLocale, undefined);
+
+    store.save({ ...defaultUserConfig(env), uiLocale: "zh-CN" });
+    const server = new OrchestratorServer({
+      env,
+      configStore: new ConfigStore({ env, configPath }),
+      disableHistory: true,
+      disableLiveSignals: true,
+    });
+    try {
+      const job = server.manager.createJob({
+        prompt: "locale check",
+        label: null,
+        backend: "pi",
+        harness_id: "pi",
+        model: "pi-default",
+        reasoning_effort: null,
+        workdir: dir,
+        worktree: null,
+      });
+      const response = await server.handleMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "app_get_job", arguments: { job_id: job.job_id } },
+      });
+      assert.ok(response && !Array.isArray(response));
+      const result = (response as Record<string, any>).result;
+      assert.equal(result.structuredContent.ui_locale, "zh-CN");
+      assert.equal(JSON.parse(result.content[0].text).ui_locale, "zh-CN");
+    } finally {
+      await server.shutdownAndWait(2500);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -4,6 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import { summarizeCommandStep } from './command-summary.ts';
+import { applyStaticI18n, setLocale, t } from './i18n/index.ts';
 
 type JobStatus = 'queued' | 'running' | 'done' | 'error' | 'cancelled';
 
@@ -112,6 +113,19 @@ function syncHostTheme(theme: 'light' | 'dark'): void {
   document.documentElement.style.colorScheme = theme;
 }
 
+let hostLocaleRaw: string | null = null;
+let configuredUiLocale: string | null = null;
+
+function applyEffectiveLocale(force = false): void {
+  const pref = configuredUiLocale?.trim();
+  const source = pref && pref.toLowerCase() !== 'auto' ? pref : (hostLocaleRaw || navigator.language);
+  const changed = setLocale(source);
+  if (!changed && !force) return;
+  document.title = t('app.card_title');
+  applyStaticI18n();
+  renderCard();
+}
+
 function reportSize(): void {
   const height = Math.ceil(cardRoot.getBoundingClientRect().height);
   if (height > 0 && height !== lastReportedHeight) {
@@ -146,7 +160,7 @@ function humanizeTitle(raw: string): string {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .find((line) => line.length > 0) || '';
-  if (!cleaned) return 'Worker task';
+  if (!cleaned) return t('card.worker_task');
   if (/^[a-z0-9]+(?:[-_][a-z0-9]+)+$/i.test(cleaned)) {
     const words = cleaned.split(/[-_]+/).filter(Boolean);
     if (words.length > 0) {
@@ -310,49 +324,49 @@ function summarizeToolEvent(ev: StreamEvent, live: boolean): string | null {
       if (live && sum.livePhrase) return sum.livePhrase;
       if (sum.fileName) {
         const verb =
-          sum.kind === 'edit' ? (live ? 'Editing' : 'Edited')
-            : sum.kind === 'search' ? (live ? 'Searching' : 'Searched')
-              : sum.kind === 'list' ? (live ? 'Listing' : 'Listed')
-                : (live ? 'Analyzing' : 'Analyzed');
+          sum.kind === 'edit' ? t(live ? 'step.editing' : 'step.edited')
+            : sum.kind === 'search' ? t(live ? 'step.searching' : 'step.searched')
+              : sum.kind === 'list' ? t(live ? 'step.listing' : 'step.listed')
+                : t(live ? 'step.analyzing' : 'step.analyzed');
         return `${verb} ${sum.fileName}`;
       }
       const verb =
-        sum.kind === 'search' ? (live ? 'Searching' : 'Searched')
-          : sum.kind === 'list' ? (live ? 'Listing' : 'Listed')
-            : sum.kind === 'read' ? (live ? 'Analyzing' : 'Analyzed')
-              : (live ? 'Running' : 'Ran');
+        sum.kind === 'search' ? t(live ? 'step.searching' : 'step.searched')
+          : sum.kind === 'list' ? t(live ? 'step.listing' : 'step.listed')
+            : sum.kind === 'read' ? t(live ? 'step.analyzing' : 'step.analyzed')
+              : t(live ? 'step.running' : 'step.ran');
       return sum.summary ? `${verb} ${sum.summary}` : verb;
     }
-    return live ? 'Running command…' : 'Ran command';
+    return t(live ? 'step.running_command' : 'step.ran_command');
   }
 
   const filePath = pickStr(['path', 'file_path', 'filePath', 'target_file', 'TargetFile', 'file']);
   if (lower.includes('read') || lower.includes('view')) {
     const name = filePath ? basename(filePath) : '';
-    return name ? `${live ? 'Analyzing' : 'Analyzed'} ${name}` : (live ? 'Analyzing files…' : 'Analyzed files');
+    return name ? `${t(live ? 'step.analyzing' : 'step.analyzed')} ${name}` : t(live ? 'step.analyzing_files' : 'step.analyzed_files');
   }
   if (lower.includes('edit') || lower.includes('write') || lower.includes('patch') || lower.includes('replace')) {
     const name = filePath ? basename(filePath) : '';
-    return name ? `${live ? 'Editing' : 'Edited'} ${name}` : (live ? 'Editing files…' : 'Edited files');
+    return name ? `${t(live ? 'step.editing' : 'step.edited')} ${name}` : t(live ? 'step.editing_files' : 'step.edited_files');
   }
   if (lower.includes('grep') || lower.includes('search') || lower.includes('find') || lower.includes('glob')) {
     const pat = pickStr(['pattern', 'query', 'glob']);
-    return pat ? `${live ? 'Searching' : 'Searched'} ${pat}` : (live ? 'Searching workspace…' : 'Searched workspace');
+    return pat ? `${t(live ? 'step.searching' : 'step.searched')} ${pat}` : t(live ? 'step.searching_workspace' : 'step.searched_workspace');
   }
   if (lower === 'ls' || lower.includes('list')) {
     const name = filePath ? basename(filePath) : '';
-    return name ? `${live ? 'Listing' : 'Listed'} ${name}` : (live ? 'Listing files…' : 'Listed files');
+    return name ? `${t(live ? 'step.listing' : 'step.listed')} ${name}` : t(live ? 'step.listing_files' : 'step.listed_files');
   }
 
-  return rawTitle ? `${live ? 'Running' : 'Ran'} ${rawTitle}` : null;
+  return rawTitle ? `${t(live ? 'step.running' : 'step.ran')} ${rawTitle}` : null;
 }
 
 function cleanFallbackActivity(raw?: string, status?: JobStatus): string {
   const text = (raw || '').trim();
-  if (!text) return 'Working…';
-  if (/^Thinking:/i.test(text)) return 'Working…';
-  if (/^Queued:/i.test(text)) return status === 'running' ? 'Working…' : 'Queued…';
-  if (/^Tool call:\s*/i.test(text)) return text.replace(/^Tool call:\s*/i, 'Running ');
+  if (!text) return t('step.working');
+  if (/^Thinking:/i.test(text)) return t('step.working');
+  if (/^Queued:/i.test(text)) return status === 'running' ? t('step.working') : t('card.queued');
+  if (/^Tool call:\s*/i.test(text)) return text.replace(/^Tool call:\s*/i, `${t('step.running')} `);
   return text.length > 90 ? `${text.slice(0, 89)}…` : text;
 }
 
@@ -381,31 +395,36 @@ function countToolSteps(): number {
 
 function updateSubtitleOnly(): void {
   if (!currentJob) {
-    subEl.textContent = 'Starting…';
+    subEl.textContent = t('card.starting');
     return;
   }
   const status = currentJob.status;
   const elapsed = formatElapsedForJob(currentJob);
   if (status === 'queued') {
-    subEl.textContent = `Queued · ${elapsed}`;
+    subEl.textContent = t('card.queued_elapsed', { duration: elapsed });
     return;
   }
   if (status === 'running') {
-    const phrase = latestLivePhrase || 'Working…';
+    const phrase = latestLivePhrase || t('step.working');
     subEl.textContent = `${phrase} · ${elapsed}`;
     return;
   }
   if (status === 'done') {
     const steps = countToolSteps();
-    subEl.textContent =
-      steps > 0 ? `Worked for ${elapsed} · ${steps} step${steps === 1 ? '' : 's'}` : `Worked for ${elapsed}`;
+    const worked = t('step.worked_for', { duration: elapsed });
+    if (steps > 0) {
+      const stepTxt = steps === 1 ? t('step.step_singular') : t('step.steps_count', { count: steps });
+      subEl.textContent = `${worked} · ${stepTxt}`;
+    } else {
+      subEl.textContent = worked;
+    }
     return;
   }
   if (status === 'cancelled') {
-    subEl.textContent = `Cancelled · ${elapsed}`;
+    subEl.textContent = t('card.cancelled_elapsed', { duration: elapsed });
     return;
   }
-  const err = (currentJob.error || currentJob.last_activity || 'Failed').trim().split(/\r?\n/)[0];
+  const err = (currentJob.error || currentJob.last_activity || t('card.failed')).trim().split(/\r?\n/)[0];
   subEl.textContent = err.length > 90 ? `${err.slice(0, 89)}…` : err;
 }
 
@@ -436,7 +455,7 @@ function renderDrawer(): void {
   if (recent.length === 0) {
     const li = document.createElement('li');
     li.className = 'drawer-step';
-    li.textContent = isActive(currentJob.status) ? 'Working…' : 'No tool steps recorded.';
+    li.textContent = isActive(currentJob.status) ? t('step.working') : t('card.no_steps');
     drawerStepsEl.append(li);
   } else {
     for (const line of recent) {
@@ -482,7 +501,7 @@ function formatTargetNames(names: string[], fallbackIds: string[]): string {
     unique.push(clean);
   }
   if (unique.length === 0) {
-    if (fallbackIds.length === 0) return 'All workers';
+    if (fallbackIds.length === 0) return t('card.all_workers');
     return fallbackIds.length <= 2
       ? fallbackIds.join(', ')
       : `${fallbackIds.slice(0, 2).join(', ')} +${fallbackIds.length - 2}`;
@@ -649,14 +668,14 @@ function renderCard(): void {
     job?.prompt_preview ||
     job?.prompt ||
     inputHint.prompt ||
-    'Worker task';
+    t('card.worker_task');
   const title = job?.agent_name || inputHint.agent_name ? rawTitle : humanizeTitle(rawTitle);
   titleEl.textContent = title;
   titleEl.title = title;
 
   const baseModel = shortModelLabel(job?.model || inputHint.model, job?.backend || job?.harness_id);
   const sbRaw = job?.sandbox || '';
-  const sbLabel = sbRaw === 'danger-full-access' ? 'full-access' : sbRaw;
+  const sbLabel = sbRaw === 'danger-full-access' ? t('detail.full_access') : sbRaw;
   const modelText = [baseModel, sbLabel].filter(Boolean).join(' · ');
   modelEl.textContent = modelText;
   modelEl.hidden = !modelText;
@@ -731,7 +750,15 @@ async function pollJobOnce(gen: number): Promise<void> {
       job?: JobData;
       events?: StreamEvent[];
       next_seq?: number;
+      ui_locale?: string | null;
     }>(res);
+    if (sc && 'ui_locale' in sc) {
+      const nextUiLocale = typeof sc.ui_locale === 'string' && sc.ui_locale.trim() ? sc.ui_locale.trim() : null;
+      if (nextUiLocale !== configuredUiLocale) {
+        configuredUiLocale = nextUiLocale;
+        applyEffectiveLocale();
+      }
+    }
     if (sc?.job) {
       currentJob = sc.job;
     }
@@ -998,14 +1025,14 @@ app.ontoolresult = (result) => {
     if (sc.action === 'wait') {
       if (sc.timed_out) {
         const runningCount = Array.isArray(sc.active_ids) ? sc.active_ids.length : 0;
-        meta = runningCount > 0 ? `still running` : 'timed out';
+        meta = runningCount > 0 ? t('card.still_running') : t('card.timed_out');
       } else if (targetJobs.length === 1 && typeof targetJobs[0].elapsed_seconds === 'number') {
         meta = formatDuration(targetJobs[0].elapsed_seconds);
       }
     } else if (sc.action === 'steer' && typeof sc.mode === 'string') {
       meta = sc.mode;
     } else if (sc.action === 'cancel' && typeof sc.cancelled_count === 'number') {
-      meta = sc.cancelled_count > 0 ? 'cancelled' : 'already finished';
+      meta = sc.cancelled_count > 0 ? t('card.cancelled') : t('card.already_finished');
     }
 
     currentJobId = ids[0] ?? null;
@@ -1096,17 +1123,42 @@ app.ontoolcancelled = () => {
 app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) syncHostTheme(ctx.theme);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (ctx.locale) {
+    hostLocaleRaw = ctx.locale;
+    applyEffectiveLocale();
+  }
 };
+
+window.addEventListener('languagechange', () => {
+  if (!hostLocaleRaw) applyEffectiveLocale();
+});
 
 const ro = new ResizeObserver(() => reportSize());
 ro.observe(cardRoot);
 
+async function syncLocaleFromConfig(): Promise<void> {
+  try {
+    const res = await callServerToolWithTimeout({ name: 'app_get_config', arguments: {} }, 3000);
+    const sc = extractToolPayload<{ config?: { uiLocale?: string } }>(res);
+    const loc = typeof sc?.config?.uiLocale === 'string' && sc.config.uiLocale.trim() ? sc.config.uiLocale.trim() : null;
+    if (loc !== configuredUiLocale) {
+      configuredUiLocale = loc;
+      applyEffectiveLocale();
+    }
+  } catch {
+    // Best-effort; fall back to host locale.
+  }
+}
+
 async function init(): Promise<void> {
+  applyEffectiveLocale(true);
   await app.connect();
   const ctx = app.getHostContext();
   if (ctx?.theme) syncHostTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  renderCard();
+  if (ctx?.locale) hostLocaleRaw = ctx.locale;
+  applyEffectiveLocale(true);
+  void syncLocaleFromConfig();
 }
 
 void init();

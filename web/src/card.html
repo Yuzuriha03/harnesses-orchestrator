@@ -12,19 +12,19 @@
   </head>
   <body>
     <div id="card-root" class="card-root">
-      <div id="worker-card" class="worker-card" role="button" tabindex="0" aria-label="Open worker in Workers Monitor">
+      <div id="worker-card" class="worker-card" role="button" tabindex="0" aria-label="Open worker in Workers Monitor" data-i18n-aria-label="card.open_aria">
         <div class="card-main">
           <div class="card-top">
             <span id="status-icon" class="status-icon" aria-hidden="true"></span>
-            <span id="card-title" class="card-title">Starting worker…</span>
+            <span id="card-title" class="card-title" data-i18n="card.starting_worker">Starting worker…</span>
             <span id="card-model" class="card-model"></span>
           </div>
-          <div id="card-sub" class="card-sub">Queued…</div>
+          <div id="card-sub" class="card-sub" data-i18n="card.queued">Queued…</div>
         </div>
       </div>
 
       <!-- Compact AGY-style single-line row for WaitTasks / CheckTasks / SteerTask / CancelTask -->
-      <button type="button" id="action-row" class="action-row" hidden aria-label="Focus subagent in Workers Monitor">
+      <button type="button" id="action-row" class="action-row" hidden aria-label="Focus subagent in Workers Monitor" data-i18n-aria-label="card.focus_aria">
         <span id="action-icon" class="action-icon" aria-hidden="true" hidden></span>
         <span id="action-verb" class="action-verb">WaitTasks</span>
         <span class="action-dot" aria-hidden="true">·</span>
@@ -37,7 +37,7 @@
       <div id="inline-drawer" class="inline-drawer" hidden>
         <div class="drawer-head">
           <span id="drawer-meta" class="drawer-meta"></span>
-          <button type="button" id="drawer-close-btn" class="drawer-close" aria-label="Collapse">Hide</button>
+          <button type="button" id="drawer-close-btn" class="drawer-close" aria-label="Collapse" data-i18n="btn.hide" data-i18n-aria-label="card.collapse">Hide</button>
         </div>
         <ul id="drawer-steps" class="drawer-steps" role="list"></ul>
         <pre id="drawer-output" class="drawer-output" hidden></pre>

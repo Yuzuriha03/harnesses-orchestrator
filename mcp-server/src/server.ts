@@ -2945,6 +2945,7 @@ export class OrchestratorServer {
         has_more_before: page.has_more_before,
         transcript: transcript as unknown as Record<string, unknown>,
         reset_events: resetEvents,
+        ui_locale: this.configStore.getConfig().uiLocale ?? null,
       };
       return textResult(formatJsonText(structured), structured);
     }
@@ -2967,6 +2968,7 @@ export class OrchestratorServer {
       has_more_before: page.has_more_before,
       transcript: transcript as unknown as Record<string, unknown>,
       reset_events: false,
+      ui_locale: this.configStore.getConfig().uiLocale ?? null,
     };
     return textResult(formatJsonText(structured), structured);
   }

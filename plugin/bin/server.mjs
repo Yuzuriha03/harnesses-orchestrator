@@ -14838,6 +14838,9 @@ function cloneUserConfig(config) {
   if (config.defaultSandbox !== void 0) {
     copy.defaultSandbox = config.defaultSandbox;
   }
+  if (config.uiLocale !== void 0) {
+    copy.uiLocale = config.uiLocale;
+  }
   if (config.fallbackExecutionProfile !== void 0) {
     copy.fallbackExecutionProfile = config.fallbackExecutionProfile;
   }
@@ -14888,6 +14891,27 @@ function defaultUserConfig(env = process.env) {
 }
 function schemaError(pathLabel, detail) {
   throw new Error(`Invalid user config at '${pathLabel}': ${detail}`);
+}
+var UI_LOCALE_PATTERN = /^[A-Za-z0-9]{2,8}(?:-[A-Za-z0-9]{2,8}){0,2}$/;
+function normalizeUiLocale(raw, options = {}) {
+  if (raw === void 0 || raw === null) return void 0;
+  if (typeof raw !== "string") {
+    if (options.lenient) return void 0;
+    schemaError(
+      "uiLocale",
+      "expected a string locale such as 'en', 'zh-CN', or 'es-419'."
+    );
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === "auto") return void 0;
+  if (!UI_LOCALE_PATTERN.test(trimmed)) {
+    if (options.lenient) return void 0;
+    schemaError(
+      "uiLocale",
+      "expected a locale like 'en', 'zh-CN', 'zh-TW', 'es-419', 'pt-BR', 'fil', or 'kk' (or 'auto' to follow the host locale)."
+    );
+  }
+  return trimmed;
 }
 function isPlainObject3(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -15328,7 +15352,7 @@ function validateModelProfile(raw, index, pathLabel, harnessIds) {
   void index;
   return profile;
 }
-function validateUserConfig(value) {
+function validateUserConfig(value, options = {}) {
   const root = assertObject(value, "$");
   rejectUnknownKeys(
     root,
@@ -15346,6 +15370,7 @@ function validateUserConfig(value) {
       "persistHistory",
       "persistThinking",
       "defaultSandbox",
+      "uiLocale",
       "policy",
       "harnesses",
       "models"
@@ -15398,6 +15423,9 @@ function validateUserConfig(value) {
     }
     defaultSandbox = rawSandbox;
   }
+  const uiLocale = normalizeUiLocale(root.uiLocale, {
+    lenient: options.lenientUiLocale === true
+  });
   const policy = validateDispatchPolicy(root.policy, "policy");
   const harnessesRaw = assertObject(root.harnesses, "harnesses");
   const harnesses = {};
@@ -15478,9 +15506,12 @@ function validateUserConfig(value) {
   if (fallbackAdvisorProfile !== void 0) {
     normalized.fallbackAdvisorProfile = fallbackAdvisorProfile;
   }
+  if (uiLocale !== void 0) {
+    normalized.uiLocale = uiLocale;
+  }
   return normalized;
 }
-function parseUserConfigJson(text) {
+function parseUserConfigJson(text, options = {}) {
   let parsed;
   try {
     parsed = JSON.parse(text);
@@ -15488,7 +15519,7 @@ function parseUserConfigJson(text) {
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(`Invalid user config JSON: ${detail}`);
   }
-  return validateUserConfig(parsed);
+  return validateUserConfig(parsed, options);
 }
 var SENSITIVE_ENV_KEY_PATTERN = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|PRIVATE|BEARER|CSRF)/i;
 function collectHarnessEnvSecrets(config, env = process.env) {
@@ -15718,7 +15749,9 @@ var ConfigStore = class _ConfigStore {
       this.lastStamp = stampResult.status === "ok" ? stampResult.stamp : null;
       return cloneUserConfig(this.current);
     }
-    const parsed = parseUserConfigJson(snapshot.text);
+    const parsed = parseUserConfigJson(snapshot.text, {
+      lenientUiLocale: true
+    });
     this.current = parsed;
     this.loadedFromFile = true;
     this.lastError = null;
@@ -15769,7 +15802,9 @@ var ConfigStore = class _ConfigStore {
       return false;
     }
     try {
-      const parsed = parseUserConfigJson(snapshot.text);
+      const parsed = parseUserConfigJson(snapshot.text, {
+        lenientUiLocale: true
+      });
       this.current = parsed;
       this.loadedFromFile = true;
       this.lastError = null;
@@ -27761,7 +27796,8 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
         latest_seq: page2.latest_seq,
         has_more_before: page2.has_more_before,
         transcript: transcript2,
-        reset_events: resetEvents
+        reset_events: resetEvents,
+        ui_locale: this.configStore.getConfig().uiLocale ?? null
       };
       return textResult(formatJsonText(structured2), structured2);
     }
@@ -27782,7 +27818,8 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       latest_seq: page.latest_seq,
       has_more_before: page.has_more_before,
       transcript,
-      reset_events: false
+      reset_events: false,
+      ui_locale: this.configStore.getConfig().uiLocale ?? null
     };
     return textResult(formatJsonText(structured), structured);
   }
