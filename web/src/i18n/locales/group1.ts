@@ -402,8 +402,8 @@ export const LOCALES_GROUP_1: Record<'zh-CN' | 'zh-TW' | 'ja' | 'ko' | 'vi', Loc
 
     // Time fallback
     'settings.language': '语言',
-    'settings.language_desc': 'Monitor 与 Worker 卡片的界面语言（自动跟随 Antigravity）',
-    'settings.language_auto': '自动（跟随 Antigravity）',
+    'settings.language_desc': 'Monitor 与 Worker 卡片的界面语言（自动跟随系统语言，无匹配时回退到 English）',
+    'settings.language_auto': '自动（跟随系统语言）',
     'time.just_now': '刚刚',
   },
 
@@ -808,8 +808,8 @@ export const LOCALES_GROUP_1: Record<'zh-CN' | 'zh-TW' | 'ja' | 'ko' | 'vi', Loc
 
     // Time fallback
     'settings.language': '語言',
-    'settings.language_desc': 'Monitor 與 Worker 卡片的介面語言（自動跟隨 Antigravity）',
-    'settings.language_auto': '自動（跟隨 Antigravity）',
+    'settings.language_desc': 'Monitor 與 Worker 卡片的介面語言（自動跟隨系統語言，無符合項時回退至 English）',
+    'settings.language_auto': '自動（跟隨系統語言）',
     'time.just_now': '剛剛',
   },
 
@@ -1214,8 +1214,8 @@ export const LOCALES_GROUP_1: Record<'zh-CN' | 'zh-TW' | 'ja' | 'ko' | 'vi', Loc
 
     // Time fallback
     'settings.language': '言語',
-    'settings.language_desc': 'Monitor とワーカーカードの表示言語（自動は Antigravity に追従）',
-    'settings.language_auto': '自動（Antigravity に追従）',
+    'settings.language_desc': 'Monitor とワーカーカードの表示言語（自動はシステム言語に追従、未対応時は English にフォールバック）',
+    'settings.language_auto': '自動（システム言語に追従）',
     'time.just_now': 'たった今',
   },
 
@@ -1620,8 +1620,8 @@ export const LOCALES_GROUP_1: Record<'zh-CN' | 'zh-TW' | 'ja' | 'ko' | 'vi', Loc
 
     // Time fallback
     'settings.language': '언어',
-    'settings.language_desc': 'Monitor 및 워커 카드 UI 언어 (자동은 Antigravity를 따름)',
-    'settings.language_auto': '자동 (Antigravity 따르기)',
+    'settings.language_desc': 'Monitor 및 워커 카드 UI 언어 (자동은 시스템 언어를 따르며 미지원 시 English로 대체)',
+    'settings.language_auto': '자동 (시스템 언어 따르기)',
     'time.just_now': '방금 전',
   },
 
@@ -2026,8 +2026,8 @@ export const LOCALES_GROUP_1: Record<'zh-CN' | 'zh-TW' | 'ja' | 'ko' | 'vi', Loc
 
     // Time fallback
     'settings.language': 'Ngôn ngữ',
-    'settings.language_desc': 'Ngôn ngữ giao diện cho Monitor và Thẻ Worker (Tự động theo Antigravity)',
-    'settings.language_auto': 'Tự động (Theo Antigravity)',
+    'settings.language_desc': 'Ngôn ngữ giao diện cho Monitor và Thẻ Worker (Tự động theo ngôn ngữ hệ thống, dự phòng English nếu không khớp)',
+    'settings.language_auto': 'Tự động (Theo ngôn ngữ hệ thống)',
     'time.just_now': 'vừa xong',
   },
 };

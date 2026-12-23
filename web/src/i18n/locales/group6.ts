@@ -402,8 +402,8 @@ export const LOCALES_GROUP_6: Record<'ro' | 'sv' | 'cs' | 'fi', LocaleMessages> 
 
     // Time fallback
     'settings.language': 'Limbă',
-    'settings.language_desc': 'Limba interfeței pentru Monitor și cardurile Worker (Auto urmărește Antigravity)',
-    'settings.language_auto': 'Auto (Urmărește Antigravity)',
+    'settings.language_desc': 'Limba interfeței pentru Monitor și cardurile Worker (Auto urmărește limba sistemului, cu revenire la English dacă nu se potrivește)',
+    'settings.language_auto': 'Auto (Limba sistemului)',
     'time.just_now': 'chiar acum',
   },
 
@@ -808,8 +808,8 @@ export const LOCALES_GROUP_6: Record<'ro' | 'sv' | 'cs' | 'fi', LocaleMessages> 
 
     // Time fallback
     'settings.language': 'Språk',
-    'settings.language_desc': 'Gränssnittsspråk för Monitor och Worker-kort (Auto följer Antigravity)',
-    'settings.language_auto': 'Auto (Följ Antigravity)',
+    'settings.language_desc': 'Gränssnittsspråk för Monitor och Worker-kort (Auto följer systemspråket och faller tillbaka till English vid saknad matchning)',
+    'settings.language_auto': 'Auto (Följ systemspråk)',
     'time.just_now': 'nyss',
   },
 
@@ -1214,8 +1214,8 @@ export const LOCALES_GROUP_6: Record<'ro' | 'sv' | 'cs' | 'fi', LocaleMessages> 
 
     // Time fallback
     'settings.language': 'Jazyk',
-    'settings.language_desc': 'Jazyk rozhraní pro Monitor a karty Workerů (Auto sleduje Antigravity)',
-    'settings.language_auto': 'Automaticky (Podle Antigravity)',
+    'settings.language_desc': 'Jazyk rozhraní pro Monitor a karty Workerů (Automaticky podle jazyka systému, bez shody se použije English)',
+    'settings.language_auto': 'Automaticky (Podle jazyka systému)',
     'time.just_now': 'právě teď',
   },
 
@@ -1620,8 +1620,8 @@ export const LOCALES_GROUP_6: Record<'ro' | 'sv' | 'cs' | 'fi', LocaleMessages> 
 
     // Time fallback
     'settings.language': 'Kieli',
-    'settings.language_desc': 'Monitorin ja Worker-korttien käyttöliittymäkieli (Automaattinen seuraa Antigravitya)',
-    'settings.language_auto': 'Automaattinen (Seuraa Antigravitya)',
+    'settings.language_desc': 'Monitorin ja Worker-korttien käyttöliittymäkieli (Automaattinen seuraa järjestelmän kieltä, muuten käytetään English-kieltä)',
+    'settings.language_auto': 'Automaattinen (Järjestelmän kieli)',
     'time.just_now': 'juuri nyt',
   },
 };

@@ -402,8 +402,8 @@ export const LOCALES_GROUP_2: Record<'fr' | 'de' | 'it' | 'es' | 'es-419', Local
 
     // Time fallback
     'settings.language': 'Langue',
-    'settings.language_desc': 'Langue de l’interface du Monitor et des cartes Worker (Auto suit Antigravity)',
-    'settings.language_auto': 'Auto (Suivre Antigravity)',
+    'settings.language_desc': 'Langue de l’interface du Monitor et des cartes Worker (Auto suit la langue du système, repli sur English)',
+    'settings.language_auto': 'Auto (Suivre la langue du système)',
     'time.just_now': 'à l’instant',
   },
 
@@ -808,8 +808,8 @@ export const LOCALES_GROUP_2: Record<'fr' | 'de' | 'it' | 'es' | 'es-419', Local
 
     // Time fallback
     'settings.language': 'Sprache',
-    'settings.language_desc': 'Oberflächensprache für Monitor und Worker-Karten (Automatisch folgt Antigravity)',
-    'settings.language_auto': 'Automatisch (Antigravity folgen)',
+    'settings.language_desc': 'Oberflächensprache für Monitor und Worker-Karten (Automatisch folgt der Systemsprache, Fallback auf English)',
+    'settings.language_auto': 'Automatisch (Systemsprache folgen)',
     'time.just_now': 'gerade eben',
   },
 
@@ -1214,8 +1214,8 @@ export const LOCALES_GROUP_2: Record<'fr' | 'de' | 'it' | 'es' | 'es-419', Local
 
     // Time fallback
     'settings.language': 'Lingua',
-    'settings.language_desc': 'Lingua dell’interfaccia per Monitor e schede Worker (Auto segue Antigravity)',
-    'settings.language_auto': 'Automatica (Segui Antigravity)',
+    'settings.language_desc': 'Lingua dell’interfaccia per Monitor e schede Worker (Automatica segue la lingua di sistema, fallback su English)',
+    'settings.language_auto': 'Automatica (Segui la lingua di sistema)',
     'time.just_now': 'proprio ora',
   },
 
@@ -1620,8 +1620,8 @@ export const LOCALES_GROUP_2: Record<'fr' | 'de' | 'it' | 'es' | 'es-419', Local
 
     // Time fallback
     'settings.language': 'Idioma',
-    'settings.language_desc': 'Idioma de la interfaz para Monitor y tarjetas Worker (Automático sigue a Antigravity)',
-    'settings.language_auto': 'Automático (Seguir a Antigravity)',
+    'settings.language_desc': 'Idioma de la interfaz para Monitor y tarjetas Worker (Automático sigue el idioma del sistema; si no coincide, usa English)',
+    'settings.language_auto': 'Automático (Seguir idioma del sistema)',
     'time.just_now': 'ahora mismo',
   },
 
@@ -2026,8 +2026,8 @@ export const LOCALES_GROUP_2: Record<'fr' | 'de' | 'it' | 'es' | 'es-419', Local
 
     // Time fallback
     'settings.language': 'Idioma',
-    'settings.language_desc': 'Idioma de la interfaz para Monitor y tarjetas Worker (Automático sigue a Antigravity)',
-    'settings.language_auto': 'Automático (Seguir a Antigravity)',
+    'settings.language_desc': 'Idioma de la interfaz para Monitor y tarjetas Worker (Automático sigue el idioma del sistema; si no coincide, usa English)',
+    'settings.language_auto': 'Automático (Seguir idioma del sistema)',
     'time.just_now': 'justo ahora',
   },
 };

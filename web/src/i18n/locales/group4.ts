@@ -402,8 +402,8 @@ export const LOCALES_GROUP_4: Record<'id' | 'ms' | 'th' | 'fil' | 'tr', LocaleMe
 
     // Time fallback
     'settings.language': 'Bahasa',
-    'settings.language_desc': 'Bahasa antarmuka untuk Monitor dan Kartu Worker (Otomatis mengikuti Antigravity)',
-    'settings.language_auto': 'Otomatis (Ikuti Antigravity)',
+    'settings.language_desc': 'Bahasa antarmuka untuk Monitor dan Kartu Worker (Otomatis mengikuti bahasa sistem, kembali ke English jika tidak cocok)',
+    'settings.language_auto': 'Otomatis (Ikuti bahasa sistem)',
     'time.just_now': 'baru saja',
   },
 
@@ -808,8 +808,8 @@ export const LOCALES_GROUP_4: Record<'id' | 'ms' | 'th' | 'fil' | 'tr', LocaleMe
 
     // Time fallback
     'settings.language': 'Bahasa',
-    'settings.language_desc': 'Bahasa antara muka untuk Monitor dan Kad Worker (Auto ikut Antigravity)',
-    'settings.language_auto': 'Auto (Ikut Antigravity)',
+    'settings.language_desc': 'Bahasa antara muka untuk Monitor dan Kad Worker (Auto ikut bahasa sistem, kembali ke English jika tiada padanan)',
+    'settings.language_auto': 'Auto (Ikut bahasa sistem)',
     'time.just_now': 'baru sahaja',
   },
 
@@ -1214,8 +1214,8 @@ export const LOCALES_GROUP_4: Record<'id' | 'ms' | 'th' | 'fil' | 'tr', LocaleMe
 
     // Time fallback
     'settings.language': 'ภาษา',
-    'settings.language_desc': 'ภาษาอินเทอร์เฟซของ Monitor และการ์ดเวิร์กเกอร์ (อัตโนมัติจะตาม Antigravity)',
-    'settings.language_auto': 'อัตโนมัติ (ตาม Antigravity)',
+    'settings.language_desc': 'ภาษาอินเทอร์เฟซของ Monitor และการ์ดเวิร์กเกอร์ (อัตโนมัติจะตามภาษาของระบบ และใช้ English หากไม่ตรงกัน)',
+    'settings.language_auto': 'อัตโนมัติ (ตามภาษาของระบบ)',
     'time.just_now': 'เมื่อสักครู่',
   },
 
@@ -1620,8 +1620,8 @@ export const LOCALES_GROUP_4: Record<'id' | 'ms' | 'th' | 'fil' | 'tr', LocaleMe
 
     // Time fallback
     'settings.language': 'Wika',
-    'settings.language_desc': 'Wika ng UI para sa Monitor at Worker Cards (Awtomatikong sumusunod sa Antigravity)',
-    'settings.language_auto': 'Auto (Sundin ang Antigravity)',
+    'settings.language_desc': 'Wika ng UI para sa Monitor at Worker Cards (Awtomatikong sumusunod sa wika ng system, babalik sa English kung walang tugma)',
+    'settings.language_auto': 'Auto (Sundin ang wika ng system)',
     'time.just_now': 'ngayon lang',
   },
 
@@ -2026,8 +2026,8 @@ export const LOCALES_GROUP_4: Record<'id' | 'ms' | 'th' | 'fil' | 'tr', LocaleMe
 
     // Time fallback
     'settings.language': 'Dil',
-    'settings.language_desc': 'Monitor ve Worker Kartları arayüz dili (Otomatik, Antigravity’yi izler)',
-    'settings.language_auto': 'Otomatik (Antigravity’yi izle)',
+    'settings.language_desc': 'Monitor ve Worker Kartları arayüz dili (Otomatik sistem dilini izler, eşleşme yoksa English kullanılır)',
+    'settings.language_auto': 'Otomatik (Sistem dilini izle)',
     'time.just_now': 'az önce',
   },
 };

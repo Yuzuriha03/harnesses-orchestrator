@@ -402,8 +402,8 @@ export const LOCALES_GROUP_5: Record<'hi' | 'bn' | 'si' | 'uz' | 'kk', LocaleMes
 
     // Time fallback
     'settings.language': 'भाषा',
-    'settings.language_desc': 'Monitor और Worker कार्ड की UI भाषा (ऑटो Antigravity का अनुसरण करता है)',
-    'settings.language_auto': 'ऑटो (Antigravity के अनुसार)',
+    'settings.language_desc': 'Monitor और Worker कार्ड की UI भाषा (ऑटो सिस्टम भाषा का अनुसरण करता है, मेल न मिलने पर English पर लौटता है)',
+    'settings.language_auto': 'ऑटो (सिस्टम भाषा के अनुसार)',
     'time.just_now': 'अभी-अभी',
   },
 
@@ -808,8 +808,8 @@ export const LOCALES_GROUP_5: Record<'hi' | 'bn' | 'si' | 'uz' | 'kk', LocaleMes
 
     // Time fallback
     'settings.language': 'ভাষা',
-    'settings.language_desc': 'Monitor এবং Worker কার্ডের UI ভাষা (অটো Antigravity অনুসরণ করে)',
-    'settings.language_auto': 'অটো (Antigravity অনুসরণ করুন)',
+    'settings.language_desc': 'Monitor এবং Worker কার্ডের UI ভাষা (অটো সিস্টেমের ভাষা অনুসরণ করে, মিল না থাকলে English-এ ফিরে যায়)',
+    'settings.language_auto': 'অটো (সিস্টেমের ভাষা অনুসরণ করুন)',
     'time.just_now': 'এইমাত্র',
   },
 
@@ -1214,8 +1214,8 @@ export const LOCALES_GROUP_5: Record<'hi' | 'bn' | 'si' | 'uz' | 'kk', LocaleMes
 
     // Time fallback
     'settings.language': 'භාෂාව',
-    'settings.language_desc': 'Monitor සහ Worker කාඩ්පත් සඳහා UI භාෂාව (ස්වයංක්‍රීයව Antigravity අනුගමනය කරයි)',
-    'settings.language_auto': 'ස්වයංක්‍රීය (Antigravity අනුගමනය කරන්න)',
+    'settings.language_desc': 'Monitor සහ Worker කාඩ්පත් සඳහා UI භාෂාව (ස්වයංක්‍රීයව පද්ධති භාෂාව අනුගමනය කරයි, නොගැලපේ නම් English වෙත යොමු වේ)',
+    'settings.language_auto': 'ස්වයංක්‍රීය (පද්ධති භාෂාව අනුගමනය කරන්න)',
     'time.just_now': 'දැන්',
   },
 
@@ -1620,8 +1620,8 @@ export const LOCALES_GROUP_5: Record<'hi' | 'bn' | 'si' | 'uz' | 'kk', LocaleMes
 
     // Time fallback
     'settings.language': 'Til',
-    'settings.language_desc': 'Monitor va Worker kartalari interfeys tili (Avto Antigravity tiliga moslashadi)',
-    'settings.language_auto': 'Avto (Antigravity boʻyicha)',
+    'settings.language_desc': 'Monitor va Worker kartalari interfeys tili (Avto tizim tiliga moslashadi, mos kelmasa English tanlanadi)',
+    'settings.language_auto': 'Avto (Tizim tili boʻyicha)',
     'time.just_now': 'hozirgina',
   },
 
@@ -2026,8 +2026,8 @@ export const LOCALES_GROUP_5: Record<'hi' | 'bn' | 'si' | 'uz' | 'kk', LocaleMes
 
     // Time fallback
     'settings.language': 'Тіл',
-    'settings.language_desc': 'Monitor және Worker карталарының интерфейс тілі (Авто Antigravity тілін қолданады)',
-    'settings.language_auto': 'Авто (Antigravity бойынша)',
+    'settings.language_desc': 'Monitor және Worker карталарының интерфейс тілі (Авто жүйе тілін қолданады, сәйкес келмесе English таңдалады)',
+    'settings.language_auto': 'Авто (жүйе тілі бойынша)',
     'time.just_now': 'жаңа ғана',
   },
 };

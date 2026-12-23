@@ -402,8 +402,8 @@ export const LOCALES_GROUP_3: Record<'pt-BR' | 'ru' | 'uk' | 'pl' | 'nl', Locale
 
     // Time fallback
     'settings.language': 'Idioma',
-    'settings.language_desc': 'Idioma da interface do Monitor e cartões Worker (Automático segue o Antigravity)',
-    'settings.language_auto': 'Automático (Seguir o Antigravity)',
+    'settings.language_desc': 'Idioma da interface do Monitor e cartões Worker (Automático segue o idioma do sistema, com fallback para English)',
+    'settings.language_auto': 'Automático (Seguir idioma do sistema)',
     'time.just_now': 'agora mesmo',
   },
 
@@ -808,8 +808,8 @@ export const LOCALES_GROUP_3: Record<'pt-BR' | 'ru' | 'uk' | 'pl' | 'nl', Locale
 
     // Time fallback
     'settings.language': 'Язык',
-    'settings.language_desc': 'Язык интерфейса Monitor и карточек воркеров (Авто следует за Antigravity)',
-    'settings.language_auto': 'Авто (как в Antigravity)',
+    'settings.language_desc': 'Язык интерфейса Monitor и карточек воркеров (Авто следует за языком системы, при отсутствии совпадения — English)',
+    'settings.language_auto': 'Авто (язык системы)',
     'time.just_now': 'только что',
   },
 
@@ -1214,8 +1214,8 @@ export const LOCALES_GROUP_3: Record<'pt-BR' | 'ru' | 'uk' | 'pl' | 'nl', Locale
 
     // Time fallback
     'settings.language': 'Мова',
-    'settings.language_desc': 'Мова інтерфейсу Monitor і карток воркерів (Авто наслідує Antigravity)',
-    'settings.language_auto': 'Авто (як в Antigravity)',
+    'settings.language_desc': 'Мова інтерфейсу Monitor і карток воркерів (Авто наслідує мову системи, без збігу — English)',
+    'settings.language_auto': 'Авто (мова системи)',
     'time.just_now': 'щойно',
   },
 
@@ -1620,8 +1620,8 @@ export const LOCALES_GROUP_3: Record<'pt-BR' | 'ru' | 'uk' | 'pl' | 'nl', Locale
 
     // Time fallback
     'settings.language': 'Język',
-    'settings.language_desc': 'Język interfejsu Monitora i kart Workerów (Auto podąża za Antigravity)',
-    'settings.language_auto': 'Auto (Zgodnie z Antigravity)',
+    'settings.language_desc': 'Język interfejsu Monitora i kart Workerów (Auto używa języka systemu, z powrotem do English w razie braku dopasowania)',
+    'settings.language_auto': 'Auto (Język systemu)',
     'time.just_now': 'przed chwilą',
   },
 
@@ -2026,8 +2026,8 @@ export const LOCALES_GROUP_3: Record<'pt-BR' | 'ru' | 'uk' | 'pl' | 'nl', Locale
 
     // Time fallback
     'settings.language': 'Taal',
-    'settings.language_desc': 'Interfacetaal voor Monitor en Worker-kaarten (Automatisch volgt Antigravity)',
-    'settings.language_auto': 'Automatisch (Volg Antigravity)',
+    'settings.language_desc': 'Interfacetaal voor Monitor en Worker-kaarten (Automatisch volgt de systeemtaal, valt terug op English bij geen match)',
+    'settings.language_auto': 'Automatisch (Volg systeemtaal)',
     'time.just_now': 'zojuist',
   },
 };
