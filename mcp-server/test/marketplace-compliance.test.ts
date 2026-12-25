@@ -586,7 +586,7 @@ process.stdin.on("end", () => {
   }
 });
 
-test("H-1: notifications/progress redacts harness and pattern secrets", async () => {
+test("H-1: WaitTasks redacts harness and pattern secrets in tool results and emits no notifications/progress", async () => {
   const dir = tmpDir("harnesses-compliance-progress-");
   const env = isolatedEnv(dir);
   const secret = "progress-secret-value-xyz";
@@ -625,14 +625,22 @@ test("H-1: notifications/progress redacts harness and pattern secrets", async ()
       job.resolveDone();
       const res = asSingle(await waitPromise);
       assert.equal(res.error, undefined);
-      const progress = notifications.filter(
-        (n) => n.params?.progressToken === "tok-secret",
+      assert.equal(JSON.stringify(res).includes(secret), false);
+      assert.equal(JSON.stringify(res).includes(pattern), false);
+      assert.equal(
+        notifications.filter((n) => n.method === "notifications/progress").length,
+        0,
       );
-      assert.ok(progress.length > 0);
-      for (const n of progress) {
-        assert.equal(String(n.params.message).includes(secret), false);
-        assert.equal(String(n.params.message).includes(pattern), false);
-      }
+
+      const checked = await callTool(server, 2, "CheckTasks", {
+        job_ids: [job.job_id],
+        tail_events: 5,
+      });
+      const summary = checked.structuredContent.jobs[0];
+      assert.equal(summary.last_activity.includes(secret), false);
+      assert.equal(summary.last_activity.includes(pattern), false);
+      assert.equal(JSON.stringify(checked).includes(secret), false);
+      assert.equal(JSON.stringify(checked).includes(pattern), false);
     } finally {
       await server.shutdownAndWait(2500);
     }

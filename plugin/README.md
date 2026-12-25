@@ -34,7 +34,7 @@ Orchestrate external coding CLIs in parallel from Antigravity with a real-time *
 | Tool | Purpose |
 | --- | --- |
 | `StartTask` | Launch an async background worker (`role`, `harness`, `model`, `reasoning_effort`, `sandbox`, `worktree`, `context_files`). |
-| `WaitTasks` | Wait for one or more workers (`mode: "all" \| "any"`) with live progress notifications and zero-poll background `wait.mjs` wakeup support. |
+| `WaitTasks` | Wait for one or more workers (`mode: "all" \| "any"`) with zero-poll background `wait.mjs` wakeup support. |
 | `CheckTasks` | Inspect worker status, elapsed time, sandbox & transport mode, queued follow-ups, and recent redacted events (`tail_events`). |
 | `SteerTask` | Inject live mid-turn steering (`steer`), queue after the turn (`followup`), warm-interrupt and redirect (`interrupt`), or edit/reorder/remove/clear queued follow-ups (`edit_followup`, `remove_followup`, `replace_queue`, `clear_queue`). |
 | `CancelTask` | Stop queued or running workers and release pool slots immediately. |
@@ -53,7 +53,7 @@ Orchestrate external coding CLIs in parallel from Antigravity with a real-time *
 - **Safe Sandbox Defaults & Explicit Opt-In**: Execution tasks default to `sandbox: "workspace-write"` and Advisor reviews default to `sandbox: "read-only"`. `danger-full-access` (which passes CLI-specific non-interactive bypass flags) is opt-in per task, per model profile, or via explicit harness toggles in Settings (such as Claude Code's `allowFullAccess` or Pi CLI's Windows-only `mapWorkspaceWriteToFullAccess`).
 - **Shell-Free Subprocess Execution**: Spawns configured CLIs directly (`shell: false`) with Windows `.cmd` shim resolution and never installs binaries automatically.
 - **Opt-In Probing & DSH Overlay**: Settings automatically probes only enabled CLIs; scanning disabled CLIs or local model catalogs runs only when triggered by the user. DeepSeek Harness (`dsh`) local `~/.dsh` credential/desktop-provider inheritance is disabled by default and requires explicit opt-in in Settings or env vars.
-- **Secret Redaction & Restricted Local Storage**: `config.json` and `history.json` are written inside `${PLUGIN_DATA}` with `0600` permissions. Configured `harness.env` secrets and common sensitive `process.env` / API-key patterns are redacted across history, progress streams, and tool outputs; `app_get_config` masks `harness.env` values in the UI, and raw chain-of-thought (`thinking`) events are omitted from `history.json` by default.
+- **Secret Redaction & Restricted Local Storage**: `config.json` and `history.json` are written inside `${PLUGIN_DATA}` with `0600` permissions. Configured `harness.env` secrets and common sensitive `process.env` / API-key patterns are redacted across history, event streams, and tool outputs; `app_get_config` masks `harness.env` values in the UI, and raw chain-of-thought (`thinking`) events are omitted from `history.json` by default.
 
 ## License
 

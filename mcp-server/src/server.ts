@@ -366,18 +366,9 @@ interface InflightRequest {
   jobs: Set<Job>;
   cancelled: boolean;
   detached: boolean;
-  progressToken?: string | number;
   conversationId?: string;
   conversationTitle?: string;
   cancel: (reason?: string) => void;
-}
-
-function extractProgressToken(meta: unknown): string | number | undefined {
-  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return undefined;
-  const raw = (meta as Record<string, unknown>).progressToken;
-  if (typeof raw === "string") return raw;
-  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
-  return undefined;
 }
 
 function extractMetaConversation(meta: unknown): {
@@ -787,33 +778,6 @@ export class OrchestratorServer {
     return [...this.seenSecrets].sort((a, b) => b.length - a.length);
   }
 
-  private emitProgressNotification(
-    progressToken: string | number,
-    progress: number,
-    message: string,
-    total?: number,
-  ): void {
-    const sink = this.notificationSink;
-    if (!sink) return;
-    const secrets = this.collectActiveSecrets();
-    const safeMessage = redactTextSecrets(message, secrets);
-    const params: Record<string, unknown> = {
-      progressToken,
-      progress,
-      message: safeMessage,
-    };
-    if (total !== undefined) params.total = total;
-    try {
-      sink({
-        jsonrpc: "2.0",
-        method: "notifications/progress",
-        params,
-      });
-    } catch {
-      // Notification delivery failures must never break the tool call.
-    }
-  }
-
   private syncSemaphore(maxWorkers?: number): void {
     const config = this.configStore.getConfig();
     const base = maxWorkers ?? config.maxWorkers;
@@ -1106,10 +1070,8 @@ export class OrchestratorServer {
     if (typeof name !== "string" || !name.trim()) {
       throw new RpcError(-32602, "Invalid params: 'name' must be a string.");
     }
-    const progressToken = extractProgressToken(params._meta);
     const metaConv = extractMetaConversation(params._meta);
     if (inflight) {
-      if (progressToken !== undefined) inflight.progressToken = progressToken;
       if (metaConv.conversationId) inflight.conversationId = metaConv.conversationId;
       if (metaConv.conversationTitle) inflight.conversationTitle = metaConv.conversationTitle;
     }
@@ -2244,51 +2206,6 @@ export class OrchestratorServer {
     return result;
   }
 
-  private describeJobProgress(job: Job): string {
-    const config = this.configStore.getConfig();
-    const harness =
-      config.harnesses[job.harness_id] ?? config.harnesses[job.backend];
-    const backendName = (harness?.displayName ?? job.backend)
-      .replace(/\s+CLI$/i, "")
-      .trim();
-    const profile = config.models.find(
-      (candidate) =>
-        candidate.harness === job.harness_id &&
-        candidate.model.trim().toLowerCase() === job.model.trim().toLowerCase(),
-    );
-    const modelLabel = profile?.label?.trim() || job.model;
-    const prefix = backendName || job.backend;
-    const workerLabel = job.agent_name
-      ? `${job.agent_name} (${modelLabel})`
-      : modelLabel.toLowerCase().startsWith(prefix.toLowerCase()) &&
-          modelLabel.includes("·")
-        ? modelLabel
-        : `${prefix} · ${modelLabel}`;
-    return `${workerLabel} — ${job.last_activity}`;
-  }
-
-  private monitorJobProgress(
-    job: Job,
-    progressToken: string | number,
-  ): () => void {
-    let progress = 0;
-    const emit = (): void => {
-      this.emitProgressNotification(
-        progressToken,
-        progress,
-        this.describeJobProgress(job),
-      );
-      progress += 1;
-    };
-    emit();
-    const timer = setInterval(emit, 500);
-    timer.unref?.();
-    return () => {
-      clearInterval(timer);
-      emit();
-    };
-  }
-
   private async runJobSync(
     args: Record<string, unknown>,
     inflight?: InflightRequest,
@@ -2297,18 +2214,9 @@ export class OrchestratorServer {
     const meta = this.resolveJobConversationAndRole(args, inflight);
     const job = this.createJobFromPrep(prep, meta);
     inflight?.jobs.add(job);
-    const progressToken = inflight?.progressToken;
-    const stopProgress =
-      progressToken !== undefined
-        ? this.monitorJobProgress(job, progressToken)
-        : undefined;
-    try {
-      const runPromise = this.manager.startJob(job, prep);
-      await this.waitForSyncJob(job, runPromise, inflight);
-      return this.formatSyncJobResult(job);
-    } finally {
-      stopProgress?.();
-    }
+    const runPromise = this.manager.startJob(job, prep);
+    await this.waitForSyncJob(job, runPromise, inflight);
+    return this.formatSyncJobResult(job);
   }
 
   private resolveWaitScriptPath(): string | null {
@@ -2502,80 +2410,14 @@ export class OrchestratorServer {
       job.worktree = prior.worktree;
     }
     inflight?.jobs.add(job);
-    const progressToken = inflight?.progressToken;
-    const stopProgress =
-      progressToken !== undefined
-        ? this.monitorJobProgress(job, progressToken)
-        : undefined;
-    try {
-      const runPromise = this.manager.startJob(job, prep);
-      await this.waitForSyncJob(job, runPromise, inflight);
-      return this.formatSyncJobResult(job);
-    } finally {
-      stopProgress?.();
-    }
-  }
-
-  private monitorWaitProgress(
-    jobs: Job[],
-    progressToken: string | number,
-    missingCount: number = 0,
-  ): () => void {
-    const total = jobs.length;
-    let lastEmitAt = 0;
-    let lastSignature = "";
-    const missingSuffix =
-      missingCount > 0 ? ` (${missingCount} not found)` : "";
-    const snapshot = () => {
-      const doneCount = jobs.filter((job) => isTerminalStatus(job.status)).length;
-      const active = jobs.filter((job) => !isTerminalStatus(job.status));
-      const latest = active
-        .slice()
-        .sort((a, b) => b.last_event_at_ms - a.last_event_at_ms)[0];
-      const names = jobs.map((job) => displayJobTitle(job));
-      const targetLabel =
-        names.length === 1
-          ? names[0]
-          : names.length <= 3
-            ? names.join(", ")
-            : `${names.slice(0, 2).join(", ")} +${names.length - 2}`;
-      const base = `Waiting for ${targetLabel} (${doneCount}/${total} done)${missingSuffix}`;
-      const message = latest ? `${base} — ${latest.last_activity}` : base;
-      const signature = jobs
-        .map(
-          (job) =>
-            `${job.job_id}:${job.status}:${job.last_event_at_ms}:${job.lastSeq}:${job.last_activity}`,
-        )
-        .join("|");
-      return { doneCount, message, signature };
-    };
-    const emit = (force: boolean): void => {
-      const state = snapshot();
-      const now = Date.now();
-      if (!force && state.signature === lastSignature) return;
-      if (!force && now - lastEmitAt < 500) return;
-      this.emitProgressNotification(
-        progressToken,
-        state.doneCount,
-        state.message,
-        total,
-      );
-      lastSignature = state.signature;
-      lastEmitAt = now;
-    };
-    emit(true);
-    const timer = setInterval(() => emit(false), 250);
-    timer.unref?.();
-    return () => {
-      clearInterval(timer);
-      emit(true);
-    };
+    const runPromise = this.manager.startJob(job, prep);
+    await this.waitForSyncJob(job, runPromise, inflight);
+    return this.formatSyncJobResult(job);
   }
 
   private async waitForJobs(
     args: Record<string, unknown>,
     signal?: AbortSignal,
-    progressToken?: string | number,
   ): Promise<ToolResult> {
     const jobIds = Array.isArray(args.job_ids)
       ? (args.job_ids as string[])
@@ -2621,22 +2463,12 @@ export class OrchestratorServer {
       return res;
     }
 
-    const missingCount = jobIds.length - found.length;
-    const stopProgress =
-      progressToken !== undefined && found.length > 0
-        ? this.monitorWaitProgress(found, progressToken, missingCount)
-        : undefined;
-    let outcome: WaitOutcome;
-    try {
-      outcome = await waitForJobsDone(
-        found,
-        timeoutSeconds * 1000,
-        signal,
-        mode,
-      );
-    } finally {
-      stopProgress?.();
-    }
+    const outcome = await waitForJobsDone(
+      found,
+      timeoutSeconds * 1000,
+      signal,
+      mode,
+    );
     const timedOut = outcome === "timeout";
     const cancelled = outcome === "cancelled";
     const completedIds = found
@@ -4429,7 +4261,6 @@ export class OrchestratorServer {
           result = await this.waitForJobs(
             args,
             inflight?.controller.signal,
-            inflight?.progressToken,
           );
           break;
         case "CancelTask":

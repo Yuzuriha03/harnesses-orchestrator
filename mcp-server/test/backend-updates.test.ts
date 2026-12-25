@@ -236,7 +236,7 @@ test("legacy worker_* and open_monitor names are rejected as unknown tools", asy
   }
 });
 
-test("RunTask emits progress notifications with _meta.progressToken and clears timers on completion", async () => {
+test("RunTask does not emit notifications/progress even when _meta.progressToken is supplied", async () => {
   const mock = makeMockEnv();
   const server = new OrchestratorServer({
     env: mock.env,
@@ -257,39 +257,33 @@ test("RunTask emits progress notifications with _meta.progressToken and clears t
           prompt: "[HOLD] progress task",
           harness: "pi",
           model: "pi-default",
-            sandbox: "read-only",
+          sandbox: "read-only",
           workdir: mock.dir,
         },
         _meta: { progressToken: "tok-1" },
       },
     });
-    await waitFor(() => notifications.length >= 1);
-    await delay(650);
+    await delay(150);
     fs.writeFileSync(mock.releasePath, "go", "utf8");
     const response = asSingle(await callPromise);
     assert.equal(response.error, undefined);
+    assert.equal(
+      notifications.filter((n) => n.method === "notifications/progress").length,
+      0,
+    );
 
-    assert.ok(notifications.length >= 3, `expected periodic progress, got ${notifications.length}`);
-    for (const notification of notifications) {
-      assert.equal(notification.jsonrpc, "2.0");
-      assert.equal(notification.method, "notifications/progress");
-      assert.equal(notification.params.progressToken, "tok-1");
-      assert.equal(typeof notification.params.progress, "number");
-      assert.match(String(notification.params.message), /—/);
-    }
-    const finalMessage = String(notifications.at(-1)?.params.message);
-    assert.match(finalMessage, /Pi · Default/);
-
-    const countAfterCompletion = notifications.length;
     await delay(650);
-    assert.equal(notifications.length, countAfterCompletion);
+    assert.equal(
+      notifications.filter((n) => n.method === "notifications/progress").length,
+      0,
+    );
   } finally {
     await server.shutdownAndWait(2500);
     mock.cleanup();
   }
 });
 
-test("WaitTasks emits progress for active/completed jobs and clears timers on cancellation", async () => {
+test("WaitTasks completes and cancels cleanly without emitting notifications/progress", async () => {
   const mock = makeMockEnv();
   const server = new OrchestratorServer({
     env: mock.env,
@@ -333,27 +327,23 @@ test("WaitTasks emits progress for active/completed jobs and clears timers on ca
         _meta: { progressToken: 42 },
       },
     });
-    await waitFor(() => notifications.length >= 1);
-    await delay(650);
+    await delay(150);
     fs.writeFileSync(mock.releasePath, "go", "utf8");
     const waited = asSingle(await waitPromise);
     assert.equal(waited.error, undefined);
-
-    assert.ok(
-      notifications.some(
-        (notification) =>
-          notification.params.progressToken === 42 &&
-          notification.params.total === 1 &&
-          notification.params.progress === 1 &&
-          /1\/1 done/.test(String(notification.params.message)),
-      ),
-      "expected a completed WaitTasks progress notification",
+    assert.equal(
+      notifications.filter((n) => n.method === "notifications/progress").length,
+      0,
     );
-    const countAfterCompletion = notifications.length;
+
     await delay(650);
-    assert.equal(notifications.length, countAfterCompletion);
+    assert.equal(
+      notifications.filter((n) => n.method === "notifications/progress").length,
+      0,
+    );
 
     // Cancellation cleanup for a new waiting call.
+    fs.rmSync(mock.releasePath, { force: true });
     const next = asSingle(
       await server.handleMessage({
         jsonrpc: "2.0",
@@ -387,12 +377,7 @@ test("WaitTasks emits progress for active/completed jobs and clears timers on ca
         _meta: { progressToken: "wait-cancel" },
       },
     });
-    await waitFor(() =>
-      notifications.some(
-        (notification) =>
-          notification.params.progressToken === "wait-cancel",
-      ),
-    );
+    await delay(150);
     await server.handleMessage({
       jsonrpc: "2.0",
       method: "notifications/cancelled",
@@ -405,9 +390,15 @@ test("WaitTasks emits progress for active/completed jobs and clears timers on ca
         .cancelled,
       true,
     );
-    const countAfterCancel = notifications.length;
+    assert.equal(
+      notifications.filter((n) => n.method === "notifications/progress").length,
+      0,
+    );
     await delay(650);
-    assert.equal(notifications.length, countAfterCancel);
+    assert.equal(
+      notifications.filter((n) => n.method === "notifications/progress").length,
+      0,
+    );
   } finally {
     await server.shutdownAndWait(2500);
     mock.cleanup();
@@ -496,7 +487,7 @@ test("Copilot stub shim does not trigger phantom preset discovery", async () => 
   }
 });
 
-test("notifications/progress redacts configured harness env secrets and WaitTasks excludes missing IDs from total", async () => {
+test("WaitTasks redacts configured harness env secrets in tool results, reports missing IDs, and emits no notifications/progress", async () => {
   const mock = makeMockEnv();
   const secretToken = "sk-super-secret-progress-token-987654";
   const cfg = defaultUserConfig(mock.env);
@@ -552,30 +543,18 @@ test("notifications/progress redacts configured harness env secrets and WaitTask
       },
     });
 
-    await waitFor(() =>
-      notifications.some(
-        (n) => n.params?.progressToken === "redact-and-total",
-      ),
-    );
+    await delay(150);
     fs.writeFileSync(mock.releasePath, "go", "utf8");
     const waitRes = asSingle(await waitPromise);
     assert.equal(waitRes.error, undefined);
-
-    const matching = notifications.filter(
-      (n) => n.params?.progressToken === "redact-and-total",
+    const structured = (waitRes.result as Record<string, any>).structuredContent;
+    assert.ok(structured.missing_ids.includes("nonexistent-job-id"));
+    assert.ok(structured.completed_ids.includes(jobId));
+    assert.equal(JSON.stringify(waitRes).includes(secretToken), false);
+    assert.equal(
+      notifications.filter((n) => n.method === "notifications/progress").length,
+      0,
     );
-    assert.ok(matching.length >= 2, "expected initial and completion progress");
-    for (const n of matching) {
-      assert.equal(n.params.total, 1, "missing job IDs must not inflate progress total");
-      assert.ok(
-        !String(n.params.message).includes(secretToken),
-        `secret leaked in progress message: ${n.params.message}`,
-      );
-    }
-    const last = matching.at(-1)!;
-    assert.equal(last.params.progress, 1);
-    assert.match(String(last.params.message), /1\/1 done/);
-    assert.match(String(last.params.message), /1 not found/);
   } finally {
     await server.shutdownAndWait(2500);
     mock.cleanup();

@@ -111,9 +111,9 @@ After installation:
 | Tool | Purpose |
 | --- | --- |
 | `StartTask` | Launch an async background worker (supports `role: "execution" \| "advisor"`, `harness`, `model`, `reasoning_effort`, `sandbox`, `worktree`, `context_files`) and return `job_id` immediately. |
-| `WaitTasks` | Wait for one or more `job_ids` with configurable `timeout_seconds`, `mode: "all" \| "any"`, and live MCP `notifications/progress` updates. |
+| `WaitTasks` | Wait for one or more `job_ids` with configurable `timeout_seconds` and `mode: "all" \| "any"`. |
 | `CheckTasks` | Poll current status (`queued` / `running` / `done` / `error` / `cancelled`), elapsed time, and optional `tail_events` (last N redacted events) to inspect live progress. |
-| `RunTask` | Run a single fast task synchronously while streaming live in Workers Monitor and via MCP progress notifications. |
+| `RunTask` | Run a single fast task synchronously while streaming live in Workers Monitor. |
 | `ResumeTask` | Resume a prior session by `session_id` (supports `async: true` for long follow-ups; auto-routes back to the original harness & model). |
 | `SteerTask` | Steer an active, queued, or finished worker: `followup` queues after the current turn; `steer` injects live mid-turn steering when supported (falling back to front-of-queue); `interrupt` aborts the active turn over the native protocol while keeping the warm session alive and resumes immediately; `clear_queue`, `edit_followup`, `remove_followup`, and `replace_queue` manage the waiting follow-up queue. |
 | `CancelTask` | Cancel one or more queued or running worker jobs (terminates process trees, clears queued follow-ups, and frees pool slots immediately). |
