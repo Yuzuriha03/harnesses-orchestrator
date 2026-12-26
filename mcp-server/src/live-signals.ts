@@ -5,6 +5,21 @@ import { atomicWriteFileSync } from "./user-config.ts";
 import { clipText } from "./util.ts";
 import { redactTextSecrets } from "./history.ts";
 
+export function isPidAlive(pid: unknown): boolean {
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+export function isLostSignal(status: unknown, pid: unknown): boolean {
+  return (status === "running" || status === "queued") &&
+    typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 && !isPidAlive(pid);
+}
+
 function isTerminalJobStatus(status: JobStatus): boolean {
   return status === "done" || status === "error" || status === "cancelled";
 }
@@ -16,6 +31,7 @@ const SIGNAL_TTL_MS = 24 * 60 * 60 * 1000;
 
 export interface LiveJobSignal {
   job_id: string;
+  conversation_id?: string | null;
   status: JobStatus;
   terminal: boolean;
   agent_name: string | null;
@@ -35,6 +51,7 @@ export interface LiveJobSignal {
 
 export interface LiveSignalJobLike {
   job_id: string;
+  conversation_id?: string | null;
   status: JobStatus;
   agent_name: string | null;
   label: string | null;
@@ -94,6 +111,7 @@ export class LiveSignalStore {
         : null;
       const payload: LiveJobSignal = {
         job_id: job.job_id,
+        conversation_id: job.conversation_id ?? null,
         status: job.status,
         terminal: isTerminalJobStatus(job.status),
         agent_name: job.agent_name ?? null,
@@ -126,7 +144,8 @@ export class LiveSignalStore {
       if (!fs.existsSync(this.dir)) return;
       const entries = fs
         .readdirSync(this.dir, { withFileTypes: true })
-        .filter((d) => d.isFile() && d.name.endsWith(".json"));
+        .filter((d) => d.isFile() && d.name.endsWith(".json") &&
+          (!d.name.startsWith(".") || d.name.startsWith(".hook-state-")));
       if (entries.length === 0) return;
       const cutoff = this.now() - SIGNAL_TTL_MS;
       const dated: Array<{ filePath: string; mtimeMs: number }> = [];
@@ -136,7 +155,7 @@ export class LiveSignalStore {
           const stat = fs.statSync(filePath);
           if (stat.mtimeMs < cutoff) {
             fs.rmSync(filePath, { force: true });
-          } else {
+          } else if (!entry.name.startsWith(".")) {
             dated.push({ filePath, mtimeMs: stat.mtimeMs });
           }
         } catch {
@@ -146,9 +165,9 @@ export class LiveSignalStore {
       if (dated.length > MAX_SIGNAL_FILES) {
         dated.sort((a, b) => a.mtimeMs - b.mtimeMs);
         const excess = dated.length - MAX_SIGNAL_FILES;
-        for (let i = 0; i < excess; i += 1) {
+        for (const { filePath } of dated.slice(0, excess)) {
           try {
-            fs.rmSync(dated[i].filePath, { force: true });
+            fs.rmSync(filePath, { force: true });
           } catch {
             // Ignore races.
           }

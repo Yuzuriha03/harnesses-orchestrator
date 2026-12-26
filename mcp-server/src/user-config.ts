@@ -4,7 +4,6 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type {
   HarnessType,
-  ReasoningEffort,
   SandboxMode,
 } from "./types.ts";
 import { getMaxWorkers, MAX_WORKERS_LIMIT } from "./config.ts";
@@ -14,6 +13,12 @@ export type PromptMode = "stdin" | "arg";
 export type OutputMode = "text" | "jsonl";
 export type ModelRole = "execution" | "advisor" | "both";
 export type LegacyModelRole = "review";
+export type AgyOrchestratorMode = "hybrid" | "external-executor" | "off";
+export const AGY_ORCHESTRATOR_MODES: readonly AgyOrchestratorMode[] = [
+  "hybrid",
+  "external-executor",
+  "off",
+];
 export type AdvisorReviewMode = "off" | "selective" | "always";
 export type DelegationMode = "on-demand" | "prefer-workers" | "strict-workers";
 
@@ -25,10 +30,8 @@ export const DELEGATION_MODES: readonly DelegationMode[] = [
 
 export interface DispatchPolicy {
   delegationMode: DelegationMode;
+  agyOrchestratorMode: AgyOrchestratorMode;
   advisorReviewMode: AdvisorReviewMode;
-  advisorDefaultEffort: string;
-  advisorMaxProactiveEffort: string;
-  advisorUserGatedEfforts: string[];
   executionMaxRetries: number;
   advisorMaxRetries: number;
   autoFallback: boolean;
@@ -41,10 +44,8 @@ export interface DispatchPolicy {
 
 export const DEFAULT_DISPATCH_POLICY: Readonly<DispatchPolicy> = {
   delegationMode: "on-demand",
+  agyOrchestratorMode: "hybrid",
   advisorReviewMode: "selective",
-  advisorDefaultEffort: "medium",
-  advisorMaxProactiveEffort: "xhigh",
-  advisorUserGatedEfforts: ["max", "ultra", "persistent"],
   executionMaxRetries: 1,
   advisorMaxRetries: 1,
   autoFallback: false,
@@ -57,12 +58,8 @@ export const DEFAULT_DISPATCH_POLICY: Readonly<DispatchPolicy> = {
 export function defaultDispatchPolicy(): DispatchPolicy {
   return {
     delegationMode: DEFAULT_DISPATCH_POLICY.delegationMode,
+    agyOrchestratorMode: DEFAULT_DISPATCH_POLICY.agyOrchestratorMode,
     advisorReviewMode: DEFAULT_DISPATCH_POLICY.advisorReviewMode,
-    advisorDefaultEffort: DEFAULT_DISPATCH_POLICY.advisorDefaultEffort,
-    advisorMaxProactiveEffort: DEFAULT_DISPATCH_POLICY.advisorMaxProactiveEffort,
-    advisorUserGatedEfforts: [
-      ...DEFAULT_DISPATCH_POLICY.advisorUserGatedEfforts,
-    ],
     executionMaxRetries: DEFAULT_DISPATCH_POLICY.executionMaxRetries,
     advisorMaxRetries: DEFAULT_DISPATCH_POLICY.advisorMaxRetries,
     autoFallback: DEFAULT_DISPATCH_POLICY.autoFallback,
@@ -101,10 +98,25 @@ export interface ModelProfile {
   aliases?: string[];
   role: ModelRole;
   supportedEfforts?: string[];
+  allowedEfforts?: string[];
   defaultEffort?: string;
   userGatedEfforts?: string[];
   defaultSandbox?: SandboxMode;
   userAdded?: boolean;
+}
+
+export function getEffectiveModelEfforts(
+  profile?: Pick<ModelProfile, "allowedEfforts" | "supportedEfforts">,
+): string[] {
+  return profile?.allowedEfforts?.length
+    ? profile.allowedEfforts
+    : profile?.supportedEfforts ?? [];
+}
+
+export function getModelDefaultEffort(profile?: ModelProfile): string | undefined {
+  return profile?.allowedEfforts?.length === 1
+    ? profile.allowedEfforts[0]
+    : profile?.defaultEffort;
 }
 
 export interface UserConfig {
@@ -420,6 +432,9 @@ function cloneModel(model: ModelProfile): ModelProfile {
   if (model.supportedEfforts !== undefined) {
     copy.supportedEfforts = [...model.supportedEfforts];
   }
+  if (model.allowedEfforts !== undefined) {
+    copy.allowedEfforts = [...model.allowedEfforts];
+  }
   if (model.defaultEffort !== undefined) copy.defaultEffort = model.defaultEffort;
   if (model.userGatedEfforts !== undefined) {
     copy.userGatedEfforts = [...model.userGatedEfforts];
@@ -434,10 +449,8 @@ function cloneModel(model: ModelProfile): ModelProfile {
 function cloneDispatchPolicy(policy: DispatchPolicy): DispatchPolicy {
   const copy: DispatchPolicy = {
     delegationMode: policy.delegationMode,
+    agyOrchestratorMode: policy.agyOrchestratorMode ?? "hybrid",
     advisorReviewMode: policy.advisorReviewMode,
-    advisorDefaultEffort: policy.advisorDefaultEffort,
-    advisorMaxProactiveEffort: policy.advisorMaxProactiveEffort,
-    advisorUserGatedEfforts: [...policy.advisorUserGatedEfforts],
     executionMaxRetries: policy.executionMaxRetries,
     advisorMaxRetries: policy.advisorMaxRetries,
     autoFallback: policy.autoFallback,
@@ -676,7 +689,9 @@ function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy
     record,
     [
       "delegationMode",
+      "agyOrchestratorMode",
       "advisorReviewMode",
+      // Legacy Advisor effort settings are accepted and discarded.
       "advisorDefaultEffort",
       "advisorMaxProactiveEffort",
       "advisorUserGatedEfforts",
@@ -704,6 +719,13 @@ function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy
     }
     policy.delegationMode = record.delegationMode as DelegationMode;
   }
+  if (record.agyOrchestratorMode !== undefined) {
+    const mode = record.agyOrchestratorMode;
+    if (!AGY_ORCHESTRATOR_MODES.includes(mode as AgyOrchestratorMode)) {
+      schemaError(`${pathLabel}.agyOrchestratorMode`, `expected one of: ${AGY_ORCHESTRATOR_MODES.join(", ")}.`);
+    }
+    policy.agyOrchestratorMode = mode as AgyOrchestratorMode;
+  }
   if (record.advisorReviewMode !== undefined) {
     const mode = record.advisorReviewMode;
     if (mode !== "off" && mode !== "selective" && mode !== "always") {
@@ -713,36 +735,6 @@ function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy
       );
     }
     policy.advisorReviewMode = mode;
-  }
-  if (record.advisorDefaultEffort !== undefined) {
-    policy.advisorDefaultEffort = validateEffortString(
-      record.advisorDefaultEffort,
-      `${pathLabel}.advisorDefaultEffort`,
-    );
-  }
-  if (record.advisorMaxProactiveEffort !== undefined) {
-    policy.advisorMaxProactiveEffort = validateEffortString(
-      record.advisorMaxProactiveEffort,
-      `${pathLabel}.advisorMaxProactiveEffort`,
-    );
-  }
-  if (record.advisorUserGatedEfforts !== undefined) {
-    if (!Array.isArray(record.advisorUserGatedEfforts)) {
-      schemaError(
-        `${pathLabel}.advisorUserGatedEfforts`,
-        "expected an array of strings.",
-      );
-    }
-    const gated: string[] = [];
-    for (let i = 0; i < record.advisorUserGatedEfforts.length; i += 1) {
-      gated.push(
-        validateEffortString(
-          record.advisorUserGatedEfforts[i],
-          `${pathLabel}.advisorUserGatedEfforts[${i}]`,
-        ),
-      );
-    }
-    policy.advisorUserGatedEfforts = gated;
   }
   const retryField = (
     key: "executionMaxRetries" | "advisorMaxRetries",
@@ -962,10 +954,21 @@ function validateHarnessConfig(
   return harness;
 }
 
+interface ValidationOptions {
+  lenientUiLocale?: boolean;
+  migrateLegacyEffortOverlap?: boolean;
+}
+
+const diskLoadOptions: ValidationOptions = {
+  lenientUiLocale: true,
+  migrateLegacyEffortOverlap: true,
+};
+
 function validateModelProfile(
   raw: unknown,
   index: number,
   pathLabel: string,
+  options: ValidationOptions,
   harnessIds: ReadonlySet<string>,
 ): ModelProfile {
   const record = assertObject(raw, pathLabel);
@@ -979,6 +982,7 @@ function validateModelProfile(
       "aliases",
       "role",
       "supportedEfforts",
+      "allowedEfforts",
       "defaultEffort",
       "userGatedEfforts",
       "defaultSandbox",
@@ -1011,73 +1015,46 @@ function validateModelProfile(
   const aliases = optionalStringArray(record, "aliases", pathLabel);
   if (aliases !== undefined) profile.aliases = aliases;
 
-  const validateEffort = (value: unknown, label: string): string => {
-    if (typeof value !== "string" || !value.trim()) {
-      schemaError(label, "expected a non-empty string.");
-    }
-    if (!(VALID_REASONING_EFFORTS as readonly string[]).includes(value)) {
-      schemaError(
-        label,
-        `expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`,
-      );
-    }
-    return value;
-  };
+  function effortList(key: "supportedEfforts" | "allowedEfforts" | "userGatedEfforts") {
+    const value = record[key];
+    if (value === undefined) return undefined;
+    const label = `${pathLabel}.${key}`;
+    if (!Array.isArray(value)) schemaError(label, "expected an array of strings.");
+    return value.map((entry, i) => validateEffortString(entry, `${label}[${i}]`));
+  }
 
-  if (record.supportedEfforts !== undefined) {
-    if (!Array.isArray(record.supportedEfforts)) {
-      schemaError(`${pathLabel}.supportedEfforts`, "expected an array of strings.");
+  const supported = effortList("supportedEfforts");
+  if (supported) profile.supportedEfforts = [...new Set(supported)];
+  const allowed = effortList("allowedEfforts");
+  if (allowed?.length) {
+    if (supported?.length && allowed.some((entry) => !supported.includes(entry))) {
+      schemaError(`${pathLabel}.allowedEfforts`, "must be included in supportedEfforts.");
     }
-    const efforts: string[] = [];
-    for (let i = 0; i < record.supportedEfforts.length; i += 1) {
-      efforts.push(
-        validateEffort(
-          record.supportedEfforts[i],
-          `${pathLabel}.supportedEfforts[${i}]`,
-        ),
-      );
-    }
-    profile.supportedEfforts = efforts;
+    profile.allowedEfforts = [...new Set(allowed)];
   }
+
+  const effectiveEfforts = getEffectiveModelEfforts(profile);
+  const source = profile.allowedEfforts ? "allowedEfforts" : "supportedEfforts";
   if (record.defaultEffort !== undefined) {
-    profile.defaultEffort = validateEffort(
-      record.defaultEffort,
-      `${pathLabel}.defaultEffort`,
-    );
-    if (
-      profile.supportedEfforts &&
-      profile.supportedEfforts.length > 0 &&
-      !profile.supportedEfforts.includes(profile.defaultEffort)
-    ) {
-      schemaError(
-        `${pathLabel}.defaultEffort`,
-        `must be included in supportedEfforts.`,
-      );
+    profile.defaultEffort = validateEffortString(record.defaultEffort, `${pathLabel}.defaultEffort`);
+    if (effectiveEfforts.length && !effectiveEfforts.includes(profile.defaultEffort)) {
+      schemaError(`${pathLabel}.defaultEffort`, `must be included in ${source}.`);
     }
   }
-  if (record.userGatedEfforts !== undefined) {
-    if (!Array.isArray(record.userGatedEfforts)) {
-      schemaError(`${pathLabel}.userGatedEfforts`, "expected an array of strings.");
+  const gated = effortList("userGatedEfforts");
+  if (gated) {
+    if (effectiveEfforts.length && gated.some((entry) => !effectiveEfforts.includes(entry))) {
+      schemaError(`${pathLabel}.userGatedEfforts`, `must be included in ${source}.`);
     }
-    const gated: string[] = [];
-    for (let i = 0; i < record.userGatedEfforts.length; i += 1) {
-      const effort = validateEffort(
-        record.userGatedEfforts[i],
-        `${pathLabel}.userGatedEfforts[${i}]`,
-      );
-      if (
-        profile.supportedEfforts &&
-        profile.supportedEfforts.length > 0 &&
-        !profile.supportedEfforts.includes(effort)
-      ) {
-        schemaError(
-          `${pathLabel}.userGatedEfforts[${i}]`,
-          "must be included in supportedEfforts.",
-        );
+    const defaultEffort = getModelDefaultEffort(profile);
+    const uniqueGates = new Set(gated);
+    if (defaultEffort && uniqueGates.has(defaultEffort)) {
+      if (!options.migrateLegacyEffortOverlap || !profile.defaultEffort) {
+        schemaError(`${pathLabel}.defaultEffort`, "defaultEffort cannot be in userGatedEfforts.");
       }
-      gated.push(effort);
+      uniqueGates.delete(defaultEffort);
     }
-    profile.userGatedEfforts = gated;
+    profile.userGatedEfforts = [...uniqueGates];
   }
   if (record.defaultSandbox !== undefined) {
     const sandbox = requireString(record, "defaultSandbox", pathLabel);
@@ -1104,12 +1081,22 @@ function validateModelProfile(
   return profile;
 }
 
-/**
- * Strictly validate an untrusted JSON value as a UserConfig.
- */
+export function activeDefaultProfile(
+  config: UserConfig,
+  role: "execution" | "advisor",
+): ModelProfile | undefined {
+  const enabled = config.models.filter((profile) => config.harnesses[profile.harness]?.enabled);
+  const id = role === "advisor" ? config.defaultAdvisorProfile : config.defaultExecutionProfile;
+  return enabled.find((profile) => profile.id === id)
+    ?? enabled.find((profile) => profile.role === role || profile.role === "both")
+    ?? enabled.find((profile) => profile.id === config.defaultExecutionProfile)
+    ?? enabled[0];
+}
+
+/** Strict by default. Only file readers opt into legacy migrations. */
 export function validateUserConfig(
   value: unknown,
-  options: { lenientUiLocale?: boolean } = {},
+  options: ValidationOptions = {},
 ): UserConfig {
   const root = assertObject(value, "$");
   rejectUnknownKeys(
@@ -1225,6 +1212,7 @@ export function validateUserConfig(
       root.models[i],
       i,
       `models[${i}]`,
+      options,
       harnessIds,
     );
     if (modelIds.has(profile.id)) {
@@ -1292,7 +1280,7 @@ export function validateUserConfig(
 
 export function parseUserConfigJson(
   text: string,
-  options: { lenientUiLocale?: boolean } = {},
+  options: ValidationOptions = {},
 ): UserConfig {
   let parsed: unknown;
   try {
@@ -1321,7 +1309,7 @@ export function loadUserConfig(
   }
   // Legacy configs may carry an invalid uiLocale; drop it on load instead of
   // rejecting the whole configuration.
-  return parseUserConfigJson(text, { lenientUiLocale: true });
+  return parseUserConfigJson(text, diskLoadOptions);
 }
 
 const SENSITIVE_ENV_KEY_PATTERN =
@@ -1633,9 +1621,7 @@ export class ConfigStore {
       this.lastStamp = stampResult.status === "ok" ? stampResult.stamp : null;
       return cloneUserConfig(this.current);
     }
-    const parsed = parseUserConfigJson(snapshot.text, {
-      lenientUiLocale: true,
-    });
+    const parsed = parseUserConfigJson(snapshot.text, diskLoadOptions);
     this.current = parsed;
     this.loadedFromFile = true;
     this.lastError = null;
@@ -1691,9 +1677,7 @@ export class ConfigStore {
     }
 
     try {
-      const parsed = parseUserConfigJson(snapshot.text, {
-        lenientUiLocale: true,
-      });
+      const parsed = parseUserConfigJson(snapshot.text, diskLoadOptions);
       this.current = parsed;
       this.loadedFromFile = true;
       this.lastError = null;

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { createRequire } from "node:module";
+import { spawnSync } from "node:child_process";
 import {
   deleteCliSession,
   forEachJsonlLineSync,
@@ -16,7 +17,8 @@ import {
   readCliTranscript,
   rewindCliSession,
 } from "../src/session-transcripts.ts";
-import { OrchestratorServer } from "../src/server.ts";
+import { OrchestratorServer, normalizeWorkdirForMatch } from "../src/server.ts";
+import { createTempWorktree, isWorktreeDirty, removeTempWorktree } from "../src/worktree.ts";
 import { JobManager } from "../src/jobs.ts";
 import { HistoryStore } from "../src/history.ts";
 import { ConfigStore, defaultUserConfig, saveUserConfig } from "../src/user-config.ts";
@@ -1437,6 +1439,1155 @@ test("DeleteSession / app_delete_session RPC removes native CLI files, jobs, his
   } finally {
     server2?.shutdown();
     await server?.shutdownAndWait(3000);
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+function getDatabaseSyncCtor(): (new (p: string) => any) | undefined {
+  try {
+    return (requireBuiltin("node:sqlite") as { DatabaseSync?: new (p: string) => any }).DatabaseSync;
+  } catch {
+    return undefined;
+  }
+}
+
+function countRowsWhere(db: any, table: string, where: string, ...params: unknown[]): number {
+  try {
+    const row = db.prepare(`SELECT COUNT(*) AS c FROM "${table}" WHERE ${where}`).get(...params) as { c: number };
+    return Number(row.c);
+  } catch {
+    return -1;
+  }
+}
+
+test("deleteCliSession codex: cleans all companion DBs/files/indexes even when rollout is missing, preserving siblings", () => {
+  const DatabaseSync = getDatabaseSyncCtor();
+  const home = tmpDir("st-codex-comp-");
+  try {
+    const base = path.join(home, ".codex");
+    const env = baseEnv(home, { CODEX_HOME: base });
+    const sid = "019c0000-1111-7000-8000-00000000aaaa";
+    const keep = "019c0000-1111-7000-8000-00000000bbbb";
+    const write = (rel: string, content = "x") => writeFileSimple(path.join(base, rel), content);
+
+    // Rollout in sessions and archived_sessions (different depths).
+    write(`sessions/2026/03/01/rollout-2026-03-01T10-00-00-${sid}.jsonl`);
+    write(`sessions/2026/03/01/rollout-2026-03-01T10-00-00-${sid}.jsonl.zst`, "zst");
+    write(`archived_sessions/rollout-2026-03-02T11-00-00-${sid}.jsonl`);
+    write(`archived_sessions/nested/${sid}.jsonl.zst`, "zst");
+    write(`sessions/2026/03/01/rollout-2026-03-01T10-00-00-${keep}.jsonl`);
+    write(`thread-writer-locks/${sid}.lock`);
+    write(`thread-writer-locks/${keep}.lock`);
+
+    write(
+      "session_index.jsonl",
+      [
+        `not-json-line`,
+        JSON.stringify({ id: sid, thread_name: "delete me" }),
+        JSON.stringify({ id: keep, thread_name: "keep me" }),
+        `{"id":"${sid}"`,
+      ].join("\r\n") + "\r\n",
+    );
+
+    if (DatabaseSync) {
+      const mkDb = (rel: string) => {
+        const full = path.join(base, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        return new DatabaseSync(full);
+      };
+      // sqlite/codex.db
+      const cdb = mkDb("sqlite/codex.db");
+      const codexTables = [
+        "local_thread_catalog",
+        "local_thread_catalog_scan_entries",
+        "thread_timeline_ledger",
+        "active_chat_turns",
+        "automation_runs",
+        "inbox_items",
+        "live_visualization_suggestions",
+        "local_heartbeat_runs",
+      ];
+      for (const t of codexTables) {
+        cdb.exec(`CREATE TABLE ${t} (thread_id TEXT, extra TEXT)`);
+        cdb.prepare(`INSERT INTO ${t} VALUES (?, 'target'), (?, 'keep')`).run(sid, keep);
+      }
+      cdb.exec("CREATE TABLE local_thread_catalog_metadata (id INTEGER PRIMARY KEY, catalog_revision INTEGER)");
+      cdb.exec("INSERT INTO local_thread_catalog_metadata VALUES (1, 41)");
+      cdb.close();
+
+      // state_5.sqlite (and an unrelated non-versioned state_old.sqlite that must be ignored)
+      const sdb = mkDb("state_5.sqlite");
+      for (const t of ["thread_attachments", "guardian_review_feedback", "thread_dynamic_tools", "thread_read_receipts"]) {
+        sdb.exec(`CREATE TABLE ${t} (thread_id TEXT)`);
+        sdb.prepare(`INSERT INTO ${t} VALUES (?), (?)`).run(sid, keep);
+      }
+      sdb.exec("CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT)");
+      sdb.prepare("INSERT INTO thread_spawn_edges VALUES (?, 'c1'), ('p1', ?), (?, ?), (?, ?)")
+        .run(sid, sid, keep, keep, sid, keep);
+      sdb.exec("CREATE TABLE session_model_ids (session_id TEXT)");
+      sdb.prepare("INSERT INTO session_model_ids VALUES (?), (?)").run(sid, keep);
+      sdb.exec("CREATE TABLE threads (id TEXT PRIMARY KEY)");
+      sdb.prepare("INSERT INTO threads VALUES (?), (?)").run(sid, keep);
+      sdb.close();
+
+      const ignoredState = mkDb("state_dev.sqlite");
+      ignoredState.exec("CREATE TABLE threads (id TEXT PRIMARY KEY)");
+      ignoredState.prepare("INSERT INTO threads VALUES (?)").run(sid);
+      ignoredState.close();
+
+      // thread_history_1.sqlite
+      const hdb = mkDb("thread_history_1.sqlite");
+      for (const t of ["thread_items", "thread_turns", "thread_realtime_items", "thread_history_projection_state"]) {
+        hdb.exec(`CREATE TABLE ${t} (thread_id TEXT)`);
+        hdb.prepare(`INSERT INTO ${t} VALUES (?), (?)`).run(sid, keep);
+      }
+      hdb.close();
+
+      // turn_metadata_1.sqlite
+      const tdb = mkDb("turn_metadata_1.sqlite");
+      tdb.exec("CREATE TABLE turns (id TEXT PRIMARY KEY, rollout TEXT); CREATE TABLE facts (turn TEXT, val TEXT)");
+      tdb.prepare("INSERT INTO turns VALUES ('t-del', ?), ('t-keep', ?)").run(sid, keep);
+      tdb.prepare("INSERT INTO facts VALUES ('t-del', 'a'), ('t-keep', 'b')").run();
+      tdb.close();
+
+      // queue_1, goals_1, memories_1, logs_2
+      const qdb = mkDb("queue_1.sqlite");
+      qdb.exec("CREATE TABLE queued_items (thread_id TEXT); CREATE TABLE queued_thread_revisions (thread_id TEXT)");
+      qdb.prepare("INSERT INTO queued_items VALUES (?), (?)").run(sid, keep);
+      qdb.prepare("INSERT INTO queued_thread_revisions VALUES (?), (?)").run(sid, keep);
+      qdb.close();
+
+      const gdb = mkDb("goals_1.sqlite");
+      gdb.exec("CREATE TABLE thread_goal_continuation_deferrals (thread_id TEXT); CREATE TABLE thread_goals (thread_id TEXT)");
+      gdb.prepare("INSERT INTO thread_goal_continuation_deferrals VALUES (?), (?)").run(sid, keep);
+      gdb.prepare("INSERT INTO thread_goals VALUES (?), (?)").run(sid, keep);
+      gdb.close();
+
+      const mdb = mkDb("memories_1.sqlite");
+      mdb.exec("CREATE TABLE stage1_outputs (thread_id TEXT)");
+      mdb.prepare("INSERT INTO stage1_outputs VALUES (?), (?)").run(sid, keep);
+      mdb.close();
+
+      const ldb = mkDb("logs_2.sqlite");
+      ldb.exec("CREATE TABLE logs (thread_id TEXT, line TEXT)");
+      ldb.prepare("INSERT INTO logs VALUES (?, 'a'), (?, 'b')").run(sid, keep);
+      ldb.close();
+
+      // .codex-global-state.sqlite
+      const gsdb = mkDb(".codex-global-state.sqlite");
+      gsdb.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)");
+      const keys = [
+        `thread-tab-routes-v1:${sid}`,
+        `thread-reference-capability:${sid}`,
+        `thread-client-id-v1:local%3A${sid}`,
+        `pending-side-chat-title:["local","${sid}"]`,
+        `thread-tab-routes-v1:${keep}`,
+        `unrelated-blob`,
+      ];
+      for (const k of keys) gsdb.prepare("INSERT INTO settings VALUES (?, 'v')").run(k);
+      gsdb.close();
+    }
+
+    const first = deleteCliSession("codex", sid, { home, env });
+    assert.equal(first.ok, true);
+    assert.equal(first.cli_deleted, true);
+    assert.equal(first.warnings, undefined);
+
+    const exists = (rel: string) => fs.existsSync(path.join(base, rel));
+    assert.equal(exists(`sessions/2026/03/01/rollout-2026-03-01T10-00-00-${sid}.jsonl`), false);
+    assert.equal(exists(`sessions/2026/03/01/rollout-2026-03-01T10-00-00-${sid}.jsonl.zst`), false);
+    assert.equal(exists(`archived_sessions/rollout-2026-03-02T11-00-00-${sid}.jsonl`), false);
+    assert.equal(exists(`archived_sessions/nested/${sid}.jsonl.zst`), false);
+    assert.equal(exists(`sessions/2026/03/01/rollout-2026-03-01T10-00-00-${keep}.jsonl`), true);
+    assert.equal(exists(`thread-writer-locks/${sid}.lock`), false);
+    assert.equal(exists(`thread-writer-locks/${keep}.lock`), true);
+
+    const indexRaw = fs.readFileSync(path.join(base, "session_index.jsonl"), "utf8");
+    assert.equal(indexRaw, `not-json-line\r\n${JSON.stringify({ id: keep, thread_name: "keep me" })}\r\n{"id":"${sid}"\r\n`);
+
+    if (DatabaseSync) {
+      const checkDb = (rel: string, tablesCol: Array<[string, string, string?]>) => {
+        const db = new DatabaseSync(path.join(base, rel));
+        for (const [t, col, param] of tablesCol) {
+          assert.equal(countRowsWhere(db, t, `${col} = ?`, param ?? sid), 0, `${rel} ${t} target rows gone`);
+          assert.equal(countRowsWhere(db, t, `${col} = ?`, keep), 1, `${rel} ${t} sibling rows kept`);
+        }
+        db.close();
+      };
+      checkDb("sqlite/codex.db", [
+        "local_thread_catalog",
+        "local_thread_catalog_scan_entries",
+        "thread_timeline_ledger",
+        "active_chat_turns",
+        "automation_runs",
+        "inbox_items",
+        "live_visualization_suggestions",
+        "local_heartbeat_runs",
+      ].map((t) => [t, "thread_id"]));
+      const cdb = new DatabaseSync(path.join(base, "sqlite", "codex.db"));
+      assert.equal(cdb.prepare("SELECT catalog_revision FROM local_thread_catalog_metadata WHERE id = 1").get().catalog_revision, 42);
+      cdb.close();
+
+      checkDb("state_5.sqlite", [
+        ["thread_attachments", "thread_id"],
+        ["guardian_review_feedback", "thread_id"],
+        ["thread_dynamic_tools", "thread_id"],
+        ["thread_read_receipts", "thread_id"],
+        ["session_model_ids", "session_id"],
+        ["threads", "id"],
+      ]);
+      const sdb = new DatabaseSync(path.join(base, "state_5.sqlite"));
+      assert.equal(countRowsWhere(sdb, "thread_spawn_edges", "parent_thread_id = ? OR child_thread_id = ?", sid, sid), 0);
+      assert.equal(countRowsWhere(sdb, "thread_spawn_edges", "parent_thread_id = ? AND child_thread_id = ?", keep, keep), 1);
+      sdb.close();
+
+      checkDb("thread_history_1.sqlite", [
+        "thread_items", "thread_turns", "thread_realtime_items", "thread_history_projection_state",
+      ].map((t) => [t, "thread_id"]));
+
+      const tdb = new DatabaseSync(path.join(base, "turn_metadata_1.sqlite"));
+      assert.equal(countRowsWhere(tdb, "turns", "rollout = ?", sid), 0);
+      assert.equal(countRowsWhere(tdb, "turns", "rollout = ?", keep), 1);
+      assert.equal(countRowsWhere(tdb, "facts", "turn = ?", "t-del"), 0);
+      assert.equal(countRowsWhere(tdb, "facts", "turn = ?", "t-keep"), 1);
+      tdb.close();
+
+      checkDb("queue_1.sqlite", [["queued_items", "thread_id"], ["queued_thread_revisions", "thread_id"]]);
+      checkDb("goals_1.sqlite", [["thread_goal_continuation_deferrals", "thread_id"], ["thread_goals", "thread_id"]]);
+      checkDb("memories_1.sqlite", [["stage1_outputs", "thread_id"]]);
+      checkDb("logs_2.sqlite", [["logs", "thread_id"]]);
+
+      const ignored = new DatabaseSync(path.join(base, "state_dev.sqlite"));
+      assert.equal(countRowsWhere(ignored, "threads", "id = ?", sid), 1);
+      ignored.close();
+
+      const gsdb = new DatabaseSync(path.join(base, ".codex-global-state.sqlite"));
+      assert.equal(countRowsWhere(gsdb, "settings", "key = ?", `thread-tab-routes-v1:${sid}`), 0);
+      assert.equal(countRowsWhere(gsdb, "settings", "key = ?", `thread-reference-capability:${sid}`), 0);
+      assert.equal(countRowsWhere(gsdb, "settings", "key = ?", `thread-client-id-v1:local%3A${sid}`), 0);
+      assert.equal(countRowsWhere(gsdb, "settings", "key = ?", `pending-side-chat-title:["local","${sid}"]`), 0);
+      assert.equal(countRowsWhere(gsdb, "settings", "key = ?", `thread-tab-routes-v1:${keep}`), 1);
+      assert.equal(countRowsWhere(gsdb, "settings", "key = ?", "unrelated-blob"), 1);
+      gsdb.close();
+    }
+
+    // Now delete when .jsonl is ALREADY GONE: only DB rows / lock / index remain.
+    const sid2 = "019c0000-2222-7000-8000-00000000cccc";
+    write(`thread-writer-locks/${sid2}.lock`);
+    write("session_index.jsonl", fs.readFileSync(path.join(base, "session_index.jsonl"), "utf8") + JSON.stringify({ id: sid2 }) + "\n");
+    if (DatabaseSync) {
+      const sdb = new DatabaseSync(path.join(base, "state_5.sqlite"));
+      sdb.prepare("INSERT INTO threads VALUES (?)").run(sid2);
+      sdb.close();
+      const cdb = new DatabaseSync(path.join(base, "sqlite", "codex.db"));
+      cdb.prepare("INSERT INTO local_thread_catalog (thread_id, extra) VALUES (?, 'db-only')").run(sid2);
+      cdb.close();
+    }
+    assert.equal(locateCliTranscript("codex", sid2, { home, env }), null);
+    const second = deleteCliSession("codex", sid2, { home, env });
+    assert.equal(second.cli_deleted, true, "companion-only cleanup reports cli_deleted=true");
+    assert.equal(second.warnings, undefined);
+    assert.equal(exists(`thread-writer-locks/${sid2}.lock`), false);
+    assert.ok(!fs.readFileSync(path.join(base, "session_index.jsonl"), "utf8").includes(sid2));
+    if (DatabaseSync) {
+      const sdb = new DatabaseSync(path.join(base, "state_5.sqlite"));
+      assert.equal(countRowsWhere(sdb, "threads", "id = ?", sid2), 0);
+      sdb.close();
+      const cdb = new DatabaseSync(path.join(base, "sqlite", "codex.db"));
+      assert.equal(countRowsWhere(cdb, "local_thread_catalog", "thread_id = ?", sid2), 0);
+      assert.equal(cdb.prepare("SELECT catalog_revision FROM local_thread_catalog_metadata WHERE id = 1").get().catalog_revision, 43);
+      cdb.close();
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("deleteCliSession codex: locked companion DB produces warning and continues cleaning other DBs/files", async () => {
+  const DatabaseSync = getDatabaseSyncCtor();
+  const home = tmpDir("st-codex-lock-");
+  let holder: any;
+  let holderDbToClose: any;
+  try {
+    const base = path.join(home, ".codex");
+    const env = baseEnv(home, { CODEX_HOME: base });
+    const sid = "codex-locked-sid";
+    writeFileSimple(path.join(base, `thread-writer-locks/${sid}.lock`), "lock");
+
+    if (DatabaseSync) {
+      fs.mkdirSync(path.join(base, "sqlite"), { recursive: true });
+      const lockedPath = path.join(base, "sqlite", "codex.db");
+      const ldb = new DatabaseSync(lockedPath);
+      ldb.exec("CREATE TABLE local_thread_catalog (thread_id TEXT)");
+      ldb.prepare("INSERT INTO local_thread_catalog VALUES (?)").run(sid);
+      ldb.exec("PRAGMA journal_mode = WAL");
+      // Hold an exclusive write transaction from a second connection.
+      const writer = new DatabaseSync(lockedPath);
+      writer.exec("BEGIN EXCLUSIVE");
+      writer.prepare("INSERT INTO local_thread_catalog VALUES ('other')").run();
+      holder = writer;
+
+      const sdb = new DatabaseSync(path.join(base, "queue_1.sqlite"));
+      sdb.exec("CREATE TABLE queued_items (thread_id TEXT)");
+      sdb.prepare("INSERT INTO queued_items VALUES (?)").run(sid);
+      sdb.close();
+      holderDbToClose = ldb;
+    }
+
+    const res = deleteCliSession("codex", sid, { home, env });
+    assert.equal(res.cli_deleted, true);
+    assert.equal(fs.existsSync(path.join(base, `thread-writer-locks/${sid}.lock`)), false);
+    if (DatabaseSync) {
+      assert.ok(Array.isArray(res.warnings) && res.warnings!.length > 0, "locked DB warning recorded");
+      assert.ok(res.warnings!.some((w) => w.includes("codex.db")));
+      const qdb = new DatabaseSync(path.join(base, "queue_1.sqlite"));
+      assert.equal(countRowsWhere(qdb, "queued_items", "thread_id = ?", sid), 0);
+      qdb.close();
+    }
+  } finally {
+    try { if (holder) { holder.exec("ROLLBACK"); holder.close(); } } catch {}
+    try { if (holderDbToClose) holderDbToClose.close(); } catch {}
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test("deleteCliSession claude / copilot / dsh / cursor / gemini companion artifacts", () => {
+  const DatabaseSync = getDatabaseSyncCtor();
+  const home = tmpDir("st-other-comp-");
+  try {
+    const env = baseEnv(home, {
+      CLAUDE_CONFIG_DIR: path.join(home, ".claude"),
+      COPILOT_HOME: path.join(home, ".copilot"),
+      DSH_HOME: path.join(home, ".dsh"),
+      CURSOR_HOME: path.join(home, ".cursor"),
+      GEMINI_CLI_HOME: path.join(home, ".gemini"),
+    });
+    const write = (abs: string, content = "{}") => writeFileSimple(abs, content);
+
+    // --- Claude ---
+    {
+      const sid = "claude-comp-sid";
+      const keep = "claude-comp-keep";
+      const fx = claudeFixture(home, sid, false);
+      const keepFx = claudeFixture(home, keep, false);
+      const projDir = path.dirname(fx.file);
+      write(path.join(projDir, sid, "subagents", "a.jsonl"));
+      write(path.join(projDir, keep, "subagents", "a.jsonl"));
+      write(path.join(home, ".claude", "session-env", sid, "env.json"));
+      write(path.join(home, ".claude", "session-env", keep, "env.json"));
+      write(path.join(home, ".claude", "file-history", sid, "hash1"));
+      write(path.join(home, ".claude", "file-history", keep, "hash1"));
+      const historyPath = path.join(home, ".claude", "history.jsonl");
+      write(historyPath, [
+        "not json",
+        JSON.stringify({ sessionId: sid, display: "drop" }),
+        JSON.stringify({ sessionId: keep, display: "keep" }),
+      ].join("\n") + "\n");
+      const idxPath = path.join(projDir, "sessions-index.json");
+      write(idxPath, JSON.stringify({ version: 1, entries: [{ sessionId: sid }, { sessionId: keep }] }, null, 2));
+
+      // Remove primary file first to verify companion-only cleanup path.
+      fs.rmSync(fx.file);
+      const res = deleteCliSession("claude", sid, { home, env });
+      assert.equal(res.cli_deleted, true);
+      assert.equal(fs.existsSync(path.join(projDir, sid)), false);
+      assert.equal(fs.existsSync(path.join(projDir, keep)), true);
+      assert.equal(fs.existsSync(path.join(home, ".claude", "session-env", sid)), false);
+      assert.equal(fs.existsSync(path.join(home, ".claude", "session-env", keep)), true);
+      assert.equal(fs.existsSync(path.join(home, ".claude", "file-history", sid)), false);
+      assert.equal(fs.existsSync(path.join(home, ".claude", "file-history", keep)), true);
+      assert.equal(fs.readFileSync(historyPath, "utf8"), `not json\n${JSON.stringify({ sessionId: keep, display: "keep" })}\n`);
+      const idx = JSON.parse(fs.readFileSync(idxPath, "utf8"));
+      assert.deepEqual(idx, { version: 1, entries: [{ sessionId: keep }] });
+
+      // With location null (primary file missing), sessions-index.json in other project subdirs also cleaned.
+      const sid2 = "claude-comp-sid-2";
+      const otherProj = path.join(home, ".claude", "projects", "other-proj");
+      const idx2 = path.join(otherProj, "sessions-index.json");
+      write(idx2, JSON.stringify([{ sessionId: sid2 }, { sessionId: keep }]));
+      const res2 = deleteCliSession("claude", sid2, { home, env });
+      assert.equal(res2.cli_deleted, true, "index-only cleanup reports cli_deleted=true");
+      assert.deepEqual(res2.deleted_paths, [idx2]);
+      assert.deepEqual(JSON.parse(fs.readFileSync(idx2, "utf8")), [{ sessionId: keep }]);
+      assert.equal(fs.existsSync(keepFx.file), true);
+    }
+
+    // --- Copilot ---
+    {
+      const base = path.join(home, ".copilot");
+      const sid = "copilot-comp-sid";
+      const keep = "copilot-comp-keep";
+      write(path.join(base, "session-state", sid, "events.jsonl"));
+      write(path.join(base, "session-state", sid, "workspace.yaml"), "id: sid\n");
+      write(path.join(base, "session-state", keep, "events.jsonl"));
+      write(path.join(base, "session-state", ".session-operation-locks", `${sid}.lock`));
+      write(path.join(base, "session-state", ".session-operation-locks", `${keep}.lock`));
+      write(path.join(base, "chats", `${sid}.jsonl`));
+      write(path.join(base, "chats", `${keep}.jsonl`));
+      if (DatabaseSync) {
+        const db = new DatabaseSync(path.join(base, "session-store.db"));
+        db.exec(`
+          PRAGMA foreign_keys = ON;
+          CREATE TABLE sessions (id TEXT PRIMARY KEY);
+          CREATE TABLE assistant_usage_events (session_id TEXT REFERENCES sessions(id));
+          CREATE TABLE checkpoints (session_id TEXT REFERENCES sessions(id));
+          CREATE TABLE forge_trajectory_events (session_id TEXT REFERENCES sessions(id));
+          CREATE TABLE session_files (session_id TEXT REFERENCES sessions(id));
+          CREATE TABLE session_refs (session_id TEXT REFERENCES sessions(id));
+          CREATE TABLE turns (session_id TEXT REFERENCES sessions(id));
+        `);
+        try {
+          db.exec("CREATE VIRTUAL TABLE search_index USING fts5(session_id, content)");
+        } catch {
+          db.exec("CREATE TABLE search_index (session_id TEXT, content TEXT)");
+        }
+        db.prepare("INSERT INTO search_index (session_id, content) VALUES (?, 'del'), (?, 'keep')").run(sid, keep);
+        for (const s of [sid, keep]) {
+          db.prepare("INSERT INTO sessions (id) VALUES (?)").run(s);
+          for (const t of ["assistant_usage_events", "checkpoints", "forge_trajectory_events", "session_files", "session_refs", "turns"]) {
+            db.prepare(`INSERT INTO ${t} (session_id) VALUES (?)`).run(s);
+          }
+        }
+        db.close();
+      }
+
+      // Also test when primary events.jsonl is already deleted.
+      fs.rmSync(path.join(base, "session-state", sid, "events.jsonl"));
+      const res = deleteCliSession("copilot", sid, { home, env });
+      assert.equal(res.cli_deleted, true);
+      assert.equal(fs.existsSync(path.join(base, "session-state", sid)), false);
+      assert.equal(fs.existsSync(path.join(base, "session-state", keep, "events.jsonl")), true);
+      assert.equal(fs.existsSync(path.join(base, "session-state", ".session-operation-locks", `${sid}.lock`)), false);
+      assert.equal(fs.existsSync(path.join(base, "session-state", ".session-operation-locks", `${keep}.lock`)), true);
+      assert.equal(fs.existsSync(path.join(base, "chats", `${sid}.jsonl`)), false);
+      assert.equal(fs.existsSync(path.join(base, "chats", `${keep}.jsonl`)), true);
+      if (DatabaseSync) {
+        const db = new DatabaseSync(path.join(base, "session-store.db"));
+        assert.equal(countRowsWhere(db, "sessions", "id = ?", sid), 0);
+        assert.equal(countRowsWhere(db, "sessions", "id = ?", keep), 1);
+        for (const t of ["assistant_usage_events", "checkpoints", "forge_trajectory_events", "session_files", "session_refs", "turns", "search_index"]) {
+          assert.equal(countRowsWhere(db, t, "session_id = ?", sid), 0, `copilot ${t} cleaned`);
+          assert.equal(countRowsWhere(db, t, "session_id = ?", keep), 1, `copilot ${t} sibling kept`);
+        }
+        db.close();
+      }
+    }
+
+    // --- DSH ---
+    {
+      const base = path.join(home, ".dsh");
+      const bare = "dsh-bare-123";
+      const sid = `session-${bare}`;
+      write(path.join(base, "rewind-snapshots", `session-${bare}`, "snap.json"));
+      write(path.join(base, "rewind-snapshots", sid, "snap.json"));
+      write(path.join(base, "storages", "session_projcache", `${sid}.json`));
+      write(path.join(base, "storages", "session_projcache", `session-${bare}.bin`));
+      write(path.join(base, "storages", "session_projcache", sid, "cache.txt"));
+      write(path.join(base, "storages", "session_projcache", "other-session.json"));
+      const res = deleteCliSession("dsh", sid, { home, env });
+      assert.equal(res.cli_deleted, true);
+      assert.equal(fs.existsSync(path.join(base, "rewind-snapshots", `session-${bare}`)), false);
+      assert.equal(fs.existsSync(path.join(base, "storages", "session_projcache", `${sid}.json`)), false);
+      assert.equal(fs.existsSync(path.join(base, "storages", "session_projcache", `session-${bare}.bin`)), false);
+      assert.equal(fs.existsSync(path.join(base, "storages", "session_projcache", sid)), false);
+      assert.equal(fs.existsSync(path.join(base, "storages", "session_projcache", "other-session.json")), true);
+    }
+
+    // --- Cursor ---
+    {
+      const base = path.join(home, ".cursor");
+      const sid = "cursor-chat-sid";
+      write(path.join(base, "chats", "hashabc", sid, "store.db"));
+      write(path.join(base, "chats", "hashabc", "cursor-chat-keep", "store.db"));
+      write(path.join(base, "projects", "p1", "agent-transcripts", `${sid}.jsonl`));
+      const res = deleteCliSession("cursor", sid, { home, env });
+      assert.equal(res.cli_deleted, true);
+      assert.equal(fs.existsSync(path.join(base, "chats", "hashabc", sid)), false);
+      assert.equal(fs.existsSync(path.join(base, "chats", "hashabc", "cursor-chat-keep")), true);
+      assert.equal(fs.existsSync(path.join(base, "chats", "hashabc")), true);
+      assert.equal(fs.existsSync(path.join(base, "projects", "p1", "agent-transcripts", `${sid}.jsonl`)), false);
+    }
+
+    // --- Gemini logs.json ---
+    {
+      const base = path.join(home, ".gemini");
+      const sid = "gemini-log-sid";
+      const keep = "gemini-log-keep";
+      const chatFile = path.join(base, "tmp", "projhash", "chats", `${sid}.json`);
+      write(chatFile, JSON.stringify({ sessionId: sid, messages: [] }));
+      const logsPath = path.join(base, "tmp", "projhash", "logs.json");
+      write(logsPath, JSON.stringify([{ sessionId: sid, message: "drop" }, { sessionId: keep, message: "keep" }]));
+      const res = deleteCliSession("gemini", sid, { home, env });
+      assert.equal(res.cli_deleted, true);
+      assert.equal(fs.existsSync(chatFile), false);
+      assert.deepEqual(JSON.parse(fs.readFileSync(logsPath, "utf8")), [{ sessionId: keep, message: "keep" }]);
+
+      // location null -> tmp/*/logs.json
+      const sid2 = "gemini-log-sid-2";
+      write(logsPath, JSON.stringify([{ sessionId: sid2 }, { sessionId: keep }]));
+      deleteCliSession("gemini", sid2, { home, env });
+      assert.deepEqual(JSON.parse(fs.readFileSync(logsPath, "utf8")), [{ sessionId: keep }]);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("app_bulk_delete_sessions: scopes, chain recency, active protection, CLI flags, and app_clear_finished compatibility", async () => {
+  const home = tmpDir("st-bulk-rpc-");
+  let server: OrchestratorServer | undefined;
+  try {
+    const claudeDir = path.join(home, ".claude");
+    const env = baseEnv(home, {
+      CLAUDE_CONFIG_DIR: claudeDir,
+      HARNESSES_DATA_DIR: path.join(home, "data"),
+    });
+    const config = defaultUserConfig(env);
+    config.harnesses.claude!.env = { CLAUDE_CONFIG_DIR: claudeDir };
+    saveUserConfig(config, { configPath: path.join(home, "config.json"), env });
+    const configStore = new ConfigStore({ configPath: path.join(home, "config.json"), dataDir: path.join(home, "data"), env });
+    server = new OrchestratorServer({ env, configStore, disableHistory: true, disableLiveSignals: true });
+
+    const toolDef = getToolDefinition("app_bulk_delete_sessions");
+    assert.ok(toolDef);
+    assert.deepEqual(toolDef!._meta, { ui: { visibility: ["app"] } });
+    assert.equal(getToolDefinition("app_clear_finished")?.name, "app_clear_finished");
+
+    const DAY = 86_400_000;
+    const now = Date.now();
+    const cwdA = path.join(home, "ws-a");
+    const cwdB = path.join(home, "ws-b");
+    fs.mkdirSync(cwdA, { recursive: true });
+    fs.mkdirSync(cwdB, { recursive: true });
+
+    // 1. scope: "conversation" by conversation_id (plus active job protection).
+    const convA1 = makeTerminalJob(server, "claude", "bulk-conv-s1", cwdA, "done");
+    convA1.conversation_id = "conv-alpha";
+    const convA2 = makeTerminalJob(server, "claude", "bulk-conv-s2", cwdA, "error");
+    convA2.conversation_id = "conv-alpha";
+    // Same session as convA1 in a second turn to verify dedup.
+    const convA1b = makeTerminalJob(server, "claude", "bulk-conv-s1", cwdA, "done");
+    convA1b.conversation_id = "conv-alpha";
+    const convB1 = makeTerminalJob(server, "claude", "bulk-conv-other", cwdA, "done");
+    convB1.conversation_id = "conv-beta";
+    const convActive = makeTerminalJob(server, "claude", "bulk-conv-s2", cwdA, "done");
+    convActive.conversation_id = "conv-alpha";
+    convActive.status = "running";
+    convActive.resolveDone();
+
+    const resConv = await rpcCall(server, 101, "app_bulk_delete_sessions", {
+      scope: "conversation",
+      conversation_id: "conv-alpha",
+    });
+    assert.equal(resConv.isError, undefined, resConv.content[0]?.text);
+    const scConv = resConv.structuredContent!;
+    assert.equal(scConv.ok, true);
+    assert.equal(scConv.scope, "conversation");
+    assert.equal(scConv.delete_cli_files, true);
+    assert.equal(scConv.deleted_sessions, 1, "only s1 deleted (s2 protected by active job)");
+    assert.ok(scConv.skipped_active_job_ids.includes(convActive.job_id));
+    assert.ok(!scConv.removed_job_ids.includes(convA2.job_id));
+    assert.ok(server.manager.jobs.has(convA2.job_id));
+    assert.ok(server.manager.jobs.has(convActive.job_id));
+    assert.equal(server.manager.jobs.has(convA1.job_id), false);
+    assert.equal(server.manager.jobs.has(convA1b.job_id), false);
+    assert.ok(server.manager.jobs.has(convB1.job_id));
+
+    // 2. scope: "conversation" by unlinked workdir (normalized, case-insensitive).
+    const wd1 = makeTerminalJob(server, "claude", "bulk-wd-1", cwdB, "done");
+    wd1.conversation_id = null;
+    const wd2 = makeTerminalJob(server, "claude", "bulk-wd-2", cwdB.toUpperCase(), "done");
+    wd2.conversation_id = null;
+    const wdOther = makeTerminalJob(server, "claude", "bulk-wd-other", cwdA, "done");
+    wdOther.conversation_id = null;
+    const resWd = await rpcCall(server, 102, "app_bulk_delete_sessions", {
+      scope: "conversation",
+      workdir: cwdB.replace(/\//g, "\\"),
+      delete_cli_files: false,
+    });
+    assert.equal(resWd.isError, undefined, resWd.content[0]?.text);
+    assert.equal(resWd.structuredContent!.deleted_sessions, 2);
+    assert.equal(resWd.structuredContent!.delete_cli_files, false);
+    assert.ok(server.manager.jobs.has(wdOther.job_id));
+
+    // 2b. scope: "conversation" with unlinked: true (neither conversation_id nor workdir).
+    const unlinkJob = makeTerminalJob(server, "claude", "bulk-unlinked-1", cwdB, "done");
+    (unlinkJob as { workdir: string | null }).workdir = null;
+    unlinkJob.conversation_id = null;
+    const resUnlinked = await rpcCall(server, 103, "app_bulk_delete_sessions", {
+      scope: "conversation",
+      unlinked: true,
+    });
+    assert.equal(resUnlinked.structuredContent!.deleted_sessions, 1);
+    assert.ok(!server.manager.jobs.has(unlinkJob.job_id));
+
+    // 3. scope: "older_than" chain recency: session started 10d ago but resumed 1h ago must be protected.
+    const oldChainOld = makeTerminalJob(server, "claude", "bulk-chain-resumed", cwdA, "done");
+    oldChainOld.started_at_ms = now - 10 * DAY;
+    oldChainOld.finished_at_ms = now - 10 * DAY + 1000;
+    const oldChainRecent = makeTerminalJob(server, "claude", "bulk-chain-resumed", cwdA, "done");
+    oldChainRecent.started_at_ms = now - 60 * 60_000; // 1 hour ago
+    oldChainRecent.finished_at_ms = now - 60 * 60_000 + 30_000;
+    // Truly old chain (both turns > 8 days ago).
+    const oldChainDead = makeTerminalJob(server, "claude", "bulk-chain-old", cwdA, "done");
+    oldChainDead.started_at_ms = now - 12 * DAY;
+    oldChainDead.finished_at_ms = now - 11 * DAY;
+
+    const resOld = await rpcCall(server, 104, "app_bulk_delete_sessions", {
+      scope: "older_than",
+      older_than_days: 7,
+      delete_cli_files: false,
+    });
+    assert.equal(resOld.isError, undefined, resOld.content[0]?.text);
+    assert.ok(!resOld.structuredContent!.removed_job_ids.includes(oldChainRecent.job_id), "recent resumed turn not deleted");
+    assert.ok(!resOld.structuredContent!.removed_job_ids.includes(oldChainOld.job_id), "all turns of resumed session protected");
+    assert.ok(!resOld.structuredContent!.removed_job_ids.includes(convB1.job_id), "recent session not selected");
+    assert.ok(resOld.structuredContent!.removed_job_ids.includes(oldChainDead.job_id), "old chain removed");
+
+    // 4. scope: "job_ids" with sessionless job.
+    const sessionless = makeTerminalJob(server, "claude", "temp", cwdA, "done");
+    sessionless.session_id = null;
+    const resIds = await rpcCall(server, 105, "app_bulk_delete_sessions", {
+      scope: "job_ids",
+      job_ids: [sessionless.job_id, "missing-job"],
+      delete_cli_files: false,
+    });
+    assert.ok(resIds.structuredContent!.removed_job_ids.includes(sessionless.job_id));
+
+    // 5. scope: "all" delete_cli_files false vs true.
+    const keepFileSid = "claude-bulk-keep-file";
+    const keepFileFx = claudeFixture(home, keepFileSid, false);
+    makeTerminalJob(server, "claude", keepFileSid, keepFileFx.cwd, "done");
+    const resAllFalse = await rpcCall(server, 106, "app_bulk_delete_sessions", {
+      scope: "all",
+      delete_cli_files: false,
+    });
+    assert.equal(resAllFalse.structuredContent!.delete_cli_files, false);
+    assert.ok(fs.existsSync(keepFileFx.file), "native transcript preserved when delete_cli_files=false");
+    assert.equal(server.manager.jobs.has(convB1.job_id), false);
+
+    // Re-seed and run scope: "all" with default delete_cli_files=true.
+    const delFileSid = "claude-bulk-del-file";
+    const delFileFx = claudeFixture(home, delFileSid, false);
+    makeTerminalJob(server, "claude", delFileSid, delFileFx.cwd, "done");
+    const resAllTrue = await rpcCall(server, 107, "app_bulk_delete_sessions", { scope: "all" });
+    assert.equal(resAllTrue.structuredContent!.delete_cli_files, true);
+    assert.ok(resAllTrue.structuredContent!.cli_deleted_count >= 1);
+    assert.equal(fs.existsSync(delFileFx.file), false);
+
+    // 6. Warnings surfaced on app_delete_session structuredContent.
+    const warnSid = "claude-warn-sid";
+    makeTerminalJob(server, "claude", warnSid, cwdA, "done");
+    const prevCwd = process.cwd();
+    void prevCwd;
+    // Simulate warnings by calling appDeleteSession on a session whose env points CLAUDE_CONFIG_DIR to a locked DB? Simpler: field absent normally.
+    const resSingle = await rpcCall(server, 108, "app_delete_session", { session_id: "missing-session-no-warnings", backend: "claude" });
+    assert.equal(resSingle.structuredContent!.warnings, undefined);
+
+    // 7. app_clear_finished backward compatibility.
+    const cfJob = makeTerminalJob(server, "claude", "clear-fin-sid", cwdA, "done");
+    const resClear = await rpcCall(server, 109, "app_clear_finished", {});
+    assert.equal(resClear.isError, undefined);
+    assert.equal(resClear.structuredContent!.removed >= 1, true);
+    assert.equal(server.manager.jobs.has(cfJob.job_id), false);
+  } finally {
+    await server?.shutdownAndWait(3000);
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+function runGitOrThrow(args: string[], cwd?: string): string {
+  const r = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  assert.equal(r.status, 0, `git ${args.join(" ")} failed: ${r.stderr || r.stdout}`);
+  return (r.stdout || "").trim();
+}
+
+test("Advisor #1: bulk delete mixed-scope session only removes in-scope jobs, preserving shared session + CLI files", async () => {
+  const home = tmpDir("st-mixed-scope-");
+  let server: OrchestratorServer | undefined;
+  try {
+    const dataDir = path.join(home, "data");
+    const liveDir = path.join(dataDir, "live");
+    fs.mkdirSync(liveDir, { recursive: true });
+    const env = baseEnv(home, { CLAUDE_CONFIG_DIR: path.join(home, ".claude"), HARNESSES_DATA_DIR: dataDir });
+    server = new OrchestratorServer({ env, disableHistory: true, liveDir });
+    const cwd = path.join(home, "ws");
+    fs.mkdirSync(cwd, { recursive: true });
+
+    // S1 shared between conversation alpha and beta.
+    const s1 = "mixed-shared-s1";
+    const fx1 = claudeFixture(home, s1, false);
+    const jobA = makeTerminalJob(server, "claude", s1, fx1.cwd, "done");
+    jobA.conversation_id = "alpha";
+    const jobB = makeTerminalJob(server, "claude", s1, fx1.cwd, "done");
+    jobB.conversation_id = "beta";
+    server.manager.sessions.set(s1, { backend: "claude", model: "m", harness_id: "claude" });
+    fs.writeFileSync(path.join(liveDir, `${jobA.job_id}.json`), "{}");
+    fs.writeFileSync(path.join(liveDir, `${jobB.job_id}.json`), "{}");
+
+    const resA = await rpcCall(server, 201, "app_bulk_delete_sessions", {
+      scope: "conversation",
+      conversation_id: "alpha",
+      delete_cli_files: true,
+    });
+    assert.equal(resA.isError, undefined, resA.content[0]?.text);
+    assert.deepEqual(resA.structuredContent!.removed_job_ids, [jobA.job_id]);
+    assert.equal(resA.structuredContent!.deleted_sessions, 0);
+    assert.equal(resA.structuredContent!.cli_deleted_count, 0);
+    assert.equal(server.manager.jobs.has(jobA.job_id), false);
+    assert.equal(server.manager.jobs.has(jobB.job_id), true, "out-of-scope beta job preserved");
+    assert.equal(fs.existsSync(path.join(liveDir, `${jobA.job_id}.json`)), false, "in-scope live signal removed");
+    assert.equal(fs.existsSync(path.join(liveDir, `${jobB.job_id}.json`)), true, "out-of-scope live signal kept");
+    assert.ok(server.manager.sessions.get(s1), "SessionStore entry preserved");
+    assert.equal(fs.existsSync(fx1.file), true, "shared native CLI transcript preserved");
+
+    // job_ids scope selecting just one job of a multi-job chain sharing S2.
+    const s2 = "mixed-shared-s2";
+    const fx2 = claudeFixture(home, s2, false);
+    const jobC = makeTerminalJob(server, "claude", s2, fx2.cwd, "done");
+    const jobD = makeTerminalJob(server, "claude", s2, fx2.cwd, "done");
+    const resIds = await rpcCall(server, 202, "app_bulk_delete_sessions", {
+      scope: "job_ids",
+      job_ids: [jobC.job_id],
+      delete_cli_files: true,
+    });
+    assert.equal(resIds.structuredContent!.removed_job_ids.includes(jobC.job_id), true);
+    assert.equal(server.manager.jobs.has(jobD.job_id), true);
+    assert.equal(fs.existsSync(fx2.file), true, "CLI transcript kept while sibling job remains");
+
+    // Selecting the last remaining job for S2 is now full-scope -> full session deletion.
+    const resLast = await rpcCall(server, 203, "app_bulk_delete_sessions", {
+      scope: "job_ids",
+      job_ids: [jobD.job_id],
+      delete_cli_files: true,
+    });
+    assert.equal(resLast.structuredContent!.removed_job_ids.includes(jobD.job_id), true);
+    assert.equal(fs.existsSync(fx2.file), false, "once all tracked jobs for S2 are in scope, CLI file deleted");
+    void cwd;
+  } finally {
+    await server?.shutdownAndWait(3000);
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Advisor #2: hidden/infra IDs and DSH group dirs never trigger shared directory deletion", () => {
+  const home = tmpDir("st-dir-guards-");
+  try {
+    const copilotHome = path.join(home, ".copilot");
+    const dshHome = path.join(home, ".dsh");
+    const env = baseEnv(home, { COPILOT_HOME: copilotHome, DSH_HOME: dshHome });
+
+    const locksDir = path.join(copilotHome, "session-state", ".session-operation-locks");
+    writeFileSimple(path.join(locksDir, "other-session.lock"), "lock");
+    assert.throws(() => deleteCliSession("copilot", ".session-operation-locks", { home, env }), /Invalid or unsafe session_id/);
+    assert.equal(fs.existsSync(path.join(locksDir, "other-session.lock")), true, "locks dir untouched");
+
+    // Non-hidden dir under session-state lacking session files is preserved in missing-transcript fallback.
+    const nonSessionDir = path.join(copilotHome, "session-state", "shared-not-a-session");
+    writeFileSimple(path.join(nonSessionDir, "readme.txt"), "shared");
+    deleteCliSession("copilot", "shared-not-a-session", { home, env });
+    assert.equal(fs.existsSync(nonSessionDir), true);
+
+    // DSH group directory directly under sessions/ must NEVER be recursively removed.
+    const groupDir = path.join(dshHome, "sessions", "--C-Users-test-proj--");
+    writeFileSimple(path.join(groupDir, "group-meta.json"), "{}");
+    writeFileSimple(path.join(groupDir, "session-leaf-keep", "session.v4.jsonl"), "{}");
+    const groupRes = deleteCliSession("dsh", "--C-Users-test-proj--", { home, env });
+    assert.equal(fs.existsSync(groupDir), true, "DSH group dir preserved");
+    assert.equal(fs.existsSync(path.join(groupDir, "group-meta.json")), true);
+    assert.equal(fs.existsSync(path.join(groupDir, "session-leaf-keep")), true);
+
+    // Missing primary transcript sweep removes only leaf session dirs inside a group.
+    writeFileSimple(path.join(groupDir, "session-target-leaf", "extra.log"), "log");
+    // Create session file first so locate could find it, then remove session.v4 file to simulate missing primary.
+    const leafDir = path.join(groupDir, "session-dsh-leaf-del");
+    writeFileSimple(path.join(leafDir, "session.v4.jsonl"), "{}");
+    fs.rmSync(path.join(leafDir, "session.v4.jsonl"));
+    // Put non-jsonl file to ensure leaf has session-like data? Canonical name session-<bareSid> suffices.
+    const leafRes = deleteCliSession("dsh", "dsh-leaf-del", { home, env });
+    assert.equal(leafRes.cli_deleted, true);
+    assert.equal(fs.existsSync(leafDir), false, "leaf session dir removed");
+    assert.equal(fs.existsSync(groupDir), true, "group dir still intact");
+    assert.equal(fs.existsSync(path.join(groupDir, "session-leaf-keep")), true);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Advisor #3: Codex rollout matching rejects partial suffix IDs and matches exact extracted IDs", () => {
+  const home = tmpDir("st-codex-suffix-");
+  try {
+    const base = path.join(home, ".codex");
+    const env = baseEnv(home, { CODEX_HOME: base });
+    const fullSid = "019c0000-1111-7000-8000-00000000aaaa";
+    const shortSid = "00000000aaaa";
+    const fullRollout = path.join(base, "sessions", "2026", "12", "26", `rollout-2026-12-26T00-00-00-${fullSid}.jsonl`);
+    const archRollout = path.join(base, "archived_sessions", `rollout-2026-12-26T00-00-00-${fullSid}.jsonl`);
+    const customSuffix = path.join(base, "archived_sessions", `backup-${shortSid}.jsonl`);
+    writeFileSimple(fullRollout, "{}");
+    writeFileSimple(archRollout, "{}");
+    writeFileSimple(customSuffix, "{}");
+
+    assert.equal(locateCliTranscript("codex", shortSid, { home, env }), null, "partial suffix not located");
+    const res = deleteCliSession("codex", shortSid, { home, env });
+    assert.equal(res.cli_deleted, false);
+    assert.equal(fs.existsSync(fullRollout), true);
+    assert.equal(fs.existsSync(archRollout), true);
+    assert.equal(fs.existsSync(customSuffix), true);
+
+    // Exact rollout ID for shortSid (valid exact-extracted-ID match) is located and removed.
+    const exactRollout = path.join(base, "sessions", "2026", "12", "26", `rollout-2026-12-26T01-02-03-${shortSid}.jsonl`);
+    const plainFile = path.join(base, "archived_sessions", `${shortSid}.jsonl`);
+    writeFileSimple(exactRollout, "{}");
+    writeFileSimple(plainFile, "{}");
+    assert.ok(locateCliTranscript("codex", shortSid, { home, env }));
+    const res2 = deleteCliSession("codex", shortSid, { home, env });
+    assert.equal(res2.cli_deleted, true);
+    assert.equal(fs.existsSync(exactRollout), false);
+    assert.equal(fs.existsSync(plainFile), false);
+    assert.equal(fs.existsSync(fullRollout), true, "longer UUID ending in shortSid preserved");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Advisor #4 & #8: worktree cleanup preserves unmerged commits when workdir===worktree and respects workdir descendants", (t) => {
+  const check = spawnSync("git", ["--version"], { encoding: "utf8", windowsHide: true });
+  if (check.error || check.status !== 0) { t.skip("git unavailable"); return; }
+
+  const repo = tmpDir("st-wt-repo-");
+  const manager = new JobManager({ env: {}, maxWorkers: 2 });
+  const worktrees: string[] = [];
+  try {
+    runGitOrThrow(["init"], repo);
+    runGitOrThrow(["config", "user.email", "test@example.com"], repo);
+    runGitOrThrow(["config", "user.name", "Test"], repo);
+    writeFileSimple(path.join(repo, "base.txt"), "base\n");
+    runGitOrThrow(["add", "base.txt"], repo);
+    runGitOrThrow(["commit", "-m", "initial"], repo);
+
+    // Case A: worktree with unmerged commit; job.workdir === job.worktree.
+    const wt1 = createTempWorktree(repo);
+    worktrees.push(wt1);
+    fs.mkdirSync(path.join(wt1, "subdir"), { recursive: true });
+    writeFileSimple(path.join(wt1, "commit-me.txt"), "committed work\n");
+    runGitOrThrow(["add", "commit-me.txt"], wt1);
+    runGitOrThrow(["commit", "-m", "unmerged worktree commit"], wt1);
+    runGitOrThrow(["status", "--porcelain"], wt1); // clean working tree!
+
+    assert.equal(isWorktreeDirty(wt1, wt1), true, "workdir===worktree still detects unmerged commits");
+    assert.equal(isWorktreeDirty(wt1, path.join(wt1, "subdir")), true, "workdir inside worktree still checks main repo");
+    assert.equal(isWorktreeDirty(wt1, null), true);
+
+    const j1 = manager.createJob({ prompt: "wt1", label: null, backend: "pi", model: "m", reasoning_effort: null, workdir: wt1, worktree: wt1 });
+    j1.status = "done"; j1.finished_at_ms = Date.now(); j1.resolveDone();
+    const removed1 = manager.deleteJobs([j1.job_id]);
+    assert.deepEqual(removed1, [j1.job_id]);
+    assert.equal(fs.existsSync(wt1), true, "worktree with unmerged commits preserved");
+
+    // Case B: clean worktree with a remaining job whose workdir is inside the worktree (job.worktree null).
+    const wt2 = createTempWorktree(repo);
+    worktrees.push(wt2);
+    fs.mkdirSync(path.join(wt2, "nested", "deep"), { recursive: true });
+    const ownerJob = manager.createJob({ prompt: "owner", label: null, backend: "pi", model: "m", reasoning_effort: null, workdir: wt2, worktree: wt2 });
+    ownerJob.status = "done"; ownerJob.finished_at_ms = Date.now(); ownerJob.resolveDone();
+    const residentJob = manager.createJob({ prompt: "resident", label: null, backend: "pi", model: "m", reasoning_effort: null, workdir: path.join(wt2, "nested", "deep"), worktree: null });
+    residentJob.status = "running"; // active -> stays in manager.jobs
+
+    manager.deleteJobs([ownerJob.job_id]);
+    assert.equal(fs.existsSync(wt2), true, "worktree referenced by remaining job.workdir descendant kept");
+
+    // Mark resident terminal and delete it -> now worktree unreferenced & clean -> removed.
+    residentJob.status = "done"; residentJob.finished_at_ms = Date.now(); residentJob.resolveDone();
+    const cleanupJob = manager.createJob({ prompt: "cleanup", label: null, backend: "pi", model: "m", reasoning_effort: null, workdir: wt2, worktree: wt2 });
+    cleanupJob.status = "done"; cleanupJob.resolveDone();
+    manager.deleteJobs([residentJob.job_id, cleanupJob.job_id]);
+    assert.equal(fs.existsSync(wt2), false, "unreferenced clean worktree removed");
+
+    // Deduplication: two jobs sharing the same clean worktree with trailing slash variations.
+    const wt3 = createTempWorktree(repo);
+    worktrees.push(wt3);
+    const ja = manager.createJob({ prompt: "a", label: null, backend: "pi", model: "m", reasoning_effort: null, workdir: wt3, worktree: wt3 });
+    const jb = manager.createJob({ prompt: "b", label: null, backend: "pi", model: "m", reasoning_effort: null, workdir: `${wt3}${path.sep}`, worktree: `${wt3}${path.sep}` });
+    ja.status = "done"; jb.status = "done"; ja.resolveDone(); jb.resolveDone();
+    assert.equal(manager.deleteJobs([ja.job_id, jb.job_id]).length, 2);
+    assert.equal(fs.existsSync(wt3), false);
+  } finally {
+    for (const wt of worktrees) {
+      try { if (fs.existsSync(wt)) removeTempWorktree(wt); } catch {}
+      if (fs.existsSync(wt)) {
+        try { fs.rmSync(wt, { recursive: true, force: true }); } catch {}
+      }
+    }
+    try { fs.rmSync(repo, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test("Advisor #5: appDeleteSession re-checks active session after async sessionPool.evict", async () => {
+  const home = tmpDir("st-async-race-");
+  let server: OrchestratorServer | undefined;
+  try {
+    const env = baseEnv(home, { CLAUDE_CONFIG_DIR: path.join(home, ".claude"), HARNESSES_DATA_DIR: path.join(home, "data") });
+    server = new OrchestratorServer({ env, disableHistory: true, disableLiveSignals: true });
+    const sid = "race-session-sid";
+    const fx = claudeFixture(home, sid, false);
+    const target = makeTerminalJob(server, "claude", sid, fx.cwd, "done");
+    target.harness_id = "claude";
+
+    let startedNewTurn = false;
+    await server.manager.sessionPool.checkin("claude", sid, {
+      sessionId: sid,
+      isAlive: () => true,
+      close: async () => {
+        startedNewTurn = true;
+        // Simulate a new turn starting on this session while eviction awaits close().
+        const newTurn = server!.manager.createJob({ prompt: "new turn", label: null, backend: "claude", harness_id: "claude", model: "m", reasoning_effort: null, workdir: fx.cwd });
+        newTurn.session_id = sid;
+        newTurn.status = "running";
+      },
+      child: { on: () => {} },
+    } as any);
+
+    const res = await rpcCall(server, 301, "app_delete_session", { job_id: target.job_id });
+    assert.equal(startedNewTurn, true);
+    assert.equal(res.isError, true, "must refuse after race starts new active turn");
+    assert.match(res.content[0]!.text, /in use by active job/);
+    assert.equal(fs.existsSync(fx.file), true, "native transcript preserved");
+    assert.equal(server.manager.jobs.has(target.job_id), true, "tracked job not removed");
+  } finally {
+    await server?.shutdownAndWait(3000);
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Advisor #6 & #7: strict SQLite introspection warns on locked companions; primary OpenCode/Goose errors throw and roll back", async (t) => {
+  const DatabaseSync = getDatabaseSyncCtor();
+  if (!DatabaseSync) { t.skip("node:sqlite unavailable"); return; }
+  const home = tmpDir("st-strict-sql-");
+  let writerLock: any;
+  try {
+    const env = baseEnv(home, {
+      OPENCODE_DATA_DIR: path.join(home, "oc"),
+      GOOSE_DATA_DIR: path.join(home, "goose"),
+      CODEX_HOME: path.join(home, ".codex"),
+    });
+
+    // OpenCode primary DB with abort trigger on session delete.
+    const ocDbPath = path.join(home, "oc", "opencode.db");
+    fs.mkdirSync(path.dirname(ocDbPath), { recursive: true });
+    const ocDb = new DatabaseSync(ocDbPath);
+    ocDb.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT);
+      INSERT INTO session VALUES ('sql-del-sid'), ('sql-keep-sid');
+      INSERT INTO message VALUES ('m-del', 'sql-del-sid'), ('m-keep', 'sql-keep-sid');
+      INSERT INTO part VALUES ('p-del', 'm-del', 'sql-del-sid'), ('p-keep', 'm-keep', 'sql-keep-sid');
+      CREATE TRIGGER fail_session_del BEFORE DELETE ON session BEGIN SELECT RAISE(ABORT, 'simulated primary lock failure'); END;
+    `);
+    ocDb.close();
+    invalidateTranscriptCache(ocDbPath);
+
+    assert.throws(() => deleteCliSession("opencode", "sql-del-sid", { home, env }), /simulated primary lock failure/);
+    const ocCheck = new DatabaseSync(ocDbPath);
+    assert.equal(countRowsWhere(ocCheck, "part", "id = ?", "p-del"), 1, "part deletion rolled back");
+    assert.equal(countRowsWhere(ocCheck, "message", "id = ?", "m-del"), 1, "message deletion rolled back");
+    assert.equal(countRowsWhere(ocCheck, "session", "id = ?", "sql-del-sid"), 1);
+    ocCheck.close();
+
+    // Goose primary DB with abort trigger.
+    const gooseDbPath = path.join(home, "goose", "sessions", "sessions.db");
+    fs.mkdirSync(path.dirname(gooseDbPath), { recursive: true });
+    const gDb = new DatabaseSync(gooseDbPath);
+    gDb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY);
+      CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT);
+      INSERT INTO sessions VALUES ('goose-del-sid');
+      INSERT INTO messages (session_id) VALUES ('goose-del-sid');
+      CREATE TRIGGER fail_goose_del BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'simulated goose primary failure'); END;
+    `);
+    gDb.close();
+    invalidateTranscriptCache(gooseDbPath);
+    assert.throws(() => deleteCliSession("goose", "goose-del-sid", { home, env }), /simulated goose primary failure/);
+    const gCheck = new DatabaseSync(gooseDbPath);
+    assert.equal(countRowsWhere(gCheck, "messages", "session_id = ?", "goose-del-sid"), 1, "goose message rollback");
+    gCheck.close();
+
+    // Bulk & single RPC: primary SQLite failure prevents wiping plugin tracking.
+    {
+      const server = new OrchestratorServer({ env, disableHistory: true, disableLiveSignals: true });
+      try {
+        const ocJob = makeTerminalJob(server, "opencode", "sql-del-sid", home, "done");
+        const bulk = await rpcCall(server, 401, "app_bulk_delete_sessions", {
+          scope: "job_ids",
+          job_ids: [ocJob.job_id],
+          delete_cli_files: true,
+        });
+        assert.equal(bulk.isError, undefined);
+        assert.equal(bulk.structuredContent!.failed.length, 1);
+        assert.match(bulk.structuredContent!.failed[0].error, /simulated primary lock failure/);
+        assert.deepEqual(bulk.structuredContent!.removed_job_ids, []);
+        assert.equal(server.manager.jobs.has(ocJob.job_id), true, "failed primary delete keeps tracked job");
+
+        const single = await rpcCall(server, 402, "app_delete_session", { job_id: ocJob.job_id });
+        assert.equal(single.isError, true);
+        assert.equal(server.manager.jobs.has(ocJob.job_id), true);
+      } finally {
+        await server.shutdownAndWait(3000);
+      }
+    }
+    {
+      // Companion SQLite strict introspection: lock sqlite/codex.db exclusively -> strict tableNamesStrict throws -> warning.
+      const codexBase = path.join(home, ".codex");
+      fs.mkdirSync(path.join(codexBase, "sqlite"), { recursive: true });
+      writeFileSimple(path.join(codexBase, "sessions", "2026", "01", "01", "rollout-2026-01-01T00-00-00-locked-comp-sid.jsonl"), "{}");
+      const cdbPath = path.join(codexBase, "sqlite", "codex.db");
+      const setup = new DatabaseSync(cdbPath);
+      setup.exec("PRAGMA journal_mode = DELETE; CREATE TABLE local_thread_catalog (thread_id TEXT); INSERT INTO local_thread_catalog VALUES ('locked-comp-sid');");
+      setup.close();
+      const holderDb = new DatabaseSync(cdbPath);
+      writerLock = holderDb;
+      holderDb.exec("BEGIN EXCLUSIVE");
+      holderDb.prepare("INSERT INTO local_thread_catalog VALUES ('other')").run();
+      try {
+        const res = deleteCliSession("codex", "locked-comp-sid", { home, env });
+        assert.equal(res.ok, true);
+        assert.equal(res.cli_deleted, true, "rollout file still removed despite locked companion DB");
+        assert.ok(Array.isArray(res.warnings) && res.warnings.length > 0, "strict introspection surfaced lock warning instead of silently committing 0 changes");
+        assert.ok(res.warnings.some((w) => w.includes("codex.db")));
+      } finally {
+        holderDb.exec("ROLLBACK");
+        holderDb.close();
+        writerLock = null;
+      }
+    }
+  } finally {
+    try { if (writerLock) writerLock.close(); } catch {}
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test("Advisor #9: workdir matching preserves POSIX case while matching drive/UNC paths case-insensitively", async () => {
+  assert.equal(normalizeWorkdirForMatch("/repo/Project/", "linux"), "/repo/Project");
+  assert.equal(normalizeWorkdirForMatch("/repo/project", "linux"), "/repo/project");
+  assert.notEqual(normalizeWorkdirForMatch("/repo/Project", "linux"), normalizeWorkdirForMatch("/repo/project", "linux"));
+  assert.equal(normalizeWorkdirForMatch("C:\\Repo\\Project\\", "linux"), "c:/repo/project");
+  assert.equal(normalizeWorkdirForMatch("//Server/Share/Dir", "linux"), "//server/share/dir");
+  assert.equal(normalizeWorkdirForMatch("/repo/Project", "win32"), "/repo/project");
+  assert.equal(normalizeWorkdirForMatch("C:/", "linux"), "c:/");
+
+  // RPC check with Windows-style drive paths (case-insensitive per drive rule even on POSIX).
+  const home = tmpDir("st-wd-case-");
+  let server: OrchestratorServer | undefined;
+  try {
+    const env = baseEnv(home, { HARNESSES_DATA_DIR: path.join(home, "data") });
+    server = new OrchestratorServer({ env, disableHistory: true, disableLiveSignals: true });
+    const j1 = makeTerminalJob(server, "claude", "wd-case-s1", "C:/Work/Repo", "done");
+    j1.workdir && ((j1 as { workdir: string | null }).workdir = "C:\\Work\\Repo\\");
+    j1.conversation_id = null;
+    const j2 = makeTerminalJob(server, "claude", "wd-case-s2", "D:/Other", "done");
+    j2.conversation_id = null;
+    const res = await rpcCall(server, 501, "app_bulk_delete_sessions", {
+      scope: "conversation",
+      workdir: "c:/work/repo",
+      delete_cli_files: false,
+    });
+    assert.equal(res.structuredContent!.deleted_sessions, 1);
+    assert.equal(server.manager.jobs.has(j1.job_id), false);
+    assert.equal(server.manager.jobs.has(j2.job_id), true);
+  } finally {
+    await server?.shutdownAndWait(3000);
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("Advisor #10 & #12: JSONL/JSON rewriters guard concurrent edits with retries + warnings, and index-only reports cli_deleted", () => {
+  const home = tmpDir("st-conc-guard-");
+  const origStatSync = fs.statSync;
+  try {
+    const claudeDir = path.join(home, ".claude");
+    const env = baseEnv(home, { CLAUDE_CONFIG_DIR: claudeDir });
+
+    // Case A: transient concurrent append between read and write -> retried and preserved.
+    const sidA = "conc-sid-a";
+    writeFileSimple(path.join(claudeDir, "history.jsonl"), [
+      JSON.stringify({ sessionId: sidA, display: "drop" }),
+      JSON.stringify({ sessionId: "keep-1", display: "keep" }),
+    ].join("\n") + "\n");
+    const histPath = path.join(claudeDir, "history.jsonl");
+    let statCalls = 0;
+    let appended = false;
+    fs.statSync = ((target: any, opts: any) => {
+      const st = origStatSync(target, opts);
+      if (String(target) === histPath) {
+        statCalls += 1;
+        if (statCalls === 2 && !appended) {
+          appended = true;
+          fs.appendFileSync(histPath, `${JSON.stringify({ sessionId: "keep-1", concurrent: true })}\n`);
+        }
+      }
+      return st;
+    }) as typeof fs.statSync;
+    try {
+      const resA = deleteCliSession("claude", sidA, { home, env });
+      assert.equal(resA.warnings, undefined, "transient race resolved by retry without warnings");
+      assert.equal(resA.cli_deleted, true);
+      assert.ok(resA.deleted_paths.includes(histPath), "modified history.jsonl recorded in deleted_paths");
+    } finally {
+      fs.statSync = origStatSync;
+    }
+    const linesA = fs.readFileSync(histPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(linesA.some((r) => r.sessionId === sidA), false, "target entry removed");
+    assert.ok(linesA.some((r) => r.concurrent === true), "concurrently appended line preserved");
+
+    // Case B: persistent concurrent modifications on every attempt -> skip write + warning.
+    const sidB = "conc-sid-b";
+    writeFileSimple(histPath, `${JSON.stringify({ sessionId: sidB })}\n`);
+    let bStat = 0;
+    fs.statSync = ((target: any, opts: any) => {
+      const st = origStatSync(target, opts);
+      if (String(target) === histPath) {
+        bStat += 1;
+        // Odd stats (pre-read) report real mtime; even stats (pre-write) report bumped mtime.
+        if (bStat % 2 === 0) {
+          return new Proxy(st, {
+            get(t, prop, recv) {
+              if (prop === "mtimeMs") return (t as any).mtimeMs + 5000 * bStat;
+              return Reflect.get(t, prop, recv);
+            },
+          });
+        }
+      }
+      return st;
+    }) as typeof fs.statSync;
+    try {
+      const resB = deleteCliSession("claude", sidB, { home, env });
+      assert.ok(Array.isArray(resB.warnings) && resB.warnings.some((w) => w.includes("concurrently")), "concurrent warning pushed");
+      assert.ok(!resB.deleted_paths.includes(histPath), "skipped index not marked deleted");
+    } finally {
+      fs.statSync = origStatSync;
+    }
+    assert.ok(fs.readFileSync(histPath, "utf8").includes(sidB), "contended file left untouched");
+
+    // Index-only cleanup for codex session_index.jsonl and gemini logs.json.
+    const codexBase = path.join(home, ".codex");
+    const codexEnv = baseEnv(home, { CODEX_HOME: codexBase });
+    const codexIdx = path.join(codexBase, "session_index.jsonl");
+    writeFileSimple(codexIdx, `${JSON.stringify({ id: "codex-idx-only-sid" })}\n`);
+    const cRes = deleteCliSession("codex", "codex-idx-only-sid", { home, env: codexEnv });
+    assert.equal(cRes.cli_deleted, true);
+    assert.deepEqual(cRes.deleted_paths, [codexIdx]);
+
+    const gemBase = path.join(home, ".gemini");
+    const gemEnv = baseEnv(home, { GEMINI_CLI_HOME: gemBase });
+    const gemLogs = path.join(gemBase, "tmp", "proj1", "logs.json");
+    writeFileSimple(gemLogs, JSON.stringify([{ sessionId: "gem-idx-only-sid" }, { sessionId: "keep-gem" }]));
+    const gRes = deleteCliSession("gemini", "gem-idx-only-sid", { home, env: gemEnv });
+    assert.equal(gRes.cli_deleted, true);
+    assert.deepEqual(gRes.deleted_paths, [gemLogs]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(gemLogs, "utf8")), [{ sessionId: "keep-gem" }]);
+  } finally {
+    fs.statSync = origStatSync;
     fs.rmSync(home, { recursive: true, force: true });
   }
 });

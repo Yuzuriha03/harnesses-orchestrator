@@ -37,7 +37,7 @@ interface JobData {
   error?: string | null;
 }
 
-type ActionKind = 'wait' | 'check' | 'steer' | 'cancel';
+type ActionKind = 'wait' | 'check' | 'steer' | 'cancel' | 'batch';
 
 interface TargetJobBrief {
   job_id: string;
@@ -67,7 +67,7 @@ const PASSTHROUGH_SCHEMA = {
   safeParseAsync: async (data: unknown) => ({ success: true as const, data }),
 } as never;
 
-const app = new App({ name: 'Worker Card', version: '1.0.0' }, {}, { autoResize: true });
+const app = new App({ name: 'Worker Card', version: '1.0.1' }, {}, { autoResize: true });
 
 const cardRoot = document.getElementById('card-root') as HTMLDivElement;
 const cardEl = document.getElementById('worker-card') as HTMLDivElement;
@@ -488,6 +488,8 @@ function actionVerbLabel(kind: ActionKind): string {
       return 'SteerTask';
     case 'cancel':
       return 'CancelTask';
+    case 'batch':
+      return 'StartBatch';
   }
 }
 
@@ -891,6 +893,37 @@ app.ontoolinput = ({ arguments: args }) => {
   const hasJobId = typeof rec.job_id === 'string' && rec.job_id.trim().length > 0;
   const hasPrompt = typeof rec.prompt === 'string' && rec.prompt.trim().length > 0;
 
+  // Detect StartBatch input before result arrives so batch calls render cleanly.
+  if (Array.isArray(rec.tasks)) {
+    const taskNames = (rec.tasks as unknown[])
+      .map((entry) => {
+        if (!entry || typeof entry !== 'object') return '';
+        const item = entry as Record<string, unknown>;
+        if (typeof item.agent_name === 'string' && item.agent_name.trim()) return item.agent_name.trim();
+        if (typeof item.label === 'string' && item.label.trim()) return item.label.trim();
+        if (typeof item.prompt === 'string' && item.prompt.trim()) {
+          const line = item.prompt.trim().split(/\r?\n/)[0];
+          return line.length > 36 ? `${line.slice(0, 35)}…` : line;
+        }
+        return '';
+      })
+      .filter(Boolean);
+    viewMode = 'action';
+    currentJobId = null;
+    actionLookupGen += 1;
+    actionState = {
+      kind: 'batch',
+      verb: actionVerbLabel('batch'),
+      pending: true,
+      isError: false,
+      names: taskNames,
+      jobIds: [],
+      meta: `${rec.tasks.length}`,
+    };
+    renderActionRow();
+    return;
+  }
+
   // Detect lifecycle action tools (WaitTasks / CheckTasks / SteerTask / CancelTask)
   // before the tool result arrives so live waiting already shows the subagent name!
   const isClearQueueInput = hasJobId && rec.mode === 'clear_queue';
@@ -942,43 +975,6 @@ app.ontoolinput = ({ arguments: args }) => {
     return;
   }
 
-  // Handle text-only error results (e.g. validation or steering failures) so
-  // pending action rows or cards never stay stuck spinning forever (Opus L9).
-  if (result?.isError === true && !sc?.job_id && !sc?.job?.job_id) {
-    stopPolling();
-    const errBlock = Array.isArray(result?.content)
-      ? result.content.find((c) => c && typeof c === 'object' && 'text' in c)
-      : null;
-    const errText = errBlock && typeof errBlock.text === 'string' ? errBlock.text.trim() : 'Tool call failed.';
-    if (viewMode === 'action' && actionState) {
-      actionState = {
-        ...actionState,
-        pending: false,
-        isError: true,
-        meta: errText.slice(0, 80),
-      };
-      renderActionRow();
-      return;
-    }
-    viewMode = 'card';
-    currentJob = {
-      job_id: currentJobId || 'error',
-      label: inputHint.label || 'Worker error',
-      agent_name: inputHint.agent_name || null,
-      backend: 'worker',
-      model: inputHint.model || '',
-      status: 'error',
-      started_at_ms: Date.now(),
-      finished_at_ms: Date.now(),
-      elapsed_seconds: 0,
-      event_count: 0,
-      last_activity: errText,
-      error: errText,
-    };
-    renderCard();
-    return;
-  }
-
   viewMode = 'card';
   inputHint = {
     agent_name: typeof rec.agent_name === 'string' ? rec.agent_name : undefined,
@@ -999,11 +995,54 @@ app.ontoolresult = (result) => {
         timed_out?: boolean;
         active_ids?: string[];
         cancelled_count?: number;
+        started_count?: number;
+        failed_count?: number;
+        jobs?: JobData[];
+        failed?: Array<{ index?: number; label?: string | null; error?: string }>;
         job?: JobData;
         job_id?: string;
         job_ids?: string[];
       }
     | undefined;
+
+  if (typeof sc?.started_count === 'number' || (Array.isArray(sc?.jobs) && Array.isArray(sc?.job_ids))) {
+    stopPolling();
+    viewMode = 'action';
+    actionLookupGen += 1;
+    const batchJobs = Array.isArray(sc?.jobs) ? sc.jobs : [];
+    const batchFailed = Array.isArray(sc?.failed) ? sc.failed : [];
+    const ids = Array.isArray(sc?.job_ids)
+      ? sc.job_ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : batchJobs.map((j) => j.job_id).filter(Boolean);
+    const names = batchJobs.length > 0
+      ? batchJobs.map((j) => j.agent_name || j.label || j.job_id)
+      : batchFailed.map((f) => f.label || `#${(f.index ?? 0) + 1}`);
+    const started = typeof sc?.started_count === 'number' ? sc.started_count : ids.length;
+    const failed = typeof sc?.failed_count === 'number' ? sc.failed_count : batchFailed.length;
+    const isErr = result?.isError === true || (started === 0 && failed > 0);
+    let meta = '';
+    if (started > 0 && failed > 0) {
+      meta = `${started} ok · ${failed} ${t('card.failed').toLowerCase()}`;
+    } else if (started > 0) {
+      meta = `${started}`;
+    } else if (batchFailed[0]?.error) {
+      meta = batchFailed[0].error.slice(0, 80);
+    } else if (failed > 0) {
+      meta = `${failed} ${t('card.failed').toLowerCase()}`;
+    }
+    currentJobId = ids[0] ?? null;
+    actionState = {
+      kind: 'batch',
+      verb: actionVerbLabel('batch'),
+      pending: false,
+      isError: isErr,
+      names,
+      jobIds: ids,
+      meta,
+    };
+    renderActionRow();
+    return;
+  }
 
   if (sc?.action && ['wait', 'check', 'steer', 'cancel'].includes(sc.action)) {
     stopPolling();

@@ -32,6 +32,7 @@ export interface JobSnapshot {
   backend: Backend;
   harness_id: string;
   model: string;
+  profile_id?: string;
   reasoning_effort: string | null;
   status: JobStatus;
   workdir: string | null;
@@ -130,6 +131,7 @@ const UNREDACTED_ID_KEYS = new Set<string>([
   "session_id",
   "worktree",
   "harness_id",
+  "profile_id",
   "parent_job_id",
   "interrupted_job_id",
   "steered_to_job_id",

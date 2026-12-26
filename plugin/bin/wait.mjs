@@ -1,5 +1,29 @@
 #!/usr/bin/env node
 
+// mcp-server/src/config.ts
+var SUPPORTED_PROTOCOL_VERSIONS = [
+  "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05"
+];
+var PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
+
+// mcp-server/src/live-signals.ts
+function isPidAlive(pid) {
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === "EPERM";
+  }
+}
+function isLostSignal(status, pid) {
+  return (status === "running" || status === "queued") && typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 && !isPidAlive(pid);
+}
+var SIGNAL_TTL_MS = 24 * 60 * 60 * 1e3;
+
 // mcp-server/src/wait-cli.ts
 import fs from "node:fs";
 import os from "node:os";
@@ -24,15 +48,6 @@ function defaultLiveDir() {
   } catch {
   }
   return path.join(home, ".gemini", "harnesses-orchestrator", "live");
-}
-function isProcessAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    const code = err?.code;
-    return code !== "ESRCH";
-  }
 }
 function parseArgs(argv) {
   let dir = defaultLiveDir();
@@ -161,7 +176,7 @@ function main() {
     let failedCount = 0;
     for (const id of opts.jobIds) {
       const rec = readSignal(opts.dir, id);
-      if (rec && !isTerminal(rec) && typeof rec.server_pid === "number" && Number.isInteger(rec.server_pid) && rec.server_pid > 0 && rec.server_pid !== process.pid && !isProcessAlive(rec.server_pid)) {
+      if (rec && !isTerminal(rec) && isLostSignal(rec.status, rec.server_pid)) {
         rec.status = "lost";
         rec.error = "Owning MCP server process exited unexpectedly";
         rec.terminal = true;

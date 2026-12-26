@@ -11,7 +11,6 @@ import type {
 import { getMaxWorkers } from "./config.ts";
 import {
   canonicalPiModel,
-  compareEffort,
   getDefaultModel,
   MODEL_DEFAULT_EFFORT,
   MODEL_SUPPORTED_EFFORTS,
@@ -83,7 +82,7 @@ import {
   findCustomCommand,
   resolveCustomTemplateValues,
 } from "./backends/custom.ts";
-import { createTempWorktree } from "./worktree.ts";
+import { createTempWorkspace, worktreeCwd } from "./worktree.ts";
 import type { SessionStore } from "./sessions.ts";
 import {
   probeBidirectionalCapability,
@@ -91,7 +90,11 @@ import {
 } from "./bidirectional/index.ts";
 import {
   ConfigStore,
+  activeDefaultProfile,
   defaultUserConfig,
+  getEffectiveHomeDir,
+  getEffectiveModelEfforts,
+  getModelDefaultEffort,
   type HarnessConfig,
   type ModelProfile,
   type UserConfig,
@@ -128,6 +131,94 @@ function formatContextFileSize(bytes: number): string {
   const mb = kb / 1024;
   if (mb < 1024) return `${mb.toFixed(1)} MB`;
   return `${(mb / 1024).toFixed(1)} GB`;
+}
+
+export const MAX_PLAN_FILE_BYTES = 24576;
+const SENSITIVE_PLAN_NAME = /^\.env|secret|token|credential|password|id_(?:rsa|dsa|ecdsa|ed25519)|(?:^|[._-])(?:auth|private[-_]?key|api[-_]?key|netrc|npmrc|pypirc|pem|key)(?:[._-]|$)/i;
+
+function planAllowed(target: string, local: boolean, id: string, env: NodeJS.ProcessEnv, home: string): boolean {
+  const roots = ["antigravity", "antigravity-cli", "antigravity-ide"].map(
+    (name) => path.join(home, ".gemini", name, "brain"),
+  );
+  if (env.AGY_BRAIN_DIR?.trim()) roots.push(env.AGY_BRAIN_DIR.trim());
+  let inBrain = false;
+  for (const root of roots) {
+    if (!fs.existsSync(root)) continue;
+    const brain = fs.realpathSync(root);
+    if (!isStrictlyInsidePath(brain, target)) continue;
+    // Brain ownership takes precedence even when the caller selects an ancestor workdir.
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(id) || id.includes("..") || id === ".") return false;
+    const [owner] = path.relative(brain, target).split(path.sep);
+    if (owner !== id || !isStrictlyInsidePath(path.join(brain, id), target)) return false;
+    inBrain = true;
+  }
+  return local || inBrain;
+}
+
+export function resolvePlanFile(
+  workdir: string,
+  rawPlanFile: unknown,
+  options: { conversationId?: string | null; env?: NodeJS.ProcessEnv; home?: string } = {},
+): { path: string | null; header: string } {
+  if (rawPlanFile === undefined) return { path: null, header: "" };
+  if (typeof rawPlanFile !== "string") throw new Error("'plan_file' must be a string.");
+  const file = rawPlanFile.trim();
+  if (!file) return { path: null, header: "" };
+  const realWorkdir = fs.realpathSync(workdir);
+  const candidate = path.resolve(workdir, file);
+  let target: string;
+  try {
+    target = fs.realpathSync(candidate);
+  } catch {
+    throw new Error(`Cannot resolve plan_file: ${file}`);
+  }
+  const local = isStrictlyInsidePath(realWorkdir, target);
+  const env = options.env ?? process.env;
+  const home = options.home ?? getEffectiveHomeDir(env);
+  if (!planAllowed(target, local, options.conversationId ?? "", env, home)) {
+    throw new Error("Refusing plan_file outside workdir and the current conversation's brain directory.");
+  }
+  for (const name of [path.basename(file), path.basename(target)]) {
+    if (SENSITIVE_PLAN_NAME.test(name) || !/\.(?:md|markdown|txt|json|ya?ml)$/i.test(name) || /[:\r\n]/.test(name)) {
+      throw new Error("Unsafe or unsupported plan_file name. Use a non-secret text plan.");
+    }
+  }
+  const stat = fs.statSync(target, { bigint: true });
+  if (!stat.isFile()) throw new Error("'plan_file' must be a regular file.");
+  const fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true });
+    const current = fs.realpathSync(candidate);
+    const verified = fs.statSync(current, { bigint: true });
+    if (
+      current !== target || !opened.isFile() ||
+      opened.ino !== stat.ino || opened.dev !== stat.dev ||
+      opened.ino !== verified.ino || opened.dev !== verified.dev ||
+      !planAllowed(current, local, options.conversationId ?? "", env, home)
+    ) {
+      throw new Error("'plan_file' changed while opening.");
+    }
+    const buffer = Buffer.alloc(MAX_PLAN_FILE_BYTES + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const count = fs.readSync(fd, buffer, size, buffer.length - size, null);
+      if (!count) break;
+      size += count;
+    }
+    const truncated = size > MAX_PLAN_FILE_BYTES;
+    const bytes = buffer.subarray(0, Math.min(size, MAX_PLAN_FILE_BYTES));
+    // Streaming decoding drops only the unfinished code point at the byte limit.
+    let content = new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: truncated });
+    if (/[\x00-\x08\x0b\x0e-\x1f]/.test(content)) throw new Error("'plan_file' must be UTF-8 text.");
+    if (truncated) content += `\n[Truncated at ${MAX_PLAN_FILE_BYTES} bytes]`;
+    const displayPath = local ? path.relative(realWorkdir, target) : target;
+    return {
+      path: target,
+      header: `[Attached Plan — follow this specification faithfully (source: ${displayPath})]\n${content}`,
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 export function resolveContextFiles(
@@ -263,6 +354,7 @@ function buildFallbackPrep(params: {
   currentModel: string;
   workdir: string;
   prompt: string;
+  displayPrompt?: string;
   contextFiles: string[];
 }): ((existingWorktree?: string | null) => PreparedRun | null) | undefined {
   const {
@@ -327,6 +419,7 @@ function buildFallbackPrep(params: {
         fromFallback: true,
         existingWorktree: existingWorktree ?? null,
         fallbackContextFiles: contextFiles,
+        displayPrompt: params.displayPrompt,
         platform,
       },
     );
@@ -400,24 +493,29 @@ function requireHarness(
   return harness;
 }
 
-function findProfile(
+export function findProfile(
   config: UserConfig,
   raw: string,
+  harnessId?: string,
+  profileId?: string,
 ): ModelProfile | undefined {
+  const profiles = harnessId
+    ? config.models.filter((entry) => entry.harness === harnessId)
+    : config.models;
+  const recorded = profileId && profiles.find((entry) => entry.id === profileId);
+  if (recorded) return recorded;
   const needle = raw.trim();
   if (!needle) return undefined;
+  const exact = profiles.find((entry) => entry.id === needle);
+  if (exact) return exact;
   const lower = needle.toLowerCase();
-  return config.models.find((profile) => {
-    if (profile.id === needle || profile.id.toLowerCase() === lower) return true;
-    if (profile.model === needle || profile.model.toLowerCase() === lower) {
+  const matches = (value: string) => value.toLowerCase() === lower;
+  return profiles.find((profile) => {
+    if (matches(profile.id) || matches(profile.model) || profile.aliases?.some(matches)) {
       return true;
     }
-    if (profile.aliases) {
-      for (const alias of profile.aliases) {
-        if (alias === needle || alias.toLowerCase() === lower) return true;
-      }
-    }
-    return false;
+    return config.harnesses[profile.harness]?.type === "pi" &&
+      canonicalPiModel(profile.model).toLowerCase() === canonicalPiModel(lower);
   });
 }
 
@@ -434,34 +532,7 @@ function resolveDefaultProfileTarget(
   config: UserConfig,
   role: DispatchRole,
 ): ResolvedTarget {
-  const isHarnessEnabled = (entry: ModelProfile): boolean =>
-    Boolean(config.harnesses[entry.harness]?.enabled);
-  const defaultId =
-    role === "advisor"
-      ? config.defaultAdvisorProfile
-      : config.defaultExecutionProfile;
-  let profile = config.models.find(
-    (entry) => entry.id === defaultId && isHarnessEnabled(entry),
-  );
-  if (!profile && role === "advisor") {
-    profile =
-      config.models.find(
-        (entry) =>
-          isHarnessEnabled(entry) &&
-          (entry.role === "advisor" || entry.role === "both"),
-      ) ??
-      config.models.find(
-        (entry) =>
-          entry.id === config.defaultExecutionProfile && isHarnessEnabled(entry),
-      );
-  }
-  profile ??=
-    config.models.find(
-      (entry) =>
-        entry.id === config.defaultExecutionProfile && isHarnessEnabled(entry),
-    ) ??
-    config.models.find(isHarnessEnabled) ??
-    config.models[0];
+  const profile = activeDefaultProfile(config, role) ?? config.models[0];
   if (!profile) {
     throw new Error(
       "No model profiles are configured. Add a ModelProfile in config.json.",
@@ -517,8 +588,8 @@ export function resolveHarnessTarget(
       }
       return { harness, model: "", profile: undefined };
     }
-    const profile = findProfile(config, rawModel);
-    if (profile && profile.harness === harness.id) {
+    const profile = findProfile(config, rawModel, harness.id);
+    if (profile) {
       return { harness, model: profile.model, profile };
     }
     const model =
@@ -526,7 +597,6 @@ export function resolveHarnessTarget(
     return {
       harness,
       model,
-      profile: profile && profile.harness === harness.id ? profile : undefined,
     };
   }
 
@@ -562,15 +632,14 @@ export function resolveHarnessTarget(
         }
         return { harness, model: profile.model, profile };
       }
-      const profile = findProfile(config, rest);
-      if (profile && profile.harness === harness.id) {
+      const profile = findProfile(config, rest, harness.id);
+      if (profile) {
         return { harness, model: profile.model, profile };
       }
       const model = harness.type === "pi" ? canonicalPiModel(rest) : rest;
       return {
         harness,
         model,
-        profile: profile && profile.harness === harness.id ? profile : undefined,
       };
     }
   }
@@ -593,62 +662,38 @@ export function resolveHarnessTarget(
   }
 
   // Otherwise fall back to the configured default execution profile.
-  const isHarnessEnabled = (entry: ModelProfile): boolean =>
-    Boolean(config.harnesses[entry.harness]?.enabled);
-  const fallback =
-    config.models.find(
-      (entry) =>
-        entry.id === config.defaultExecutionProfile && isHarnessEnabled(entry),
-    ) ??
-    config.models.find(isHarnessEnabled) ??
-    config.models[0];
-  if (!fallback) {
-    throw new Error(
-      "No model profiles are configured. Add a ModelProfile in config.json.",
-    );
-  }
-  const harness = requireHarness(config, fallback.harness);
-  return { harness, model: fallback.model, profile: fallback };
+  return resolveDefaultProfileTarget(config, "execution");
 }
 
-function resolveEffortForTarget(
+export function resolveEffortForTarget(
   model: string,
   profile: ModelProfile | undefined,
   requestedRaw: string | null,
-): { effort: string | null; error?: string } {
-  const explicit = typeof requestedRaw === "string" ? requestedRaw.trim() : "";
-  const defaultEffort =
-    profile?.defaultEffort ??
-    (MODEL_DEFAULT_EFFORT[model] as string | undefined) ??
-    "";
-  const resolved = explicit || defaultEffort;
-  if (!resolved) return { effort: null };
+  allowUserGatedEffort: boolean,
+): string | null {
+  const explicit = requestedRaw?.trim();
+  const effort = explicit || (getModelDefaultEffort(profile) ?? MODEL_DEFAULT_EFFORT[model]);
+  if (!effort) return null;
 
-  if (!VALID_REASONING_EFFORTS.includes(resolved as never)) {
-    return {
-      effort: null,
-      error: `Error: invalid reasoning_effort '${resolved}'. Expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`,
-    };
+  const configured = getEffectiveModelEfforts(profile);
+  const effectiveAllowed: readonly string[] | undefined =
+    configured.length ? configured : MODEL_SUPPORTED_EFFORTS[model];
+  if (effectiveAllowed && !effectiveAllowed.includes(effort)) {
+    throw new Error(
+      `Error: reasoning_effort '${effort}' is not allowed on '${profile?.id || model}' (allowed: ${effectiveAllowed.join(", ")}).`,
+    );
   }
-
-  const profileSupported =
-    profile?.supportedEfforts && profile.supportedEfforts.length > 0
-      ? profile.supportedEfforts
-      : undefined;
-  const supported =
-    profileSupported ??
-    (MODEL_SUPPORTED_EFFORTS[model] as readonly string[] | undefined);
-  if (supported) {
-    if (!supported.includes(resolved)) {
-      return {
-        effort: null,
-        error: `Error: reasoning_effort '${resolved}' is not supported on '${model}' (supported: ${supported.join(", ")}).`,
-      };
-    }
-    return { effort: resolved };
+  if (!(VALID_REASONING_EFFORTS as readonly string[]).includes(effort)) {
+    throw new Error(
+      `Error: invalid reasoning_effort '${effort}'. Expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`,
+    );
   }
-
-  return { effort: resolved };
+  if (!allowUserGatedEffort && profile?.userGatedEfforts?.includes(effort)) {
+    throw new Error(
+      `reasoning_effort '${effort}' is user-gated on model '${profile.id}' (userGatedEfforts). Only use it when explicitly requested by the user with allow_user_gated_effort: true.`,
+    );
+  }
+  return effort;
 }
 
 function resolveSandbox(
@@ -682,10 +727,7 @@ function makePreparedRun(
   if (params.useWorktree && !params.worktree) {
     // Deferred until slot acquisition so cancelled jobs never leak worktrees.
     // Tracked for ALL backends including Codex so fallback/resume preserve isolation (H3).
-    prepared.prepareWorkspace = () => {
-      const worktreePath = createTempWorktree(prepared.workdir);
-      return { worktree: worktreePath, cwd: worktreePath };
-    };
+    prepared.prepareWorkspace = () => createTempWorkspace(prepared.workdir);
   }
   return prepared;
 }
@@ -1046,6 +1088,8 @@ export function prepareExec(
     fromFallback?: boolean;
     existingWorktree?: string | null;
     fallbackContextFiles?: string[];
+    trustedConversationId?: string | null;
+    displayPrompt?: string;
     platform?: NodeJS.Platform;
   } = {},
 ): PreparedRun {
@@ -1076,49 +1120,12 @@ export function prepareExec(
     harness.type === "pi" ? canonicalPiModel(target.model) : target.model;
 
   const requestedEffort = optionString(args, "reasoning_effort");
-  const usesAdvisorRoleDefault =
-    roleArg === "advisor" && !explicitHarness && !requestedModel;
-  let effortResult: { effort: string | null; error?: string };
-  if (!requestedEffort && usesAdvisorRoleDefault) {
-    const advisorEffort = config.policy?.advisorDefaultEffort?.trim() || null;
-    effortResult = resolveEffortForTarget(model, profile, advisorEffort);
-    // Policy efforts are global, while a profile may support a narrower set.
-    // Fall back to the profile's own default effort when the policy effort is
-    // not supported by the resolved advisor model.
-    if (effortResult.error) {
-      const profileFallback = resolveEffortForTarget(model, profile, null);
-      if (!profileFallback.error) effortResult = profileFallback;
-    }
-  } else {
-    effortResult = resolveEffortForTarget(model, profile, requestedEffort || null);
-  }
-  if (effortResult.error) throw new Error(effortResult.error);
-  const effort = effortResult.effort;
-
-  // Enforce Advisor proactive effort ceiling & user-gated efforts (H7).
-  const allowUserGatedEffort = args.allow_user_gated_effort === true;
-  if (
-    (role === "advisor" || profile?.role === "advisor") &&
-    effort &&
-    !allowUserGatedEffort
-  ) {
-    const policy = config.policy;
-    const gatedSet = new Set<string>([
-      ...(policy?.advisorUserGatedEfforts ?? []),
-      ...(profile?.userGatedEfforts ?? []),
-    ]);
-    if (gatedSet.has(effort)) {
-      throw new Error(
-        `Advisor reasoning_effort '${effort}' is user-gated by policy (advisorUserGatedEfforts). Only use it when explicitly requested by the user with allow_user_gated_effort: true.`,
-      );
-    }
-    const maxProactive = policy?.advisorMaxProactiveEffort?.trim();
-    if (maxProactive && compareEffort(effort, maxProactive) > 0) {
-      throw new Error(
-        `Advisor reasoning_effort '${effort}' exceeds policy.advisorMaxProactiveEffort ('${maxProactive}'). Lower reasoning_effort or set allow_user_gated_effort: true only when explicitly requested by the user.`,
-      );
-    }
-  }
+  const effort = resolveEffortForTarget(
+    model,
+    profile,
+    requestedEffort,
+    args.allow_user_gated_effort === true,
+  );
 
   const { workdir, explicit: explicitWorkdir } = resolveWorkdir(args);
   const platform = internal.platform ?? process.platform;
@@ -1160,17 +1167,27 @@ export function prepareExec(
       : args.skip_git_repo_check === true;
   let context: { relativePaths: string[]; header: string };
   let prompt: string;
-  if (internal.fromFallback && internal.fallbackContextFiles !== undefined) {
+  let displayPrompt = internal.displayPrompt;
+  if (internal.fromFallback) {
     context = {
-      relativePaths: [...internal.fallbackContextFiles],
+      relativePaths: [...(internal.fallbackContextFiles ?? [])],
       header: "",
     };
     prompt = rawPrompt;
   } else {
     context = resolveContextFiles(workdir, args.context_files);
-    prompt = context.header
-      ? `${context.header}\n\n${rawPrompt}`
-      : rawPrompt;
+    const plan = resolvePlanFile(workdir, args.plan_file, {
+      conversationId: internal.trustedConversationId === undefined
+        ? env.ANTIGRAVITY_CONVERSATION_ID?.trim()
+        : internal.trustedConversationId,
+      env,
+    });
+    if (plan.path) {
+      const root = fs.realpathSync(workdir);
+      const displayPath = isStrictlyInsidePath(root, plan.path) ? path.relative(root, plan.path) : plan.path;
+      displayPrompt = [context.header, `[Attached Plan: ${displayPath}]`, rawPrompt].filter(Boolean).join("\n\n");
+    }
+    prompt = [context.header, plan.header, rawPrompt].filter(Boolean).join("\n\n");
   }
   const existingWorktree = internal.existingWorktree?.trim() || null;
   const configuredMaxRetries = internal.fromFallback
@@ -1210,6 +1227,7 @@ export function prepareExec(
         currentModel: model,
         workdir,
         prompt,
+        displayPrompt,
         contextFiles: context.relativePaths,
       });
   const { promptMode, outputMode } = harnessModes(harness);
@@ -1218,16 +1236,18 @@ export function prepareExec(
   const base = {
     backend: harness.type,
     harness_id: harness.id,
+    profile_id: profile?.id,
     harness_name: harness.displayName,
     model,
     reasoning_effort: effort,
     prompt,
+    displayPrompt,
     label: resolveLabel(args),
     agent_name: resolveRequestedAgentName(args),
-    ...(effectiveRole ? { role: effectiveRole } : {}),
+    ...(effectiveRole ? { role: effectiveRole } as const : {}),
     workdir,
     worktree: existingWorktree,
-    cwd: existingWorktree ?? workdir,
+    cwd: existingWorktree ? worktreeCwd(existingWorktree, workdir) : workdir,
     maxRetries: configuredMaxRetries,
     sandbox,
     originSandbox: resolvedSandbox,
@@ -1826,37 +1846,20 @@ export function prepareResume(
   const { config, hasFile } = resolveConfigContext(env, configInput);
   const explicitHarness = optionString(args, "harness");
   const explicitModel = optionString(args, "model");
+  const recorded = sessionId ? sessions?.get(sessionId) : undefined;
+  const recordedHarness = recorded?.harness_id ?? recorded?.backend;
+  const sameHarness = !explicitHarness || explicitHarness === recordedHarness;
+  const sameModel = !explicitModel || explicitModel === recorded?.model ||
+    (recorded?.backend === "pi" &&
+      canonicalPiModel(explicitModel) === canonicalPiModel(recorded.model));
   let target: ResolvedTarget;
-
-  if (explicitHarness || explicitModel) {
-    target = resolveHarnessTarget(config, explicitHarness, explicitModel, {
-      env,
-      hasFile,
-    });
+  if (recorded && recordedHarness && sameHarness && sameModel) {
+    const harness = requireHarness(config, recordedHarness);
+    const profile = findProfile(config, recorded.model, harness.id, recorded.profile_id)
+      ?? (!recorded.model ? defaultProfileForHarness(config, harness.id) : undefined);
+    target = { harness, model: recorded.model || profile?.model || "", profile };
   } else {
-    const recorded = sessionId ? sessions?.get(sessionId) : undefined;
-    if (recorded) {
-      const harnessId = recorded.harness_id ?? recorded.backend;
-      const harness = requireHarness(config, harnessId);
-      if (!recorded.model) {
-        const profile = defaultProfileForHarness(config, harness.id);
-        target = {
-          harness,
-          model: profile?.model ?? "",
-          profile,
-        };
-      } else {
-        const profile = findProfile(config, recorded.model);
-        target = {
-          harness,
-          model: recorded.model,
-          profile:
-            profile && profile.harness === harness.id ? profile : undefined,
-        };
-      }
-    } else {
-      target = resolveHarnessTarget(config, "", "", { env, hasFile });
-    }
+    target = resolveHarnessTarget(config, explicitHarness, explicitModel, { env, hasFile });
   }
 
   const { harness, profile } = target;
@@ -1866,19 +1869,17 @@ export function prepareResume(
   };
   const model =
     harness.type === "pi" ? canonicalPiModel(target.model) : target.model;
-  const recorded = sessionId ? sessions?.get(sessionId) : undefined;
   const roleArg = optionString(args, "role");
   const isAdvisor =
     roleArg === "advisor" ||
     (!roleArg && (recorded?.role === "advisor" || profile?.role === "advisor"));
   const requestedEffort = optionString(args, "reasoning_effort");
-  const effortResult = resolveEffortForTarget(
+  const effort = resolveEffortForTarget(
     model,
     profile,
     requestedEffort || recorded?.reasoning_effort || null,
+    args.allow_user_gated_effort === true,
   );
-  if (effortResult.error) throw new Error(effortResult.error);
-  const effort = effortResult.effort;
 
   const { workdir, explicit: explicitWorkdir } = resolveWorkdir(args);
   const recordedWorktree = recorded?.worktree ?? null;
@@ -1889,25 +1890,6 @@ export function prepareResume(
       normalizeForPathCompare(path.resolve(recordedWorktree))
       ? null
       : recordedWorktree;
-  const allowUserGatedEffort = args.allow_user_gated_effort === true;
-  if (isAdvisor && effort && !allowUserGatedEffort) {
-    const policy = config.policy;
-    const gatedSet = new Set<string>([
-      ...(policy?.advisorUserGatedEfforts ?? []),
-      ...(profile?.userGatedEfforts ?? []),
-    ]);
-    if (gatedSet.has(effort)) {
-      throw new Error(
-        `Advisor reasoning_effort '${effort}' is user-gated by policy (advisorUserGatedEfforts). Only use it when explicitly requested by the user with allow_user_gated_effort: true.`,
-      );
-    }
-    const maxProactive = policy?.advisorMaxProactiveEffort?.trim();
-    if (maxProactive && compareEffort(effort, maxProactive) > 0) {
-      throw new Error(
-        `Advisor reasoning_effort '${effort}' exceeds policy.advisorMaxProactiveEffort ('${maxProactive}'). Lower reasoning_effort or set allow_user_gated_effort: true only when explicitly requested by the user.`,
-      );
-    }
-  }
   const requestedSandbox = optionString(args, "sandbox");
   const allowWindowsPiWorkspaceWrite =
     harness.type === "pi" &&
@@ -1949,6 +1931,7 @@ export function prepareResume(
   const base = {
     backend: harness.type,
     harness_id: harness.id,
+    profile_id: profile?.id,
     harness_name: harness.displayName,
     model,
     reasoning_effort: effort,

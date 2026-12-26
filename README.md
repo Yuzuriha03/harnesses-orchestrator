@@ -110,14 +110,16 @@ After installation:
 
 | Tool | Purpose |
 | --- | --- |
-| `StartTask` | Launch an async background worker (supports `role: "execution" \| "advisor"`, `harness`, `model`, `reasoning_effort`, `sandbox`, `worktree`, `context_files`) and return `job_id` immediately. |
+| `StartTask` | Launch an async background worker (supports `role: "execution" \| "advisor"`, `harness`, `model`, `reasoning_effort`, `sandbox`, `worktree`, `context_files`, `plan_file`) and return `job_id` immediately. |
+| `StartBatch` | Launch 1–10 parallel workers in a single call with shared defaults (`workdir`, `plan_file`, `conversation_id`), automatic `worktree: true` isolation when writable tasks target the same Git repo, and one unified `wait_command`. |
 | `WaitTasks` | Wait for one or more `job_ids` with configurable `timeout_seconds` and `mode: "all" \| "any"`. |
 | `CheckTasks` | Poll current status (`queued` / `running` / `done` / `error` / `cancelled`), elapsed time, and optional `tail_events` (last N redacted events) to inspect live progress. |
 | `RunTask` | Run a single fast task synchronously while streaming live in Workers Monitor. |
 | `ResumeTask` | Resume a prior session by `session_id` (supports `async: true` for long follow-ups; auto-routes back to the original harness & model). |
 | `SteerTask` | Steer an active, queued, or finished worker: `followup` queues after the current turn; `steer` injects live mid-turn steering when supported (falling back to front-of-queue); `interrupt` aborts the active turn over the native protocol while keeping the warm session alive and resumes immediately; `clear_queue`, `edit_followup`, `remove_followup`, and `replace_queue` manage the waiting follow-up queue. |
 | `CancelTask` | Cancel one or more queued or running worker jobs (terminates process trees, clears queued follow-ups, and frees pool slots immediately). |
-| `ListHarnesses` | Inspect currently enabled harnesses, model profiles, `defaultExecutionProfile` / `defaultAdvisorProfile`, live `policy`, and concurrency limits (credentials/env strictly redacted). |
+| `RewindSession` / `ForkSession` / `DeleteSession` | Rewind a CLI session before a trailing error or turn (`.bak` backup), fork history into a fresh `session_id`, or permanently delete a terminal session across plugin history and native CLI files/SQLite stores (including Codex `sqlite/codex.db`, Claude `history.jsonl`, Copilot `session-store.db`, etc.). |
+| `ListHarnesses` | Inspect currently enabled harnesses, model profiles, `defaultExecutionProfile` / `defaultAdvisorProfile`, live `policy` (including `delegationMode` and `agyOrchestratorMode`), and concurrency limits (credentials/env strictly redacted). |
 | `OpenMonitor` | Open or focus the **Workers Monitor** MCP App side pane (`aux_pane` & `global`). |
 
 ### App-Only Tools (`visibility: ["app"]`, Hidden from Model)
@@ -129,6 +131,7 @@ After installation:
 | `app_cancel_job` | Terminate a running worker's process tree and mark it `cancelled`. |
 | `app_steer_job` | Power the Workers Monitor live Steer composer & editable Follow-up Queue (`followup`, `steer`, `interrupt`, `clear_queue`, `edit_followup`, `remove_followup`, `replace_queue`). |
 | `app_clear_finished` | Remove finished (`done` / `error` / `cancelled`) jobs from the monitor and history. |
+| `app_bulk_delete_sessions` | Bulk-clean finished worker sessions by scope (`all`, `conversation`, `older_than`, `job_ids`), optionally deleting native CLI transcripts and sidebar databases via `DeleteSession`. |
 | `app_get_config` | Load current `UserConfig` and config file path for the Settings tab. |
 | `app_save_config` | Validate, atomically write, and hot-reload `config.json` (updates semaphore `maxWorkers` live). |
 | `app_reset_config` | Reset `config.json` back to built-in defaults. |

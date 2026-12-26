@@ -59,21 +59,24 @@ const repoPluginBinDir = path.resolve(__dirname, '..', 'plugin', 'bin');
 fs.mkdirSync(repoPluginBinDir, { recursive: true });
 fs.copyFileSync(outFile, path.join(repoPluginBinDir, 'server.mjs'));
 
-await esbuild.build({
-  entryPoints: [waitEntry],
-  outfile: waitOutFile,
-  bundle: true,
-  platform: 'node',
-  format: 'esm',
-  target: ['node20'],
-  packages: 'external',
-  banner: {
-    js: '#!/usr/bin/env node',
-  },
-  legalComments: 'none',
-  logLevel: 'info',
-});
-fs.copyFileSync(waitOutFile, path.join(repoPluginBinDir, 'wait.mjs'));
+for (const [entry, output] of [
+  [waitEntry, waitOutFile],
+  [path.join(__dirname, 'src', 'hook-cli.ts'), path.join(outDir, 'hook.mjs')],
+]) {
+  await esbuild.build({
+    entryPoints: [entry],
+    outfile: output,
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: ['node20'],
+    packages: 'external',
+    banner: { js: '#!/usr/bin/env node' },
+    legalComments: 'none',
+    logLevel: 'info',
+  });
+  fs.copyFileSync(output, path.join(repoPluginBinDir, path.basename(output)));
+}
 
 console.log(`Built ${outFile} (${Buffer.byteLength(bundle, 'utf8')} bytes)`);
 console.log(`Built ${waitOutFile} (${fs.statSync(waitOutFile).size} bytes)`);

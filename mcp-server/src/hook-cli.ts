@@ -1,0 +1,244 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
+import {
+  activeDefaultProfile,
+  atomicWriteFileSync,
+  collectHarnessEnvSecrets,
+  getEffectiveModelEfforts,
+  getModelDefaultEffort,
+  loadUserConfig,
+  resolveConfigPath,
+  resolveDataDir,
+  type UserConfig,
+} from "./user-config.ts";
+import { redactTextSecrets } from "./history.ts";
+import { isLostSignal, isPidAlive } from "./live-signals.ts";
+
+type Fields = Record<string, unknown>;
+interface HookInput {
+  conversationId?: string;
+  modelName?: string;
+  cwd?: string;
+  workspacePaths?: string[];
+  artifactDirectoryPath?: string;
+  toolCall?: { name: string; args: Fields };
+  terminationReason?: string;
+  fullyIdle?: boolean;
+  continuationActive?: boolean;
+}
+
+function clean(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function dataDir(env: NodeJS.ProcessEnv) {
+  return clean(env.PLUGIN_DATA) || resolveDataDir(env);
+}
+
+function readObject(file: string): Fields {
+  try {
+    const value = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  } catch {
+    // Missing, stale or partially written signals are harmless.
+  }
+  return {};
+}
+
+function hookConfig(env: NodeJS.ProcessEnv) {
+  const configPath = resolveConfigPath({ ...env, HARNESSES_DATA_DIR: dataDir(env) });
+  return loadUserConfig(env, configPath);
+}
+
+function redact(message: string, env: NodeJS.ProcessEnv, config = hookConfig(env)) {
+  return redactTextSecrets(message, collectHarnessEnvSecrets(config, env));
+}
+
+function inject(message: string, env: NodeJS.ProcessEnv, config?: UserConfig) {
+  const systemMessage = redact(message, env, config);
+  return { injectSteps: [{ systemMessage: { systemMessage } }] };
+}
+
+export function handleSessionStart(input: HookInput, env = process.env) {
+  const config = hookConfig(env);
+  const { policy, defaultSandbox: sandbox } = config;
+  function describeProfile(role: "execution" | "advisor") {
+    const profile = activeDefaultProfile(config, role);
+    if (!profile) return "none";
+    const defaultEffort = getModelDefaultEffort(profile);
+    const efforts = getEffectiveModelEfforts(profile);
+    const choices = efforts.length ? efforts : defaultEffort ? [defaultEffort] : [];
+    const marked = choices.map((entry) => entry === defaultEffort ? entry + "*" : entry);
+    const gated = profile?.userGatedEfforts;
+    return [
+      profile.id,
+      marked.length && `[${marked.join(", ")}]`,
+      gated?.length && `(gated: ${gated.join(", ")})`,
+    ].filter(Boolean).join(" ");
+  }
+  const enabled = Object.values(config.harnesses).filter((h) => h.enabled).map((h) => h.id);
+  const guidance = {
+    hybrid: "Combine native work with delegated tasks under delegationMode.",
+    "external-executor": "Delegate workspace edits via StartTask, StartBatch or ResumeTask, subject to exemptions.",
+    off: "Use the normal delegation policy without AGY-specific routing.",
+  };
+  const light = /orchestrator|hydrogen|helium/i.test(input.modelName ?? "");
+  const root = clean(env.PLUGIN_ROOT) || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  return inject([
+    `harnesses-orchestrator_run (${light ? "AGY Orchestrator / light executor" : "AGY"}): enabled=${enabled.join(", ") || "none"}`,
+    `defaultExecutionProfile=${describeProfile("execution")} defaultAdvisorProfile=${describeProfile("advisor")} defaultSandbox=${sandbox}`,
+    `delegationMode=${policy.delegationMode} agyOrchestratorMode=${policy.agyOrchestratorMode}. ${guidance[policy.agyOrchestratorMode]}`,
+    `advisorReviewMode=${policy.advisorReviewMode} enableParallel=${policy.enableParallel} autoFallback=${policy.autoFallback}`,
+    `Exemptions: skipFrontend=${policy.skipFrontend} skipPureText=${policy.skipPureText} skipTrivial=${policy.skipTrivial}`,
+    `wait_script=${path.join(root, "bin", "wait.mjs")} live_dir=${path.join(dataDir(env), "live")}`,
+    clean(policy.customNotes),
+  ].filter(Boolean).join("\n"), env, config);
+}
+
+const dispatchTools = new Set(["StartTask", "ResumeTask", "RunTask", "StartBatch"]);
+const writeTools = new Set(["edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content"]);
+
+function tiny(value: unknown) {
+  return typeof value === "string" && value.length <= 300 && value.split(/\r\n?|\n/).length <= 5;
+}
+
+// Resolve new files against the deepest existing directory, including junctions.
+function canonicalPath(value: string): string {
+  let ancestor = path.resolve(value);
+  const suffix: string[] = [];
+  while (!fs.existsSync(ancestor)) {
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) return path.resolve(value);
+    suffix.unshift(path.basename(ancestor));
+    ancestor = parent;
+  }
+  return path.join(fs.realpathSync(ancestor), ...suffix);
+}
+
+function relativeInside(root: string, target: string) {
+  const relative = path.relative(canonicalPath(root), target);
+  return path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep)
+    ? null
+    : relative;
+}
+
+export function handlePreToolUse(input: HookInput, env = process.env) {
+  const { name, args } = input.toolCall ?? {};
+  if (!name || !args || typeof args !== "object" || Array.isArray(args)) return {};
+  const lazy = name === "call_mcp_tool" || name === "CallMcpTool";
+  if (lazy && args.ServerName !== "harnesses-orchestrator_run") return {};
+  const tool = lazy ? clean(args.ToolName) : name.replace(/^mcp_harnesses-orchestrator_run_/, "");
+  const cwd = clean(input.cwd) || clean(input.workspacePaths?.[0]);
+  if (dispatchTools.has(tool)) {
+    const original = lazy ? args.Arguments ?? {} : args;
+    if (typeof original !== "object" || Array.isArray(original)) return {};
+    const patches: Fields = {};
+    for (const [key, value] of [["conversation_id", clean(input.conversationId)], ["workdir", cwd]] as const) {
+      if (tool === "ResumeTask" && key === "workdir") continue;
+      const current = (original as Fields)[key];
+      if (value && (current == null || (typeof current === "string" && !current.trim()))) {
+        patches[key] = value;
+      }
+    }
+    if (!Object.keys(patches).length) return {};
+    return { decision: "allow", overwrite: lazy ? { Arguments: { ...original, ...patches } } : patches };
+  }
+
+  if (!writeTools.has(name)) return {};
+  const target = [args.Path, args.TargetFile, args.file_path, args.path].map(clean).find(Boolean);
+  if (!target) return {};
+  const absolute = canonicalPath(path.resolve(cwd, target));
+  if (input.artifactDirectoryPath && relativeInside(input.artifactDirectoryPath, absolute) !== null) return {};
+  const relative = input.workspacePaths?.filter(clean).map((dir) => relativeInside(dir, absolute))
+    .find((rel) => Boolean(rel));
+  if (!relative) return {};
+  const config = hookConfig(env);
+  const { policy } = config;
+  if (policy.agyOrchestratorMode !== "external-executor" || !Object.values(config.harnesses).some((h) => h.enabled)) return {};
+  const file = path.basename(absolute);
+  if (policy.skipPureText && (/\.(md|markdown|mdx|txt|rst|adoc)$/i.test(file) ||
+      /^(README|LICENSE|CHANGELOG)$/i.test(file))) return {};
+  if (policy.skipFrontend && (/\.(html?|css|scss|sass|less|svg|vue|svelte|jsx|tsx)$/i.test(file) ||
+      /(?:^|[\\/])(web|frontend|ui|styles|public|i18n)[\\/]/i.test(relative))) return {};
+  if (policy.skipTrivial && name === "edit_file") {
+    const edits = Array.isArray(args.Edits) ? args.Edits : [args];
+    if (edits.length === 1 && tiny(edits[0]?.Target) && tiny(edits[0]?.Replacement)) return {};
+  }
+  return {
+    decision: "deny",
+    reason: redact(`AGY Orchestrator is in External Executor mode: delegate edits to ${relative} via harnesses-orchestrator_run (StartTask / StartBatch / ResumeTask) instead of editing directly. Switch AGY Orchestrator mode to Hybrid or Off in Workers Monitor -> Settings to allow direct edits.`, env, config),
+  };
+}
+
+function liveJobs(dir: string, id: string) {
+  const jobs: Fields[] = [];
+  try {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || entry.name.startsWith(".") || !entry.name.endsWith(".json")) continue;
+      const job = readObject(path.join(dir, entry.name));
+      if (job.conversation_id === id && /^[\w-]{1,64}$/.test(clean(job.job_id))) jobs.push(job);
+    }
+  } catch {
+    // No live directory before the first worker starts.
+  }
+  return jobs;
+}
+
+export function handlePreInvocation(input: HookInput, env = process.env) {
+  const id = clean(input.conversationId);
+  if (!id) return {};
+  const dir = path.join(dataDir(env), "live");
+  const hash = createHash("sha256").update(id).digest("hex");
+  const stateDir = input.artifactDirectoryPath ? path.join(input.artifactDirectoryPath, "scratch") : dir;
+  const statePath = path.join(stateDir, `.hook-state-${hash}.json`);
+  const previous = readObject(statePath);
+  const seen = new Set(previous.conversationId === id && Array.isArray(previous.seen) ? previous.seen : []);
+  const current: string[] = [];
+  const notices: string[] = [];
+  for (const job of liveJobs(dir, id)) {
+    const status = isLostSignal(job.status, job.server_pid) ? "lost" : clean(job.status);
+    if (!["error", "lost", "done"].includes(status)) continue;
+    const key = `${job.job_id}: ${status}`;
+    current.push(key);
+    if (!seen.has(key)) notices.push(key);
+  }
+  if (!notices.length && current.length === seen.size) return {};
+  const result = notices.length
+    ? inject(`harnesses-orchestrator workers: ${notices.join(", ")}. Use CheckTasks for results.`, env)
+    : {};
+  atomicWriteFileSync(statePath, JSON.stringify({ conversationId: id, seen: current }));
+  return result;
+}
+
+export function handleStop(input: HookInput, env = process.env) {
+  if (input.terminationReason !== "NO_TOOL_CALL" || input.fullyIdle !== true || input.continuationActive === true) return {};
+  const id = clean(input.conversationId);
+  if (!id) return {};
+  const active = liveJobs(path.join(dataDir(env), "live"), id)
+    .filter((job) => (job.status === "running" || job.status === "queued") && isPidAlive(job.server_pid))
+    .map((job) => job.job_id);
+  if (!active.length) return {};
+  return {
+    decision: "continue",
+    reason: redact(`Active harnesses-orchestrator worker(s) [${active.join(", ")}] are still running for this conversation with no background waiter attached. Run the wait.mjs background command (WaitMsBeforeAsync: 500) or WaitTasks before ending the turn.`, env),
+  };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const handlers = new Map<string, (input: HookInput) => object>([
+    ["session-start", handleSessionStart],
+    ["pre-tool-use", handlePreToolUse],
+    ["pre-invocation", handlePreInvocation],
+    ["stop", handleStop],
+  ] as const);
+  try {
+    const input = JSON.parse(fs.readFileSync(0, "utf8"));
+    const handler = handlers.get(process.argv[2] ?? "");
+    const valid = input && typeof input === "object" && !Array.isArray(input);
+    process.stdout.write(JSON.stringify(valid && handler ? handler(input) : {}));
+  } catch {
+    process.stdout.write("{}");
+  }
+}

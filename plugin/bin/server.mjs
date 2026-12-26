@@ -17,7 +17,7 @@ var SUPPORTED_PROTOCOL_VERSIONS = [
 var PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
 var SERVER_INFO = {
   name: "harnesses-orchestrator",
-  version: "1.0.0"
+  version: "1.0.1"
 };
 var MONITOR_URI = "ui://harnesses-orchestrator/monitor.html";
 var MONITOR_MIME = "text/html;profile=mcp-app";
@@ -313,15 +313,6 @@ var VALID_REASONING_EFFORTS = [
   "ultra",
   "persistent"
 ];
-function effortRank(effort) {
-  return VALID_REASONING_EFFORTS.indexOf(effort);
-}
-function compareEffort(a, b) {
-  const rankA = effortRank(a);
-  const rankB = effortRank(b);
-  if (rankA === -1 || rankB === -1) return 0;
-  return rankA - rankB;
-}
 var PI_MODEL_ALIASES = {};
 var MODEL_SUPPORTED_EFFORTS = {};
 var MODEL_DEFAULT_EFFORT = {};
@@ -393,23 +384,23 @@ var WORKER_EXEC_SCHEMA = {
     role: {
       type: "string",
       enum: ["execution", "advisor"],
-      description: "Optional dispatch role. 'execution' (or omitted) resolves defaultExecutionProfile; 'advisor' resolves defaultAdvisorProfile and defaults reasoning_effort to policy.advisorDefaultEffort. Explicit model/harness overrides win."
+      description: "Optional dispatch role. 'execution' (or omitted) selects defaultExecutionProfile and 'advisor' selects defaultAdvisorProfile. Explicit model/harness overrides win. Both roles use the selected model's defaultEffort and effort restrictions."
     },
     reasoning_effort: {
       type: "string",
       enum: EFFORT_ENUM,
-      description: "Optional reasoning depth within the target model's supportedEfforts (for example low, medium, high, xhigh, max, ultra, or persistent). Call ListHarnesses to inspect each configured model's supported and user-gated efforts."
+      description: "Choose from the model's allowedEfforts. Defaults to its defaultEffort. See ListHarnesses for allowedEfforts and userGatedEfforts."
     },
     allow_user_gated_effort: {
       type: "boolean",
       default: false,
-      description: "Set to true ONLY when the user explicitly requested an advisor reasoning_effort listed in policy.advisorUserGatedEfforts or above policy.advisorMaxProactiveEffort."
+      description: "Set to true ONLY when the user explicitly requested an effort in the model's userGatedEfforts. The model's allowedEfforts still apply."
     },
     sandbox: {
       type: "string",
       enum: SANDBOX_ENUM,
       default: "workspace-write",
-      description: "Sandbox policy. Codex, DeepSeek Harness (dsh), Claude, Gemini, OpenCode, Cursor, Qwen, Droid, and universal ACP harnesses support all three modes (ACP enforces permissions per tool request). Pi CLI restricts 'read-only' to tools read,grep,find,ls, and by default rejects an explicit or per-profile 'workspace-write' while using 'read-only' for an inherited 'workspace-write' default. On Windows (win32), enabling mapWorkspaceWriteToFullAccess on the Pi harness maps non-advisor execution 'workspace-write' to 'danger-full-access' (never escalated on fallback into Pi); on other platforms Pi still rejects explicit/per-profile 'workspace-write' and downgrades inherited defaults to 'read-only'. Copilot, Kimi, Amp, and Goose headless modes require 'danger-full-access'. Execution defaults to 'workspace-write' and Advisor defaults to 'read-only'. Full access can also be requested explicitly or set via per-profile or top-level defaultSandbox."
+      description: "Execution defaults to workspace-write, advisors to read-only. Pi read-only uses read,grep,find,ls. Pi workspace-write requires Windows mapWorkspaceWriteToFullAccess and never escalates on fallback into Pi."
     },
     worktree: {
       type: "boolean",
@@ -419,6 +410,10 @@ var WORKER_EXEC_SCHEMA = {
       type: "boolean",
       default: true,
       description: "Allow Codex to run outside a Git repository. Defaults to true."
+    },
+    plan_file: {
+      type: "string",
+      description: "Attach up to 24 KiB of a UTF-8 plan from workdir or this conversation's AGY brain directory."
     },
     context_files: {
       type: "array",
@@ -436,6 +431,7 @@ var WORKER_EXEC_SCHEMA = {
   },
   required: ["prompt"]
 };
+var { conversation_id, conversation_title, ...batchTaskProperties } = WORKER_EXEC_SCHEMA.properties;
 var WORKER_STEER_SCHEMA = {
   type: "object",
   properties: {
@@ -498,12 +494,12 @@ var WORKER_STEER_SCHEMA = {
     reasoning_effort: {
       type: "string",
       enum: EFFORT_ENUM,
-      description: "Optional reasoning depth override for the steered instruction."
+      description: "Override reasoning depth within the model's allowedEfforts."
     },
     allow_user_gated_effort: {
       type: "boolean",
       default: false,
-      description: "Set to true ONLY when the user explicitly requested a user-gated advisor reasoning_effort."
+      description: "Set to true ONLY when the user explicitly requested an effort in the model's userGatedEfforts."
     },
     label: {
       type: "string",
@@ -668,6 +664,37 @@ var TOOL_DEFINITIONS = [
     _meta: WORKER_CARD_META
   },
   {
+    name: "StartBatch",
+    title: "Start background tasks",
+    annotations: {
+      title: "Start background tasks",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true
+    },
+    description: "Start up to 10 workers with shared defaults. Concurrent writers in one Git repository get separate worktrees by default. Returns one wait_command.",
+    inputSchema: {
+      type: "object",
+      required: ["tasks"],
+      properties: {
+        tasks: {
+          type: "array",
+          minItems: 1,
+          maxItems: 10,
+          items: { type: "object", properties: batchTaskProperties, required: ["prompt"] }
+        },
+        workdir: batchTaskProperties.workdir,
+        plan_file: batchTaskProperties.plan_file,
+        conversation_id,
+        conversation_title,
+        auto_worktree: { type: "boolean", default: true },
+        wait_mode: { type: "string", enum: ["all", "any"], default: "all" }
+      }
+    },
+    _meta: WORKER_CARD_META
+  },
+  {
     name: "CheckTasks",
     title: "Check task status",
     annotations: {
@@ -813,12 +840,12 @@ var TOOL_DEFINITIONS = [
         reasoning_effort: {
           type: "string",
           enum: EFFORT_ENUM,
-          description: "Optional reasoning depth override."
+          description: "Override the recorded effort or defaultEffort within the model's allowedEfforts."
         },
         allow_user_gated_effort: {
           type: "boolean",
           default: false,
-          description: "Set to true ONLY when the user explicitly requested a user-gated advisor reasoning_effort."
+          description: "Set to true ONLY when the user explicitly requested an effort in the model's userGatedEfforts."
         },
         async: {
           type: "boolean",
@@ -904,7 +931,7 @@ var TOOL_DEFINITIONS = [
       idempotentHint: true,
       openWorldHint: false
     },
-    description: "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supported/default/user-gated efforts), active default/fallback profiles, maxWorkers, and dispatch policy (delegationMode 'on-demand' | 'prefer-workers' | 'strict-workers', runtime-enforced enableParallel & advisor effort limits, autoFallback (default false; when false failed primary workers return fallback_candidate metadata to the Orchestrator instead of silently switching models), plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
+    description: "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supportedEfforts, allowedEfforts, defaultEffort, userGatedEfforts), active default/fallback profiles, maxWorkers, and dispatch policy (delegationMode 'on-demand' | 'prefer-workers' | 'strict-workers', runtime-enforced enableParallel, autoFallback (default false; when false failed primary workers return fallback_candidate metadata to the Orchestrator instead of silently switching models), plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
     inputSchema: {
       type: "object",
       properties: {}
@@ -1050,6 +1077,55 @@ var TOOL_DEFINITIONS = [
     },
     description: "App-only tool: permanently delete a native CLI session's native files/database rows and its plugin jobs, history.json entries, live signals, and cached session routing.",
     inputSchema: DELETE_SESSION_SCHEMA,
+    _meta: APP_ONLY_META
+  },
+  {
+    name: "app_bulk_delete_sessions",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false
+    },
+    description: "App-only tool: bulk delete terminal sessions/jobs (optionally native CLI session files and database rows) by scope, protecting any session with active jobs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: {
+          type: "string",
+          enum: ["all", "conversation", "older_than", "job_ids"],
+          default: "all",
+          description: "Selection scope for bulk deletion (default 'all')."
+        },
+        conversation_id: {
+          type: "string",
+          description: "Conversation id for scope='conversation'."
+        },
+        workdir: {
+          type: "string",
+          description: "Workspace directory for scope='conversation' groups without conversation_id."
+        },
+        unlinked: {
+          type: "boolean",
+          description: "When true for scope='conversation', match jobs with neither conversation_id nor workdir."
+        },
+        older_than_days: {
+          type: "integer",
+          minimum: 1,
+          description: "For scope='older_than', select sessions whose latest activity is at least this many days old."
+        },
+        job_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Explicit tracked job ids for scope='job_ids'."
+        },
+        delete_cli_files: {
+          type: "boolean",
+          default: true,
+          description: "Also delete native CLI on-disk files/database rows (default true)."
+        }
+      }
+    },
     _meta: APP_ONLY_META
   },
   {
@@ -1332,6 +1408,16 @@ function validateToolArguments(name, rawArgs) {
       if (isRequired && value.length === 0) {
         throw new Error(`'${key}' must be a non-empty array.`);
       }
+      if (prop.maxItems !== void 0 && value.length > prop.maxItems) {
+        throw new Error(`'${key}' accepts at most ${prop.maxItems} items.`);
+      }
+      if (name === "StartBatch" && key === "tasks") {
+        for (const [index, task] of value.entries()) {
+          if (!task || typeof task !== "object" || Array.isArray(task) || typeof task.prompt !== "string" || !task.prompt.trim()) {
+            throw new Error(`tasks[${index}] must be an object with a non-empty prompt.`);
+          }
+        }
+      }
       if (prop.items?.type === "string") {
         for (const item of value) {
           if (typeof item !== "string" || !item.trim() && name !== "CancelTask" && key !== "context_files") {
@@ -1464,6 +1550,7 @@ var SessionStore = class {
     if (record.harness_id && record.harness_id !== record.backend) {
       stored.harness_id = record.harness_id;
     }
+    if (record.profile_id) stored.profile_id = record.profile_id;
     if (record.reasoning_effort?.trim()) {
       stored.reasoning_effort = record.reasoning_effort.trim();
     }
@@ -4426,11 +4513,11 @@ function buildDshArgs(options) {
   args.push("-");
   return args;
 }
-function resolveDshWorktreeAddDir(worktreeCwd) {
+function resolveDshWorktreeAddDir(worktreeCwd2) {
   try {
     const result = spawnSync2(
       "git",
-      ["-C", worktreeCwd, "rev-parse", "--git-common-dir"],
+      ["-C", worktreeCwd2, "rev-parse", "--git-common-dir"],
       {
         encoding: "utf8",
         timeout: 1e4,
@@ -4440,7 +4527,7 @@ function resolveDshWorktreeAddDir(worktreeCwd) {
     if (result.error || result.status !== 0) return null;
     const raw = (result.stdout || "").trim();
     if (!raw) return null;
-    const resolved = path5.resolve(worktreeCwd, raw);
+    const resolved = path5.resolve(worktreeCwd2, raw);
     return resolved || null;
   } catch {
     return null;
@@ -14282,7 +14369,7 @@ var SAFE_GIT_CONFIG_ARGS = [
   "-c",
   "core.hooksPath="
 ];
-function createTempWorktree(baseDir) {
+function findGitRoot(baseDir) {
   const top = spawnSync4(
     "git",
     [...SAFE_GIT_CONFIG_ARGS, "-C", baseDir, "rev-parse", "--show-toplevel"],
@@ -14293,9 +14380,28 @@ function createTempWorktree(baseDir) {
     }
   );
   const repoRoot = (top.stdout || "").trim();
-  if (top.error || top.status !== 0 || !repoRoot) {
-    throw new Error(`worktree=true requires a Git repository (cwd: ${baseDir}).`);
+  if (top.error || top.status !== 0 || !repoRoot) return null;
+  return fs10.realpathSync(repoRoot);
+}
+function worktreeCwd(worktree, workdir, root) {
+  if (!workdir) return worktree;
+  try {
+    const source = fs10.realpathSync(workdir);
+    const repo = root ?? findGitRoot(source);
+    if (!repo) return worktree;
+    const relative = path12.relative(repo, source);
+    if (!relative || path12.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path12.sep)) {
+      return worktree;
+    }
+    const dest = path12.join(worktree, relative);
+    if (fs10.statSync(dest).isDirectory() && isStrictlyInsideDir(worktree, dest)) return dest;
+  } catch {
   }
+  return worktree;
+}
+function createTempWorkspace(baseDir) {
+  const repoRoot = findGitRoot(baseDir);
+  if (!repoRoot) throw new Error(`worktree=true requires a Git repository (cwd: ${baseDir}).`);
   const repoName = path12.basename(path12.resolve(repoRoot)) || "repo";
   const shortId = randomBytes(4).toString("hex");
   const worktreeRoot = path12.join(os6.tmpdir(), "harnesses-worktrees");
@@ -14327,11 +14433,35 @@ function createTempWorktree(baseDir) {
     const detail = (added.stderr || "").trim() || (added.stdout || "").trim() || (added.error ? added.error.message : "");
     throw new Error(`git worktree add failed: ${detail}`);
   }
-  return worktreeDir;
+  return { worktree: worktreeDir, cwd: worktreeCwd(worktreeDir, baseDir, repoRoot) };
 }
 function normalizePath(value) {
-  const resolved = path12.resolve(value);
+  let resolved = path12.resolve(value);
+  try {
+    resolved = fs10.realpathSync(resolved);
+  } catch {
+  }
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+function normalizeWorktreePath(value) {
+  if (!value || !value.trim()) return "";
+  let resolved = path12.resolve(value);
+  try {
+    resolved = fs10.realpathSync(resolved);
+  } catch {
+  }
+  let out = resolved.replace(/\\/g, "/");
+  while (out.length > 1 && out.endsWith("/") && !/^[A-Za-z]:\/$/.test(out)) {
+    out = out.slice(0, -1);
+  }
+  return process.platform === "win32" ? out.toLowerCase() : out;
+}
+function isStrictlyInsideDir(parentDir, childPath) {
+  const parent = normalizePath(parentDir);
+  const child = normalizePath(childPath);
+  if (child === parent) return false;
+  const prefix = parent.endsWith(path12.sep) ? parent : `${parent}${path12.sep}`;
+  return child.startsWith(prefix);
 }
 function isInsideTempWorktreeRoot(candidate) {
   const root = path12.join(os6.tmpdir(), "harnesses-worktrees");
@@ -14358,8 +14488,34 @@ function isWorktreeDirty(worktreePath, mainWorkdir) {
   );
   if (status.error || status.status !== 0) return true;
   if ((status.stdout || "").trim().length > 0) return true;
-  let mainRoot = mainWorkdir ? path12.resolve(mainWorkdir) : null;
-  if (!mainRoot) {
+  const commonDirRes = spawnSync4(
+    "git",
+    [...SAFE_GIT_CONFIG_ARGS, "-C", resolved, "rev-parse", "--git-common-dir"],
+    { encoding: "utf8", timeout: 1e4, windowsHide: true }
+  );
+  if (commonDirRes.error || commonDirRes.status !== 0) return true;
+  const commonDirRaw = (commonDirRes.stdout || "").trim();
+  if (!commonDirRaw) return true;
+  const commonDir = path12.resolve(resolved, commonDirRaw);
+  const isSameRepoMainRoot = (candidate) => {
+    if (!candidate || !candidate.trim()) return false;
+    const cRoot = path12.resolve(candidate);
+    if (normalizePath(cRoot) === normalizePath(resolved)) return false;
+    if (isStrictlyInsideDir(resolved, cRoot)) return false;
+    if (!fs10.existsSync(cRoot)) return false;
+    const cd = spawnSync4(
+      "git",
+      [...SAFE_GIT_CONFIG_ARGS, "-C", cRoot, "rev-parse", "--git-common-dir"],
+      { encoding: "utf8", timeout: 1e4, windowsHide: true }
+    );
+    if (cd.error || cd.status !== 0) return false;
+    const cdPath = path12.resolve(cRoot, (cd.stdout || "").trim());
+    return normalizePath(cdPath) === normalizePath(commonDir);
+  };
+  let mainRoot = null;
+  if (isSameRepoMainRoot(mainWorkdir)) {
+    mainRoot = path12.resolve(mainWorkdir);
+  } else {
     const listRes = spawnSync4(
       "git",
       [...SAFE_GIT_CONFIG_ARGS, "-C", resolved, "worktree", "list", "--porcelain"],
@@ -14368,42 +14524,51 @@ function isWorktreeDirty(worktreePath, mainWorkdir) {
     if (!listRes.error && listRes.status === 0) {
       for (const line of (listRes.stdout || "").split(/\r?\n/)) {
         if (line.startsWith("worktree ")) {
-          mainRoot = line.slice("worktree ".length).trim() || null;
-          break;
+          const p = line.slice("worktree ".length).trim();
+          if (isSameRepoMainRoot(p)) {
+            mainRoot = p;
+            break;
+          }
         }
       }
     }
-  }
-  if (mainRoot && normalizePath(mainRoot) !== normalizePath(resolved)) {
-    const mainHead = spawnSync4(
-      "git",
-      [...SAFE_GIT_CONFIG_ARGS, "-C", mainRoot, "rev-parse", "HEAD"],
-      { encoding: "utf8", timeout: 1e4, windowsHide: true }
-    );
-    const wtHead = spawnSync4(
-      "git",
-      [...SAFE_GIT_CONFIG_ARGS, "-C", resolved, "rev-parse", "HEAD"],
-      { encoding: "utf8", timeout: 1e4, windowsHide: true }
-    );
-    const mainSha = (mainHead.stdout || "").trim();
-    const wtSha = (wtHead.stdout || "").trim();
-    if (!mainHead.error && mainHead.status === 0 && !wtHead.error && wtHead.status === 0 && mainSha && wtSha && mainSha !== wtSha) {
-      const ahead = spawnSync4(
-        "git",
-        [
-          ...SAFE_GIT_CONFIG_ARGS,
-          "-C",
-          resolved,
-          "rev-list",
-          "--count",
-          `${mainSha}..${wtSha}`
-        ],
-        { encoding: "utf8", timeout: 1e4, windowsHide: true }
-      );
-      if (ahead.error || ahead.status !== 0) return true;
-      const count = Number((ahead.stdout || "").trim());
-      if (!Number.isFinite(count) || count > 0) return true;
+    if (!mainRoot && path12.basename(commonDir) === ".git") {
+      const candidate = path12.dirname(commonDir);
+      if (isSameRepoMainRoot(candidate)) mainRoot = candidate;
     }
+  }
+  if (!mainRoot) return true;
+  const mainHead = spawnSync4(
+    "git",
+    [...SAFE_GIT_CONFIG_ARGS, "-C", mainRoot, "rev-parse", "HEAD"],
+    { encoding: "utf8", timeout: 1e4, windowsHide: true }
+  );
+  const wtHead = spawnSync4(
+    "git",
+    [...SAFE_GIT_CONFIG_ARGS, "-C", resolved, "rev-parse", "HEAD"],
+    { encoding: "utf8", timeout: 1e4, windowsHide: true }
+  );
+  const mainSha = (mainHead.stdout || "").trim();
+  const wtSha = (wtHead.stdout || "").trim();
+  if (mainHead.error || mainHead.status !== 0 || !mainSha || wtHead.error || wtHead.status !== 0 || !wtSha) {
+    return true;
+  }
+  if (mainSha !== wtSha) {
+    const ahead = spawnSync4(
+      "git",
+      [
+        ...SAFE_GIT_CONFIG_ARGS,
+        "-C",
+        resolved,
+        "rev-list",
+        "--count",
+        `${mainSha}..${wtSha}`
+      ],
+      { encoding: "utf8", timeout: 1e4, windowsHide: true }
+    );
+    if (ahead.error || ahead.status !== 0) return true;
+    const count = Number((ahead.stdout || "").trim());
+    if (!Number.isFinite(count) || count > 0) return true;
   }
   return false;
 }
@@ -14466,6 +14631,11 @@ import fs11 from "node:fs";
 import os7 from "node:os";
 import path13 from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+var AGY_ORCHESTRATOR_MODES = [
+  "hybrid",
+  "external-executor",
+  "off"
+];
 var DELEGATION_MODES = [
   "on-demand",
   "prefer-workers",
@@ -14473,10 +14643,8 @@ var DELEGATION_MODES = [
 ];
 var DEFAULT_DISPATCH_POLICY = {
   delegationMode: "on-demand",
+  agyOrchestratorMode: "hybrid",
   advisorReviewMode: "selective",
-  advisorDefaultEffort: "medium",
-  advisorMaxProactiveEffort: "xhigh",
-  advisorUserGatedEfforts: ["max", "ultra", "persistent"],
   executionMaxRetries: 1,
   advisorMaxRetries: 1,
   autoFallback: false,
@@ -14488,12 +14656,8 @@ var DEFAULT_DISPATCH_POLICY = {
 function defaultDispatchPolicy() {
   return {
     delegationMode: DEFAULT_DISPATCH_POLICY.delegationMode,
+    agyOrchestratorMode: DEFAULT_DISPATCH_POLICY.agyOrchestratorMode,
     advisorReviewMode: DEFAULT_DISPATCH_POLICY.advisorReviewMode,
-    advisorDefaultEffort: DEFAULT_DISPATCH_POLICY.advisorDefaultEffort,
-    advisorMaxProactiveEffort: DEFAULT_DISPATCH_POLICY.advisorMaxProactiveEffort,
-    advisorUserGatedEfforts: [
-      ...DEFAULT_DISPATCH_POLICY.advisorUserGatedEfforts
-    ],
     executionMaxRetries: DEFAULT_DISPATCH_POLICY.executionMaxRetries,
     advisorMaxRetries: DEFAULT_DISPATCH_POLICY.advisorMaxRetries,
     autoFallback: DEFAULT_DISPATCH_POLICY.autoFallback,
@@ -14502,6 +14666,12 @@ function defaultDispatchPolicy() {
     skipTrivial: DEFAULT_DISPATCH_POLICY.skipTrivial,
     enableParallel: DEFAULT_DISPATCH_POLICY.enableParallel
   };
+}
+function getEffectiveModelEfforts(profile) {
+  return profile?.allowedEfforts?.length ? profile.allowedEfforts : profile?.supportedEfforts ?? [];
+}
+function getModelDefaultEffort(profile) {
+  return profile?.allowedEfforts?.length === 1 ? profile.allowedEfforts[0] : profile?.defaultEffort;
 }
 var MASKED_ENV_VALUE = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
 var HARNESS_TYPES = [
@@ -14787,6 +14957,9 @@ function cloneModel(model) {
   if (model.supportedEfforts !== void 0) {
     copy.supportedEfforts = [...model.supportedEfforts];
   }
+  if (model.allowedEfforts !== void 0) {
+    copy.allowedEfforts = [...model.allowedEfforts];
+  }
   if (model.defaultEffort !== void 0) copy.defaultEffort = model.defaultEffort;
   if (model.userGatedEfforts !== void 0) {
     copy.userGatedEfforts = [...model.userGatedEfforts];
@@ -14800,10 +14973,8 @@ function cloneModel(model) {
 function cloneDispatchPolicy(policy) {
   const copy = {
     delegationMode: policy.delegationMode,
+    agyOrchestratorMode: policy.agyOrchestratorMode ?? "hybrid",
     advisorReviewMode: policy.advisorReviewMode,
-    advisorDefaultEffort: policy.advisorDefaultEffort,
-    advisorMaxProactiveEffort: policy.advisorMaxProactiveEffort,
-    advisorUserGatedEfforts: [...policy.advisorUserGatedEfforts],
     executionMaxRetries: policy.executionMaxRetries,
     advisorMaxRetries: policy.advisorMaxRetries,
     autoFallback: policy.autoFallback,
@@ -14982,7 +15153,9 @@ function validateDispatchPolicy(raw, pathLabel) {
     record,
     [
       "delegationMode",
+      "agyOrchestratorMode",
       "advisorReviewMode",
+      // Legacy Advisor effort settings are accepted and discarded.
       "advisorDefaultEffort",
       "advisorMaxProactiveEffort",
       "advisorUserGatedEfforts",
@@ -15006,6 +15179,13 @@ function validateDispatchPolicy(raw, pathLabel) {
     }
     policy.delegationMode = record.delegationMode;
   }
+  if (record.agyOrchestratorMode !== void 0) {
+    const mode = record.agyOrchestratorMode;
+    if (!AGY_ORCHESTRATOR_MODES.includes(mode)) {
+      schemaError(`${pathLabel}.agyOrchestratorMode`, `expected one of: ${AGY_ORCHESTRATOR_MODES.join(", ")}.`);
+    }
+    policy.agyOrchestratorMode = mode;
+  }
   if (record.advisorReviewMode !== void 0) {
     const mode = record.advisorReviewMode;
     if (mode !== "off" && mode !== "selective" && mode !== "always") {
@@ -15015,36 +15195,6 @@ function validateDispatchPolicy(raw, pathLabel) {
       );
     }
     policy.advisorReviewMode = mode;
-  }
-  if (record.advisorDefaultEffort !== void 0) {
-    policy.advisorDefaultEffort = validateEffortString(
-      record.advisorDefaultEffort,
-      `${pathLabel}.advisorDefaultEffort`
-    );
-  }
-  if (record.advisorMaxProactiveEffort !== void 0) {
-    policy.advisorMaxProactiveEffort = validateEffortString(
-      record.advisorMaxProactiveEffort,
-      `${pathLabel}.advisorMaxProactiveEffort`
-    );
-  }
-  if (record.advisorUserGatedEfforts !== void 0) {
-    if (!Array.isArray(record.advisorUserGatedEfforts)) {
-      schemaError(
-        `${pathLabel}.advisorUserGatedEfforts`,
-        "expected an array of strings."
-      );
-    }
-    const gated = [];
-    for (let i = 0; i < record.advisorUserGatedEfforts.length; i += 1) {
-      gated.push(
-        validateEffortString(
-          record.advisorUserGatedEfforts[i],
-          `${pathLabel}.advisorUserGatedEfforts[${i}]`
-        )
-      );
-    }
-    policy.advisorUserGatedEfforts = gated;
   }
   const retryField = (key) => {
     const value = record[key];
@@ -15234,7 +15384,11 @@ function validateHarnessConfig(raw, key, pathLabel) {
   }
   return harness;
 }
-function validateModelProfile(raw, index, pathLabel, harnessIds) {
+var diskLoadOptions = {
+  lenientUiLocale: true,
+  migrateLegacyEffortOverlap: true
+};
+function validateModelProfile(raw, index, pathLabel, options, harnessIds) {
   const record = assertObject(raw, pathLabel);
   rejectUnknownKeys(
     record,
@@ -15246,6 +15400,7 @@ function validateModelProfile(raw, index, pathLabel, harnessIds) {
       "aliases",
       "role",
       "supportedEfforts",
+      "allowedEfforts",
       "defaultEffort",
       "userGatedEfforts",
       "defaultSandbox",
@@ -15274,64 +15429,44 @@ function validateModelProfile(raw, index, pathLabel, harnessIds) {
   const profile = { id, label, harness, model, role };
   const aliases = optionalStringArray(record, "aliases", pathLabel);
   if (aliases !== void 0) profile.aliases = aliases;
-  const validateEffort = (value, label2) => {
-    if (typeof value !== "string" || !value.trim()) {
-      schemaError(label2, "expected a non-empty string.");
-    }
-    if (!VALID_REASONING_EFFORTS.includes(value)) {
-      schemaError(
-        label2,
-        `expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`
-      );
-    }
-    return value;
-  };
-  if (record.supportedEfforts !== void 0) {
-    if (!Array.isArray(record.supportedEfforts)) {
-      schemaError(`${pathLabel}.supportedEfforts`, "expected an array of strings.");
-    }
-    const efforts = [];
-    for (let i = 0; i < record.supportedEfforts.length; i += 1) {
-      efforts.push(
-        validateEffort(
-          record.supportedEfforts[i],
-          `${pathLabel}.supportedEfforts[${i}]`
-        )
-      );
-    }
-    profile.supportedEfforts = efforts;
+  function effortList(key) {
+    const value = record[key];
+    if (value === void 0) return void 0;
+    const label2 = `${pathLabel}.${key}`;
+    if (!Array.isArray(value)) schemaError(label2, "expected an array of strings.");
+    return value.map((entry, i) => validateEffortString(entry, `${label2}[${i}]`));
   }
+  const supported = effortList("supportedEfforts");
+  if (supported) profile.supportedEfforts = [...new Set(supported)];
+  const allowed = effortList("allowedEfforts");
+  if (allowed?.length) {
+    if (supported?.length && allowed.some((entry) => !supported.includes(entry))) {
+      schemaError(`${pathLabel}.allowedEfforts`, "must be included in supportedEfforts.");
+    }
+    profile.allowedEfforts = [...new Set(allowed)];
+  }
+  const effectiveEfforts = getEffectiveModelEfforts(profile);
+  const source = profile.allowedEfforts ? "allowedEfforts" : "supportedEfforts";
   if (record.defaultEffort !== void 0) {
-    profile.defaultEffort = validateEffort(
-      record.defaultEffort,
-      `${pathLabel}.defaultEffort`
-    );
-    if (profile.supportedEfforts && profile.supportedEfforts.length > 0 && !profile.supportedEfforts.includes(profile.defaultEffort)) {
-      schemaError(
-        `${pathLabel}.defaultEffort`,
-        `must be included in supportedEfforts.`
-      );
+    profile.defaultEffort = validateEffortString(record.defaultEffort, `${pathLabel}.defaultEffort`);
+    if (effectiveEfforts.length && !effectiveEfforts.includes(profile.defaultEffort)) {
+      schemaError(`${pathLabel}.defaultEffort`, `must be included in ${source}.`);
     }
   }
-  if (record.userGatedEfforts !== void 0) {
-    if (!Array.isArray(record.userGatedEfforts)) {
-      schemaError(`${pathLabel}.userGatedEfforts`, "expected an array of strings.");
+  const gated = effortList("userGatedEfforts");
+  if (gated) {
+    if (effectiveEfforts.length && gated.some((entry) => !effectiveEfforts.includes(entry))) {
+      schemaError(`${pathLabel}.userGatedEfforts`, `must be included in ${source}.`);
     }
-    const gated = [];
-    for (let i = 0; i < record.userGatedEfforts.length; i += 1) {
-      const effort = validateEffort(
-        record.userGatedEfforts[i],
-        `${pathLabel}.userGatedEfforts[${i}]`
-      );
-      if (profile.supportedEfforts && profile.supportedEfforts.length > 0 && !profile.supportedEfforts.includes(effort)) {
-        schemaError(
-          `${pathLabel}.userGatedEfforts[${i}]`,
-          "must be included in supportedEfforts."
-        );
+    const defaultEffort = getModelDefaultEffort(profile);
+    const uniqueGates = new Set(gated);
+    if (defaultEffort && uniqueGates.has(defaultEffort)) {
+      if (!options.migrateLegacyEffortOverlap || !profile.defaultEffort) {
+        schemaError(`${pathLabel}.defaultEffort`, "defaultEffort cannot be in userGatedEfforts.");
       }
-      gated.push(effort);
+      uniqueGates.delete(defaultEffort);
     }
-    profile.userGatedEfforts = gated;
+    profile.userGatedEfforts = [...uniqueGates];
   }
   if (record.defaultSandbox !== void 0) {
     const sandbox = requireString(record, "defaultSandbox", pathLabel);
@@ -15351,6 +15486,11 @@ function validateModelProfile(raw, index, pathLabel, harnessIds) {
   }
   void index;
   return profile;
+}
+function activeDefaultProfile(config, role) {
+  const enabled = config.models.filter((profile) => config.harnesses[profile.harness]?.enabled);
+  const id = role === "advisor" ? config.defaultAdvisorProfile : config.defaultExecutionProfile;
+  return enabled.find((profile) => profile.id === id) ?? enabled.find((profile) => profile.role === role || profile.role === "both") ?? enabled.find((profile) => profile.id === config.defaultExecutionProfile) ?? enabled[0];
 }
 function validateUserConfig(value, options = {}) {
   const root = assertObject(value, "$");
@@ -15450,6 +15590,7 @@ function validateUserConfig(value, options = {}) {
       root.models[i],
       i,
       `models[${i}]`,
+      options,
       harnessIds
     );
     if (modelIds.has(profile.id)) {
@@ -15749,9 +15890,7 @@ var ConfigStore = class _ConfigStore {
       this.lastStamp = stampResult.status === "ok" ? stampResult.stamp : null;
       return cloneUserConfig(this.current);
     }
-    const parsed = parseUserConfigJson(snapshot.text, {
-      lenientUiLocale: true
-    });
+    const parsed = parseUserConfigJson(snapshot.text, diskLoadOptions);
     this.current = parsed;
     this.loadedFromFile = true;
     this.lastError = null;
@@ -15802,9 +15941,7 @@ var ConfigStore = class _ConfigStore {
       return false;
     }
     try {
-      const parsed = parseUserConfigJson(snapshot.text, {
-        lenientUiLocale: true
-      });
+      const parsed = parseUserConfigJson(snapshot.text, diskLoadOptions);
       this.current = parsed;
       this.loadedFromFile = true;
       this.lastError = null;
@@ -15910,6 +16047,7 @@ var UNREDACTED_ID_KEYS = /* @__PURE__ */ new Set([
   "session_id",
   "worktree",
   "harness_id",
+  "profile_id",
   "parent_job_id",
   "interrupted_job_id",
   "steered_to_job_id",
@@ -16870,6 +17008,7 @@ var Job = class {
   backend;
   harness_id;
   model;
+  profile_id;
   reasoning_effort;
   workdir;
   order;
@@ -16929,6 +17068,7 @@ var Job = class {
     this.backend = params.backend;
     this.harness_id = params.harness_id ?? params.backend;
     this.model = params.model;
+    this.profile_id = params.profile_id;
     this.reasoning_effort = params.reasoning_effort;
     this.workdir = params.workdir;
     this.worktree = params.worktree;
@@ -17152,6 +17292,7 @@ var Job = class {
       backend: this.backend,
       harness_id: this.harness_id,
       model: this.model,
+      profile_id: this.profile_id,
       reasoning_effort: this.reasoning_effort,
       status: this.status,
       workdir: this.workdir,
@@ -17212,6 +17353,7 @@ var Job = class {
       backend: this.backend,
       harness_id: this.harness_id,
       model: this.model,
+      profile_id: this.profile_id,
       reasoning_effort: this.reasoning_effort,
       status: this.status,
       workdir: this.workdir,
@@ -17433,7 +17575,7 @@ var JobManager = class _JobManager {
       `Provide a non-empty followup_id or a 0-based followup_index for job ${job.job_id}.`
     );
   }
-  editPendingFollowup(job, selector, patch) {
+  editPendingFollowup(job, selector, patch, validate) {
     const idx = this.locatePendingFollowup(job, selector);
     const len = job.pendingFollowups.length;
     if (patch.new_index !== void 0 && patch.new_index !== null) {
@@ -17443,7 +17585,7 @@ var JobManager = class _JobManager {
         );
       }
     }
-    const item = job.pendingFollowups[idx];
+    const item = { ...job.pendingFollowups[idx] };
     if (patch.prompt !== void 0) item.prompt = patch.prompt;
     if (patch.has_reasoning_effort) {
       item.reasoning_effort = patch.reasoning_effort ?? null;
@@ -17458,6 +17600,8 @@ var JobManager = class _JobManager {
     if (patch.allow_user_gated_effort !== void 0) {
       item.allow_user_gated_effort = patch.allow_user_gated_effort;
     }
+    validate?.(item);
+    job.pendingFollowups[idx] = item;
     let finalIndex = idx;
     if (patch.new_index !== void 0 && patch.new_index !== null) {
       job.pendingFollowups.splice(idx, 1);
@@ -17569,6 +17713,7 @@ var JobManager = class _JobManager {
       backend: params.backend,
       harness_id: params.harness_id ?? params.backend,
       model: params.model,
+      profile_id: params.profile_id,
       reasoning_effort: params.reasoning_effort,
       workdir: params.workdir,
       worktree: params.worktree ?? null,
@@ -17589,6 +17734,7 @@ var JobManager = class _JobManager {
           backend: job.backend,
           model: job.model,
           harness_id: job.harness_id,
+          profile_id: job.profile_id,
           reasoning_effort: job.reasoning_effort,
           sandbox: job.originSandbox,
           role: job.role,
@@ -17642,6 +17788,7 @@ var JobManager = class _JobManager {
         backend: snapshot.backend,
         harness_id: snapshot.harness_id ?? snapshot.backend,
         model: snapshot.model,
+        profile_id: snapshot.profile_id,
         reasoning_effort: snapshot.reasoning_effort ?? null,
         workdir: snapshot.workdir ?? null,
         worktree: snapshot.worktree ?? null,
@@ -17677,6 +17824,7 @@ var JobManager = class _JobManager {
           backend: job.backend,
           model: job.model,
           harness_id: job.harness_id,
+          profile_id: job.profile_id,
           reasoning_effort: job.reasoning_effort,
           sandbox: job.originSandbox,
           role: job.role,
@@ -17814,7 +17962,7 @@ var JobManager = class _JobManager {
             if (nextPrep) {
               if (job.worktree) {
                 nextPrep.worktree = job.worktree;
-                nextPrep.cwd = job.worktree;
+                nextPrep.cwd = prep.cwd;
               }
               const fallbackFrom = `${job.harness_id} \xB7 ${job.model}`;
               await this.sessionPool.evict(job.harness_id, job.session_id);
@@ -17831,6 +17979,7 @@ var JobManager = class _JobManager {
               job.backend = nextPrep.backend;
               job.harness_id = nextPrep.harness_id;
               job.model = nextPrep.model;
+              job.profile_id = nextPrep.profile_id;
               job.reasoning_effort = nextPrep.reasoning_effort;
               job.originSandbox = nextPrep.originSandbox ?? nextPrep.sandbox;
               job.effectiveSandbox = nextPrep.sandbox;
@@ -17886,6 +18035,7 @@ var JobManager = class _JobManager {
             backend: job.backend,
             model: job.model,
             harness_id: job.harness_id,
+            profile_id: job.profile_id,
             reasoning_effort: job.reasoning_effort,
             sandbox: job.originSandbox,
             role: job.role,
@@ -18015,17 +18165,38 @@ var JobManager = class _JobManager {
     return { cancelled: true, status: "cancelled" };
   }
   isWorktreeReferencedByAnyJob(worktreePath) {
-    const needle = worktreePath.toLowerCase();
+    const needle = normalizeWorktreePath(worktreePath);
+    if (!needle) return false;
+    const descendantPrefix = needle.endsWith("/") ? needle : `${needle}/`;
     for (const job of this.jobs.values()) {
-      if (job.worktree && job.worktree.toLowerCase() === needle) {
-        return true;
+      for (const candidate of [job.worktree, job.workdir]) {
+        if (!candidate) continue;
+        const norm = normalizeWorktreePath(candidate);
+        if (norm && (norm === needle || norm.startsWith(descendantPrefix))) {
+          return true;
+        }
       }
     }
     return false;
   }
+  cleanupUnreferencedCandidateWorktrees(candidates) {
+    const seen = /* @__PURE__ */ new Map();
+    for (const c of candidates) {
+      const key = normalizeWorktreePath(c.worktree);
+      if (!key || seen.has(key)) continue;
+      seen.set(key, c);
+    }
+    for (const candidate of seen.values()) {
+      const wt = candidate.worktree;
+      if (this.isWorktreeReferencedByAnyJob(wt)) continue;
+      if (isWorktreeDirty(wt, candidate.workdir)) continue;
+      removeTempWorktree(wt);
+    }
+  }
   deleteJobs(jobIds) {
     const removedIds = [];
     const candidateSessionIds = /* @__PURE__ */ new Set();
+    const candidateWorktrees = [];
     for (const rawId of jobIds) {
       if (typeof rawId !== "string" || !rawId) continue;
       const jobId = rawId;
@@ -18036,7 +18207,9 @@ var JobManager = class _JobManager {
       this.jobs.delete(jobId);
       removedIds.push(jobId);
       if (job.session_id) candidateSessionIds.add(job.session_id);
+      if (job.worktree) candidateWorktrees.push({ worktree: job.worktree, workdir: job.workdir });
     }
+    this.cleanupUnreferencedCandidateWorktrees(candidateWorktrees);
     for (const sessionId of candidateSessionIds) {
       let stillReferenced = false;
       for (const job of this.jobs.values()) {
@@ -18068,12 +18241,7 @@ var JobManager = class _JobManager {
         removed += 1;
       }
     }
-    for (const candidate of candidateWorktrees) {
-      const wt = candidate.worktree;
-      if (this.isWorktreeReferencedByAnyJob(wt)) continue;
-      if (isWorktreeDirty(wt, candidate.workdir)) continue;
-      removeTempWorktree(wt);
-    }
+    this.cleanupUnreferencedCandidateWorktrees(candidateWorktrees);
     if (removed > 0) this.persistHistorySoon(removedIds);
     return removed;
   }
@@ -18247,12 +18415,7 @@ var JobManager = class _JobManager {
       }
       this.jobs.delete(job.job_id);
     }
-    for (const candidate of prunedWorktrees) {
-      const wt = candidate.worktree;
-      if (this.isWorktreeReferencedByAnyJob(wt)) continue;
-      if (isWorktreeDirty(wt, candidate.workdir)) continue;
-      removeTempWorktree(wt);
-    }
+    this.cleanupUnreferencedCandidateWorktrees(prunedWorktrees);
     if (this.jobs.size >= this.maxStoredJobs) {
       throw new Error(
         "Job queue is full. Wait for a job to finish before retrying."
@@ -18291,6 +18454,82 @@ function formatContextFileSize(bytes) {
   const mb = kb / 1024;
   if (mb < 1024) return `${mb.toFixed(1)} MB`;
   return `${(mb / 1024).toFixed(1)} GB`;
+}
+var MAX_PLAN_FILE_BYTES = 24576;
+var SENSITIVE_PLAN_NAME = /^\.env|secret|token|credential|password|id_(?:rsa|dsa|ecdsa|ed25519)|(?:^|[._-])(?:auth|private[-_]?key|api[-_]?key|netrc|npmrc|pypirc|pem|key)(?:[._-]|$)/i;
+function planAllowed(target, local, id, env, home) {
+  const roots = ["antigravity", "antigravity-cli", "antigravity-ide"].map(
+    (name) => path15.join(home, ".gemini", name, "brain")
+  );
+  if (env.AGY_BRAIN_DIR?.trim()) roots.push(env.AGY_BRAIN_DIR.trim());
+  let inBrain = false;
+  for (const root of roots) {
+    if (!fs13.existsSync(root)) continue;
+    const brain = fs13.realpathSync(root);
+    if (!isStrictlyInsidePath(brain, target)) continue;
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(id) || id.includes("..") || id === ".") return false;
+    const [owner] = path15.relative(brain, target).split(path15.sep);
+    if (owner !== id || !isStrictlyInsidePath(path15.join(brain, id), target)) return false;
+    inBrain = true;
+  }
+  return local || inBrain;
+}
+function resolvePlanFile(workdir, rawPlanFile, options = {}) {
+  if (rawPlanFile === void 0) return { path: null, header: "" };
+  if (typeof rawPlanFile !== "string") throw new Error("'plan_file' must be a string.");
+  const file = rawPlanFile.trim();
+  if (!file) return { path: null, header: "" };
+  const realWorkdir = fs13.realpathSync(workdir);
+  const candidate = path15.resolve(workdir, file);
+  let target;
+  try {
+    target = fs13.realpathSync(candidate);
+  } catch {
+    throw new Error(`Cannot resolve plan_file: ${file}`);
+  }
+  const local = isStrictlyInsidePath(realWorkdir, target);
+  const env = options.env ?? process.env;
+  const home = options.home ?? getEffectiveHomeDir(env);
+  if (!planAllowed(target, local, options.conversationId ?? "", env, home)) {
+    throw new Error("Refusing plan_file outside workdir and the current conversation's brain directory.");
+  }
+  for (const name of [path15.basename(file), path15.basename(target)]) {
+    if (SENSITIVE_PLAN_NAME.test(name) || !/\.(?:md|markdown|txt|json|ya?ml)$/i.test(name) || /[:\r\n]/.test(name)) {
+      throw new Error("Unsafe or unsupported plan_file name. Use a non-secret text plan.");
+    }
+  }
+  const stat = fs13.statSync(target, { bigint: true });
+  if (!stat.isFile()) throw new Error("'plan_file' must be a regular file.");
+  const fd = fs13.openSync(target, fs13.constants.O_RDONLY | fs13.constants.O_NONBLOCK);
+  try {
+    const opened = fs13.fstatSync(fd, { bigint: true });
+    const current = fs13.realpathSync(candidate);
+    const verified = fs13.statSync(current, { bigint: true });
+    if (current !== target || !opened.isFile() || opened.ino !== stat.ino || opened.dev !== stat.dev || opened.ino !== verified.ino || opened.dev !== verified.dev || !planAllowed(current, local, options.conversationId ?? "", env, home)) {
+      throw new Error("'plan_file' changed while opening.");
+    }
+    const buffer = Buffer.alloc(MAX_PLAN_FILE_BYTES + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const count = fs13.readSync(fd, buffer, size, buffer.length - size, null);
+      if (!count) break;
+      size += count;
+    }
+    const truncated = size > MAX_PLAN_FILE_BYTES;
+    const bytes = buffer.subarray(0, Math.min(size, MAX_PLAN_FILE_BYTES));
+    let content = new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: truncated });
+    if (/[\x00-\x08\x0b\x0e-\x1f]/.test(content)) throw new Error("'plan_file' must be UTF-8 text.");
+    if (truncated) content += `
+[Truncated at ${MAX_PLAN_FILE_BYTES} bytes]`;
+    const displayPath2 = local ? path15.relative(realWorkdir, target) : target;
+    return {
+      path: target,
+      header: `[Attached Plan \u2014 follow this specification faithfully (source: ${displayPath2})]
+${content}`
+    };
+  } finally {
+    fs13.closeSync(fd);
+  }
 }
 function resolveContextFiles(workdir, rawFiles) {
   if (rawFiles === void 0 || rawFiles === null) {
@@ -18437,6 +18676,7 @@ function buildFallbackPrep(params) {
         fromFallback: true,
         existingWorktree: existingWorktree ?? null,
         fallbackContextFiles: contextFiles,
+        displayPrompt: params.displayPrompt,
         platform
       }
     );
@@ -18487,42 +18727,28 @@ function requireHarness(config, harnessId) {
   if (!harness.enabled) throw disabledHarnessError(harness);
   return harness;
 }
-function findProfile(config, raw) {
+function findProfile(config, raw, harnessId, profileId) {
+  const profiles = harnessId ? config.models.filter((entry) => entry.harness === harnessId) : config.models;
+  const recorded = profileId && profiles.find((entry) => entry.id === profileId);
+  if (recorded) return recorded;
   const needle = raw.trim();
   if (!needle) return void 0;
+  const exact = profiles.find((entry) => entry.id === needle);
+  if (exact) return exact;
   const lower = needle.toLowerCase();
-  return config.models.find((profile) => {
-    if (profile.id === needle || profile.id.toLowerCase() === lower) return true;
-    if (profile.model === needle || profile.model.toLowerCase() === lower) {
+  const matches = (value) => value.toLowerCase() === lower;
+  return profiles.find((profile) => {
+    if (matches(profile.id) || matches(profile.model) || profile.aliases?.some(matches)) {
       return true;
     }
-    if (profile.aliases) {
-      for (const alias of profile.aliases) {
-        if (alias === needle || alias.toLowerCase() === lower) return true;
-      }
-    }
-    return false;
+    return config.harnesses[profile.harness]?.type === "pi" && canonicalPiModel(profile.model).toLowerCase() === canonicalPiModel(lower);
   });
 }
 function defaultProfileForHarness(config, harnessId) {
   return config.models.find((profile) => profile.harness === harnessId);
 }
 function resolveDefaultProfileTarget(config, role) {
-  const isHarnessEnabled = (entry) => Boolean(config.harnesses[entry.harness]?.enabled);
-  const defaultId = role === "advisor" ? config.defaultAdvisorProfile : config.defaultExecutionProfile;
-  let profile = config.models.find(
-    (entry) => entry.id === defaultId && isHarnessEnabled(entry)
-  );
-  if (!profile && role === "advisor") {
-    profile = config.models.find(
-      (entry) => isHarnessEnabled(entry) && (entry.role === "advisor" || entry.role === "both")
-    ) ?? config.models.find(
-      (entry) => entry.id === config.defaultExecutionProfile && isHarnessEnabled(entry)
-    );
-  }
-  profile ??= config.models.find(
-    (entry) => entry.id === config.defaultExecutionProfile && isHarnessEnabled(entry)
-  ) ?? config.models.find(isHarnessEnabled) ?? config.models[0];
+  const profile = activeDefaultProfile(config, role) ?? config.models[0];
   if (!profile) {
     throw new Error(
       "No model profiles are configured. Add a ModelProfile in config.json."
@@ -18542,26 +18768,25 @@ function resolveHarnessTarget(config, explicitHarnessRaw, rawModelRaw, options =
     );
   }
   if (explicitHarness) {
-    const harness2 = requireHarness(config, explicitHarness);
+    const harness = requireHarness(config, explicitHarness);
     if (rawModel.startsWith(`${explicitHarness}:`)) {
       rawModel = rawModel.slice(explicitHarness.length + 1).trim();
     }
     if (!rawModel) {
-      const profile2 = defaultProfileForHarness(config, harness2.id);
+      const profile2 = defaultProfileForHarness(config, harness.id);
       if (profile2) {
-        return { harness: harness2, model: profile2.model, profile: profile2 };
+        return { harness, model: profile2.model, profile: profile2 };
       }
-      return { harness: harness2, model: "", profile: void 0 };
+      return { harness, model: "", profile: void 0 };
     }
-    const profile = findProfile(config, rawModel);
-    if (profile && profile.harness === harness2.id) {
-      return { harness: harness2, model: profile.model, profile };
+    const profile = findProfile(config, rawModel, harness.id);
+    if (profile) {
+      return { harness, model: profile.model, profile };
     }
-    const model = harness2.type === "pi" ? canonicalPiModel(rawModel) : rawModel;
+    const model = harness.type === "pi" ? canonicalPiModel(rawModel) : rawModel;
     return {
-      harness: harness2,
-      model,
-      profile: profile && profile.harness === harness2.id ? profile : void 0
+      harness,
+      model
     };
   }
   if (!rawModel) {
@@ -18583,32 +18808,31 @@ function resolveHarnessTarget(config, explicitHarnessRaw, rawModelRaw, options =
     const prefix = rawModel.slice(0, colonIndex).trim();
     const rest = rawModel.slice(colonIndex + 1).trim();
     if (Object.prototype.hasOwnProperty.call(config.harnesses, prefix)) {
-      const harness2 = requireHarness(config, prefix);
+      const harness = requireHarness(config, prefix);
       if (!rest) {
-        const profile2 = defaultProfileForHarness(config, harness2.id);
+        const profile2 = defaultProfileForHarness(config, harness.id);
         if (!profile2) {
           throw new Error(
-            `No model configured for harness '${harness2.id}'. Add a ModelProfile in config.json.`
+            `No model configured for harness '${harness.id}'. Add a ModelProfile in config.json.`
           );
         }
-        return { harness: harness2, model: profile2.model, profile: profile2 };
+        return { harness, model: profile2.model, profile: profile2 };
       }
-      const profile = findProfile(config, rest);
-      if (profile && profile.harness === harness2.id) {
-        return { harness: harness2, model: profile.model, profile };
+      const profile = findProfile(config, rest, harness.id);
+      if (profile) {
+        return { harness, model: profile.model, profile };
       }
-      const model = harness2.type === "pi" ? canonicalPiModel(rest) : rest;
+      const model = harness.type === "pi" ? canonicalPiModel(rest) : rest;
       return {
-        harness: harness2,
-        model,
-        profile: profile && profile.harness === harness2.id ? profile : void 0
+        harness,
+        model
       };
     }
   }
   const matched = findProfile(config, rawModel);
   if (matched) {
-    const harness2 = requireHarness(config, matched.harness);
-    return { harness: harness2, model: matched.model, profile: matched };
+    const harness = requireHarness(config, matched.harness);
+    return { harness, model: matched.model, profile: matched };
   }
   const codexHarness = (config.harnesses.codex && config.harnesses.codex.enabled ? config.harnesses.codex : Object.values(config.harnesses).find(
     (entry) => entry.type === "codex" && entry.enabled
@@ -18616,41 +18840,30 @@ function resolveHarnessTarget(config, explicitHarnessRaw, rawModelRaw, options =
   if (codexHarness && rawModel) {
     return { harness: codexHarness, model: rawModel };
   }
-  const isHarnessEnabled = (entry) => Boolean(config.harnesses[entry.harness]?.enabled);
-  const fallback = config.models.find(
-    (entry) => entry.id === config.defaultExecutionProfile && isHarnessEnabled(entry)
-  ) ?? config.models.find(isHarnessEnabled) ?? config.models[0];
-  if (!fallback) {
+  return resolveDefaultProfileTarget(config, "execution");
+}
+function resolveEffortForTarget(model, profile, requestedRaw, allowUserGatedEffort) {
+  const explicit = requestedRaw?.trim();
+  const effort = explicit || (getModelDefaultEffort(profile) ?? MODEL_DEFAULT_EFFORT[model]);
+  if (!effort) return null;
+  const configured = getEffectiveModelEfforts(profile);
+  const effectiveAllowed = configured.length ? configured : MODEL_SUPPORTED_EFFORTS[model];
+  if (effectiveAllowed && !effectiveAllowed.includes(effort)) {
     throw new Error(
-      "No model profiles are configured. Add a ModelProfile in config.json."
+      `Error: reasoning_effort '${effort}' is not allowed on '${profile?.id || model}' (allowed: ${effectiveAllowed.join(", ")}).`
     );
   }
-  const harness = requireHarness(config, fallback.harness);
-  return { harness, model: fallback.model, profile: fallback };
-}
-function resolveEffortForTarget(model, profile, requestedRaw) {
-  const explicit = typeof requestedRaw === "string" ? requestedRaw.trim() : "";
-  const defaultEffort = profile?.defaultEffort ?? MODEL_DEFAULT_EFFORT[model] ?? "";
-  const resolved = explicit || defaultEffort;
-  if (!resolved) return { effort: null };
-  if (!VALID_REASONING_EFFORTS.includes(resolved)) {
-    return {
-      effort: null,
-      error: `Error: invalid reasoning_effort '${resolved}'. Expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`
-    };
+  if (!VALID_REASONING_EFFORTS.includes(effort)) {
+    throw new Error(
+      `Error: invalid reasoning_effort '${effort}'. Expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`
+    );
   }
-  const profileSupported = profile?.supportedEfforts && profile.supportedEfforts.length > 0 ? profile.supportedEfforts : void 0;
-  const supported = profileSupported ?? MODEL_SUPPORTED_EFFORTS[model];
-  if (supported) {
-    if (!supported.includes(resolved)) {
-      return {
-        effort: null,
-        error: `Error: reasoning_effort '${resolved}' is not supported on '${model}' (supported: ${supported.join(", ")}).`
-      };
-    }
-    return { effort: resolved };
+  if (!allowUserGatedEffort && profile?.userGatedEfforts?.includes(effort)) {
+    throw new Error(
+      `reasoning_effort '${effort}' is user-gated on model '${profile.id}' (userGatedEfforts). Only use it when explicitly requested by the user with allow_user_gated_effort: true.`
+    );
   }
-  return { effort: resolved };
+  return effort;
 }
 function resolveSandbox(args, profile, config, role, usePiReadOnlyDefault) {
   const fromArgs = optionString(args, "sandbox");
@@ -18669,10 +18882,7 @@ function makePreparedRun(params, createCommand) {
     createCommand: (outFile) => createCommand(prepared, outFile)
   };
   if (params.useWorktree && !params.worktree) {
-    prepared.prepareWorkspace = () => {
-      const worktreePath = createTempWorktree(prepared.workdir);
-      return { worktree: worktreePath, cwd: worktreePath };
-    };
+    prepared.prepareWorkspace = () => createTempWorkspace(prepared.workdir);
   }
   return prepared;
 }
@@ -18952,39 +19162,12 @@ function prepareExec(args, env = process.env, configInput, internal = {}) {
   };
   const model = harness.type === "pi" ? canonicalPiModel(target.model) : target.model;
   const requestedEffort = optionString(args, "reasoning_effort");
-  const usesAdvisorRoleDefault = roleArg === "advisor" && !explicitHarness && !requestedModel;
-  let effortResult;
-  if (!requestedEffort && usesAdvisorRoleDefault) {
-    const advisorEffort = config.policy?.advisorDefaultEffort?.trim() || null;
-    effortResult = resolveEffortForTarget(model, profile, advisorEffort);
-    if (effortResult.error) {
-      const profileFallback = resolveEffortForTarget(model, profile, null);
-      if (!profileFallback.error) effortResult = profileFallback;
-    }
-  } else {
-    effortResult = resolveEffortForTarget(model, profile, requestedEffort || null);
-  }
-  if (effortResult.error) throw new Error(effortResult.error);
-  const effort = effortResult.effort;
-  const allowUserGatedEffort = args.allow_user_gated_effort === true;
-  if ((role === "advisor" || profile?.role === "advisor") && effort && !allowUserGatedEffort) {
-    const policy = config.policy;
-    const gatedSet = /* @__PURE__ */ new Set([
-      ...policy?.advisorUserGatedEfforts ?? [],
-      ...profile?.userGatedEfforts ?? []
-    ]);
-    if (gatedSet.has(effort)) {
-      throw new Error(
-        `Advisor reasoning_effort '${effort}' is user-gated by policy (advisorUserGatedEfforts). Only use it when explicitly requested by the user with allow_user_gated_effort: true.`
-      );
-    }
-    const maxProactive = policy?.advisorMaxProactiveEffort?.trim();
-    if (maxProactive && compareEffort(effort, maxProactive) > 0) {
-      throw new Error(
-        `Advisor reasoning_effort '${effort}' exceeds policy.advisorMaxProactiveEffort ('${maxProactive}'). Lower reasoning_effort or set allow_user_gated_effort: true only when explicitly requested by the user.`
-      );
-    }
-  }
+  const effort = resolveEffortForTarget(
+    model,
+    profile,
+    requestedEffort,
+    args.allow_user_gated_effort === true
+  );
   const { workdir, explicit: explicitWorkdir } = resolveWorkdir(args);
   const platform = internal.platform ?? process.platform;
   const isAdvisor = role === "advisor" || !role && profile?.role === "advisor";
@@ -19010,17 +19193,25 @@ function prepareExec(args, env = process.env, configInput, internal = {}) {
   const skipGitRepoCheck = args.skip_git_repo_check === void 0 ? true : args.skip_git_repo_check === true;
   let context;
   let prompt;
-  if (internal.fromFallback && internal.fallbackContextFiles !== void 0) {
+  let displayPrompt = internal.displayPrompt;
+  if (internal.fromFallback) {
     context = {
-      relativePaths: [...internal.fallbackContextFiles],
+      relativePaths: [...internal.fallbackContextFiles ?? []],
       header: ""
     };
     prompt = rawPrompt;
   } else {
     context = resolveContextFiles(workdir, args.context_files);
-    prompt = context.header ? `${context.header}
-
-${rawPrompt}` : rawPrompt;
+    const plan = resolvePlanFile(workdir, args.plan_file, {
+      conversationId: internal.trustedConversationId === void 0 ? env.ANTIGRAVITY_CONVERSATION_ID?.trim() : internal.trustedConversationId,
+      env
+    });
+    if (plan.path) {
+      const root = fs13.realpathSync(workdir);
+      const displayPath2 = isStrictlyInsidePath(root, plan.path) ? path15.relative(root, plan.path) : plan.path;
+      displayPrompt = [context.header, `[Attached Plan: ${displayPath2}]`, rawPrompt].filter(Boolean).join("\n\n");
+    }
+    prompt = [context.header, plan.header, rawPrompt].filter(Boolean).join("\n\n");
   }
   const existingWorktree = internal.existingWorktree?.trim() || null;
   const configuredMaxRetries = internal.fromFallback ? 0 : Math.max(
@@ -19049,6 +19240,7 @@ ${rawPrompt}` : rawPrompt;
     currentModel: model,
     workdir,
     prompt,
+    displayPrompt,
     contextFiles: context.relativePaths
   });
   const { promptMode, outputMode } = harnessModes(harness);
@@ -19057,16 +19249,18 @@ ${rawPrompt}` : rawPrompt;
   const base = {
     backend: harness.type,
     harness_id: harness.id,
+    profile_id: profile?.id,
     harness_name: harness.displayName,
     model,
     reasoning_effort: effort,
     prompt,
+    displayPrompt,
     label: resolveLabel(args),
     agent_name: resolveRequestedAgentName(args),
     ...effectiveRole ? { role: effectiveRole } : {},
     workdir,
     worktree: existingWorktree,
-    cwd: existingWorktree ?? workdir,
+    cwd: existingWorktree ? worktreeCwd(existingWorktree, workdir) : workdir,
     maxRetries: configuredMaxRetries,
     sandbox,
     originSandbox: resolvedSandbox,
@@ -19593,35 +19787,17 @@ function prepareResume(args, env = process.env, sessions, configInput, platform 
   const { config, hasFile } = resolveConfigContext(env, configInput);
   const explicitHarness = optionString(args, "harness");
   const explicitModel = optionString(args, "model");
+  const recorded = sessionId ? sessions?.get(sessionId) : void 0;
+  const recordedHarness = recorded?.harness_id ?? recorded?.backend;
+  const sameHarness = !explicitHarness || explicitHarness === recordedHarness;
+  const sameModel = !explicitModel || explicitModel === recorded?.model || recorded?.backend === "pi" && canonicalPiModel(explicitModel) === canonicalPiModel(recorded.model);
   let target;
-  if (explicitHarness || explicitModel) {
-    target = resolveHarnessTarget(config, explicitHarness, explicitModel, {
-      env,
-      hasFile
-    });
+  if (recorded && recordedHarness && sameHarness && sameModel) {
+    const harness2 = requireHarness(config, recordedHarness);
+    const profile2 = findProfile(config, recorded.model, harness2.id, recorded.profile_id) ?? (!recorded.model ? defaultProfileForHarness(config, harness2.id) : void 0);
+    target = { harness: harness2, model: recorded.model || profile2?.model || "", profile: profile2 };
   } else {
-    const recorded2 = sessionId ? sessions?.get(sessionId) : void 0;
-    if (recorded2) {
-      const harnessId = recorded2.harness_id ?? recorded2.backend;
-      const harness2 = requireHarness(config, harnessId);
-      if (!recorded2.model) {
-        const profile2 = defaultProfileForHarness(config, harness2.id);
-        target = {
-          harness: harness2,
-          model: profile2?.model ?? "",
-          profile: profile2
-        };
-      } else {
-        const profile2 = findProfile(config, recorded2.model);
-        target = {
-          harness: harness2,
-          model: recorded2.model,
-          profile: profile2 && profile2.harness === harness2.id ? profile2 : void 0
-        };
-      }
-    } else {
-      target = resolveHarnessTarget(config, "", "", { env, hasFile });
-    }
+    target = resolveHarnessTarget(config, explicitHarness, explicitModel, { env, hasFile });
   }
   const { harness, profile } = target;
   const resolveEnv = {
@@ -19629,39 +19805,18 @@ function prepareResume(args, env = process.env, sessions, configInput, platform 
     ...harness.env ?? {}
   };
   const model = harness.type === "pi" ? canonicalPiModel(target.model) : target.model;
-  const recorded = sessionId ? sessions?.get(sessionId) : void 0;
   const roleArg = optionString(args, "role");
   const isAdvisor = roleArg === "advisor" || !roleArg && (recorded?.role === "advisor" || profile?.role === "advisor");
   const requestedEffort = optionString(args, "reasoning_effort");
-  const effortResult = resolveEffortForTarget(
+  const effort = resolveEffortForTarget(
     model,
     profile,
-    requestedEffort || recorded?.reasoning_effort || null
+    requestedEffort || recorded?.reasoning_effort || null,
+    args.allow_user_gated_effort === true
   );
-  if (effortResult.error) throw new Error(effortResult.error);
-  const effort = effortResult.effort;
   const { workdir, explicit: explicitWorkdir } = resolveWorkdir(args);
   const recordedWorktree = recorded?.worktree ?? null;
   const worktree = explicitWorkdir && recordedWorktree && normalizeForPathCompare(path15.resolve(workdir)) !== normalizeForPathCompare(path15.resolve(recordedWorktree)) ? null : recordedWorktree;
-  const allowUserGatedEffort = args.allow_user_gated_effort === true;
-  if (isAdvisor && effort && !allowUserGatedEffort) {
-    const policy = config.policy;
-    const gatedSet = /* @__PURE__ */ new Set([
-      ...policy?.advisorUserGatedEfforts ?? [],
-      ...profile?.userGatedEfforts ?? []
-    ]);
-    if (gatedSet.has(effort)) {
-      throw new Error(
-        `Advisor reasoning_effort '${effort}' is user-gated by policy (advisorUserGatedEfforts). Only use it when explicitly requested by the user with allow_user_gated_effort: true.`
-      );
-    }
-    const maxProactive = policy?.advisorMaxProactiveEffort?.trim();
-    if (maxProactive && compareEffort(effort, maxProactive) > 0) {
-      throw new Error(
-        `Advisor reasoning_effort '${effort}' exceeds policy.advisorMaxProactiveEffort ('${maxProactive}'). Lower reasoning_effort or set allow_user_gated_effort: true only when explicitly requested by the user.`
-      );
-    }
-  }
   const requestedSandbox = optionString(args, "sandbox");
   const allowWindowsPiWorkspaceWrite = harness.type === "pi" && platform === "win32" && harness.mapWorkspaceWriteToFullAccess === true && !isAdvisor;
   let resolvedSandbox;
@@ -19683,6 +19838,7 @@ function prepareResume(args, env = process.env, sessions, configInput, platform 
   const base = {
     backend: harness.type,
     harness_id: harness.id,
+    profile_id: profile?.id,
     harness_name: harness.displayName,
     model,
     reasoning_effort: effort,
@@ -20432,6 +20588,7 @@ var LiveSignalStore = class {
       const safeError = job.error ? clipText(redactTextSecrets(job.error, secrets), 400) : null;
       const payload = {
         job_id: job.job_id,
+        conversation_id: job.conversation_id ?? null,
         status: job.status,
         terminal: isTerminalJobStatus(job.status),
         agent_name: job.agent_name ?? null,
@@ -20461,7 +20618,7 @@ var LiveSignalStore = class {
   pruneStale() {
     try {
       if (!fs15.existsSync(this.dir)) return;
-      const entries = fs15.readdirSync(this.dir, { withFileTypes: true }).filter((d) => d.isFile() && d.name.endsWith(".json"));
+      const entries = fs15.readdirSync(this.dir, { withFileTypes: true }).filter((d) => d.isFile() && d.name.endsWith(".json") && (!d.name.startsWith(".") || d.name.startsWith(".hook-state-")));
       if (entries.length === 0) return;
       const cutoff = this.now() - SIGNAL_TTL_MS;
       const dated = [];
@@ -20471,7 +20628,7 @@ var LiveSignalStore = class {
           const stat = fs15.statSync(filePath);
           if (stat.mtimeMs < cutoff) {
             fs15.rmSync(filePath, { force: true });
-          } else {
+          } else if (!entry.name.startsWith(".")) {
             dated.push({ filePath, mtimeMs: stat.mtimeMs });
           }
         } catch {
@@ -20480,9 +20637,9 @@ var LiveSignalStore = class {
       if (dated.length > MAX_SIGNAL_FILES) {
         dated.sort((a, b) => a.mtimeMs - b.mtimeMs);
         const excess = dated.length - MAX_SIGNAL_FILES;
-        for (let i = 0; i < excess; i += 1) {
+        for (const { filePath } of dated.slice(0, excess)) {
           try {
-            fs15.rmSync(dated[i].filePath, { force: true });
+            fs15.rmSync(filePath, { force: true });
           } catch {
           }
         }
@@ -23289,7 +23446,7 @@ function hasZstdRead() {
   return typeof zstdApi().zstdDecompressSync === "function";
 }
 function isValidTranscriptSessionId(value) {
-  return typeof value === "string" && value.trim().length > 0 && value.trim() === value && !value.includes("..") && !value.includes("/") && !value.includes("\\") && !value.includes("\0");
+  return typeof value === "string" && value.trim().length > 0 && value.trim() === value && !value.startsWith(".") && !value.includes("..") && !value.includes("/") && !value.includes("\\") && !value.includes("\0");
 }
 function assertValidSessionId(value) {
   if (!isValidTranscriptSessionId(value)) {
@@ -23504,10 +23661,7 @@ function locateCliTranscript(backend, sessionId, inputOptions) {
       const files = collectFiles(
         sessionsRoot,
         4,
-        (file, name) => {
-          if (!name.endsWith(".jsonl") && !name.endsWith(".jsonl.zst")) return false;
-          return name === `${sessionId}.jsonl` || name === `${sessionId}.jsonl.zst` || name.endsWith(`-${sessionId}.jsonl`) || name.endsWith(`-${sessionId}.jsonl.zst`);
-        }
+        (_file, name) => isCodexRolloutFileForSession(name, sessionId)
       );
       const best = sortNewestFirst(files)[0];
       return best ? makeLocation(backend, sessionId, best, "jsonl", { compressed: isZstdFile(best) }) : null;
@@ -24315,6 +24469,19 @@ function tableColumns(db, table) {
   } catch {
     return [];
   }
+}
+function tableNamesStrict(db) {
+  const rows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
+  return rows.map((row) => String(row.name)).filter(Boolean);
+}
+function tableColumnsStrict(db, table) {
+  const rows = db.prepare(`PRAGMA table_info(${quoteIdent(table)})`).all();
+  return rows.map((row) => String(row.name)).filter(Boolean);
+}
+function isCodexRolloutFileForSession(name, sessionId) {
+  if (name === `${sessionId}.jsonl` || name === `${sessionId}.jsonl.zst`) return true;
+  const match = /^rollout-\d{4}-\d{2}-\d{2}T(?:\d{2}-\d{2}-\d{2}|\d{2}:\d{2}:\d{2})(?:[.-]\d+Z?)?Z?-(.+?)\.jsonl(?:\.zst)?$/.exec(name);
+  return Boolean(match && match[1] === sessionId);
 }
 function findColumn(columns, candidates) {
   for (const candidate of candidates) {
@@ -25256,9 +25423,27 @@ function removeFileIfPresent(targetPath, out) {
   fs17.rmSync(targetPath, { force: true });
   if (!out.includes(targetPath)) out.push(targetPath);
 }
+var SHARED_INFRA_DIR_NAMES = /* @__PURE__ */ new Set([
+  "session-state",
+  "session-operation-locks",
+  "sessions",
+  "archived_sessions",
+  "projects",
+  "chats",
+  "agent-transcripts",
+  "session-env",
+  "file-history",
+  "rewind-snapshots",
+  "session_projcache",
+  "storages",
+  "sqlite",
+  "thread-writer-locks",
+  "storage"
+]);
 function removeSessionDirGuarded(dirPath, allowedBasenames, out) {
   const resolved = path19.resolve(dirPath);
   const base = path19.basename(resolved);
+  if (base.startsWith(".") || SHARED_INFRA_DIR_NAMES.has(base)) return false;
   if (!allowedBasenames.includes(base)) return false;
   const parent = path19.dirname(resolved);
   if (!parent || parent === resolved) return false;
@@ -25286,6 +25471,75 @@ function openSqliteReadWrite(dbPath) {
     return null;
   }
 }
+function formatCompanionSqliteWarning(dbPath, error) {
+  const msg = errorMessageText(error);
+  const concise = msg.length > 200 ? `${msg.slice(0, 197)}...` : msg;
+  return `SQLite cleanup skipped for ${dbPath}: ${concise}`;
+}
+function errorMessageText(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+function withCompanionSqliteDb(dbPath, warnings, deletedPaths, fn) {
+  if (!isExistingFile(dbPath)) return;
+  const db = openSqliteReadWrite(dbPath);
+  if (!db) {
+    warnings.push(`SQLite cleanup skipped for ${dbPath}: cannot open database (node:sqlite unavailable or locked)`);
+    return;
+  }
+  let totalChanges = 0;
+  let committed = false;
+  try {
+    db.exec("PRAGMA busy_timeout = 3000;");
+    db.exec("PRAGMA foreign_keys = ON;");
+    db.exec("BEGIN");
+    try {
+      totalChanges = fn(db);
+      db.exec("COMMIT");
+      committed = true;
+    } catch (error) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+      }
+      throw error;
+    }
+  } catch (error) {
+    warnings.push(formatCompanionSqliteWarning(dbPath, error));
+  } finally {
+    try {
+      db.close();
+    } catch {
+    }
+  }
+  if (committed && totalChanges > 0 && !deletedPaths.includes(dbPath)) {
+    deletedPaths.push(dbPath);
+  }
+}
+function makeTableHelper(db) {
+  const names = tableNamesStrict(db);
+  const lower = new Map(names.map((name) => [name.toLowerCase(), name]));
+  const colsCache = /* @__PURE__ */ new Map();
+  const findTable = (table) => lower.get(table.toLowerCase()) ?? null;
+  const findCols = (table) => {
+    if (!table) return [];
+    const cached = colsCache.get(table);
+    if (cached) return cached;
+    const cols = tableColumnsStrict(db, table);
+    colsCache.set(table, cols);
+    return cols;
+  };
+  const hasCol = (table, col) => Boolean(table && findCols(table).some((c) => c.toLowerCase() === col.toLowerCase()));
+  const runDelete = (sql, params) => {
+    const res = db.prepare(sql).run(...params);
+    return Number(res?.changes ?? 0);
+  };
+  const deleteWhereCol = (table, col, value) => {
+    const t = findTable(table);
+    if (!hasCol(t, col)) return 0;
+    return runDelete(`DELETE FROM ${quoteIdent(t)} WHERE ${quoteIdent(col)} = ?`, [value]);
+  };
+  return { findTable, findCols, hasCol, runDelete, deleteWhereCol };
+}
 function deleteSqliteSessionRows(backend, dbPath, sessionId) {
   const db = openSqliteReadWrite(dbPath);
   if (!db) {
@@ -25293,9 +25547,11 @@ function deleteSqliteSessionRows(backend, dbPath, sessionId) {
   }
   let totalChanges = 0;
   try {
+    db.exec("PRAGMA busy_timeout = 3000;");
+    db.exec("PRAGMA foreign_keys = ON;");
     db.exec("BEGIN");
     try {
-      const names = tableNames(db);
+      const names = tableNamesStrict(db);
       const lower = new Map(names.map((name) => [name.toLowerCase(), name]));
       const runDelete = (sql, params) => {
         const res = db.prepare(sql).run(...params);
@@ -25305,11 +25561,11 @@ function deleteSqliteSessionRows(backend, dbPath, sessionId) {
         const messageTable = lower.get("message") ?? lower.get("messages");
         const partTable = lower.get("part") ?? lower.get("parts");
         const sessionTable = lower.get("session") ?? lower.get("sessions");
-        const messageCols = messageTable ? tableColumns(db, messageTable) : [];
+        const messageCols = messageTable ? tableColumnsStrict(db, messageTable) : [];
         const messageSidCol = findColumn(messageCols, ["session_id", "sessionID", "sessionId"]);
         const messageIdCol = findColumn(messageCols, ["id", "message_id", "messageID"]);
         if (partTable) {
-          const partCols = tableColumns(db, partTable);
+          const partCols = tableColumnsStrict(db, partTable);
           const partSidCol = findColumn(partCols, ["session_id", "sessionID", "sessionId"]);
           const partMessageCol = findColumn(partCols, ["message_id", "messageID"]);
           if (partMessageCol && messageTable && messageIdCol && messageSidCol) {
@@ -25331,8 +25587,20 @@ function deleteSqliteSessionRows(backend, dbPath, sessionId) {
             [sessionId]
           );
         }
+        for (const auxName of ["todo", "session_share", "permission"]) {
+          const auxTable = lower.get(auxName);
+          if (!auxTable) continue;
+          const auxCols = tableColumnsStrict(db, auxTable);
+          const auxSidCol = findColumn(auxCols, ["session_id", "sessionID", "sessionId"]);
+          if (auxSidCol) {
+            totalChanges += runDelete(
+              `DELETE FROM ${quoteIdent(auxTable)} WHERE ${quoteIdent(auxSidCol)} = ?`,
+              [sessionId]
+            );
+          }
+        }
         if (sessionTable) {
-          const sessionCols = tableColumns(db, sessionTable);
+          const sessionCols = tableColumnsStrict(db, sessionTable);
           const sessionIdCol = findColumn(sessionCols, ["id", "session_id", "sessionId"]);
           if (sessionIdCol) {
             totalChanges += runDelete(
@@ -25345,7 +25613,7 @@ function deleteSqliteSessionRows(backend, dbPath, sessionId) {
         const messageTable = lower.get("messages") ?? lower.get("message");
         const sessionTable = lower.get("sessions") ?? lower.get("session");
         if (messageTable) {
-          const messageCols = tableColumns(db, messageTable);
+          const messageCols = tableColumnsStrict(db, messageTable);
           const sidCol = findColumn(messageCols, ["session_id", "sessionId"]);
           if (sidCol) {
             totalChanges += runDelete(
@@ -25355,7 +25623,7 @@ function deleteSqliteSessionRows(backend, dbPath, sessionId) {
           }
         }
         if (sessionTable) {
-          const sessionCols = tableColumns(db, sessionTable);
+          const sessionCols = tableColumnsStrict(db, sessionTable);
           const idCol = findColumn(sessionCols, ["id", "session_id", "sessionId"]);
           if (idCol) {
             totalChanges += runDelete(
@@ -25381,6 +25649,389 @@ function deleteSqliteSessionRows(backend, dbPath, sessionId) {
   }
   return totalChanges;
 }
+var CONCURRENCY_SLEEP_VIEW = new Int32Array(new SharedArrayBuffer(4));
+function fileStatSignature(filePath) {
+  try {
+    const st = fs17.statSync(filePath);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return null;
+  }
+}
+function briefRetryPause() {
+  try {
+    Atomics.wait(CONCURRENCY_SLEEP_VIEW, 0, 0, 15);
+  } catch {
+  }
+}
+function rewriteFileWithConcurrencyGuard(filePath, computeNextContent, outDeleted, warnings) {
+  if (!isExistingFile(filePath)) return false;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const sigBefore = fileStatSignature(filePath);
+    if (!sigBefore) return false;
+    const nextContent = computeNextContent();
+    if (nextContent === null) return false;
+    const sigRightBeforeWrite = fileStatSignature(filePath);
+    if (sigBefore === sigRightBeforeWrite) {
+      atomicWriteFileSync(filePath, nextContent);
+      if (outDeleted && !outDeleted.includes(filePath)) outDeleted.push(filePath);
+      return true;
+    }
+    briefRetryPause();
+  }
+  warnings.push(`Skipped updating ${filePath}: file changed concurrently during cleanup`);
+  return false;
+}
+function filterJsonlFileAtomic(filePath, shouldDrop, outDeleted, warnings = []) {
+  return rewriteFileWithConcurrencyGuard(
+    filePath,
+    () => {
+      const raw = fs17.readFileSync(filePath, "utf8");
+      const segments = [];
+      let offset = 0;
+      while (offset < raw.length) {
+        let end = offset;
+        while (end < raw.length && raw[end] !== "\n" && raw[end] !== "\r") end += 1;
+        let eol = "";
+        if (end < raw.length) {
+          eol = raw[end] === "\r" && raw[end + 1] === "\n" ? "\r\n" : raw[end];
+        }
+        segments.push({ line: raw.slice(offset, end), eol });
+        offset = end + eol.length;
+      }
+      const kept = [];
+      let changed = false;
+      for (const seg of segments) {
+        let drop = false;
+        if (seg.line.trim()) {
+          try {
+            const parsed = JSON.parse(seg.line);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && shouldDrop(parsed)) {
+              drop = true;
+            }
+          } catch {
+          }
+        }
+        if (drop) {
+          changed = true;
+        } else {
+          kept.push(seg.line + seg.eol);
+        }
+      }
+      return changed ? kept.join("") : null;
+    },
+    outDeleted,
+    warnings
+  );
+}
+function filterJsonArrayFileAtomic(filePath, shouldDrop, outDeleted, warnings = []) {
+  return rewriteFileWithConcurrencyGuard(
+    filePath,
+    () => {
+      try {
+        const raw = fs17.readFileSync(filePath, "utf8");
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return null;
+        const kept = parsed.filter(
+          (item) => !(item && typeof item === "object" && shouldDrop(item))
+        );
+        if (kept.length === parsed.length) return null;
+        return JSON.stringify(kept, null, 2);
+      } catch {
+        return null;
+      }
+    },
+    outDeleted,
+    warnings
+  );
+}
+function cleanupCodexCompanions(home, env, sessionId, location, deletedPaths, warnings) {
+  void location;
+  const base = env.CODEX_HOME ? expandHomeDir(env.CODEX_HOME, home) : path19.join(home, ".codex");
+  for (const sub of ["sessions", "archived_sessions"]) {
+    for (const file of collectFiles(path19.join(base, sub), 4, (_p, name) => isCodexRolloutFileForSession(name, sessionId))) {
+      removeFileIfPresent(file, deletedPaths);
+    }
+  }
+  removeFileIfPresent(path19.join(base, "thread-writer-locks", `${sessionId}.lock`), deletedPaths);
+  filterJsonlFileAtomic(
+    path19.join(base, "session_index.jsonl"),
+    (obj) => obj.id === sessionId,
+    deletedPaths,
+    warnings
+  );
+  withCompanionSqliteDb(path19.join(base, "sqlite", "codex.db"), warnings, deletedPaths, (db) => {
+    const { findTable, hasCol, runDelete, deleteWhereCol } = makeTableHelper(db);
+    let changes = 0;
+    for (const table of [
+      "local_thread_catalog",
+      "local_thread_catalog_scan_entries",
+      "thread_timeline_ledger",
+      "active_chat_turns",
+      "automation_runs",
+      "inbox_items",
+      "live_visualization_suggestions",
+      "local_heartbeat_runs"
+    ]) {
+      changes += deleteWhereCol(table, "thread_id", sessionId);
+    }
+    if (changes > 0) {
+      const metaTable = findTable("local_thread_catalog_metadata");
+      if (hasCol(metaTable, "catalog_revision") && hasCol(metaTable, "id")) {
+        runDelete(
+          `UPDATE ${quoteIdent(metaTable)} SET catalog_revision = catalog_revision + 1 WHERE id = 1`,
+          []
+        );
+      }
+    }
+    return changes;
+  });
+  let versionedFiles = [];
+  try {
+    versionedFiles = fs17.readdirSync(base).filter((name) => {
+      const full = path19.join(base, name);
+      try {
+        return fs17.statSync(full).isFile();
+      } catch {
+        return false;
+      }
+    });
+  } catch {
+    versionedFiles = [];
+  }
+  for (const name of versionedFiles) {
+    const full = path19.join(base, name);
+    if (/^state_\d+\.sqlite$/.test(name)) {
+      withCompanionSqliteDb(full, warnings, deletedPaths, (db) => {
+        const { findTable, hasCol, runDelete, deleteWhereCol } = makeTableHelper(db);
+        let changes = 0;
+        for (const t of ["thread_attachments", "guardian_review_feedback", "thread_dynamic_tools", "thread_read_receipts"]) {
+          changes += deleteWhereCol(t, "thread_id", sessionId);
+        }
+        const edgeTable = findTable("thread_spawn_edges");
+        if (hasCol(edgeTable, "parent_thread_id") && hasCol(edgeTable, "child_thread_id")) {
+          changes += runDelete(
+            `DELETE FROM ${quoteIdent(edgeTable)} WHERE parent_thread_id = ? OR child_thread_id = ?`,
+            [sessionId, sessionId]
+          );
+        } else if (hasCol(edgeTable, "parent_thread_id")) {
+          changes += deleteWhereCol("thread_spawn_edges", "parent_thread_id", sessionId);
+        } else if (hasCol(edgeTable, "child_thread_id")) {
+          changes += deleteWhereCol("thread_spawn_edges", "child_thread_id", sessionId);
+        }
+        changes += deleteWhereCol("session_model_ids", "session_id", sessionId);
+        changes += deleteWhereCol("threads", "id", sessionId);
+        return changes;
+      });
+    } else if (/^thread_history_\d+\.sqlite$/.test(name)) {
+      withCompanionSqliteDb(full, warnings, deletedPaths, (db) => {
+        const { deleteWhereCol } = makeTableHelper(db);
+        let changes = 0;
+        for (const t of ["thread_items", "thread_turns", "thread_realtime_items", "thread_history_projection_state"]) {
+          changes += deleteWhereCol(t, "thread_id", sessionId);
+        }
+        return changes;
+      });
+    } else if (/^turn_metadata_\d+\.sqlite$/.test(name)) {
+      withCompanionSqliteDb(full, warnings, deletedPaths, (db) => {
+        const { findTable, hasCol, runDelete, deleteWhereCol } = makeTableHelper(db);
+        let changes = 0;
+        const facts = findTable("facts");
+        const turns = findTable("turns");
+        if (hasCol(facts, "turn") && hasCol(turns, "id") && hasCol(turns, "rollout")) {
+          changes += runDelete(
+            `DELETE FROM ${quoteIdent(facts)} WHERE turn IN (SELECT id FROM ${quoteIdent(turns)} WHERE rollout = ?)`,
+            [sessionId]
+          );
+        }
+        changes += deleteWhereCol("turns", "rollout", sessionId);
+        return changes;
+      });
+    } else if (/^queue_\d+\.sqlite$/.test(name)) {
+      withCompanionSqliteDb(full, warnings, deletedPaths, (db) => {
+        const { deleteWhereCol } = makeTableHelper(db);
+        return deleteWhereCol("queued_items", "thread_id", sessionId) + deleteWhereCol("queued_thread_revisions", "thread_id", sessionId);
+      });
+    } else if (/^goals_\d+\.sqlite$/.test(name)) {
+      withCompanionSqliteDb(full, warnings, deletedPaths, (db) => {
+        const { deleteWhereCol } = makeTableHelper(db);
+        return deleteWhereCol("thread_goal_continuation_deferrals", "thread_id", sessionId) + deleteWhereCol("thread_goals", "thread_id", sessionId);
+      });
+    } else if (/^memories(?:_v\d+)?_\d+\.sqlite$/.test(name)) {
+      withCompanionSqliteDb(full, warnings, deletedPaths, (db) => {
+        const { deleteWhereCol } = makeTableHelper(db);
+        return deleteWhereCol("stage1_outputs", "thread_id", sessionId);
+      });
+    } else if (/^logs_\d+\.sqlite$/.test(name)) {
+      withCompanionSqliteDb(full, warnings, deletedPaths, (db) => {
+        const { deleteWhereCol } = makeTableHelper(db);
+        return deleteWhereCol("logs", "thread_id", sessionId);
+      });
+    }
+  }
+  withCompanionSqliteDb(path19.join(base, ".codex-global-state.sqlite"), warnings, deletedPaths, (db) => {
+    const { findTable, findCols, hasCol, runDelete } = makeTableHelper(db);
+    const settings = findTable("settings");
+    if (!hasCol(settings, "key")) return 0;
+    const keyCol = findCols(settings).find((c) => c.toLowerCase() === "key");
+    const keys = [
+      `thread-tab-routes-v1:${sessionId}`,
+      `thread-reference-capability:${sessionId}`,
+      `thread-client-id-v1:local%3A${sessionId}`,
+      `pending-side-chat-title:["local","${sessionId}"]`
+    ];
+    let changes = 0;
+    for (const key of keys) {
+      changes += runDelete(`DELETE FROM ${quoteIdent(settings)} WHERE ${quoteIdent(keyCol)} = ?`, [key]);
+    }
+    return changes;
+  });
+}
+function cleanupClaudeCompanions(home, env, sessionId, location, deletedPaths, warnings) {
+  const base = env.CLAUDE_CONFIG_DIR ? expandHomeDir(env.CLAUDE_CONFIG_DIR, home) : path19.join(home, ".claude");
+  const projectsRoot = path19.join(base, "projects");
+  if (location) {
+    removeFileIfPresent(location.path, deletedPaths);
+    const dir = path19.dirname(location.path);
+    removeSessionDirGuarded(path19.join(dir, sessionId), [sessionId], deletedPaths);
+  }
+  for (const projectDir of listImmediateSubdirs(projectsRoot)) {
+    removeFileIfPresent(path19.join(projectDir, `${sessionId}.jsonl`), deletedPaths);
+    removeSessionDirGuarded(path19.join(projectDir, sessionId), [sessionId], deletedPaths);
+  }
+  removeSessionDirGuarded(path19.join(base, "session-env", sessionId), [sessionId], deletedPaths);
+  removeSessionDirGuarded(path19.join(base, "file-history", sessionId), [sessionId], deletedPaths);
+  filterJsonlFileAtomic(path19.join(base, "history.jsonl"), (obj) => obj.sessionId === sessionId, deletedPaths, warnings);
+  const indexTargets = [];
+  if (location) {
+    indexTargets.push(path19.join(path19.dirname(location.path), "sessions-index.json"));
+  } else {
+    for (const dir of listImmediateSubdirs(projectsRoot)) {
+      indexTargets.push(path19.join(dir, "sessions-index.json"));
+    }
+  }
+  for (const indexPath of indexTargets) {
+    if (!isExistingFile(indexPath)) continue;
+    rewriteFileWithConcurrencyGuard(
+      indexPath,
+      () => {
+        try {
+          const parsed = JSON.parse(fs17.readFileSync(indexPath, "utf8"));
+          if (Array.isArray(parsed)) {
+            const kept = parsed.filter((entry) => !(entry && typeof entry === "object" && entry.sessionId === sessionId));
+            return kept.length !== parsed.length ? JSON.stringify(kept, null, 2) : null;
+          }
+          if (parsed && typeof parsed === "object" && Array.isArray(parsed.entries)) {
+            const obj = parsed;
+            const entries = obj.entries;
+            const kept = entries.filter((entry) => !(entry && typeof entry === "object" && entry.sessionId === sessionId));
+            return kept.length !== entries.length ? JSON.stringify({ ...obj, entries: kept }, null, 2) : null;
+          }
+        } catch {
+        }
+        return null;
+      },
+      deletedPaths,
+      warnings
+    );
+  }
+}
+function cleanupCopilotCompanions(home, env, sessionId, location, deletedPaths, warnings) {
+  const base = env.COPILOT_HOME ? expandHomeDir(env.COPILOT_HOME, home) : path19.join(home, ".copilot");
+  const canRemoveCopilotSessionDir = (dir) => {
+    if (sessionId.startsWith(".") || path19.basename(dir) !== sessionId) return false;
+    return isExistingFile(path19.join(dir, "events.jsonl")) || isExistingFile(path19.join(dir, "workspace.yaml"));
+  };
+  if (location) {
+    const dir = path19.dirname(location.path);
+    if (path19.basename(location.path) === "events.jsonl" && path19.basename(dir) === sessionId) {
+      if (canRemoveCopilotSessionDir(dir)) {
+        removeSessionDirGuarded(dir, [sessionId], deletedPaths);
+      } else {
+        removeFileIfPresent(location.path, deletedPaths);
+      }
+    } else {
+      removeFileIfPresent(location.path, deletedPaths);
+    }
+  }
+  const copilotSessionDir = path19.join(base, "session-state", sessionId);
+  if (canRemoveCopilotSessionDir(copilotSessionDir)) {
+    removeSessionDirGuarded(copilotSessionDir, [sessionId], deletedPaths);
+  }
+  removeFileIfPresent(path19.join(base, "chats", `${sessionId}.jsonl`), deletedPaths);
+  removeFileIfPresent(path19.join(base, "session-state", ".session-operation-locks", `${sessionId}.lock`), deletedPaths);
+  withCompanionSqliteDb(path19.join(base, "session-store.db"), warnings, deletedPaths, (db) => {
+    const { deleteWhereCol } = makeTableHelper(db);
+    let changes = 0;
+    for (const table of [
+      "assistant_usage_events",
+      "checkpoints",
+      "forge_trajectory_events",
+      "session_files",
+      "session_refs",
+      "turns",
+      "search_index"
+    ]) {
+      changes += deleteWhereCol(table, "session_id", sessionId);
+    }
+    changes += deleteWhereCol("sessions", "id", sessionId);
+    return changes;
+  });
+}
+function isDshGroupDirName(name) {
+  return name.startsWith("--") || name.startsWith("-") && name.endsWith("-");
+}
+function dshDirLooksLikeSessionLeaf(dir, sessionId, bareSid) {
+  const base = path19.basename(dir);
+  if (!base || base.startsWith(".") || isDshGroupDirName(base)) return false;
+  const allowedLeafNames = [.../* @__PURE__ */ new Set([sessionId, bareSid, `session-${bareSid}`])];
+  if (!allowedLeafNames.includes(base)) return false;
+  if (base === `session-${bareSid}`) return true;
+  return safeReaddir(dir).some(
+    (entry) => entry.isFile() && /\.(jsonl|json)(\.zst|\.zstd)?$/i.test(entry.name)
+  );
+}
+function cleanupDshCompanions(home, env, sessionId, location, deletedPaths) {
+  const base = env.DSH_HOME ? expandHomeDir(env.DSH_HOME, home) : path19.join(home, ".dsh");
+  const bareSid = dshBareSid(sessionId);
+  const allowedLeafNames = [.../* @__PURE__ */ new Set([sessionId, bareSid, `session-${bareSid}`])];
+  if (location) {
+    const dir = path19.dirname(location.path);
+    if (dshDirLooksLikeSessionLeaf(dir, sessionId, bareSid)) {
+      removeSessionDirGuarded(dir, allowedLeafNames, deletedPaths);
+    } else {
+      removeFileIfPresent(location.path, deletedPaths);
+    }
+  }
+  const sessionsRoot = path19.join(base, "sessions");
+  for (const groupDir of listImmediateSubdirs(sessionsRoot)) {
+    for (const leafName of allowedLeafNames) {
+      const leafDir = path19.join(groupDir, leafName);
+      if (!dshDirLooksLikeSessionLeaf(leafDir, sessionId, bareSid)) continue;
+      removeSessionDirGuarded(leafDir, allowedLeafNames, deletedPaths);
+    }
+  }
+  for (const rewind of [
+    path19.join(base, "rewind-snapshots", `session-${bareSid}`),
+    path19.join(base, "rewind-snapshots", sessionId)
+  ]) {
+    if (!removeSessionDirGuarded(rewind, [sessionId, `session-${bareSid}`], deletedPaths)) {
+      removeFileIfPresent(rewind, deletedPaths);
+    }
+  }
+  const cacheRoot = path19.join(base, "storages", "session_projcache");
+  for (const entry of safeReaddir(cacheRoot)) {
+    const name = entry.name;
+    const matches = name === sessionId || name === `session-${bareSid}` || name.startsWith(`${sessionId}.`) || name.startsWith(`session-${bareSid}.`);
+    if (!matches) continue;
+    const full = path19.join(cacheRoot, name);
+    if (entry.isDirectory()) {
+      removeSessionDirGuarded(full, [name], deletedPaths);
+    } else {
+      removeFileIfPresent(full, deletedPaths);
+    }
+  }
+}
 function deleteCliSession(backendOrOptions, sessionIdInput, optionsInput = {}) {
   let backend;
   let sessionId;
@@ -25396,20 +26047,13 @@ function deleteCliSession(backendOrOptions, sessionIdInput, optionsInput = {}) {
   }
   assertValidSessionId(sessionId);
   const location = locateCliTranscript(backend, sessionId, options);
-  if (!location) {
-    return {
-      ok: true,
-      backend,
-      session_id: sessionId,
-      cli_deleted: false,
-      deleted_paths: []
-    };
-  }
+  const env = options.env ?? process.env;
+  const home = resolveHome(options);
   const deletedPaths = [];
-  const effectiveBackend = location.backend || backend;
-  const locPath = path19.resolve(location.path);
-  const bareSid = dshBareSid(sessionId);
-  if (location.format === "sqlite") {
+  const warnings = [];
+  const effectiveBackend = location?.backend || backend;
+  const locPath = location ? path19.resolve(location.path) : null;
+  if (location && location.format === "sqlite") {
     const changes = deleteSqliteSessionRows(effectiveBackend, locPath, sessionId);
     if (changes > 0) deletedPaths.push(locPath);
     invalidateTranscriptCache(locPath);
@@ -25422,49 +26066,52 @@ function deleteCliSession(backendOrOptions, sessionIdInput, optionsInput = {}) {
     };
   }
   switch (effectiveBackend) {
-    case "claude": {
-      removeFileIfPresent(locPath, deletedPaths);
-      removeSessionDirGuarded(path19.join(path19.dirname(locPath), sessionId), [sessionId], deletedPaths);
+    case "claude":
+      cleanupClaudeCompanions(home, env, sessionId, location, deletedPaths, warnings);
       break;
-    }
-    case "codex": {
-      let stem = locPath;
-      if (stem.endsWith(".jsonl.zst")) stem = stem.slice(0, -".jsonl.zst".length);
-      else if (stem.endsWith(".jsonl")) stem = stem.slice(0, -".jsonl".length);
-      removeFileIfPresent(`${stem}.jsonl`, deletedPaths);
-      removeFileIfPresent(`${stem}.jsonl.zst`, deletedPaths);
-      removeFileIfPresent(locPath, deletedPaths);
-      break;
-    }
-    case "pi": {
-      removeFileIfPresent(locPath, deletedPaths);
-      break;
-    }
-    case "dsh": {
-      const dir = path19.dirname(locPath);
-      const parentName = path19.basename(dir);
-      if (parentName === sessionId || parentName === `session-${bareSid}`) {
-        removeSessionDirGuarded(dir, [sessionId, `session-${bareSid}`], deletedPaths);
-      } else {
-        removeFileIfPresent(locPath, deletedPaths);
+    case "codex":
+      if (locPath) {
+        let stem = locPath;
+        if (stem.endsWith(".jsonl.zst")) stem = stem.slice(0, -".jsonl.zst".length);
+        else if (stem.endsWith(".jsonl")) stem = stem.slice(0, -".jsonl".length);
+        removeFileIfPresent(`${stem}.jsonl`, deletedPaths);
+        removeFileIfPresent(`${stem}.jsonl.zst`, deletedPaths);
       }
+      cleanupCodexCompanions(home, env, sessionId, location, deletedPaths, warnings);
       break;
-    }
-    case "copilot": {
-      const dir = path19.dirname(locPath);
-      if (path19.basename(locPath) === "events.jsonl" && path19.basename(dir) === sessionId) {
-        removeSessionDirGuarded(dir, [sessionId], deletedPaths);
-      } else {
-        removeFileIfPresent(locPath, deletedPaths);
-      }
+    case "pi":
+      if (locPath) removeFileIfPresent(locPath, deletedPaths);
       break;
-    }
+    case "dsh":
+      cleanupDshCompanions(home, env, sessionId, location, deletedPaths);
+      break;
+    case "copilot":
+      cleanupCopilotCompanions(home, env, sessionId, location, deletedPaths, warnings);
+      break;
     case "gemini":
     case "qwen": {
-      removeFileIfPresent(locPath, deletedPaths);
+      if (locPath) removeFileIfPresent(locPath, deletedPaths);
+      if (effectiveBackend === "gemini") {
+        const base = env.GEMINI_CLI_HOME ? expandHomeDir(env.GEMINI_CLI_HOME, home) : path19.join(home, ".gemini");
+        const logsTargets = /* @__PURE__ */ new Set();
+        if (locPath) {
+          let dir = path19.dirname(locPath);
+          if (path19.basename(dir) === "chats") dir = path19.dirname(dir);
+          logsTargets.add(path19.join(dir, "logs.json"));
+        }
+        if (!location) {
+          for (const dir of listImmediateSubdirs(path19.join(base, "tmp"))) {
+            logsTargets.add(path19.join(dir, "logs.json"));
+          }
+        }
+        for (const logsFile of logsTargets) {
+          filterJsonArrayFileAtomic(logsFile, (item) => item.sessionId === sessionId, deletedPaths, warnings);
+        }
+      }
       break;
     }
     case "kimi": {
+      if (!locPath) break;
       let cursor = path19.dirname(locPath);
       for (let depth = 0; depth < 5 && path19.basename(cursor) !== sessionId; depth += 1) {
         const parent = path19.dirname(cursor);
@@ -25477,26 +26124,39 @@ function deleteCliSession(backendOrOptions, sessionIdInput, optionsInput = {}) {
       }
       break;
     }
-    case "droid": {
-      removeFileIfPresent(locPath, deletedPaths);
-      removeFileIfPresent(path19.join(path19.dirname(locPath), `${sessionId}.settings.json`), deletedPaths);
+    case "droid":
+      if (locPath) {
+        removeFileIfPresent(locPath, deletedPaths);
+        removeFileIfPresent(path19.join(path19.dirname(locPath), `${sessionId}.settings.json`), deletedPaths);
+      }
       break;
-    }
     case "cursor": {
-      const dir = path19.dirname(locPath);
-      if (path19.basename(dir) === sessionId && path19.basename(path19.dirname(dir)) === "agent-transcripts") {
-        removeSessionDirGuarded(dir, [sessionId], deletedPaths);
-      } else if (path19.basename(locPath) === `${sessionId}.jsonl` && path19.basename(dir) === "agent-transcripts") {
-        removeFileIfPresent(locPath, deletedPaths);
-        removeSessionDirGuarded(path19.join(dir, sessionId), [sessionId], deletedPaths);
-      } else {
-        removeFileIfPresent(locPath, deletedPaths);
+      const base = env.CURSOR_HOME ? expandHomeDir(env.CURSOR_HOME, home) : path19.join(home, ".cursor");
+      if (locPath) {
+        const dir = path19.dirname(locPath);
+        if (path19.basename(dir) === sessionId && path19.basename(path19.dirname(dir)) === "agent-transcripts") {
+          removeSessionDirGuarded(dir, [sessionId], deletedPaths);
+        } else if (path19.basename(locPath) === `${sessionId}.jsonl` && path19.basename(dir) === "agent-transcripts") {
+          removeFileIfPresent(locPath, deletedPaths);
+          removeSessionDirGuarded(path19.join(dir, sessionId), [sessionId], deletedPaths);
+        } else {
+          removeFileIfPresent(locPath, deletedPaths);
+        }
+      }
+      for (const projectDir of listImmediateSubdirs(path19.join(base, "projects"))) {
+        const transcriptsDir = path19.join(projectDir, "agent-transcripts");
+        removeFileIfPresent(path19.join(transcriptsDir, `${sessionId}.jsonl`), deletedPaths);
+        removeSessionDirGuarded(path19.join(transcriptsDir, sessionId), [sessionId], deletedPaths);
+      }
+      const chatsRoot = path19.join(base, "chats");
+      for (const chatDir of listImmediateSubdirs(chatsRoot)) {
+        removeSessionDirGuarded(path19.join(chatDir, sessionId), [sessionId], deletedPaths);
       }
       break;
     }
     case "opencode": {
-      if (location.format === "opencode-dir") {
-        const dir = locPath;
+      if (location && location.format === "opencode-dir") {
+        const dir = location.path;
         removeSessionDirGuarded(dir, [sessionId], deletedPaths);
         const storageDir = path19.dirname(path19.dirname(dir));
         const sessionStorageRoot = path19.join(storageDir, "session");
@@ -25504,29 +26164,31 @@ function deleteCliSession(backendOrOptions, sessionIdInput, optionsInput = {}) {
         for (const container of sessionContainers) {
           removeFileIfPresent(path19.join(container, `${sessionId}.json`), deletedPaths);
         }
-      } else {
+      } else if (locPath) {
         removeFileIfPresent(locPath, deletedPaths);
       }
       break;
     }
-    case "goose": {
-      removeFileIfPresent(locPath, deletedPaths);
+    case "goose":
+      if (locPath) removeFileIfPresent(locPath, deletedPaths);
       break;
-    }
-    default: {
-      if (location.capabilities.delete) removeFileIfPresent(locPath, deletedPaths);
+    default:
+      if (location && locPath && location.capabilities.delete) removeFileIfPresent(locPath, deletedPaths);
       break;
-    }
   }
-  invalidateTranscriptCache(location.path);
+  if (location) invalidateTranscriptCache(location.path);
   for (const p of deletedPaths) invalidateTranscriptCache(p);
-  return {
+  return withWarnings({
     ok: true,
     backend: effectiveBackend,
     session_id: sessionId,
     cli_deleted: deletedPaths.length > 0,
     deleted_paths: deletedPaths
-  };
+  }, warnings);
+}
+function withWarnings(result, warnings) {
+  if (warnings.length > 0) result.warnings = [...new Set(warnings)];
+  return result;
 }
 
 // mcp-server/src/server.ts
@@ -25587,6 +26249,14 @@ function capabilitiesSupportUi(capabilities) {
     );
   }
   return false;
+}
+function normalizeWorkdirForMatch(wd, platform = process.platform) {
+  let n = wd.trim().replace(/\\/g, "/");
+  while (n.length > 1 && n.endsWith("/") && !/^[A-Za-z]:\/$/.test(n)) {
+    n = n.slice(0, -1);
+  }
+  const caseInsensitive = platform === "win32" || /^[A-Za-z]:\//.test(n) || n.startsWith("//");
+  return caseInsensitive ? n.toLowerCase() : n;
 }
 function isAppOnlyTool(definition) {
   const meta = definition._meta;
@@ -25963,6 +26633,8 @@ var OrchestratorServer = class _OrchestratorServer {
   focusSeq = 0;
   conversationTitles = /* @__PURE__ */ new Map();
   resolvingConversationTitles = /* @__PURE__ */ new Set();
+  // Only queued steering needs the original attachment after preparation.
+  queuedPrompts = /* @__PURE__ */ new WeakMap();
   seenSecrets = /* @__PURE__ */ new Set();
   pinnedMaxWorkers;
   initialized = false;
@@ -26034,6 +26706,7 @@ var OrchestratorServer = class _OrchestratorServer {
     });
     this.manager.setJobTerminalHandler((job) => this.handleJobTerminal(job));
     this.manager.setJobStateChangeHandler((job) => {
+      if (job.status !== "queued") this.queuedPrompts.delete(job);
       this.liveSignals?.writeJob(job);
     });
     if (!this.pinnedMaxWorkers) {
@@ -26389,7 +27062,7 @@ var OrchestratorServer = class _OrchestratorServer {
     return assignAgentName({
       explicitName: explicit || null,
       label: prep.label,
-      prompt: prep.prompt,
+      prompt: prep.displayPrompt ?? prep.prompt,
       role: meta.role ?? null,
       existingNames
     });
@@ -26466,24 +27139,24 @@ var OrchestratorServer = class _OrchestratorServer {
     const argConvId = typeof args.conversation_id === "string" && args.conversation_id.trim() ? args.conversation_id.trim() : null;
     const argConvTitle = typeof args.conversation_title === "string" && args.conversation_title.trim() ? args.conversation_title.trim() : null;
     const envConvId = this.env.ANTIGRAVITY_CONVERSATION_ID?.trim() || null;
-    const conversation_id = argConvId ?? inflight?.conversationId ?? inherited?.conversation_id ?? envConvId ?? null;
-    let conversation_title = argConvTitle ?? inflight?.conversationTitle ?? inherited?.conversation_title ?? (conversation_id ? this.conversationTitles.get(conversation_id) ?? null : null);
-    if (conversation_id && conversation_title) {
-      this.rememberConversationTitle(conversation_id, conversation_title);
-    } else if (conversation_id && !conversation_title) {
+    const conversation_id2 = argConvId ?? inflight?.conversationId ?? inherited?.conversation_id ?? envConvId ?? null;
+    let conversation_title2 = argConvTitle ?? inflight?.conversationTitle ?? inherited?.conversation_title ?? (conversation_id2 ? this.conversationTitles.get(conversation_id2) ?? null : null);
+    if (conversation_id2 && conversation_title2) {
+      this.rememberConversationTitle(conversation_id2, conversation_title2);
+    } else if (conversation_id2 && !conversation_title2) {
       for (const existing of this.manager.jobs.values()) {
-        if (existing.conversation_id === conversation_id && existing.conversation_title) {
-          conversation_title = existing.conversation_title;
-          this.conversationTitles.set(conversation_id, conversation_title);
+        if (existing.conversation_id === conversation_id2 && existing.conversation_title) {
+          conversation_title2 = existing.conversation_title;
+          this.conversationTitles.set(conversation_id2, conversation_title2);
           break;
         }
       }
-      if (!conversation_title) {
-        this.maybeResolveConversationTitleFromHost(conversation_id);
+      if (!conversation_title2) {
+        this.maybeResolveConversationTitleFromHost(conversation_id2);
       }
     }
     const role = args.role === "execution" || args.role === "advisor" ? args.role : inherited?.role ?? null;
-    return { conversation_id, conversation_title, role };
+    return { conversation_id: conversation_id2, conversation_title: conversation_title2, role };
   }
   createJobFromPrep(prep, meta = {}, options) {
     const role = meta.role === "execution" || meta.role === "advisor" ? meta.role : prep.role ?? null;
@@ -26492,12 +27165,13 @@ var OrchestratorServer = class _OrchestratorServer {
       { ...meta, role },
       options?.inherited
     );
-    return this.manager.createJob(
+    const job = this.manager.createJob(
       {
-        prompt: prep.prompt,
+        prompt: prep.displayPrompt ?? prep.prompt,
         label: prep.label,
         backend: prep.backend,
         harness_id: prep.harness_id,
+        profile_id: prep.profile_id,
         model: prep.model,
         reasoning_effort: prep.reasoning_effort,
         workdir: prep.workdir,
@@ -26515,6 +27189,8 @@ var OrchestratorServer = class _OrchestratorServer {
       },
       options?.protectJobIds ? { protectJobIds: options.protectJobIds } : void 0
     );
+    if (prep.displayPrompt) this.queuedPrompts.set(job, prep.prompt);
+    return job;
   }
   fallbackSandboxForJob(job) {
     if (job.role === "advisor" && !job.originSandbox) {
@@ -26526,7 +27202,18 @@ var OrchestratorServer = class _OrchestratorServer {
     );
     return job.originSandbox ?? profile?.defaultSandbox ?? config.defaultSandbox ?? "workspace-write";
   }
-  resumeFromJob(parent, args) {
+  jobEffortContext(job) {
+    const sessionId = job.session_id ?? job.intendedResumeSessionId;
+    const session = sessionId ? this.manager.sessions.get(sessionId) : void 0;
+    const profile = findProfile(
+      this.currentConfig(),
+      job.model,
+      job.harness_id,
+      job.profile_id ?? session?.profile_id
+    );
+    return { profile, inherited: job.reasoning_effort ?? session?.reasoning_effort ?? null };
+  }
+  prepareResumeFromJob(parent, args) {
     if (parent.originWorktreeFlag && !parent.worktree) {
       throw new Error(
         `Refusing to resume job ${parent.job_id}: its isolated worktree was removed. Pass an explicit workdir to resume instead of running directly in the main repository.`
@@ -26550,10 +27237,10 @@ var OrchestratorServer = class _OrchestratorServer {
         prompt: args.prompt,
         session_id: sessionId,
         harness: parent.harness_id,
-        model: parent.model,
+        model: this.jobEffortContext(parent).profile?.id ?? parent.model,
         sandbox: this.fallbackSandboxForJob(parent),
-        workdir: parent.worktree ?? parent.workdir ?? void 0,
-        reasoning_effort: args.reasoning_effort ?? void 0,
+        workdir: parent.worktree ? worktreeCwd(parent.worktree, parent.workdir) : parent.workdir ?? void 0,
+        reasoning_effort: args.reasoning_effort ?? parent.reasoning_effort ?? void 0,
         label: args.label ?? void 0,
         allow_user_gated_effort: args.allow_user_gated_effort === true
       },
@@ -26564,6 +27251,9 @@ var OrchestratorServer = class _OrchestratorServer {
     if (parent.worktree) {
       prep.worktree = parent.worktree;
     }
+    return prep;
+  }
+  createResumedJob(parent, prep) {
     const nextJob = this.createJobFromPrep(
       prep,
       {
@@ -26579,73 +27269,40 @@ var OrchestratorServer = class _OrchestratorServer {
     }
     parent.steered_to_job_id = nextJob.job_id;
     nextJob.steered_from_job_id = parent.job_id;
-    return { job: nextJob, prep };
+    return nextJob;
   }
   startInBackground(job, prep) {
     void this.manager.startJob(job, prep).catch(() => {
     });
   }
   handleJobTerminal(job) {
-    if (job.pendingFollowups.length === 0) return;
-    const first = job.pendingFollowups.shift();
-    if (!first) return;
-    const remaining = job.pendingFollowups.splice(0);
-    if (!job.session_id) {
-      job.pendingFollowups = [];
-      job.addEvent(
-        "status",
-        "Follow-up skipped",
-        `Queued follow-up skipped: job ${job.job_id} has no session_id to resume.`
-      );
-      this.manager.persistHistorySoon();
-      return;
-    }
-    try {
-      const { job: nextJob, prep } = this.resumeFromJob(job, {
-        prompt: first.prompt,
-        reasoning_effort: first.reasoning_effort,
-        label: first.label,
-        allow_user_gated_effort: first.allow_user_gated_effort === true
-      });
-      nextJob.pendingFollowups = remaining;
-      job.addEvent(
-        "status",
-        "Follow-up started",
-        `Automatically resumed session in job ${nextJob.job_id}.`
-      );
-      this.manager.persistHistorySoon();
-      this.startInBackground(nextJob, prep);
-    } catch (error) {
-      job.pendingFollowups = [];
-      job.addEvent(
-        "status",
-        "Follow-up skipped",
-        `Queued follow-up skipped: ${errorMessage(error)}`
-      );
-      this.manager.persistHistorySoon();
+    while (job.pendingFollowups.length) {
+      const first = job.pendingFollowups.shift();
+      try {
+        const prep = this.prepareResumeFromJob(job, first);
+        const nextJob = this.createResumedJob(job, prep);
+        nextJob.pendingFollowups = job.pendingFollowups.splice(0);
+        job.addEvent(
+          "status",
+          "Follow-up started",
+          `Automatically resumed session in job ${nextJob.job_id}.`
+        );
+        this.manager.persistHistorySoon();
+        this.startInBackground(nextJob, prep);
+        return;
+      } catch (error) {
+        job.addEvent(
+          "error",
+          "Follow-up skipped",
+          `Queued follow-up ${first.followup_id ?? ""} skipped: ${errorMessage(error)}`
+        );
+        this.manager.persistHistorySoon();
+      }
     }
   }
-  validateAdvisorSteerEffort(job, effort, allowUserGatedEffort) {
-    const trimmed = typeof effort === "string" ? effort.trim() : "";
-    if (!trimmed || job.role !== "advisor" || allowUserGatedEffort) return;
-    const config = this.currentConfig();
-    const policy = config.policy;
-    const gatedSet = new Set(policy?.advisorUserGatedEfforts ?? []);
-    const profile = config.models.find(
-      (candidate) => candidate.harness === job.harness_id && (candidate.id === job.model || candidate.model === job.model)
-    );
-    for (const entry of profile?.userGatedEfforts ?? []) gatedSet.add(entry);
-    if (gatedSet.has(trimmed)) {
-      throw new Error(
-        `Advisor reasoning_effort '${trimmed}' is user-gated by policy (advisorUserGatedEfforts). Only use it when explicitly requested by the user with allow_user_gated_effort: true.`
-      );
-    }
-    const maxProactive = policy?.advisorMaxProactiveEffort?.trim();
-    if (maxProactive && compareEffort(trimmed, maxProactive) > 0) {
-      throw new Error(
-        `Advisor reasoning_effort '${trimmed}' exceeds policy.advisorMaxProactiveEffort ('${maxProactive}'). Lower reasoning_effort or set allow_user_gated_effort: true only when explicitly requested by the user.`
-      );
-    }
+  validateSteerEffort(job, effort, allowUserGatedEffort) {
+    const { profile, inherited } = this.jobEffortContext(job);
+    resolveEffortForTarget(job.model, profile, effort ?? inherited, allowUserGatedEffort);
   }
   async steerJob(args) {
     const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
@@ -26672,6 +27329,13 @@ var OrchestratorServer = class _OrchestratorServer {
     const reasoningEffort = typeof args.reasoning_effort === "string" && args.reasoning_effort.trim() ? args.reasoning_effort.trim() : null;
     const label = typeof args.label === "string" && args.label.trim() ? args.label.trim() : null;
     const allowUserGatedEffort = args.allow_user_gated_effort === true;
+    if (mode === "followup" || mode === "steer" || mode === "interrupt") {
+      try {
+        this.validateSteerEffort(job, reasoningEffort, allowUserGatedEffort);
+      } catch (error) {
+        return errorResult(errorMessage(error));
+      }
+    }
     if (mode === "clear_queue") {
       const clearedCount = this.manager.clearPendingFollowups(job);
       const structured = {
@@ -26714,15 +27378,6 @@ var OrchestratorServer = class _OrchestratorServer {
             `Invalid reasoning_effort '${effort}'. Expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`
           );
         }
-        try {
-          this.validateAdvisorSteerEffort(
-            job,
-            effort,
-            allowUserGatedEffort || args.allow_user_gated_effort === true
-          );
-        } catch (error) {
-          return errorResult(errorMessage(error));
-        }
         patch.reasoning_effort = effort;
         patch.has_reasoning_effort = true;
       }
@@ -26743,7 +27398,12 @@ var OrchestratorServer = class _OrchestratorServer {
         const followup = this.manager.editPendingFollowup(
           job,
           selector,
-          patch
+          patch,
+          (item) => this.validateSteerEffort(
+            job,
+            item.reasoning_effort,
+            item.allow_user_gated_effort === true
+          )
         );
         const structured = {
           action: "steer",
@@ -26833,17 +27493,11 @@ var OrchestratorServer = class _OrchestratorServer {
             `queue[${i}].allow_user_gated_effort must be a boolean.`
           );
         }
-        const itemAllow = record.allow_user_gated_effort === true;
-        if (itemEffort) {
-          try {
-            this.validateAdvisorSteerEffort(
-              job,
-              itemEffort,
-              itemAllow || allowUserGatedEffort
-            );
-          } catch (error) {
-            return errorResult(errorMessage(error));
-          }
+        const itemAllow = (record.allow_user_gated_effort ?? allowUserGatedEffort) === true;
+        try {
+          this.validateSteerEffort(job, itemEffort, itemAllow);
+        } catch (error) {
+          return errorResult(errorMessage(error));
         }
         let followupId;
         if (record.followup_id !== void 0) {
@@ -26895,15 +27549,6 @@ var OrchestratorServer = class _OrchestratorServer {
     if (sessionLockKey) this.steeringSessions.add(sessionLockKey);
     try {
       if (mode === "followup") {
-        try {
-          this.validateAdvisorSteerEffort(
-            job,
-            reasoningEffort,
-            allowUserGatedEffort
-          );
-        } catch (error) {
-          return errorResult(errorMessage(error));
-        }
         if (job.status === "queued" || job.status === "running") {
           let followup;
           try {
@@ -26945,16 +27590,8 @@ var OrchestratorServer = class _OrchestratorServer {
         });
       }
       if (mode === "steer") {
-        try {
-          this.validateAdvisorSteerEffort(
-            job,
-            reasoningEffort,
-            allowUserGatedEffort
-          );
-        } catch (error) {
-          return errorResult(errorMessage(error));
-        }
-        if (job.status === "running" && job.liveTurnHandle?.supportsLiveSteer) {
+        const changesEffort = reasoningEffort !== null && reasoningEffort !== job.reasoning_effort;
+        if (!changesEffort && job.status === "running" && job.liveTurnHandle?.supportsLiveSteer) {
           let accepted = false;
           try {
             accepted = await job.liveTurnHandle.steerLive(prompt);
@@ -27028,8 +27665,7 @@ var OrchestratorServer = class _OrchestratorServer {
       }
       if (job.status === "queued") {
         const preserveQueue = args.preserve_queue === true;
-        const existing = preserveQueue ? [...job.pendingFollowups] : [];
-        this.manager.cancelJob(job, "Interrupted for steering.");
+        const executionPrompt = this.queuedPrompts.get(job);
         try {
           const combinedPrompt = `${job.prompt}
 
@@ -27042,9 +27678,9 @@ ${prompt}`;
                 prompt: combinedPrompt,
                 session_id: job.intendedResumeSessionId,
                 harness: job.harness_id,
-                model: job.model,
+                model: this.jobEffortContext(job).profile?.id ?? job.model,
                 role: job.role ?? void 0,
-                workdir: job.worktree ?? job.workdir ?? void 0,
+                workdir: job.worktree ? worktreeCwd(job.worktree, job.workdir) : job.workdir ?? void 0,
                 reasoning_effort: reasoningEffort ?? job.reasoning_effort ?? void 0,
                 sandbox: this.fallbackSandboxForJob(job),
                 label: label ?? job.label ?? void 0,
@@ -27057,7 +27693,7 @@ ${prompt}`;
             );
             if (job.worktree) {
               prep.worktree = job.worktree;
-              prep.cwd = job.worktree;
+              prep.cwd = prep.workdir;
             } else {
               prep.worktree = null;
               prep.cwd = prep.workdir;
@@ -27065,11 +27701,14 @@ ${prompt}`;
           } else {
             prep = prepareExec(
               {
-                prompt: combinedPrompt,
+                prompt: executionPrompt ? `${executionPrompt}
+
+[Updated Steering Instruction]
+${prompt}` : combinedPrompt,
                 harness: job.harness_id,
-                model: job.model,
+                model: this.jobEffortContext(job).profile?.id ?? job.model,
                 role: job.role ?? void 0,
-                workdir: job.worktree ?? job.workdir ?? void 0,
+                workdir: job.worktree ? worktreeCwd(job.worktree, job.workdir) : job.workdir ?? void 0,
                 reasoning_effort: reasoningEffort ?? job.reasoning_effort ?? void 0,
                 sandbox: this.fallbackSandboxForJob(job),
                 ...job.originWorktreeFlag ? { worktree: true } : {},
@@ -27078,9 +27717,12 @@ ${prompt}`;
                 allow_user_gated_effort: allowUserGatedEffort
               },
               this.env,
-              this.configStore
+              this.configStore,
+              { displayPrompt: executionPrompt ? combinedPrompt : void 0 }
             );
           }
+          const existing = preserveQueue ? [...job.pendingFollowups] : [];
+          this.manager.cancelJob(job, "Interrupted for steering.");
           const nextJob = this.createJobFromPrep(
             prep,
             {
@@ -27119,13 +27761,22 @@ ${prompt}`;
           );
         }
         const preserveQueue = args.preserve_queue === true;
+        let prepared;
+        try {
+          prepared = this.prepareResumeFromJob(job, {
+            prompt,
+            label,
+            reasoning_effort: reasoningEffort,
+            allow_user_gated_effort: allowUserGatedEffort
+          });
+        } catch (error) {
+          return errorResult(errorMessage(error));
+        }
         const settled = await this.manager.interruptJobForSteer(
           job,
           "Interrupted for steering.",
           { preserveQueue }
         );
-        const existing = preserveQueue ? job.pendingFollowups.splice(0) : [];
-        job.pendingFollowups = [];
         if (this.manager.isShuttingDown()) {
           return errorResult("Server is shutting down.");
         }
@@ -27142,7 +27793,8 @@ ${prompt}`;
           prompt,
           reasoning_effort: reasoningEffort,
           label,
-          pendingFollowups: existing,
+          prepared,
+          pendingFollowups: preserveQueue ? job.pendingFollowups.splice(0) : [],
           allow_user_gated_effort: allowUserGatedEffort
         });
       }
@@ -27167,14 +27819,8 @@ ${prompt}`;
     let nextJob;
     let prep;
     try {
-      const resumed = this.resumeFromJob(parent, {
-        prompt: options.prompt,
-        reasoning_effort: options.reasoning_effort,
-        label: options.label,
-        allow_user_gated_effort: options.allow_user_gated_effort === true
-      });
-      nextJob = resumed.job;
-      prep = resumed.prep;
+      prep = options.prepared ?? this.prepareResumeFromJob(parent, options);
+      nextJob = this.createResumedJob(parent, prep);
     } catch (error) {
       return errorResult(errorMessage(error));
     }
@@ -27240,8 +27886,7 @@ Detached from host wait; worker continues running in the background (job_id: ${j
     return result;
   }
   async runJobSync(args, inflight) {
-    const prep = prepareExec(args, this.env, this.configStore);
-    const meta = this.resolveJobConversationAndRole(args, inflight);
+    const { prep, meta } = this.prepareStart(args, inflight);
     const job = this.createJobFromPrep(prep, meta);
     inflight?.jobs.add(job);
     const runPromise = this.manager.startJob(job, prep);
@@ -27261,31 +27906,109 @@ Detached from host wait; worker continues running in the background (job_id: ${j
     }
     return null;
   }
-  buildWaitCommand(jobIds, mode = "all") {
-    if (!this.liveSignals || jobIds.length === 0) return null;
-    const waitScript = this.resolveWaitScriptPath();
-    if (!waitScript) return null;
-    const safeScript = waitScript.replace(/"/g, '\\"');
-    const safeDir = this.liveSignals.dir.replace(/"/g, '\\"');
-    return `node "${safeScript}" --dir "${safeDir}" --mode ${mode} ${jobIds.join(" ")}`;
+  waitInstructions(jobIds, mode = "all") {
+    const script = this.resolveWaitScriptPath();
+    if (!this.liveSignals || !jobIds.length || !script) return {};
+    const dir = this.liveSignals.dir;
+    const wait_args = [script, "--dir", dir, "--mode", mode, ...jobIds];
+    const quote = (value) => {
+      if (/^[a-zA-Z0-9_ .:/\\-]+$/.test(value)) return `"${value}"`;
+      const escape = process.platform === "win32" ? "''" : "'\\''";
+      return `'${value.replaceAll("'", escape)}'`;
+    };
+    return {
+      wait_args,
+      wait_command: `node ${quote(script)} --dir ${quote(dir)} --mode ${mode} ${jobIds.join(" ")}`
+    };
   }
-  startJobAsync(args, inflight) {
-    const prep = prepareExec(args, this.env, this.configStore);
+  prepareStart(args, inflight) {
     const meta = this.resolveJobConversationAndRole(args, inflight);
+    const trustedConversationId = inflight?.conversationId || this.env.ANTIGRAVITY_CONVERSATION_ID?.trim() || null;
+    const prep = prepareExec(args, this.env, this.configStore, { trustedConversationId });
+    return { prep, meta };
+  }
+  startBatchAsync(args, inflight) {
+    const tasks = args.tasks;
+    const failed = [];
+    const counts = /* @__PURE__ */ new Map();
+    const roots = /* @__PURE__ */ new Map();
+    const pending = [];
+    for (const [index, task] of tasks.entries()) {
+      const worker = {
+        workdir: args.workdir,
+        plan_file: args.plan_file,
+        ...task,
+        conversation_id: args.conversation_id,
+        conversation_title: args.conversation_title
+      };
+      try {
+        validateToolArguments("StartTask", worker);
+        const start = this.prepareStart(worker, inflight);
+        const { prep } = start;
+        let root = null;
+        if (tasks.length > 1 && args.auto_worktree !== false && prep.role !== "advisor" && prep.sandbox !== "read-only") {
+          if (!roots.has(prep.workdir)) {
+            const repo = findGitRoot(prep.workdir);
+            roots.set(prep.workdir, repo ? normalizeContainmentPath(repo) : null);
+          }
+          root = roots.get(prep.workdir) ?? null;
+          if (root) counts.set(root, (counts.get(root) ?? 0) + 1);
+        }
+        pending.push({ index, worker, start, root });
+      } catch (error) {
+        failed.push({ index, error: errorMessage(error) });
+      }
+    }
+    const jobs = [];
+    const jobIds = [];
+    const isolated = [];
+    for (const { index, worker, start, root } of pending) {
+      try {
+        const automatic = root !== null && (counts.get(root) ?? 0) >= 2 && tasks[index].worktree === void 0;
+        const prepared = automatic ? this.prepareStart({ ...worker, worktree: true }, inflight) : start;
+        const job = this.launchPrepared(prepared);
+        jobs.push(job);
+        jobIds.push(job.job_id);
+        if (automatic) isolated.push(job.job_id);
+      } catch (error) {
+        failed.push({ index, error: errorMessage(error) });
+      }
+    }
+    const mode = args.wait_mode === "any" ? "any" : "all";
+    const result = {
+      ok: failed.length === 0,
+      started_count: jobs.length,
+      failed_count: failed.length,
+      job_ids: jobIds,
+      jobs,
+      failed,
+      auto_worktree_applied_ids: isolated,
+      wait_mode: mode,
+      wait_script: this.resolveWaitScriptPath(),
+      live_dir: this.liveSignals?.dir ?? null,
+      wait_command: null,
+      ...this.waitInstructions(jobIds, mode)
+    };
+    const response = textResult(formatJsonText(result), result);
+    if (!jobs.length) response.isError = true;
+    return response;
+  }
+  launchPrepared({ prep, meta }) {
     const job = this.createJobFromPrep(prep, meta);
     const summary = job.summary();
-    const summaryRecord = summary;
-    void this.manager.startJob(job, prep).catch(() => {
-    });
-    const waitCommand = this.buildWaitCommand([job.job_id], "all");
+    this.startInBackground(job, prep);
+    return summary;
+  }
+  startJobAsync(args, inflight) {
+    const job = this.launchPrepared(this.prepareStart(args, inflight));
     const text = `Started job ${job.job_id} (${job.backend} \xB7 ${job.model}).
-${formatJsonText(summary)}`;
+${formatJsonText(job)}`;
     const structured = {
-      job: summaryRecord,
+      job,
       job_id: job.job_id,
       job_ids: [job.job_id]
     };
-    if (waitCommand) structured.wait_command = waitCommand;
+    Object.assign(structured, this.waitInstructions([job.job_id]));
     return textResult(text, structured);
   }
   buildResumePrepAndMeta(args, inflight) {
@@ -27313,13 +28036,13 @@ ${formatJsonText(summary)}`;
     if (prior) {
       if ((!enrichedArgs.harness || typeof enrichedArgs.harness !== "string" || !enrichedArgs.harness.trim()) && (!enrichedArgs.model || typeof enrichedArgs.model !== "string" || !enrichedArgs.model.trim())) {
         enrichedArgs.harness = prior.harness_id;
-        enrichedArgs.model = prior.model;
+        enrichedArgs.model = this.jobEffortContext(prior).profile?.id ?? prior.model;
       }
       if ((!enrichedArgs.sandbox || typeof enrichedArgs.sandbox !== "string" || !enrichedArgs.sandbox.trim()) && prior.originSandbox) {
         enrichedArgs.sandbox = prior.originSandbox;
       }
       if ((!enrichedArgs.workdir || typeof enrichedArgs.workdir !== "string" || !enrichedArgs.workdir.trim()) && (prior.worktree || prior.workdir)) {
-        enrichedArgs.workdir = prior.worktree ?? prior.workdir ?? void 0;
+        enrichedArgs.workdir = prior.worktree ? worktreeCwd(prior.worktree, prior.workdir) : prior.workdir ?? void 0;
       }
     }
     const prep = prepareResume(
@@ -27366,7 +28089,6 @@ ${formatJsonText(summary)}`;
     const summaryRecord = summary;
     void this.manager.startJob(job, prep).catch(() => {
     });
-    const waitCommand = this.buildWaitCommand([job.job_id], "all");
     const text = `Started resumed job ${displayJobTitle(job)} (${job.job_id} \xB7 ${job.backend} \xB7 ${job.model}).
 ${formatJsonText(summary)}`;
     const structured = {
@@ -27374,7 +28096,7 @@ ${formatJsonText(summary)}`;
       job_id: job.job_id,
       job_ids: [job.job_id]
     };
-    if (waitCommand) structured.wait_command = waitCommand;
+    Object.assign(structured, this.waitInstructions([job.job_id]));
     return textResult(text, structured);
   }
   async resumeJobSync(args, inflight) {
@@ -27474,8 +28196,7 @@ ${formatJsonText(summary)}`;
     if (missingIds.length > 0) structured.missing_ids = missingIds;
     if (cancelled) structured.cancelled = true;
     if (timedOut && activeIds.length > 0) {
-      const waitCommand = this.buildWaitCommand(activeIds, mode);
-      if (waitCommand) structured.wait_command = waitCommand;
+      Object.assign(structured, this.waitInstructions(activeIds, mode));
     }
     return textResult(blocks.join("\n\n"), structured);
   }
@@ -27815,6 +28536,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
     let backend = typeof args.backend === "string" ? args.backend.trim() : "";
     let cliDeleted = false;
     let deletedPaths = [];
+    let warnings = [];
     if (sessionId) {
       if (!isValidTranscriptSessionId(sessionId)) {
         throw new Error("Invalid or unsafe session_id for native transcript deletion.");
@@ -27843,6 +28565,15 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
           )
         );
       }
+      this.assertSessionNotActive(sessionId);
+      if (targetJob) {
+        const currentTarget = this.manager.get(targetJob.job_id) ?? targetJob;
+        if (!isTerminalStatus(currentTarget.status) || this.manager.isJobActive(currentTarget.job_id)) {
+          throw new Error(
+            `Refusing to delete session: target is active job ${targetJob.job_id} (${currentTarget.status}); wait for it to finish or cancel it first.`
+          );
+        }
+      }
       if (args.delete_cli_files !== false) {
         const env = ctx?.env ?? { ...this.env };
         const workdir = ctx?.workdir ?? (typeof args.workdir === "string" && args.workdir.trim() ? args.workdir.trim() : targetJob?.worktree ?? targetJob?.workdir ?? null);
@@ -27855,6 +28586,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
         });
         cliDeleted = deleted.cli_deleted;
         deletedPaths = deleted.deleted_paths;
+        if (deleted.warnings && deleted.warnings.length > 0) warnings = [...deleted.warnings];
         backend = deleted.backend || backend;
       }
     } else {
@@ -27887,6 +28619,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       cli_deleted: cliDeleted,
       deleted_paths: deletedPaths
     };
+    if (warnings.length > 0) structured.warnings = warnings;
     const summaryLabel = sessionId || targetJob?.job_id || "session";
     return textResult(
       `Deleted session ${summaryLabel}: removed ${removedJobIds.length} tracked job(s), native_cli_deleted=${cliDeleted}.
@@ -27912,11 +28645,13 @@ ${formatJsonText(structured)}`,
     const harnessId = source?.harness_id || ctx.harnessId || backend;
     const defaultModel = config.models.find((profile) => profile.harness === harnessId)?.model ?? "";
     const model = source?.model || sessionRecord?.model || defaultModel;
+    const profileId = source?.profile_id ?? sessionRecord?.profile_id;
     const sandbox = source?.originSandbox ?? sessionRecord?.sandbox ?? void 0;
     this.manager.sessions.set(newSessionId, {
       backend,
       model,
       harness_id: harnessId,
+      profile_id: profileId,
       reasoning_effort: source?.reasoning_effort ?? sessionRecord?.reasoning_effort ?? null,
       sandbox,
       role: source?.role ?? sessionRecord?.role ?? null,
@@ -27968,6 +28703,7 @@ ${formatJsonText({ new_session_id: newSessionId, job_id: dispatchedJobId })}`,
         label,
         backend,
         harness_id: harnessId,
+        profile_id: profileId,
         model,
         reasoning_effort: source?.reasoning_effort ?? sessionRecord?.reasoning_effort ?? null,
         workdir: source?.workdir ?? ctx.workdir,
@@ -27992,6 +28728,7 @@ ${formatJsonText({ new_session_id: newSessionId, job_id: dispatchedJobId })}`,
       backend,
       model,
       harness_id: harnessId,
+      profile_id: profileId,
       reasoning_effort: placeholder.reasoning_effort,
       sandbox,
       role: placeholder.role,
@@ -28033,6 +28770,179 @@ ${formatJsonText({ new_session_id: newSessionId, job_id: dispatchedJobId })}`,
     };
     const text = outcome.cancelled ? `Cancelled job ${jobId}.` : `Job ${jobId} is already ${outcome.status}.`;
     return textResult(text, structured);
+  }
+  async appBulkDeleteSessions(args) {
+    const scope = typeof args.scope === "string" && args.scope.trim() ? args.scope.trim() : "all";
+    if (!["all", "conversation", "older_than", "job_ids"].includes(scope)) {
+      throw new Error(`Invalid scope '${scope}'. Expected one of: all, conversation, older_than, job_ids.`);
+    }
+    const deleteCliFiles = args.delete_cli_files !== false;
+    const allJobs = [...this.manager.jobs.values()];
+    const activeSessionIds = /* @__PURE__ */ new Set();
+    const activeIntendedSessionIds = /* @__PURE__ */ new Set();
+    for (const job of allJobs) {
+      const active = !isTerminalStatus(job.status) || this.manager.isJobActive(job.job_id);
+      if (!active) continue;
+      if (job.session_id) activeSessionIds.add(job.session_id);
+      if (job.intendedResumeSessionId) activeIntendedSessionIds.add(job.intendedResumeSessionId);
+    }
+    const isJobActiveProtected = (job) => !isTerminalStatus(job.status) || this.manager.isJobActive(job.job_id) || Boolean(job.session_id && activeSessionIds.has(job.session_id)) || Boolean(job.session_id && activeIntendedSessionIds.has(job.session_id));
+    const jobTimestampMs = (job) => job.ended_at_ms ?? job.finished_at_ms ?? job.started_at_ms;
+    const sessionLatestMs = /* @__PURE__ */ new Map();
+    for (const job of allJobs) {
+      if (!job.session_id) continue;
+      const ts = jobTimestampMs(job);
+      const prev = sessionLatestMs.get(job.session_id);
+      if (prev === void 0 || ts > prev) sessionLatestMs.set(job.session_id, ts);
+    }
+    const skippedActive = /* @__PURE__ */ new Set();
+    const candidateTargets = [];
+    const considerJob = (job) => {
+      if (isJobActiveProtected(job)) {
+        skippedActive.add(job.job_id);
+        return;
+      }
+      candidateTargets.push(job);
+    };
+    if (scope === "all") {
+      for (const job of allJobs) considerJob(job);
+    } else if (scope === "job_ids") {
+      const rawIds = Array.isArray(args.job_ids) ? args.job_ids : [];
+      const wanted = new Set(
+        rawIds.filter((v) => typeof v === "string" && Boolean(v.trim())).map((v) => v.trim())
+      );
+      for (const job of allJobs) {
+        if (wanted.has(job.job_id)) considerJob(job);
+      }
+    } else if (scope === "older_than") {
+      const daysRaw = args.older_than_days;
+      const days = typeof daysRaw === "number" && Number.isFinite(daysRaw) && daysRaw >= 1 ? daysRaw : (() => {
+        throw new Error("'older_than_days' (integer >= 1) is required for scope 'older_than'.");
+      })();
+      const cutoff = Date.now() - days * 864e5;
+      for (const job of allJobs) {
+        const latest = job.session_id ? sessionLatestMs.get(job.session_id) ?? 0 : jobTimestampMs(job);
+        if (latest <= cutoff) considerJob(job);
+      }
+    } else if (scope === "conversation") {
+      const convIdArg = typeof args.conversation_id === "string" ? args.conversation_id.trim() : "";
+      const workdirArg = typeof args.workdir === "string" && args.workdir.trim() ? args.workdir : "";
+      const normWd = (wd) => normalizeWorkdirForMatch(wd);
+      if (convIdArg) {
+        for (const job of allJobs) {
+          if ((job.conversation_id?.trim() || "") === convIdArg) considerJob(job);
+        }
+      } else if (workdirArg) {
+        const targetWd = normWd(workdirArg);
+        for (const job of allJobs) {
+          if (job.conversation_id?.trim()) continue;
+          if (job.workdir && normWd(job.workdir) === targetWd) considerJob(job);
+        }
+      } else if (args.unlinked === true) {
+        for (const job of allJobs) {
+          if (!job.conversation_id?.trim() && !job.workdir) considerJob(job);
+        }
+      } else {
+        throw new Error("scope 'conversation' requires 'conversation_id', 'workdir', or 'unlinked: true'.");
+      }
+    }
+    const bySession = /* @__PURE__ */ new Map();
+    const sessionlessTargets = [];
+    for (const job of candidateTargets) {
+      if (job.session_id) {
+        if (!bySession.has(job.session_id)) bySession.set(job.session_id, job);
+      } else {
+        sessionlessTargets.push(job);
+      }
+    }
+    let deletedSessions = 0;
+    const removedJobIds = /* @__PURE__ */ new Set();
+    let cliDeletedCount = 0;
+    const deletedPaths = /* @__PURE__ */ new Set();
+    const failed = [];
+    const warnings = [];
+    const deleteOne = async (job, sessionId) => {
+      try {
+        const res = await this.appDeleteSession({
+          job_id: job.job_id,
+          ...sessionId ? { session_id: sessionId } : {},
+          ...job.backend ? { backend: job.backend } : {},
+          ...job.harness_id ? { harness: job.harness_id } : {},
+          ...job.workdir ? { workdir: job.workdir } : {},
+          delete_cli_files: deleteCliFiles
+        });
+        const sc = res.structuredContent ?? {};
+        if (sessionId) deletedSessions += 1;
+        if (sc.cli_deleted === true) cliDeletedCount += 1;
+        for (const id of sc.removed_job_ids ?? []) removedJobIds.add(id);
+        for (const p of sc.deleted_paths ?? []) deletedPaths.add(p);
+        for (const w of sc.warnings ?? []) {
+          if (!warnings.includes(w)) warnings.push(w);
+        }
+      } catch (error) {
+        failed.push({
+          job_id: job.job_id,
+          session_id: sessionId,
+          error: errorMessage(error)
+        });
+      }
+    };
+    const liveDir = this.liveSignals?.dir ?? path20.join(this.configStore.dataDir, LIVE_SIGNALS_DIRNAME);
+    for (const [sid, repJob] of bySession) {
+      const matchedSet = /* @__PURE__ */ new Set();
+      for (const c of candidateTargets) {
+        if (c.session_id === sid) matchedSet.add(c.job_id);
+      }
+      const trackedJobIds = [...this.manager.jobs.values()].filter((j) => j.session_id === sid).map((j) => j.job_id);
+      const allTrackedInScope = trackedJobIds.length > 0 && trackedJobIds.every((id) => matchedSet.has(id));
+      if (allTrackedInScope) {
+        await deleteOne(repJob, sid);
+        continue;
+      }
+      const inScopeJobIds = [...matchedSet].filter((id) => {
+        const j = this.manager.jobs.get(id);
+        return Boolean(j && isTerminalStatus(j.status) && !this.manager.isJobActive(j.job_id));
+      });
+      if (inScopeJobIds.length === 0) continue;
+      try {
+        const removed = this.manager.deleteJobs(inScopeJobIds);
+        for (const removedId of removed) {
+          removedJobIds.add(removedId);
+          try {
+            fs18.rmSync(path20.join(liveDir, `${removedId}.json`), { force: true });
+          } catch {
+          }
+        }
+      } catch (error) {
+        for (const jobId of inScopeJobIds) {
+          failed.push({ job_id: jobId, session_id: sid, error: errorMessage(error) });
+        }
+      }
+    }
+    for (const job of sessionlessTargets) {
+      if (!this.manager.jobs.has(job.job_id)) {
+        removedJobIds.add(job.job_id);
+        continue;
+      }
+      await deleteOne(job, null);
+    }
+    const structured = {
+      ok: true,
+      scope,
+      delete_cli_files: deleteCliFiles,
+      deleted_sessions: deletedSessions,
+      removed_job_ids: [...removedJobIds],
+      cli_deleted_count: cliDeletedCount,
+      deleted_paths: [...deletedPaths],
+      skipped_active_job_ids: [...skippedActive],
+      failed,
+      warnings
+    };
+    return textResult(
+      `Bulk delete (${scope}): deleted ${deletedSessions} session(s), removed ${removedJobIds.size} job(s), skipped ${skippedActive.size} active job(s), failed ${failed.length}.
+${formatJsonText(structured)}`,
+      structured
+    );
   }
   appClearFinished() {
     const removed = this.manager.clearFinished();
@@ -28103,7 +29013,8 @@ ${formatJsonText({ new_session_id: newSessionId, job_id: dispatchedJobId })}`,
       aliases: profile.aliases ?? [],
       role: profile.role,
       supportedEfforts: profile.supportedEfforts ?? [],
-      defaultEffort: profile.defaultEffort ?? null,
+      allowedEfforts: getEffectiveModelEfforts(profile),
+      defaultEffort: getModelDefaultEffort(profile) ?? null,
       userGatedEfforts: profile.userGatedEfforts ?? []
     }));
     const activeFallback = (profileId) => {
@@ -28113,28 +29024,11 @@ ${formatJsonText({ new_session_id: newSessionId, job_id: dispatchedJobId })}`,
       if (!profile || !enabledHarnessIds.has(profile.harness)) return null;
       return id;
     };
-    const activeDefaultProfile = (profileId, role) => {
-      const id = profileId?.trim();
-      if (id) {
-        const profile = config.models.find((entry) => entry.id === id);
-        if (profile && enabledHarnessIds.has(profile.harness)) return profile.id;
-      }
-      const fallback = config.models.find(
-        (entry) => enabledHarnessIds.has(entry.harness) && (entry.role === role || entry.role === "both")
-      );
-      return fallback?.id ?? null;
-    };
     const structured = {
       harnesses,
       models,
-      defaultExecutionProfile: activeDefaultProfile(
-        config.defaultExecutionProfile,
-        "execution"
-      ),
-      defaultAdvisorProfile: activeDefaultProfile(
-        config.defaultAdvisorProfile,
-        "advisor"
-      ),
+      defaultExecutionProfile: activeDefaultProfile(config, "execution")?.id ?? null,
+      defaultAdvisorProfile: activeDefaultProfile(config, "advisor")?.id ?? null,
       defaultSandbox: config.defaultSandbox ?? "workspace-write",
       fallbackExecutionProfile: activeFallback(config.fallbackExecutionProfile),
       fallbackAdvisorProfile: activeFallback(config.fallbackAdvisorProfile),
@@ -28881,6 +29775,9 @@ ${formatJsonText({ new_session_id: newSessionId, job_id: dispatchedJobId })}`,
         case "RunTask":
           result = await this.runJobSync(args, inflight);
           break;
+        case "StartBatch":
+          result = this.startBatchAsync(args, inflight);
+          break;
         case "StartTask":
           result = this.startJobAsync(args, inflight);
           break;
@@ -28925,6 +29822,9 @@ ${formatJsonText({ new_session_id: newSessionId, job_id: dispatchedJobId })}`,
         case "DeleteSession":
         case "app_delete_session":
           result = await this.appDeleteSession(args);
+          break;
+        case "app_bulk_delete_sessions":
+          result = await this.appBulkDeleteSessions(args);
           break;
         case "ForkSession":
         case "app_fork_session":

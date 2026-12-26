@@ -1,3 +1,4 @@
+import { isLostSignal } from "./live-signals.ts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -41,16 +42,6 @@ function defaultLiveDir(): string {
     // Directory does not exist; fall through to the default data dir.
   }
   return path.join(home, ".gemini", "harnesses-orchestrator", "live");
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    return code !== "ESRCH";
-  }
 }
 
 function parseArgs(argv: string[]): {
@@ -203,15 +194,7 @@ function main(): void {
     let failedCount = 0;
     for (const id of opts.jobIds) {
       const rec = readSignal(opts.dir, id);
-      if (
-        rec &&
-        !isTerminal(rec) &&
-        typeof rec.server_pid === "number" &&
-        Number.isInteger(rec.server_pid) &&
-        rec.server_pid > 0 &&
-        rec.server_pid !== process.pid &&
-        !isProcessAlive(rec.server_pid)
-      ) {
+      if (rec && !isTerminal(rec) && isLostSignal(rec.status, rec.server_pid)) {
         rec.status = "lost";
         rec.error = "Owning MCP server process exited unexpectedly";
         rec.terminal = true;

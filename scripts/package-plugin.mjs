@@ -8,11 +8,21 @@ const repoRoot = path.resolve(__dirname, '..');
 const pluginSrc = path.join(repoRoot, 'plugin');
 const serverBundle = path.join(repoRoot, 'mcp-server', 'dist', 'server.mjs');
 const waitBundle = path.join(repoRoot, 'mcp-server', 'dist', 'wait.mjs');
+const hookBundle = path.join(repoRoot, 'mcp-server', 'dist', 'hook.mjs');
 const uiBundle = path.join(repoRoot, 'web', 'dist', 'monitor.html');
 const cardBundle = path.join(repoRoot, 'web', 'dist', 'worker-card.html');
 const licenseSrc = path.join(repoRoot, 'LICENSE');
 
-for (const required of [serverBundle, waitBundle, uiBundle, cardBundle]) {
+const hooks = path.join(pluginSrc, 'hooks.json');
+const skills = path.join(pluginSrc, 'skills');
+if (!fs.statSync(hooks, { throwIfNoEntry: false })?.isFile()) {
+  throw new Error(`Missing required plugin file: ${hooks}`);
+}
+if (!fs.statSync(skills, { throwIfNoEntry: false })?.isDirectory()) {
+  throw new Error(`Missing required plugin directory: ${skills}`);
+}
+
+for (const required of [serverBundle, waitBundle, hookBundle, uiBundle, cardBundle]) {
   if (!fs.existsSync(required)) {
     throw new Error(`Missing build artifact: ${required}. Run "npm run build" first.`);
   }
@@ -26,6 +36,7 @@ fs.mkdirSync(path.join(pluginSrc, 'bin'), { recursive: true });
 fs.mkdirSync(path.join(pluginSrc, 'ui'), { recursive: true });
 fs.copyFileSync(serverBundle, path.join(pluginSrc, 'bin', 'server.mjs'));
 fs.copyFileSync(waitBundle, path.join(pluginSrc, 'bin', 'wait.mjs'));
+fs.copyFileSync(hookBundle, path.join(pluginSrc, 'bin', 'hook.mjs'));
 fs.copyFileSync(uiBundle, path.join(pluginSrc, 'ui', 'monitor.html'));
 fs.copyFileSync(cardBundle, path.join(pluginSrc, 'ui', 'worker-card.html'));
 if (fs.existsSync(licenseSrc)) {
@@ -51,6 +62,7 @@ const filesToCopy = [
   ['assets/logo-color.svg', 'assets/logo-color.svg'],
   ['bin/server.mjs', 'bin/server.mjs'],
   ['bin/wait.mjs', 'bin/wait.mjs'],
+  ['bin/hook.mjs', 'bin/hook.mjs'],
   ['ui/monitor.html', 'ui/monitor.html'],
   ['ui/worker-card.html', 'ui/worker-card.html'],
 ];
@@ -63,6 +75,10 @@ for (const [srcRel, dstRel] of filesToCopy) {
   }
   fs.copyFileSync(from, to);
 }
+
+fs.copyFileSync(hooks, path.join(stageDir, 'hooks.json'));
+const targetSkills = path.join(stageDir, 'skills');
+fs.cpSync(skills, targetSkills, { recursive: true });
 
 // Create Marketplace-ready .zip archive
 const zipPath = path.join(distRoot, `harnesses-orchestrator-v${version}.zip`);

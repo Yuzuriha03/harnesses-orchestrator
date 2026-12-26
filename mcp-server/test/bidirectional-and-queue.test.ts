@@ -2944,105 +2944,234 @@ test("SteerTask/app_steer_job queue management: edit/remove/replace/clear, redac
   }
 });
 
-test("Advisor user-gated effort policy rejects edit_followup and replace_queue unless allow_user_gated_effort is true", async () => {
-  const dir = tmpDir("harnesses-advisor-queue-");
-  const dataDir = path.join(dir, "data");
-  fs.mkdirSync(dataDir, { recursive: true });
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    HARNESSES_DATA_DIR: dataDir,
-  };
-  const server = new OrchestratorServer({
-    env,
-    maxWorkers: 2,
-    disableHistory: true,
-    disableLiveSignals: true,
-  });
+test("inherited gates and merged edits reject before changing a running or queued job", async () => {
+  const dir = tmpDir("harnesses-inherited-effort-");
+  const env = { ...process.env, HARNESSES_DATA_DIR: dir };
+  const server = new OrchestratorServer({ env, disableHistory: true, disableLiveSignals: true });
   try {
-    const config = server.configStore.getConfig();
-    config.policy.advisorUserGatedEfforts = ["max", "ultra"];
-    server.configStore.save(config);
-
-    const job = server.manager.createJob({
-      prompt: "advisor task",
-      label: "advisor-job",
-      backend: "pi",
-      harness_id: "pi",
-      model: "pi-default",
-      reasoning_effort: "high",
-      workdir: dir,
-      worktree: null,
-      originSandbox: "read-only",
-      role: "advisor",
-    });
-    job.status = "running";
-    job.session_id = "sess-advisor";
-    const jobId = job.job_id;
-
-    const queued = await callTool(server, 1, "SteerTask", {
-      job_id: jobId,
-      prompt: "base followup",
-      mode: "followup",
-    });
-    assert.notEqual(queued.isError, true);
-    const followupId = queued.structuredContent.followup.followup_id as string;
-
-    const rejectedEdit = await callTool(server, 2, "SteerTask", {
-      job_id: jobId,
-      mode: "edit_followup",
-      followup_id: followupId,
-      reasoning_effort: "max",
-    });
-    assert.equal(rejectedEdit.isError, true);
-    assert.match(
-      rejectedEdit.content[0].text,
-      /user-gated|advisorUserGatedEfforts/i,
-    );
-    assert.equal(job.pendingFollowups[0]?.reasoning_effort, null);
-
-    const allowedEdit = await callTool(server, 3, "SteerTask", {
-      job_id: jobId,
-      mode: "edit_followup",
-      followup_id: followupId,
-      reasoning_effort: "max",
-      allow_user_gated_effort: true,
-    });
-    assert.notEqual(allowedEdit.isError, true);
-    assert.equal(allowedEdit.structuredContent.followup.reasoning_effort, "max");
-
-    const rejectedReplace = await callTool(server, 4, "app_steer_job", {
-      job_id: jobId,
-      mode: "replace_queue",
-      queue: [{ prompt: "gated", reasoning_effort: "ultra" }],
-    });
-    assert.equal(rejectedReplace.isError, true);
-    assert.match(
-      rejectedReplace.content[0].text,
-      /user-gated|advisorUserGatedEfforts/i,
-    );
-    assert.equal(job.pendingFollowups.length, 1);
-    assert.equal(job.pendingFollowups[0]?.prompt, "base followup");
-
-    const allowedReplace = await callTool(server, 5, "app_steer_job", {
-      job_id: jobId,
-      mode: "replace_queue",
-      allow_user_gated_effort: true,
-      queue: [
-        { prompt: "gated allowed", reasoning_effort: "ultra", label: "gated" },
-      ],
-    });
-    assert.notEqual(allowedReplace.isError, true);
-    assert.equal(allowedReplace.structuredContent.queued_count, 1);
-    assert.equal(
-      allowedReplace.structuredContent.queued_followups[0].reasoning_effort,
-      "ultra",
-    );
-    assert.equal(job.pendingFollowups[0]?.prompt, "gated allowed");
+    for (const status of ["queued", "running"] as const) {
+      const job = makeRunningJob(server.manager, "codex", "codex", "gpt-5.4", dir, "original", {
+        reasoningEffort: "max",
+      });
+      job.status = status;
+      if (status === "running") job.setSessionId("gated-session");
+      const steer = (request: Record<string, unknown>) =>
+        callTool(server, 1, "SteerTask", { job_id: job.job_id, ...request });
+      const accepted = await steer({
+        mode: "followup", prompt: "keep me", reasoning_effort: "max", allow_user_gated_effort: true,
+      });
+      assert.notEqual(accepted.isError, true);
+      const before = structuredClone(job.pendingFollowups);
+      for (const request of [
+        { mode: "interrupt", prompt: "replace" },
+        { mode: "interrupt", prompt: "replace", preserve_queue: true },
+        { mode: "followup", prompt: "inherited" },
+        { mode: "steer", prompt: "inherited" },
+        { mode: "replace_queue", queue: [{ prompt: "inherited" }] },
+        { mode: "edit_followup", followup_index: 0, prompt: "changed", allow_user_gated_effort: false },
+      ]) {
+        const result = await steer(request);
+        assert.equal(result.isError, true, request.mode);
+        assert.match(result.content[0].text, /user-gated/);
+        assert.equal(job.status, status);
+        assert.equal(job.cancelled, false);
+        assert.deepEqual(job.pendingFollowups, before);
+      }
+      const edit = await steer({ mode: "edit_followup", followup_index: 0, prompt: "authorized edit" });
+      assert.notEqual(edit.isError, true);
+      assert.equal(job.pendingFollowups[0]?.allow_user_gated_effort, true);
+    }
   } finally {
     await server.shutdownAndWait(2500);
     cleanupDir(dir);
   }
 });
+
+test("live effort changes queue on the selected profile and drain skips a newly disallowed head", async () => {
+  const dir = tmpDir("harnesses-live-effort-");
+  const logPath = path.join(dir, "pi.log");
+  const env = {
+    ...process.env,
+    HARNESSES_DATA_DIR: dir,
+    PI_CLI_JS: writeScript(dir, "mock-pi.mjs", MOCK_PI_RPC),
+    MOCK_LOG: logPath,
+  };
+  const server = new OrchestratorServer({ env, disableHistory: true, disableLiveSignals: true });
+  try {
+    const config = server.configStore.getConfig();
+    const pi = config.models.find((entry) => entry.id === "pi-default")!;
+    const restricted = { ...pi, id: "restricted", aliases: [], allowedEfforts: ["medium", "high"] };
+    config.models.push(restricted);
+    server.configStore.save(config);
+    const started = await callTool(server, 1, "StartTask", {
+      prompt: "HOLD original", model: restricted.id, sandbox: "read-only", workdir: dir,
+    });
+    const job = server.manager.get(started.structuredContent.job_id)!;
+    await waitFor(() => !!job.session_id && !!job.liveTurnHandle?.supportsLiveSteer);
+    assert.equal(job.profile_id, restricted.id);
+    assert.equal(server.manager.sessions.get(job.session_id!)?.profile_id, restricted.id);
+    const steer = (request: Record<string, unknown>) =>
+      callTool(server, 2, "SteerTask", { job_id: job.job_id, ...request });
+    const blocked = await steer({ mode: "steer", prompt: "blocked", reasoning_effort: "low" });
+    assert.match(blocked.content[0].text, /not allowed on 'restricted'/);
+    await steer({ mode: "followup", prompt: "valid tail", reasoning_effort: "medium" });
+    const changed = await steer({ mode: "steer", prompt: "next", reasoning_effort: "medium" });
+    assert.equal(changed.structuredContent.status, "queued_front");
+    assert.equal(job.pendingFollowups[0]?.reasoning_effort, "medium");
+    assert.equal(job.steered_live_count, 0);
+    await steer({ mode: "edit_followup", followup_index: 0, reasoning_effort: "high" });
+    restricted.allowedEfforts = ["medium"];
+    restricted.defaultEffort = "medium";
+    server.configStore.save(config);
+    const before = structuredClone(job.pendingFollowups);
+    for (const mode of ["steer", "interrupt"]) {
+      const invalid = await steer({ mode, prompt: "inherit disallowed high" });
+      assert.equal(invalid.isError, true);
+      assert.match(invalid.content[0].text, /not allowed on 'restricted'/);
+      assert.equal(job.status, "running");
+      assert.deepEqual(job.pendingFollowups, before);
+    }
+    assert.equal(readLog(logPath).some((entry) => entry.event === "steer"), false);
+    const replacement = await steer({
+      mode: "interrupt", prompt: "replacement", reasoning_effort: "medium", preserve_queue: true,
+    });
+    assert.notEqual(replacement.isError, true, replacement.content[0].text);
+    const resumed = server.manager.get(replacement.structuredContent.job_id)!;
+    await waitFor(() => !!resumed.steered_to_job_id);
+    assert.ok(resumed.events.some((event) => event.title === "Follow-up skipped"));
+    const tail = server.manager.get(resumed.steered_to_job_id!)!;
+    await waitFor(() => tail.status === "done");
+    assert.equal(tail.prompt, "valid tail");
+    assert.equal(tail.profile_id, restricted.id);
+    assert.equal(tail.reasoning_effort, "medium");
+    const rejected = await callTool(server, 3, "ResumeTask", {
+      session_id: tail.session_id, prompt: "invalid override", reasoning_effort: "high",
+    });
+    assert.match(rejected.content[0].text, /not allowed on 'restricted'/);
+  } finally {
+    await server.shutdownAndWait(2500);
+    cleanupDir(dir);
+  }
+});
+
+for (const role of ["advisor", "execution"] as const) {
+  test(`Model gating applies to ${role} edit_followup and replace_queue`, async () => {
+    const dir = tmpDir("harnesses-advisor-queue-");
+    const dataDir = path.join(dir, "data");
+    fs.mkdirSync(dataDir, { recursive: true });
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HARNESSES_DATA_DIR: dataDir,
+    };
+    const server = new OrchestratorServer({
+      env,
+      maxWorkers: 2,
+      disableHistory: true,
+      disableLiveSignals: true,
+    });
+    try {
+      const config = server.configStore.getConfig();
+      const profile = config.models.find((entry) => entry.id === "codex-default")!;
+      profile.allowedEfforts = ["medium", "high", "max", "ultra"];
+      profile.userGatedEfforts = ["max", "ultra"];
+      server.configStore.save(config);
+
+      const job = server.manager.createJob({
+        prompt: "advisor task",
+        label: "advisor-job",
+        backend: "codex",
+        harness_id: "codex",
+        model: profile.model,
+        reasoning_effort: "high",
+        workdir: dir,
+        worktree: null,
+        originSandbox: "read-only",
+        role,
+      });
+      job.status = "running";
+      job.session_id = "sess-advisor";
+      const jobId = job.job_id;
+
+      const queued = await callTool(server, 1, "SteerTask", {
+        job_id: jobId,
+        prompt: "base followup",
+        mode: "followup",
+      });
+      assert.notEqual(queued.isError, true);
+      const followupId = queued.structuredContent.followup.followup_id as string;
+      for (const request of [
+        { mode: "followup", prompt: "blocked", reasoning_effort: "xhigh" },
+        { mode: "steer", prompt: "blocked", reasoning_effort: "xhigh" },
+        { mode: "interrupt", prompt: "blocked", reasoning_effort: "xhigh" },
+        { mode: "edit_followup", followup_id: followupId, reasoning_effort: "xhigh" },
+        { mode: "replace_queue", queue: [{ prompt: "blocked", reasoning_effort: "xhigh" }] },
+      ]) {
+        const blocked = await callTool(server, 10, "SteerTask", {
+          job_id: jobId, ...request, allow_user_gated_effort: true,
+        });
+        assert.equal(blocked.isError, true);
+        assert.match(blocked.content[0].text, /not allowed/);
+        assert.equal(job.status, "running");
+      }
+
+      const rejectedEdit = await callTool(server, 2, "SteerTask", {
+        job_id: jobId,
+        mode: "edit_followup",
+        followup_id: followupId,
+        reasoning_effort: "max",
+      });
+      assert.equal(rejectedEdit.isError, true);
+      assert.match(
+        rejectedEdit.content[0].text,
+        /user-gated/i,
+      );
+      assert.equal(job.pendingFollowups[0]?.reasoning_effort, null);
+
+      const allowedEdit = await callTool(server, 3, "SteerTask", {
+        job_id: jobId,
+        mode: "edit_followup",
+        followup_id: followupId,
+        reasoning_effort: "max",
+        allow_user_gated_effort: true,
+      });
+      assert.notEqual(allowedEdit.isError, true);
+      assert.equal(allowedEdit.structuredContent.followup.reasoning_effort, "max");
+
+      const rejectedReplace = await callTool(server, 4, "app_steer_job", {
+        job_id: jobId,
+        mode: "replace_queue",
+        queue: [{ prompt: "gated", reasoning_effort: "ultra" }],
+      });
+      assert.equal(rejectedReplace.isError, true);
+      assert.match(
+        rejectedReplace.content[0].text,
+        /user-gated/i,
+      );
+      assert.equal(job.pendingFollowups.length, 1);
+      assert.equal(job.pendingFollowups[0]?.prompt, "base followup");
+
+      const allowedReplace = await callTool(server, 5, "app_steer_job", {
+        job_id: jobId,
+        mode: "replace_queue",
+        allow_user_gated_effort: true,
+        queue: [
+          { prompt: "gated allowed", reasoning_effort: "ultra", label: "gated" },
+        ],
+      });
+      assert.notEqual(allowedReplace.isError, true);
+      assert.equal(allowedReplace.structuredContent.queued_count, 1);
+      assert.equal(
+        allowedReplace.structuredContent.queued_followups[0].reasoning_effort,
+        "ultra",
+      );
+      assert.equal(job.pendingFollowups[0]?.prompt, "gated allowed");
+      assert.equal(job.pendingFollowups[0]?.allow_user_gated_effort, true);
+    } finally {
+      await server.shutdownAndWait(2500);
+      cleanupDir(dir);
+    }
+  });
+}
 
 test("Advisor audit regressions: read-only flag escapes, env-var shell escapes, and exact read tool allowlist", () => {
   const dir = tmpDir("harnesses-opus-regressions-");

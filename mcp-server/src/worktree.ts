@@ -17,6 +17,10 @@ export const SAFE_GIT_CONFIG_ARGS = [
  * Create a detached Git worktree in os.tmpdir()/harnesses-worktrees/<repo>-<shortId>.
  */
 export function createTempWorktree(baseDir: string): string {
+  return createTempWorkspace(baseDir).worktree;
+}
+
+export function findGitRoot(baseDir: string): string | null {
   const top = spawnSync(
     "git",
     [...SAFE_GIT_CONFIG_ARGS, "-C", baseDir, "rev-parse", "--show-toplevel"],
@@ -27,9 +31,31 @@ export function createTempWorktree(baseDir: string): string {
     },
   );
   const repoRoot = (top.stdout || "").trim();
-  if (top.error || top.status !== 0 || !repoRoot) {
-    throw new Error(`worktree=true requires a Git repository (cwd: ${baseDir}).`);
+  if (top.error || top.status !== 0 || !repoRoot) return null;
+  return fs.realpathSync(repoRoot);
+}
+
+export function worktreeCwd(worktree: string, workdir?: string | null, root?: string): string {
+  if (!workdir) return worktree;
+  try {
+    const source = fs.realpathSync(workdir);
+    const repo = root ?? findGitRoot(source);
+    if (!repo) return worktree;
+    const relative = path.relative(repo, source);
+    if (!relative || path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep)) {
+      return worktree;
+    }
+    const dest = path.join(worktree, relative);
+    if (fs.statSync(dest).isDirectory() && isStrictlyInsideDir(worktree, dest)) return dest;
+  } catch {
+    // The source may have moved or the directory may be untracked.
   }
+  return worktree;
+}
+
+export function createTempWorkspace(baseDir: string): { worktree: string; cwd: string } {
+  const repoRoot = findGitRoot(baseDir);
+  if (!repoRoot) throw new Error(`worktree=true requires a Git repository (cwd: ${baseDir}).`);
 
   const repoName = path.basename(path.resolve(repoRoot)) || "repo";
   const shortId = randomBytes(4).toString("hex");
@@ -68,12 +94,41 @@ export function createTempWorktree(baseDir: string): string {
     throw new Error(`git worktree add failed: ${detail}`);
   }
 
-  return worktreeDir;
+  return { worktree: worktreeDir, cwd: worktreeCwd(worktreeDir, baseDir, repoRoot) };
 }
 
 function normalizePath(value: string): string {
-  const resolved = path.resolve(value);
+  let resolved = path.resolve(value);
+  try {
+    resolved = fs.realpathSync(resolved);
+  } catch {
+    // Path may not exist; fall back to resolved lexical path.
+  }
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+/** Normalized forward-slash path key for reference comparisons. */
+export function normalizeWorktreePath(value: string | null | undefined): string {
+  if (!value || !value.trim()) return "";
+  let resolved = path.resolve(value);
+  try {
+    resolved = fs.realpathSync(resolved);
+  } catch {
+    // Best-effort.
+  }
+  let out = resolved.replace(/\\/g, "/");
+  while (out.length > 1 && out.endsWith("/") && !/^[A-Za-z]:\/$/.test(out)) {
+    out = out.slice(0, -1);
+  }
+  return process.platform === "win32" ? out.toLowerCase() : out;
+}
+
+function isStrictlyInsideDir(parentDir: string, childPath: string): boolean {
+  const parent = normalizePath(parentDir);
+  const child = normalizePath(childPath);
+  if (child === parent) return false;
+  const prefix = parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`;
+  return child.startsWith(prefix);
 }
 
 function isInsideTempWorktreeRoot(candidate: string): boolean {
@@ -117,8 +172,39 @@ export function isWorktreeDirty(
   if ((status.stdout || "").trim().length > 0) return true;
 
   // Also check for committed work ahead of the main repo HEAD.
-  let mainRoot = mainWorkdir ? path.resolve(mainWorkdir) : null;
-  if (!mainRoot) {
+  // Resolve the real git-common-dir so mainWorkdir === worktree or inside worktree
+  // (resumed/steered jobs) never trick us into comparing the worktree against itself.
+  const commonDirRes = spawnSync(
+    "git",
+    [...SAFE_GIT_CONFIG_ARGS, "-C", resolved, "rev-parse", "--git-common-dir"],
+    { encoding: "utf8", timeout: 10000, windowsHide: true },
+  );
+  if (commonDirRes.error || commonDirRes.status !== 0) return true;
+  const commonDirRaw = (commonDirRes.stdout || "").trim();
+  if (!commonDirRaw) return true;
+  const commonDir = path.resolve(resolved, commonDirRaw);
+
+  const isSameRepoMainRoot = (candidate: string | null | undefined): candidate is string => {
+    if (!candidate || !candidate.trim()) return false;
+    const cRoot = path.resolve(candidate);
+    if (normalizePath(cRoot) === normalizePath(resolved)) return false;
+    if (isStrictlyInsideDir(resolved, cRoot)) return false;
+    if (!fs.existsSync(cRoot)) return false;
+    const cd = spawnSync(
+      "git",
+      [...SAFE_GIT_CONFIG_ARGS, "-C", cRoot, "rev-parse", "--git-common-dir"],
+      { encoding: "utf8", timeout: 10000, windowsHide: true },
+    );
+    if (cd.error || cd.status !== 0) return false;
+    const cdPath = path.resolve(cRoot, (cd.stdout || "").trim());
+    return normalizePath(cdPath) === normalizePath(commonDir);
+  };
+
+  let mainRoot: string | null = null;
+  if (isSameRepoMainRoot(mainWorkdir)) {
+    mainRoot = path.resolve(mainWorkdir!);
+  } else {
+    // `git worktree list --porcelain` lists the main worktree first.
     const listRes = spawnSync(
       "git",
       [...SAFE_GIT_CONFIG_ARGS, "-C", resolved, "worktree", "list", "--porcelain"],
@@ -127,50 +213,61 @@ export function isWorktreeDirty(
     if (!listRes.error && listRes.status === 0) {
       for (const line of (listRes.stdout || "").split(/\r?\n/)) {
         if (line.startsWith("worktree ")) {
-          mainRoot = line.slice("worktree ".length).trim() || null;
-          break;
+          const p = line.slice("worktree ".length).trim();
+          if (isSameRepoMainRoot(p)) {
+            mainRoot = p;
+            break;
+          }
         }
       }
     }
-  }
-  if (mainRoot && normalizePath(mainRoot) !== normalizePath(resolved)) {
-    const mainHead = spawnSync(
-      "git",
-      [...SAFE_GIT_CONFIG_ARGS, "-C", mainRoot, "rev-parse", "HEAD"],
-      { encoding: "utf8", timeout: 10000, windowsHide: true },
-    );
-    const wtHead = spawnSync(
-      "git",
-      [...SAFE_GIT_CONFIG_ARGS, "-C", resolved, "rev-parse", "HEAD"],
-      { encoding: "utf8", timeout: 10000, windowsHide: true },
-    );
-    const mainSha = (mainHead.stdout || "").trim();
-    const wtSha = (wtHead.stdout || "").trim();
-    if (
-      !mainHead.error &&
-      mainHead.status === 0 &&
-      !wtHead.error &&
-      wtHead.status === 0 &&
-      mainSha &&
-      wtSha &&
-      mainSha !== wtSha
-    ) {
-      const ahead = spawnSync(
-        "git",
-        [
-          ...SAFE_GIT_CONFIG_ARGS,
-          "-C",
-          resolved,
-          "rev-list",
-          "--count",
-          `${mainSha}..${wtSha}`,
-        ],
-        { encoding: "utf8", timeout: 10000, windowsHide: true },
-      );
-      if (ahead.error || ahead.status !== 0) return true;
-      const count = Number((ahead.stdout || "").trim());
-      if (!Number.isFinite(count) || count > 0) return true;
+    if (!mainRoot && path.basename(commonDir) === ".git") {
+      const candidate = path.dirname(commonDir);
+      if (isSameRepoMainRoot(candidate)) mainRoot = candidate;
     }
+  }
+
+  // Fail closed if the main repository root cannot be reliably established.
+  if (!mainRoot) return true;
+
+  const mainHead = spawnSync(
+    "git",
+    [...SAFE_GIT_CONFIG_ARGS, "-C", mainRoot, "rev-parse", "HEAD"],
+    { encoding: "utf8", timeout: 10000, windowsHide: true },
+  );
+  const wtHead = spawnSync(
+    "git",
+    [...SAFE_GIT_CONFIG_ARGS, "-C", resolved, "rev-parse", "HEAD"],
+    { encoding: "utf8", timeout: 10000, windowsHide: true },
+  );
+  const mainSha = (mainHead.stdout || "").trim();
+  const wtSha = (wtHead.stdout || "").trim();
+  if (
+    mainHead.error ||
+    mainHead.status !== 0 ||
+    !mainSha ||
+    wtHead.error ||
+    wtHead.status !== 0 ||
+    !wtSha
+  ) {
+    return true;
+  }
+  if (mainSha !== wtSha) {
+    const ahead = spawnSync(
+      "git",
+      [
+        ...SAFE_GIT_CONFIG_ARGS,
+        "-C",
+        resolved,
+        "rev-list",
+        "--count",
+        `${mainSha}..${wtSha}`,
+      ],
+      { encoding: "utf8", timeout: 10000, windowsHide: true },
+    );
+    if (ahead.error || ahead.status !== 0) return true;
+    const count = Number((ahead.stdout || "").trim());
+    if (!Number.isFinite(count) || count > 0) return true;
   }
   return false;
 }

@@ -8,6 +8,7 @@ const repoRoot = path.resolve(__dirname, '..');
 const pluginSrc = path.join(repoRoot, 'plugin');
 const serverBundle = path.join(repoRoot, 'mcp-server', 'dist', 'server.mjs');
 const waitBundle = path.join(repoRoot, 'mcp-server', 'dist', 'wait.mjs');
+const hookBundle = path.join(repoRoot, 'mcp-server', 'dist', 'hook.mjs');
 const uiBundle = path.join(repoRoot, 'web', 'dist', 'monitor.html');
 const cardBundle = path.join(repoRoot, 'web', 'dist', 'worker-card.html');
 
@@ -16,12 +17,26 @@ const targetRoot =
   process.env.AGY_PLUGIN_DIR ||
   path.join(homeDir, '.gemini', 'config', 'plugins', 'harnesses-orchestrator');
 
-for (const required of [serverBundle, waitBundle, uiBundle, cardBundle]) {
+const hooks = path.join(pluginSrc, 'hooks.json');
+const skills = path.join(pluginSrc, 'skills');
+if (!fs.statSync(hooks, { throwIfNoEntry: false })?.isFile()) {
+  throw new Error(`Missing required plugin file: ${hooks}`);
+}
+if (!fs.statSync(skills, { throwIfNoEntry: false })?.isDirectory()) {
+  throw new Error(`Missing required plugin directory: ${skills}`);
+}
+
+for (const required of [serverBundle, waitBundle, hookBundle, uiBundle, cardBundle]) {
   if (!fs.existsSync(required)) {
     throw new Error(`Missing build artifact: ${required}. Run "npm run build" first.`);
   }
 }
 
+fs.mkdirSync(targetRoot, { recursive: true });
+const destination = fs.realpathSync(targetRoot);
+if (path.relative(fs.realpathSync(pluginSrc), destination) === '') {
+  throw new Error('Install directory must differ from the plugin source.');
+}
 fs.mkdirSync(path.join(targetRoot, 'bin'), { recursive: true });
 fs.mkdirSync(path.join(targetRoot, 'ui'), { recursive: true });
 fs.mkdirSync(path.join(targetRoot, 'rules'), { recursive: true });
@@ -49,7 +64,13 @@ fs.copyFileSync(
 );
 fs.copyFileSync(serverBundle, path.join(targetRoot, 'bin', 'server.mjs'));
 fs.copyFileSync(waitBundle, path.join(targetRoot, 'bin', 'wait.mjs'));
+fs.copyFileSync(hookBundle, path.join(targetRoot, 'bin', 'hook.mjs'));
 fs.copyFileSync(uiBundle, path.join(targetRoot, 'ui', 'monitor.html'));
 fs.copyFileSync(cardBundle, path.join(targetRoot, 'ui', 'worker-card.html'));
+
+fs.copyFileSync(hooks, path.join(targetRoot, 'hooks.json'));
+const targetSkills = path.join(targetRoot, 'skills');
+fs.rmSync(targetSkills, { recursive: true, force: true });
+fs.cpSync(skills, targetSkills, { recursive: true });
 
 console.log(`Installed Harnesses Orchestrator plugin to: ${targetRoot}`);

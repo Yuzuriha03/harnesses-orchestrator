@@ -144,6 +144,7 @@ export interface JobSummary {
   backend: Backend;
   harness_id: string;
   model: string;
+  profile_id?: string;
   reasoning_effort: string | null;
   status: JobStatus;
   workdir: string | null;
@@ -230,7 +231,10 @@ export interface PreparedRun {
   harness_id: string;
   harness_name?: string;
   model: string;
+  profile_id?: string;
   reasoning_effort: string | null;
+  /** Body-free representation for job summaries and persisted history. */
+  displayPrompt?: string;
   prompt: string;
   label: string | null;
   agent_name?: string | null;

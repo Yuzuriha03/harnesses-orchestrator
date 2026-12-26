@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { handleSessionStart } from "../src/hook-cli.ts";
 import {
   ConfigStore,
   DEFAULT_HARNESSES,
@@ -227,13 +228,6 @@ test("UserConfig generates defaults and returns independent clones", () => {
   assert.equal(config.persistHistory, true);
   assert.equal(config.policy.delegationMode, "on-demand");
   assert.equal(config.policy.advisorReviewMode, "selective");
-  assert.equal(config.policy.advisorDefaultEffort, "medium");
-  assert.equal(config.policy.advisorMaxProactiveEffort, "xhigh");
-  assert.deepEqual(config.policy.advisorUserGatedEfforts, [
-    "max",
-    "ultra",
-    "persistent",
-  ]);
   assert.equal(config.policy.advisorMaxRetries, 1);
   assert.equal(config.policy.skipFrontend, true);
   assert.equal(config.policy.skipPureText, true);
@@ -308,12 +302,189 @@ test("UserConfig validation rejects bad maxWorkers, missing harness refs, and du
   );
 });
 
+test("legacy effort overlap migrates only on disk load and supported efforts deduplicate", async () => {
+  const dir = tmpDir("harnesses-effort-migration-");
+  const env = { ...process.env, HARNESSES_DATA_DIR: dir };
+  const configPath = path.join(dir, "config.json");
+  const config = defaultUserConfig(env);
+  const profile = config.models.find((entry) => entry.id === "codex-default")!;
+  profile.supportedEfforts = ["medium", "medium", "high", "high"];
+  profile.userGatedEfforts = ["medium", "high"];
+  const raw = JSON.stringify(config);
+  fs.writeFileSync(configPath, raw);
+  const server = new OrchestratorServer({ env, disableHistory: true });
+  try {
+    const loaded = loadUserConfig(env, configPath);
+    const migrated = loaded.models.find((entry) => entry.id === profile.id)!;
+    assert.deepEqual(migrated.supportedEfforts, ["medium", "high"]);
+    assert.equal(migrated.defaultEffort, "medium");
+    assert.deepEqual(migrated.userGatedEfforts, ["high"]);
+    assert.deepEqual(server.configStore.getConfig().models, loaded.models);
+    assert.throws(() => validateUserConfig(config), /defaultEffort cannot be in userGatedEfforts/);
+    const rejected = await callTool(server, 1, "app_save_config", { config });
+    assert.equal(rejected.isError, true);
+    assert.match(rejected.content[0].text, /defaultEffort cannot be in userGatedEfforts/);
+    assert.equal(fs.readFileSync(configPath, "utf8"), raw);
+  } finally {
+    await server.shutdownAndWait(2500);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SessionStart, ListHarnesses and dispatch agree when configured defaults are disabled", async () => {
+  const dir = tmpDir("harnesses-disabled-defaults-");
+  const env = { ...process.env, HARNESSES_DATA_DIR: dir, PLUGIN_DATA: dir };
+  const server = new OrchestratorServer({ env, disableHistory: true });
+  try {
+    const config = defaultUserConfig(env);
+    for (const harness of Object.values(config.harnesses)) harness.enabled = harness.id === "pi";
+    config.harnesses.pi.command = process.execPath;
+    const pi = config.models.find((entry) => entry.id === "pi-default")!;
+    pi.allowedEfforts = ["high"];
+    server.configStore.save(config);
+    const listed = await callTool(server, 1, "ListHarnesses");
+    const message = handleSessionStart({}, env).injectSteps[0]!.systemMessage.systemMessage;
+    for (const role of ["execution", "advisor"]) {
+      const key = role === "advisor" ? "defaultAdvisorProfile" : "defaultExecutionProfile";
+      assert.equal(listed.structuredContent[key], pi.id);
+      assert.ok(message.includes(`${key}=pi-default [high*]`));
+      const prep = prepareExec({ prompt: "test", role, sandbox: "read-only" }, env, config);
+      assert.equal(prep.profile_id, pi.id);
+    }
+  } finally {
+    await server.shutdownAndWait(2500);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("exact profile IDs beat aliases and sessions retain restrictions across shared slugs and pi prefixes", async () => {
+  const dir = tmpDir("harnesses-shared-slug-");
+  const env = { ...process.env, HARNESSES_DATA_DIR: dir };
+  const server = new OrchestratorServer({ env, disableHistory: true });
+  try {
+    const config = defaultUserConfig(env);
+    config.harnesses.pi.command = process.execPath;
+    const pi = config.models.find((entry) => entry.id === "pi-default")!;
+    pi.model = "provider/my-model";
+    pi.aliases = ["restricted"];
+    pi.allowedEfforts = ["high"];
+    config.models.push({
+      ...pi, id: "restricted", aliases: [], allowedEfforts: ["medium"], defaultEffort: "medium",
+    });
+    server.configStore.save(config);
+    const args = { prompt: "test", sandbox: "read-only" };
+    const prep = prepareExec({ ...args, model: "restricted" }, env, config);
+    assert.equal(prep.profile_id, "restricted");
+    assert.equal(prep.reasoning_effort, "medium");
+    const sessions = server.manager.sessions;
+    sessions.set("shared", { backend: "pi", model: pi.model, profile_id: prep.profile_id });
+    const resume = { ...args, session_id: "shared" };
+    assert.equal(prepareResume(resume, env, sessions, config).profile_id, "restricted");
+    assert.throws(() => prepareResume(
+      { ...resume, model: pi.model, reasoning_effort: "high" }, env, sessions, config,
+    ), /not allowed on 'restricted'/);
+    sessions.set("legacy", { backend: "pi", model: "pi:provider/my-model" });
+    assert.throws(() => prepareResume(
+      { ...args, session_id: "legacy", reasoning_effort: "medium" }, env, sessions, config,
+    ), /not allowed on 'pi-default'/);
+  } finally {
+    await server.shutdownAndWait(2500);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("model effort restrictions validate subsets, locks and user gates", () => {
+  const config = defaultUserConfig({});
+  const profile = config.models.find((model) => model.id === "pi-default")!;
+  const validate = (patch: Record<string, unknown>) => validateUserConfig({
+    ...config,
+    models: config.models.map((entry) => entry === profile ? { ...entry, ...patch } : entry),
+  }).models.find((entry) => entry.id === profile.id)!;
+  assert.throws(() => validate({ allowedEfforts: "high" }), /expected an array/);
+  assert.throws(() => validate({ allowedEfforts: ["bogus"] }), /expected one of/);
+  assert.throws(() => validate({ allowedEfforts: ["ultra"] }), /included in supportedEfforts/);
+  assert.throws(() => validate({ allowedEfforts: ["low"] }), /defaultEffort.*allowedEfforts/);
+  assert.throws(() => validate({
+    allowedEfforts: ["high", "medium"], userGatedEfforts: ["max"],
+  }), /userGatedEfforts.*allowedEfforts/);
+  assert.throws(() => validate({ userGatedEfforts: ["high"] }), /defaultEffort cannot be in userGatedEfforts/);
+  assert.throws(() => validate({
+    defaultEffort: undefined, allowedEfforts: ["low"], userGatedEfforts: ["low"],
+  }), /defaultEffort cannot be in userGatedEfforts/);
+  assert.equal(validate({ allowedEfforts: [] }).allowedEfforts, undefined);
+  const restricted = validate({
+    allowedEfforts: ["high", "medium", "high"], userGatedEfforts: ["medium", "medium"],
+  });
+  assert.deepEqual(restricted.allowedEfforts, ["high", "medium"]);
+  assert.deepEqual(restricted.userGatedEfforts, ["medium"]);
+});
+
+test("task tools, ListHarnesses and session guidance use effective model efforts", async () => {
+  const dir = tmpDir("harnesses-efforts-");
+  const env = { ...process.env, HARNESSES_DATA_DIR: dir, PLUGIN_DATA: dir };
+  const server = new OrchestratorServer({ env, disableHistory: true });
+  try {
+    const config = defaultUserConfig(env);
+    const profile = config.models.find((entry) => entry.id === "codex-default")!;
+    profile.supportedEfforts = ["low", "medium", "high", "xhigh", "max"];
+    profile.allowedEfforts = ["medium", "high"];
+    profile.userGatedEfforts = [];
+    config.harnesses.codex.command = process.execPath;
+    const advisor = config.models.find((entry) => entry.id === config.defaultAdvisorProfile)!;
+    advisor.allowedEfforts = ["high"];
+    delete advisor.defaultEffort;
+    server.configStore.save(config);
+    for (const reasoning_effort of ["medium", "high"]) {
+      const args = { prompt: "test", model: profile.id, reasoning_effort };
+      assert.equal(prepareExec(args, env, config).reasoning_effort, reasoning_effort);
+    }
+    const args = {
+      prompt: "test", model: profile.id, reasoning_effort: "xhigh", allow_user_gated_effort: true,
+    };
+    for (const name of ["StartTask", "RunTask", "StartBatch", "ResumeTask"]) {
+      const request = name === "StartBatch" ? { tasks: [args] }
+        : name === "ResumeTask" ? { ...args, session_id: "effort-test" } : args;
+      const result = await callTool(server, 1, name, request);
+      assert.equal(result.isError, true, name);
+      assert.match(result.content[0].text, /not allowed on 'codex-default' \(allowed: medium, high\)/, name);
+    }
+    const listed = await callTool(server, 2, "ListHarnesses");
+    const models = listed.structuredContent.models as UserConfig["models"];
+    const execution = models.find((entry) => entry.id === profile.id)!;
+    assert.deepEqual(execution.allowedEfforts, ["medium", "high"]);
+    assert.deepEqual(execution.supportedEfforts, profile.supportedEfforts);
+    assert.equal(models.find((entry) => entry.id === advisor.id)?.defaultEffort, "high");
+    const message = () => handleSessionStart({}, env).injectSteps[0]!.systemMessage.systemMessage;
+    assert.match(message(), /defaultExecutionProfile=codex-default \[medium\*, high\] defaultAdvisorProfile=claude-opus \[high\*\]/);
+    profile.userGatedEfforts = ["high"];
+    server.configStore.save(config);
+    assert.match(message(), /\[medium\*, high\] \(gated: high\)/);
+    for (const role of ["execution", "advisor"]) {
+      const resume = {
+        prompt: "resume", role, session_id: "effort-test", model: profile.id, reasoning_effort: "high",
+      };
+      assert.throws(() => prepareResume(resume, env, undefined, config), /user-gated/);
+      const authorized = prepareResume(
+        { ...resume, allow_user_gated_effort: true }, env, undefined, config,
+      );
+      assert.equal(authorized.reasoning_effort, "high");
+    }
+  } finally {
+    await server.shutdownAndWait(2500);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("legacy review role and defaultReviewProfile migrate to advisor", () => {
   const dir = tmpDir("harnesses-legacy-migration-");
   try {
     const base = defaultUserConfig({});
     const legacy = JSON.parse(JSON.stringify(base)) as Record<string, any>;
-    delete legacy.policy;
+    legacy.policy = {
+      advisorDefaultEffort: "bogus",
+      advisorMaxProactiveEffort: "low",
+      advisorUserGatedEfforts: ["high"],
+    };
     delete legacy.defaultAdvisorProfile;
     legacy.defaultReviewProfile = "codex-default";
     legacy.models = legacy.models.map((model: Record<string, any>) =>
@@ -338,9 +509,12 @@ test("legacy review role and defaultReviewProfile migrate to advisor", () => {
 
     // Saving a legacy object writes canonical role/defaultAdvisorProfile fields.
     const configPath = path.join(dir, "config.json");
+    fs.writeFileSync(configPath, JSON.stringify(legacy));
+    assert.deepEqual(loadUserConfig({}, configPath), normalized);
     const saved = saveUserConfig(legacy, { configPath });
     assert.equal(saved.config.defaultAdvisorProfile, "codex-default");
     const onDisk = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    assert.deepEqual(onDisk.policy, base.policy);
     assert.equal(onDisk.defaultAdvisorProfile, "codex-default");
     assert.equal(
       Object.prototype.hasOwnProperty.call(onDisk, "defaultReviewProfile"),
@@ -362,9 +536,7 @@ test("DispatchPolicy defaults, strict validation, and save/reload via app_save_c
   assert.deepEqual(base.policy, {
     delegationMode: "on-demand",
     advisorReviewMode: "selective",
-    advisorDefaultEffort: "medium",
-    advisorMaxProactiveEffort: "xhigh",
-    advisorUserGatedEfforts: ["max", "ultra", "persistent"],
+    agyOrchestratorMode: "hybrid",
     executionMaxRetries: 1,
     advisorMaxRetries: 1,
     autoFallback: false,
@@ -387,13 +559,6 @@ test("DispatchPolicy defaults, strict validation, and save/reload via app_save_c
     },
   });
   assert.equal(partial.policy.advisorReviewMode, "always");
-  assert.equal(partial.policy.advisorDefaultEffort, "medium");
-  assert.equal(partial.policy.advisorMaxProactiveEffort, "xhigh");
-  assert.deepEqual(partial.policy.advisorUserGatedEfforts, [
-    "max",
-    "ultra",
-    "persistent",
-  ]);
   assert.equal(partial.policy.advisorMaxRetries, 3);
   assert.equal(partial.policy.autoFallback, false);
   assert.equal(partial.policy.skipFrontend, true);
@@ -404,10 +569,6 @@ test("DispatchPolicy defaults, strict validation, and save/reload via app_save_c
 
   const invalidPatches: Array<Record<string, unknown>> = [
     { advisorReviewMode: "sometimes" },
-    { advisorDefaultEffort: "bogus" },
-    { advisorMaxProactiveEffort: "bogus" },
-    { advisorUserGatedEfforts: "max" },
-    { advisorUserGatedEfforts: ["max", "bogus"] },
     { executionMaxRetries: -1 },
     { executionMaxRetries: 4 },
     { executionMaxRetries: 1.5 },
@@ -457,9 +618,6 @@ test("DispatchPolicy defaults, strict validation, and save/reload via app_save_c
     edited.policy = {
       ...edited.policy,
       advisorReviewMode: "always",
-      advisorDefaultEffort: "high",
-      advisorMaxProactiveEffort: "max",
-      advisorUserGatedEfforts: ["max"],
       advisorMaxRetries: 2,
       skipFrontend: false,
       skipPureText: false,
@@ -1622,8 +1780,7 @@ test("ListHarnesses lists enabled harnesses/models/defaults and never leaks env 
     assert.equal(structured.defaultSandbox, "workspace-write");
     assert.equal(structured.policy.delegationMode, "on-demand");
     assert.equal(structured.policy.advisorReviewMode, "selective");
-    assert.equal(structured.policy.advisorDefaultEffort, "medium");
-    assert.equal(structured.policy.advisorMaxProactiveEffort, "xhigh");
+    assert.deepEqual(structured.policy, config.policy);
     assert.equal(structured.policy.advisorMaxRetries, 1);
     assert.equal(structured.policy.skipFrontend, true);
     assert.equal(structured.policy.enableParallel, true);
@@ -1683,6 +1840,7 @@ test("ListHarnesses lists enabled harnesses/models/defaults and never leaks env 
     assert.equal(codexDefault?.model, "gpt-5.4");
     assert.equal(codexDefault?.role, "both");
     assert.equal(codexDefault?.defaultEffort, "medium");
+    assert.deepEqual(codexDefault?.allowedEfforts, codexDefault?.supportedEfforts);
     assert.deepEqual(codexDefault?.userGatedEfforts, ["max", "ultra", "persistent"]);
     assert.ok(codexDefault?.aliases.includes("gpt-5.4"));
     assert.ok(codexDefault?.supportedEfforts.includes("persistent"));
@@ -2019,6 +2177,7 @@ test("finished jobs persist to history.json and reload on a fresh OrchestratorSe
       label: "history-job",
       backend: "pi",
       harness_id: "pi",
+      profile_id: "history-profile",
       model: "magpie/deepseek-flash",
       reasoning_effort: "high",
       workdir: process.cwd(),
@@ -2031,6 +2190,7 @@ test("finished jobs persist to history.json and reload on a fresh OrchestratorSe
     );
     assert.equal(job.status, "done");
     assert.equal(job.final_output, "history output");
+    assert.equal(server.manager.sessions.get("history-session-1")?.profile_id, "history-profile");
     assert.equal(job.session_id, "history-session-1");
 
     server.shutdown();
@@ -2043,6 +2203,7 @@ test("finished jobs persist to history.json and reload on a fresh OrchestratorSe
       (entry: { job_id: string }) => entry.job_id === jobId,
     );
     assert.ok(savedJob, "finished job must be saved to history.json");
+    assert.equal(savedJob.profile_id, "history-profile");
     assert.equal(savedJob.final_output, "history output");
     assert.equal(savedJob.prompt, "remember this task");
     assert.equal(savedJob.session_id, "history-session-1");
@@ -2056,6 +2217,8 @@ test("finished jobs persist to history.json and reload on a fresh OrchestratorSe
     const restored = fresh.manager.get(jobId);
     assert.ok(restored, "fresh server should reload history");
     assert.equal(restored?.from_history, true);
+    assert.equal(restored?.profile_id, "history-profile");
+    assert.equal(fresh.manager.sessions.get("history-session-1")?.profile_id, "history-profile");
     assert.equal(restored?.status, "done");
     assert.equal(restored?.final_output, "history output");
     assert.equal(restored?.prompt, "remember this task");
@@ -2793,12 +2956,11 @@ test("execution and advisor roles route RunTask/StartTask and honor dynamic conf
       model: "advisor-model",
       role: "advisor",
       supportedEfforts: ["low", "medium", "high", "xhigh"],
-      defaultEffort: "medium",
+      defaultEffort: "xhigh",
     },
   ];
   config.defaultExecutionProfile = "exec-profile";
   config.defaultAdvisorProfile = "advisor-profile";
-  config.policy = { ...config.policy, advisorDefaultEffort: "xhigh" };
   saveUserConfig(config, { configPath, env });
   const loaded = loadUserConfig({}, configPath);
 
@@ -2824,7 +2986,7 @@ test("execution and advisor roles route RunTask/StartTask and honor dynamic conf
   );
   assert.equal(explicitModelPrep.harness_id, "role-advisor");
   assert.equal(explicitModelPrep.model, "advisor-model");
-  assert.equal(explicitModelPrep.reasoning_effort, "medium");
+  assert.equal(explicitModelPrep.reasoning_effort, "xhigh");
 
   const explicitHarnessPrep = prepareExec(
     { prompt: "p", role: "advisor", harness: "role-exec" },
@@ -2835,8 +2997,6 @@ test("execution and advisor roles route RunTask/StartTask and honor dynamic conf
   assert.equal(explicitHarnessPrep.model, "exec-model");
   assert.equal(explicitHarnessPrep.reasoning_effort, "high");
 
-  // If the global advisor policy effort is unsupported by the chosen advisor
-  // profile, fall back to that profile's defaultEffort instead of failing.
   const narrowConfig = structuredClone(loaded);
   narrowConfig.models.push({
     id: "narrow-advisor",
@@ -2845,17 +3005,17 @@ test("execution and advisor roles route RunTask/StartTask and honor dynamic conf
     model: "narrow-model",
     role: "advisor",
     supportedEfforts: ["low", "high"],
-    defaultEffort: "high",
+    allowedEfforts: ["high"],
   });
   narrowConfig.defaultAdvisorProfile = "narrow-advisor";
-  narrowConfig.policy = { ...narrowConfig.policy, advisorDefaultEffort: "medium" };
-  const fallbackPrep = prepareExec(
-    { prompt: "p", role: "advisor" },
-    {},
-    narrowConfig,
-  );
-  assert.equal(fallbackPrep.model, "narrow-model");
-  assert.equal(fallbackPrep.reasoning_effort, "high");
+  for (const role of ["execution", "advisor"]) {
+    const args = { prompt: "p", model: "narrow-advisor", role };
+    assert.equal(prepareExec(args, {}, narrowConfig).reasoning_effort, "high");
+    assert.throws(
+      () => prepareExec({ ...args, reasoning_effort: "medium" }, {}, narrowConfig),
+      /not allowed on 'narrow-advisor' \(allowed: high\)/,
+    );
+  }
 
   const server = new OrchestratorServer({ env, disableHistory: true });
   try {
@@ -2911,7 +3071,8 @@ test("execution and advisor roles route RunTask/StartTask and honor dynamic conf
     const next = structuredClone(fetched.structuredContent.config) as UserConfig;
     next.defaultExecutionProfile = "advisor-profile";
     next.defaultAdvisorProfile = "exec-profile";
-    next.policy = { ...next.policy, advisorDefaultEffort: "low" };
+    next.models.find((model) => model.id === "exec-profile")!.defaultEffort = "low";
+    next.models.find((model) => model.id === "advisor-profile")!.defaultEffort = "medium";
     const saved = await callTool(server, 7, "app_save_config", { config: next });
     assert.notEqual(saved.isError, true, saved.content?.[0]?.text);
 

@@ -34,13 +34,12 @@ type HarnessType =
 type ModelRole = 'execution' | 'advisor' | 'both';
 type AdvisorReviewMode = 'off' | 'selective' | 'always';
 type DelegationMode = 'on-demand' | 'prefer-workers' | 'strict-workers';
+type AgyOrchestratorMode = 'hybrid' | 'external-executor' | 'off';
 
 interface DispatchPolicy {
   delegationMode?: DelegationMode;
+  agyOrchestratorMode?: AgyOrchestratorMode;
   advisorReviewMode: AdvisorReviewMode;
-  advisorDefaultEffort: string;
-  advisorMaxProactiveEffort: string;
-  advisorUserGatedEfforts: string[];
   executionMaxRetries: number;
   advisorMaxRetries: number;
   autoFallback?: boolean;
@@ -181,6 +180,7 @@ interface ModelProfile {
   role: ModelRole;
   userAdded?: boolean;
   supportedEfforts?: string[];
+  allowedEfforts?: string[];
   defaultEffort?: string | null;
   userGatedEfforts?: string[];
   defaultSandbox?: 'read-only' | 'workspace-write' | 'danger-full-access';
@@ -341,7 +341,7 @@ const ACTIVE_POLL_MS = 850;
 const IDLE_POLL_MS = 3000;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
-const app = new App({ name: 'Workers Monitor', version: '1.0.0' }, {});
+const app = new App({ name: 'Workers Monitor', version: '1.0.1' }, {});
 
 let activeTab: MainTab = 'workers';
 let railViewMode: RailViewMode = 'tree';
@@ -381,8 +381,7 @@ let resetConfirmTimer: number | null = null;
 let resetConfirmArmed = false;
 let refreshConfirmTimer: number | null = null;
 let refreshConfirmArmed = false;
-let clearConfirmTimer: number | null = null;
-let clearConfirmArmed = false;
+let bulkCleanupBusy = false;
 let probesById = new Map<string, ProbeResult>();
 let probesLoaded = false;
 let discoveryLoaded = false;
@@ -444,6 +443,21 @@ const el = {
   topbarJobTitle: document.getElementById('topbar-job-title') as HTMLSpanElement,
   refreshBtn: document.getElementById('refresh-btn') as HTMLButtonElement,
   clearBtn: document.getElementById('clear-btn') as HTMLButtonElement,
+  bulkCleanupDialog: document.getElementById('bulk-cleanup-dialog') as HTMLDialogElement,
+  bulkCleanupForm: document.getElementById('bulk-cleanup-form') as HTMLFormElement,
+  cleanupScopeAll: document.getElementById('cleanup-scope-all') as HTMLInputElement,
+  cleanupScopeConv: document.getElementById('cleanup-scope-conv') as HTMLInputElement,
+  cleanupScopeAge: document.getElementById('cleanup-scope-age') as HTMLInputElement,
+  cleanupAllCount: document.getElementById('cleanup-all-count') as HTMLSpanElement,
+  cleanupConvControls: document.getElementById('cleanup-conv-controls') as HTMLDivElement,
+  cleanupConvSelect: document.getElementById('cleanup-conv-select') as HTMLSelectElement,
+  cleanupAgeControls: document.getElementById('cleanup-age-controls') as HTMLDivElement,
+  cleanupDayPresets: document.getElementById('cleanup-day-presets') as HTMLDivElement,
+  cleanupDaysInput: document.getElementById('cleanup-days-input') as HTMLInputElement,
+  cleanupDeleteCli: document.getElementById('cleanup-delete-cli') as HTMLInputElement,
+  cleanupPreview: document.getElementById('cleanup-preview') as HTMLDivElement,
+  cleanupCancelBtn: document.getElementById('cleanup-cancel-btn') as HTMLButtonElement,
+  cleanupConfirmBtn: document.getElementById('cleanup-confirm-btn') as HTMLButtonElement,
   cancelBtn: document.getElementById('cancel-btn') as HTMLButtonElement,
   moreActionsMenu: document.getElementById('more-actions-menu') as HTMLDetailsElement,
   copySessionBtn: document.getElementById('copy-session-btn') as HTMLButtonElement,
@@ -543,10 +557,8 @@ const el = {
   cfgFallbackAdvisor: document.getElementById('cfg-fallback-advisor') as HTMLSelectElement,
   cfgPersistHistory: document.getElementById('cfg-persist-history') as HTMLInputElement,
   polDelegationMode: document.getElementById('pol-delegation-mode') as HTMLSelectElement,
+  polAgyMode: document.getElementById('pol-agy-mode') as HTMLSelectElement,
   polReviewMode: document.getElementById('pol-review-mode') as HTMLSelectElement,
-  polAdvisorEffort: document.getElementById('pol-advisor-effort') as HTMLSelectElement,
-  polAdvisorMaxEffort: document.getElementById('pol-advisor-max-effort') as HTMLSelectElement,
-  polGatedEfforts: document.getElementById('pol-gated-efforts') as HTMLInputElement,
   polExecRetries: document.getElementById('pol-exec-retries') as HTMLInputElement,
   polAdvisorRetries: document.getElementById('pol-advisor-retries') as HTMLInputElement,
   polAutoFallback: document.getElementById('pol-auto-fallback') as HTMLInputElement,
@@ -3040,10 +3052,9 @@ function switchTab(next: MainTab): void {
   el.topbarJobTitle.hidden = !isWorkers || !selectedDetail;
   el.moreActionsMenu.hidden = !isWorkers || !selectedDetail;
   disarmRefreshConfirm();
-  disarmClearConfirm();
   disarmAllInlineConfirms();
-  const finishedCount = jobs.filter((j) => j.status !== 'running' && j.status !== 'queued').length;
-  el.clearBtn.hidden = !isWorkers || finishedCount === 0;
+  const cleanableCount = previewBulkCleanup(jobs, { scope: 'all' }).sessionCount;
+  el.clearBtn.hidden = !isWorkers || cleanableCount === 0;
   if (!isWorkers) {
     el.cancelBtn.hidden = true;
   } else if (selectedDetail) {
@@ -3329,6 +3340,7 @@ interface ConversationGroup {
   key: string;
   kind: 'chat' | 'folder';
   conversationId: string | null;
+  workdir: string | null;
   title: string;
   subtitle: string;
   jobs: JobSummary[];
@@ -3345,7 +3357,7 @@ function groupByMainConversation(visible: JobSummary[]): ConversationGroup[] {
     const key = convId
       ? `conv:${convId}`
       : job.workdir
-        ? `ws:${job.workdir.replace(/\\/g, '/').toLowerCase()}`
+        ? `ws:${normalizeWorkdirKey(job.workdir)}`
         : 'unlinked';
 
     let group = map.get(key);
@@ -3360,6 +3372,7 @@ function groupByMainConversation(visible: JobSummary[]): ConversationGroup[] {
         key,
         kind: convId ? 'chat' : 'folder',
         conversationId: convId,
+        workdir: convId ? null : (job.workdir?.trim() || null),
         title,
         subtitle,
         jobs: [],
@@ -3482,8 +3495,29 @@ function renderOrgTree(visible: JobSummary[]): void {
     chevron.textContent = '›';
     right.append(countBadge, chevron);
 
+    const headRow = document.createElement('div');
+    headRow.className = 'org-agent-head-row';
     head.append(left, right);
-    li.append(head);
+    headRow.append(head);
+
+    const groupCleanable = previewBulkCleanup(jobs, {
+      scope: 'conversation',
+      groupKey: group.key,
+    }).sessionCount;
+    if (groupCleanable > 0) {
+      const cleanBtn = document.createElement('button');
+      cleanBtn.type = 'button';
+      cleanBtn.className = 'org-conv-clean-btn';
+      cleanBtn.title = t('rail.clean_conv_title');
+      cleanBtn.setAttribute('aria-label', t('rail.clean_conv_aria', { name: group.title }));
+      cleanBtn.append(createTrashIconSvg(12));
+      cleanBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openBulkCleanupDialog({ scope: 'conversation', groupKey: group.key });
+      });
+      headRow.append(cleanBtn);
+    }
+    li.append(headRow);
 
     const childrenUl = document.createElement('ul');
     childrenUl.className = 'org-sessions';
@@ -3575,8 +3609,8 @@ function renderDetailLineage(job: JobSummary): void {
 }
 
 function renderJobList(): void {
-  const finishedCount = jobs.filter((j) => j.status !== 'running' && j.status !== 'queued').length;
-  el.clearBtn.hidden = activeTab !== 'workers' || finishedCount === 0;
+  const cleanableCount = previewBulkCleanup(jobs, { scope: 'all' }).sessionCount;
+  el.clearBtn.hidden = activeTab !== 'workers' || cleanableCount === 0;
   if ([...armedInlineConfirms.keys()].some((btn) => el.jobListScroll.contains(btn))) {
     return;
   }
@@ -4357,6 +4391,42 @@ function repairModelReferences(
   }
 }
 
+const ALL_REASONING_EFFORTS = [
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+  'ultra',
+  'persistent',
+] as const;
+
+const EFFORT_UNSUPPORTED_HARNESS_TYPES = new Set<HarnessType>([
+  'opencode',
+  'copilot',
+  'amp',
+]);
+
+const clearedEffortPickingModels = new Set<string>();
+
+function getEffectiveModelEfforts(m: ModelProfile): string[] {
+  if (m.allowedEfforts && m.allowedEfforts.length > 0) return [...new Set(m.allowedEfforts)];
+  if (m.supportedEfforts && m.supportedEfforts.length > 0) return [...new Set(m.supportedEfforts)];
+  return [];
+}
+
+function formatEffortSummaryBadge(m: ModelProfile): string {
+  const eff = getEffectiveModelEfforts(m);
+  if (eff.length === 0) return m.defaultEffort ? `${m.defaultEffort}*` : '';
+  const def = eff.length === 1 ? eff[0] : (m.defaultEffort || '');
+  if (eff.length === 1) return eff[0];
+  if (eff.length <= 3) {
+    return eff.map((e) => (e === def ? `${e}*` : e)).join(' · ');
+  }
+  const lead = def && eff.includes(def) ? `${def}*` : eff[0];
+  return `${lead} · +${eff.length - 1}`;
+}
+
 function renderProfileSelects(cfg: UserConfig): void {
   const selectableModels = cfg.models.filter((m) => {
     const harness = cfg.harnesses[m.harness];
@@ -4383,10 +4453,12 @@ function renderProfileSelects(cfg: UserConfig): void {
       const opt = document.createElement('option');
       opt.value = m.id;
       const baseLabel = m.label || `${m.harness} · ${m.model}`;
+      const effortTag = formatEffortSummaryBadge(m);
+      const withEffort = effortTag ? `${baseLabel} [${effortTag}]` : baseLabel;
       const tags: string[] = [];
       if (!cfg.harnesses[m.harness]?.enabled) tags.push('disabled');
       if (isModelMissingFromLocalCatalog(m)) tags.push('not in local catalog');
-      opt.textContent = tags.length > 0 ? `${baseLabel} (${tags.join(', ')})` : baseLabel;
+      opt.textContent = tags.length > 0 ? `${withEffort} (${tags.join(', ')})` : withEffort;
       select.append(opt);
     }
     select.value = current || '';
@@ -5086,6 +5158,15 @@ function renderModelsEditor(cfg: UserConfig): void {
     warnBadge.dataset.status = 'warning';
     warnBadge.textContent = 'Not in local catalog';
 
+    const effortBadge = document.createElement('span');
+    effortBadge.className = 'effort-summary-badge mono';
+    const syncEffortSummaryBadge = () => {
+      const txt = formatEffortSummaryBadge(m);
+      effortBadge.textContent = txt;
+      effortBadge.hidden = !txt;
+    };
+    syncEffortSummaryBadge();
+
     const roleBadge = document.createElement('span');
     roleBadge.className = 'status-badge';
     roleBadge.textContent = (m.role as string) === 'review' ? 'advisor' : m.role;
@@ -5097,7 +5178,7 @@ function renderModelsEditor(cfg: UserConfig): void {
 
     const right = document.createElement('div');
     right.className = 'accordion-right';
-    right.append(warnBadge, roleBadge, chevron);
+    right.append(warnBadge, effortBadge, roleBadge, chevron);
 
     summary.append(left, right);
     row.append(summary);
@@ -5161,9 +5242,11 @@ function renderModelsEditor(cfg: UserConfig): void {
       hSel.append(o);
     }
     hSel.value = m.harness;
+    let onHarnessChangedForEffort: (() => void) | null = null;
     hSel.addEventListener('change', () => {
       m.harness = hSel.value;
       syncCatalogWarning();
+      onHarnessChangedForEffort?.();
       renderProfileSelects(cfg);
       if (!el.discoverPanel.hidden) renderDiscoverPanel();
       syncRawJson();
@@ -5192,11 +5275,300 @@ function renderModelsEditor(cfg: UserConfig): void {
     roleField.append(rl, rSel);
 
     let committedId = m.id;
-    let defaultEffortInput: HTMLInputElement | null = null;
-    const defEffField = addInput('defeff', t('settings.default_effort'), m.defaultEffort || '', (v) => {
-      m.defaultEffort = v.trim() || undefined;
+
+    // Interactive per-model thinking effort selector (1+ allowed efforts, default, user-gated)
+    const effortBlock = document.createElement('div');
+    effortBlock.className = 'field field-wide effort-editor-block';
+
+    const effortHead = document.createElement('div');
+    effortHead.className = 'effort-editor-head';
+    const effortTitle = document.createElement('span');
+    effortTitle.className = 'effort-editor-label';
+    effortTitle.textContent = t('settings.allowed_efforts');
+    const effortActions = document.createElement('div');
+    effortActions.className = 'effort-editor-actions';
+    const allEffortsBtn = document.createElement('button');
+    allEffortsBtn.type = 'button';
+    allEffortsBtn.className = 'effort-mini-btn';
+    allEffortsBtn.textContent = t('settings.efforts_all');
+    const clearEffortsBtn = document.createElement('button');
+    clearEffortsBtn.type = 'button';
+    clearEffortsBtn.className = 'effort-mini-btn';
+    clearEffortsBtn.textContent = t('settings.efforts_clear');
+    effortActions.append(allEffortsBtn, clearEffortsBtn);
+    effortHead.append(effortTitle, effortActions);
+
+    const effortHint = document.createElement('p');
+    effortHint.className = 'effort-editor-hint';
+    effortHint.textContent = t('settings.allowed_efforts_hint');
+
+    const allowedPillsRow = document.createElement('div');
+    allowedPillsRow.className = 'effort-pills-row';
+    allowedPillsRow.setAttribute('role', 'group');
+    allowedPillsRow.setAttribute('aria-label', t('settings.allowed_efforts'));
+
+    const subgrid = document.createElement('div');
+    subgrid.className = 'effort-subgrid';
+
+    const defEffWrap = document.createElement('div');
+    defEffWrap.className = 'field';
+    const defEffLabel = document.createElement('label');
+    defEffLabel.htmlFor = `m-defeff-${idx}`;
+    defEffLabel.textContent = t('settings.default_effort');
+    const defEffSelect = document.createElement('select');
+    defEffSelect.id = `m-defeff-${idx}`;
+    defEffWrap.append(defEffLabel, defEffSelect);
+
+    const gatedWrap = document.createElement('div');
+    gatedWrap.className = 'field';
+    const gatedLabel = document.createElement('span');
+    gatedLabel.className = 'effort-editor-label';
+    gatedLabel.textContent = t('settings.user_gated_efforts');
+    const gatedPillsRow = document.createElement('div');
+    gatedPillsRow.className = 'effort-pills-row';
+    gatedPillsRow.setAttribute('role', 'group');
+    gatedPillsRow.setAttribute('aria-label', t('settings.user_gated_efforts'));
+    const gatedHint = document.createElement('p');
+    gatedHint.className = 'effort-editor-hint';
+    gatedHint.textContent = t('settings.user_gated_efforts_hint');
+    gatedWrap.append(gatedLabel, gatedPillsRow, gatedHint);
+
+    subgrid.append(defEffWrap, gatedWrap);
+    effortBlock.append(effortHead, effortHint, allowedPillsRow, subgrid);
+
+    const availableChoices = (): string[] => {
+      const raw =
+        m.supportedEfforts && m.supportedEfforts.length > 0
+          ? m.supportedEfforts
+          : [...ALL_REASONING_EFFORTS];
+      return [...new Set(raw)];
+    };
+
+    const isEffortControlHiddenForHarness = (): boolean => {
+      const hType = cfg.harnesses[m.harness]?.type;
+      return Boolean(
+        hType &&
+          EFFORT_UNSUPPORTED_HARNESS_TYPES.has(hType) &&
+          !(m.supportedEfforts && m.supportedEfforts.length > 0) &&
+          !(m.allowedEfforts && m.allowedEfforts.length > 0) &&
+          !m.defaultEffort,
+      );
+    };
+
+    const reconcileEfforts = (): void => {
+      const choices = availableChoices();
+      if (m.supportedEfforts) {
+        const deduped = [...new Set(m.supportedEfforts)];
+        m.supportedEfforts = deduped.length > 0 ? deduped : undefined;
+      }
+      if (m.allowedEfforts) {
+        const filtered = choices.filter((e) => m.allowedEfforts!.includes(e));
+        if (filtered.length === 0) {
+          m.allowedEfforts = undefined;
+        } else if (m.supportedEfforts?.length && filtered.length === choices.length) {
+          m.allowedEfforts = undefined;
+        } else {
+          m.allowedEfforts = filtered;
+        }
+      }
+      const effective = getEffectiveModelEfforts(m);
+      if (m.userGatedEfforts) {
+        const gated = effective.filter((e) => m.userGatedEfforts!.includes(e));
+        m.userGatedEfforts = gated.length > 0 ? gated : undefined;
+      }
+      if (effective.length === 1) {
+        m.defaultEffort = effective[0];
+      } else if (effective.length > 1) {
+        if (m.defaultEffort && !effective.includes(m.defaultEffort)) {
+          m.defaultEffort =
+            effective.find((e) => !(m.userGatedEfforts ?? []).includes(e)) ?? effective[0];
+        }
+      }
+      // Never allow defaultEffort to remain user-gated (prevents deadlocking default calls).
+      if (m.defaultEffort && m.userGatedEfforts?.includes(m.defaultEffort)) {
+        const nextGated = m.userGatedEfforts.filter((e) => e !== m.defaultEffort);
+        m.userGatedEfforts = nextGated.length > 0 ? nextGated : undefined;
+      }
+    };
+
+    const renderEffortControls = (): void => {
+      effortBlock.hidden = isEffortControlHiddenForHarness();
+      if (effortBlock.hidden) return;
+
+      const choices = availableChoices();
+      const isPickingEmpty = clearedEffortPickingModels.has(m.id);
+      const effective = isPickingEmpty ? [] : getEffectiveModelEfforts(m);
+      const activeSet = new Set(
+        isPickingEmpty
+          ? []
+          : m.allowedEfforts && m.allowedEfforts.length > 0
+            ? m.allowedEfforts
+            : m.supportedEfforts && m.supportedEfforts.length > 0
+              ? m.supportedEfforts
+              : [],
+      );
+
+      allowedPillsRow.replaceChildren();
+      for (const eff of choices) {
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = 'effort-pill';
+        const isOn = activeSet.has(eff);
+        pill.setAttribute('aria-pressed', String(isOn));
+        pill.textContent = eff;
+        pill.addEventListener('click', () => {
+          const wasPickingEmpty = clearedEffortPickingModels.delete(m.id);
+          const next = new Set(wasPickingEmpty ? [] : activeSet);
+          if (next.has(eff)) next.delete(eff);
+          else next.add(eff);
+          const ordered = choices.filter((item) => next.has(item));
+          if (ordered.length === 0) {
+            // Enter visual picking state without destroying saved restrictions until a pill or All is chosen.
+            clearedEffortPickingModels.add(m.id);
+          } else if (m.supportedEfforts?.length && ordered.length === choices.length) {
+            m.allowedEfforts = undefined;
+          } else {
+            m.allowedEfforts = ordered;
+          }
+          if (!clearedEffortPickingModels.has(m.id)) {
+            reconcileEfforts();
+          }
+          syncEffortSummaryBadge();
+          renderEffortControls();
+          renderProfileSelects(cfg);
+          syncRawJson();
+        });
+        allowedPillsRow.append(pill);
+      }
+
+      defEffSelect.replaceChildren();
+      const defOptions =
+        effective.length > 0
+          ? effective
+          : !isPickingEmpty && m.defaultEffort
+            ? [m.defaultEffort]
+            : [];
+      if (defOptions.length === 0) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = t('settings.effort_cli_default');
+        defEffSelect.append(opt);
+        defEffSelect.value = '';
+        defEffSelect.disabled = true;
+      } else {
+        const singleLocked = effective.length === 1;
+        if (!singleLocked) {
+          const autoOpt = document.createElement('option');
+          autoOpt.value = '';
+          autoOpt.textContent = t('settings.effort_cli_default');
+          defEffSelect.append(autoOpt);
+        }
+        for (const eff of defOptions) {
+          const opt = document.createElement('option');
+          opt.value = eff;
+          opt.textContent = eff;
+          defEffSelect.append(opt);
+        }
+        defEffSelect.value =
+          singleLocked
+            ? defOptions[0]
+            : (m.defaultEffort && defOptions.includes(m.defaultEffort) ? m.defaultEffort : '');
+        defEffSelect.disabled = singleLocked;
+      }
+
+      const gatedSet = new Set(m.userGatedEfforts ?? []);
+      gatedPillsRow.replaceChildren();
+      gatedWrap.hidden = effective.length <= 1;
+      if (!gatedWrap.hidden) {
+        const curDefault = m.defaultEffort || '';
+        for (const eff of effective) {
+          const pill = document.createElement('button');
+          pill.type = 'button';
+          pill.className = 'effort-pill effort-pill-gated';
+          const isGated = gatedSet.has(eff);
+          pill.setAttribute('aria-pressed', String(isGated));
+          pill.disabled = eff === curDefault;
+          pill.textContent = eff;
+          pill.addEventListener('click', () => {
+            const next = new Set(m.userGatedEfforts ?? []);
+            if (next.has(eff)) next.delete(eff);
+            else next.add(eff);
+            const ordered = effective.filter((item) => next.has(item) && item !== (m.defaultEffort || ''));
+            m.userGatedEfforts = ordered.length > 0 ? ordered : undefined;
+            renderEffortControls();
+            syncRawJson();
+          });
+          gatedPillsRow.append(pill);
+        }
+      }
+    };
+
+    allEffortsBtn.addEventListener('click', () => {
+      clearedEffortPickingModels.delete(m.id);
+      m.allowedEfforts = m.supportedEfforts?.length ? undefined : [...ALL_REASONING_EFFORTS];
+      reconcileEfforts();
+      syncEffortSummaryBadge();
+      renderEffortControls();
+      renderProfileSelects(cfg);
+      syncRawJson();
     });
-    defaultEffortInput = defEffField.querySelector('input');
+
+    clearEffortsBtn.addEventListener('click', () => {
+      // Visual-only picking state: preserves existing config until the user picks 1+ pills (or clicks All).
+      clearedEffortPickingModels.add(m.id);
+      renderEffortControls();
+    });
+
+    defEffSelect.addEventListener('change', () => {
+      m.defaultEffort = defEffSelect.value || undefined;
+      reconcileEfforts();
+      syncEffortSummaryBadge();
+      renderEffortControls();
+      renderProfileSelects(cfg);
+      syncRawJson();
+    });
+
+    onHarnessChangedForEffort = () => {
+      renderEffortControls();
+      syncEffortSummaryBadge();
+    };
+    renderEffortControls();
+
+    const supportedEffortsField = document.createElement('div');
+    supportedEffortsField.className = 'field';
+    const supEffLabel = document.createElement('label');
+    supEffLabel.htmlFor = `m-efforts-${idx}`;
+    supEffLabel.textContent = t('settings.supported_efforts_csv');
+    const supEffInput = document.createElement('input');
+    supEffInput.type = 'text';
+    supEffInput.id = `m-efforts-${idx}`;
+    supEffInput.value = (m.supportedEfforts || []).join(', ');
+    supEffInput.autocapitalize = 'none';
+    supEffInput.spellcheck = false;
+    supEffInput.addEventListener('change', () => {
+      const tokens = parseCsv(supEffInput.value);
+      const invalid = tokens.filter(
+        (token) => !(ALL_REASONING_EFFORTS as readonly string[]).includes(token),
+      );
+      if (invalid.length > 0) {
+        showBanner(
+          `Unknown effort value(s): ${invalid.join(', ')}. Expected: ${ALL_REASONING_EFFORTS.join(', ')}.`,
+          'error',
+        );
+        supEffInput.value = (m.supportedEfforts || []).join(', ');
+        return;
+      }
+      const deduped = [...new Set(tokens)];
+      m.supportedEfforts = deduped.length > 0 ? deduped : undefined;
+      supEffInput.value = deduped.join(', ');
+      clearedEffortPickingModels.delete(m.id);
+      reconcileEfforts();
+      syncEffortSummaryBadge();
+      renderEffortControls();
+      renderProfileSelects(cfg);
+      syncRawJson();
+    });
+    supportedEffortsField.append(supEffLabel, supEffInput);
 
     grid.append(
       addInput('id', t('settings.profile_id'), m.id, (v) => {
@@ -5204,6 +5576,7 @@ function renderModelsEditor(cfg: UserConfig): void {
         const next = v.trim();
         m.id = next;
         if (openModelIds.delete(prev) && next) openModelIds.add(next);
+        if (clearedEffortPickingModels.delete(prev) && next) clearedEffortPickingModels.add(next);
         if (next && committedId && next !== committedId) {
           repairModelReferences(cfg, new Set(), { from: committedId, to: next });
           committedId = next;
@@ -5213,6 +5586,7 @@ function renderModelsEditor(cfg: UserConfig): void {
       addInput('label', t('settings.label'), m.label, (v) => {
         m.label = v;
         titleSpan.textContent = m.label || m.id;
+        renderProfileSelects(cfg);
       }),
       harnessField,
       addInput('slug', t('settings.model_slug'), m.model, (v) => {
@@ -5223,18 +5597,6 @@ function renderModelsEditor(cfg: UserConfig): void {
         if (!el.discoverPanel.hidden) renderDiscoverPanel();
       }),
       roleField,
-      addInput('efforts', t('settings.efforts_csv'), (m.supportedEfforts || []).join(', '), (v) => {
-        const list = parseCsv(v);
-        m.supportedEfforts = list.length ? list : undefined;
-        if (m.defaultEffort && list.length > 0 && !list.includes(m.defaultEffort)) {
-          m.defaultEffort = list[0];
-          if (defaultEffortInput) defaultEffortInput.value = m.defaultEffort;
-        } else if (m.defaultEffort && list.length === 0) {
-          m.defaultEffort = undefined;
-          if (defaultEffortInput) defaultEffortInput.value = '';
-        }
-      }),
-      defEffField,
       addInput('aliases', t('settings.aliases_csv'), (m.aliases || []).join(', '), (v) => {
         const list = parseCsv(v);
         m.aliases = list.length ? list : undefined;
@@ -5242,6 +5604,8 @@ function renderModelsEditor(cfg: UserConfig): void {
         renderProfileSelects(cfg);
         if (!el.discoverPanel.hidden) renderDiscoverPanel();
       }),
+      effortBlock,
+      supportedEffortsField,
     );
 
     const foot = document.createElement('div');
@@ -5298,10 +5662,8 @@ function syncFormScalarsToConfig(): void {
   currentConfig.persistHistory = el.cfgPersistHistory.checked;
   currentConfig.policy = {
     delegationMode: (el.polDelegationMode.value as DelegationMode) || 'on-demand',
+    agyOrchestratorMode: (el.polAgyMode.value as AgyOrchestratorMode) || 'hybrid',
     advisorReviewMode: (el.polReviewMode.value as AdvisorReviewMode) || 'selective',
-    advisorDefaultEffort: el.polAdvisorEffort.value || 'medium',
-    advisorMaxProactiveEffort: el.polAdvisorMaxEffort.value || 'xhigh',
-    advisorUserGatedEfforts: parseCsv(el.polGatedEfforts.value),
     executionMaxRetries: Math.max(0, Math.min(3, Number(el.polExecRetries.value) || 0)),
     advisorMaxRetries: Math.max(0, Math.min(3, Number(el.polAdvisorRetries.value) || 0)),
     autoFallback: el.polAutoFallback.checked,
@@ -5340,10 +5702,8 @@ function renderSettings(cfg: UserConfig): void {
   el.cfgPersistHistory.checked = Boolean(cfg.persistHistory);
   const pol = cfg.policy || {
     delegationMode: 'on-demand',
+    agyOrchestratorMode: 'hybrid',
     advisorReviewMode: 'selective',
-    advisorDefaultEffort: 'medium',
-    advisorMaxProactiveEffort: 'xhigh',
-    advisorUserGatedEfforts: ['max', 'ultra', 'persistent'],
     executionMaxRetries: 1,
     advisorMaxRetries: 1,
     autoFallback: false,
@@ -5355,10 +5715,8 @@ function renderSettings(cfg: UserConfig): void {
   };
   cfg.policy = pol;
   el.polDelegationMode.value = pol.delegationMode || 'on-demand';
+  el.polAgyMode.value = pol.agyOrchestratorMode || 'hybrid';
   el.polReviewMode.value = pol.advisorReviewMode;
-  el.polAdvisorEffort.value = pol.advisorDefaultEffort;
-  el.polAdvisorMaxEffort.value = pol.advisorMaxProactiveEffort;
-  el.polGatedEfforts.value = (pol.advisorUserGatedEfforts || []).join(', ');
   el.polExecRetries.value = String(pol.executionMaxRetries ?? 1);
   el.polAdvisorRetries.value = String(pol.advisorMaxRetries ?? 1);
   el.polAutoFallback.checked = Boolean(pol.autoFallback);
@@ -5402,6 +5760,9 @@ async function loadSettings(options: { force?: boolean } = {}): Promise<void> {
 
   if (!needConfig && currentConfig && !settingsRendered) {
     renderSettings(currentConfig);
+    if (!savedConfigSnapshotJson) {
+      savedConfigSnapshotJson = canonicalConfigJson(currentConfig);
+    }
   }
 
   const cfgP = needConfig
@@ -5416,9 +5777,10 @@ async function loadSettings(options: { force?: boolean } = {}): Promise<void> {
     currentConfig = structuredClone(cfg.config);
     currentConfigPath = cfg.config_path || '';
     if (cfg.revision) currentConfigRevision = cfg.revision;
+    clearedEffortPickingModels.clear();
     renderSettings(currentConfig);
     applyEffectiveLocale();
-    savedConfigSnapshotJson = lastSyncedRawJson;
+    savedConfigSnapshotJson = canonicalConfigJson(currentConfig);
     disarmRefreshConfirm();
     if (cfg.config_error) {
       showBanner(
@@ -5828,9 +6190,10 @@ async function saveConfig(cfg: UserConfig, options: { force?: boolean } = {}): P
       currentConfig = structuredClone(saved.config);
       currentConfigPath = saved.config_path || currentConfigPath;
       if (saved.revision) currentConfigRevision = saved.revision;
+      clearedEffortPickingModels.clear();
       renderSettings(currentConfig);
       applyEffectiveLocale();
-      savedConfigSnapshotJson = lastSyncedRawJson;
+      savedConfigSnapshotJson = canonicalConfigJson(currentConfig);
       disarmRefreshConfirm();
       if (!el.discoverPanel.hidden) renderDiscoverPanel();
       showBanner(t('settings.saved'), 'success');
@@ -6184,7 +6547,6 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     el.moreActionsMenu.open = false;
     disarmRefreshConfirm();
-    disarmClearConfirm();
     disarmResetConfirm();
     disarmAllInlineConfirms();
   }
@@ -6309,21 +6671,33 @@ function disarmRefreshConfirm(): void {
   el.refreshBtn.classList.remove('danger-btn');
 }
 
-function disarmClearConfirm(): void {
-  clearConfirmArmed = false;
-  if (clearConfirmTimer !== null) {
-    window.clearTimeout(clearConfirmTimer);
-    clearConfirmTimer = null;
-  }
-  el.clearBtn.textContent = t('btn.clear');
-  el.clearBtn.title = t('btn.clear_finished_title');
-  el.clearBtn.classList.remove('danger-btn');
+function canonicalConfigJson(value: unknown): string {
+  const sortDeep = (node: unknown): unknown => {
+    if (Array.isArray(node)) return node.map(sortDeep);
+    if (node && typeof node === 'object') {
+      const sorted: Record<string, unknown> = {};
+      for (const key of Object.keys(node as Record<string, unknown>).sort()) {
+        const val = (node as Record<string, unknown>)[key];
+        if (val !== undefined) sorted[key] = sortDeep(val);
+      }
+      return sorted;
+    }
+    return node;
+  };
+  return JSON.stringify(sortDeep(value));
 }
 
 function hasUnsavedSettingsChanges(): boolean {
   if (!currentConfig || !savedConfigSnapshotJson) return false;
-  if (el.rawJsonTextarea.value !== savedConfigSnapshotJson) return true;
-  return JSON.stringify(currentConfig, null, 2) !== savedConfigSnapshotJson;
+  if (settingsRendered && el.rawJsonTextarea.value !== lastSyncedRawJson) {
+    try {
+      const parsed = JSON.parse(el.rawJsonTextarea.value);
+      if (canonicalConfigJson(parsed) !== savedConfigSnapshotJson) return true;
+    } catch {
+      return true;
+    }
+  }
+  return canonicalConfigJson(currentConfig) !== savedConfigSnapshotJson;
 }
 
 el.refreshBtn.addEventListener('click', () => {
@@ -6348,27 +6722,385 @@ el.refreshBtn.addEventListener('click', () => {
   }
 });
 
-el.clearBtn.addEventListener('click', async () => {
-  const finishedCount = jobs.filter((j) => j.status !== 'running' && j.status !== 'queued').length;
-  if (!clearConfirmArmed) {
-    clearConfirmArmed = true;
-    el.clearBtn.textContent = t('confirm.clear_n', { count: finishedCount });
-    el.clearBtn.title = t('confirm.clear_title');
-    el.clearBtn.classList.add('danger-btn');
-    announce(t('confirm.clear_announce', { count: finishedCount }));
-    clearConfirmTimer = window.setTimeout(() => {
-      disarmClearConfirm();
-    }, 4000);
-    return;
+type BulkCleanupScope = 'all' | 'conversation' | 'older_than';
+
+interface BulkCleanupPreview {
+  sessionCount: number;
+  cliSessionCount: number;
+  jobCount: number;
+  skippedActiveCount: number;
+  byBackend: Map<string, number>;
+}
+
+function normalizeWorkdirKey(workdir?: string | null): string {
+  if (!workdir) return '';
+  let norm = workdir.trim().replace(/\\/g, '/');
+  while (norm.length > 1 && norm.endsWith('/') && !/^[A-Za-z]:\/$/.test(norm)) {
+    norm = norm.slice(0, -1);
   }
-  disarmClearConfirm();
-  const res = await callAppTool<{ removed?: number }>('app_clear_finished', {});
-  if (!res) return;
-  chainTurnCache.clear();
-  lastRailRenderKey = '';
-  announce(t('status.cleared_finished'));
-  await refreshAll();
+  return /^[A-Za-z]:\//.test(norm) || norm.startsWith('//') ? norm.toLowerCase() : norm;
+}
+
+function conversationGroupKeyForJob(job: JobSummary): string {
+  const convId = job.conversation_id?.trim();
+  if (convId) return `conv:${convId}`;
+  const ws = normalizeWorkdirKey(job.workdir);
+  if (ws) return `ws:${ws}`;
+  return 'unlinked';
+}
+
+function previewBulkCleanup(
+  allJobs: JobSummary[],
+  opts: { scope: BulkCleanupScope; groupKey?: string; olderThanDays?: number },
+): BulkCleanupPreview {
+  const activeSessionIds = new Set<string>();
+  const sessionLatestMs = new Map<string, number>();
+
+  for (const job of allJobs) {
+    const active = job.status === 'running' || job.status === 'queued';
+    if (active && job.session_id) {
+      activeSessionIds.add(job.session_id);
+    }
+    if (job.session_id) {
+      const ts = job.finished_at_ms ?? job.started_at_ms;
+      const prev = sessionLatestMs.get(job.session_id) ?? 0;
+      if (ts > prev) sessionLatestMs.set(job.session_id, ts);
+    }
+  }
+
+  const days = Math.max(1, Math.floor(opts.olderThanDays ?? 7));
+  const cutoffMs = Date.now() - days * 86_400_000;
+
+  const matchedSessionKeys = new Set<string>();
+  const cliSessionKeys = new Set<string>();
+  const skippedActiveKeys = new Set<string>();
+  const byBackend = new Map<string, number>();
+  const totalJobsBySession = new Map<string, number>();
+  const matchedJobsBySession = new Map<string, number>();
+  for (const job of allJobs) {
+    if (job.session_id) {
+      totalJobsBySession.set(job.session_id, (totalJobsBySession.get(job.session_id) ?? 0) + 1);
+    }
+  }
+  let jobCount = 0;
+
+  for (const job of allJobs) {
+    if (opts.scope === 'conversation') {
+      if (!opts.groupKey || conversationGroupKeyForJob(job) !== opts.groupKey) continue;
+    }
+
+    const active = job.status === 'running' || job.status === 'queued';
+    const sessionKey = job.session_id ? `s:${job.session_id}` : `j:${job.job_id}`;
+    if (active || (job.session_id && activeSessionIds.has(job.session_id))) {
+      skippedActiveKeys.add(sessionKey);
+      continue;
+    }
+
+    if (opts.scope === 'older_than') {
+      const latestMs = job.session_id
+        ? (sessionLatestMs.get(job.session_id) ?? (job.finished_at_ms ?? job.started_at_ms))
+        : (job.finished_at_ms ?? job.started_at_ms);
+      if (latestMs > cutoffMs) continue;
+    }
+
+    jobCount += 1;
+    if (job.session_id) {
+      matchedJobsBySession.set(job.session_id, (matchedJobsBySession.get(job.session_id) ?? 0) + 1);
+    }
+    if (!matchedSessionKeys.has(sessionKey)) {
+      matchedSessionKeys.add(sessionKey);
+      const label = backendLabel(job.backend);
+      byBackend.set(label, (byBackend.get(label) ?? 0) + 1);
+    }
+  }
+
+  for (const [sid, matchedCount] of matchedJobsBySession) {
+    if (matchedCount === (totalJobsBySession.get(sid) ?? 0)) {
+      cliSessionKeys.add(`s:${sid}`);
+    }
+  }
+
+  return {
+    sessionCount: matchedSessionKeys.size,
+    cliSessionCount: cliSessionKeys.size,
+    jobCount,
+    skippedActiveCount: skippedActiveKeys.size,
+    byBackend,
+  };
+}
+
+function selectedCleanupScope(): BulkCleanupScope {
+  if (el.cleanupScopeConv.checked) return 'conversation';
+  if (el.cleanupScopeAge.checked) return 'older_than';
+  return 'all';
+}
+
+function selectedCleanupDays(): number {
+  const raw = Number.parseInt(el.cleanupDaysInput.value, 10);
+  if (!Number.isFinite(raw) || raw < 1) return 1;
+  return Math.min(3650, raw);
+}
+
+function syncCleanupDayPresetPills(): void {
+  const days = selectedCleanupDays();
+  el.cleanupDayPresets.querySelectorAll<HTMLButtonElement>('.cleanup-day-pill').forEach((btn) => {
+    const val = Number.parseInt(btn.dataset.days || '', 10);
+    if (Number.isFinite(val)) {
+      btn.textContent = t('cleanup.days_preset', { days: val });
+      btn.setAttribute('aria-pressed', String(val === days));
+    }
+  });
+}
+
+function populateCleanupConversationOptions(preferredGroupKey?: string): void {
+  const groups = groupByMainConversation(jobs);
+  const previous = preferredGroupKey ?? el.cleanupConvSelect.value;
+  el.cleanupConvSelect.replaceChildren();
+
+  for (const group of groups) {
+    const count = previewBulkCleanup(jobs, {
+      scope: 'conversation',
+      groupKey: group.key,
+    }).sessionCount;
+    if (count === 0) continue;
+    const opt = document.createElement('option');
+    opt.value = group.key;
+    opt.textContent = `${group.title} (${count})`;
+    el.cleanupConvSelect.append(opt);
+  }
+
+  const hasOptions = el.cleanupConvSelect.options.length > 0;
+  el.cleanupScopeConv.disabled = !hasOptions;
+  el.cleanupConvSelect.disabled = !hasOptions;
+  if (hasOptions) {
+    const exists = [...el.cleanupConvSelect.options].some((o) => o.value === previous);
+    if (exists) {
+      el.cleanupConvSelect.value = previous;
+    } else {
+      const selectedJob = jobs.find((j) => j.job_id === selectedJobId);
+      const selectedKey = selectedJob ? conversationGroupKeyForJob(selectedJob) : '';
+      const hasSelected = [...el.cleanupConvSelect.options].some((o) => o.value === selectedKey);
+      el.cleanupConvSelect.value = hasSelected ? selectedKey : el.cleanupConvSelect.options[0].value;
+    }
+  } else if (el.cleanupScopeConv.checked) {
+    el.cleanupScopeAll.checked = true;
+  }
+}
+
+function renderBulkCleanupPreview(): void {
+  const allPreview = previewBulkCleanup(jobs, { scope: 'all' });
+  el.cleanupAllCount.textContent = String(allPreview.sessionCount);
+
+  const scope = selectedCleanupScope();
+  el.cleanupConvControls.hidden = scope !== 'conversation';
+  el.cleanupAgeControls.hidden = scope !== 'older_than';
+  syncCleanupDayPresetPills();
+
+  const preview = previewBulkCleanup(jobs, {
+    scope,
+    groupKey: el.cleanupConvSelect.value || undefined,
+    olderThanDays: selectedCleanupDays(),
+  });
+  const deleteCli = el.cleanupDeleteCli.checked;
+
+  el.cleanupPreview.replaceChildren();
+  el.cleanupPreview.dataset.empty = String(preview.sessionCount === 0);
+
+  const mainLine = document.createElement('div');
+  if (preview.sessionCount === 0) {
+    mainLine.textContent = t('cleanup.preview_empty');
+  } else if (deleteCli) {
+    mainLine.textContent =
+      preview.sessionCount === 1
+        ? t('cleanup.preview_match_one', { cli: preview.cliSessionCount })
+        : t('cleanup.preview_match', {
+            sessions: preview.sessionCount,
+            cli: preview.cliSessionCount,
+          });
+  } else {
+    mainLine.textContent =
+      preview.sessionCount === 1
+        ? t('cleanup.preview_monitor_only_one')
+        : t('cleanup.preview_monitor_only', { sessions: preview.sessionCount });
+  }
+  el.cleanupPreview.append(mainLine);
+
+  if (preview.sessionCount > 0 && preview.byBackend.size > 0) {
+    const breakdown = document.createElement('div');
+    breakdown.className = 'cleanup-preview-breakdown mono';
+    breakdown.textContent = [...preview.byBackend.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([name, count]) => `${name} ×${count}`)
+      .join(' · ');
+    el.cleanupPreview.append(breakdown);
+  }
+
+  if (preview.skippedActiveCount > 0) {
+    const note = document.createElement('div');
+    note.className = 'cleanup-preview-note';
+    note.textContent = t('cleanup.preview_active_skipped', { count: preview.skippedActiveCount });
+    el.cleanupPreview.append(note);
+  }
+
+  if (!bulkCleanupBusy) {
+    el.cleanupConfirmBtn.disabled = preview.sessionCount === 0;
+    el.cleanupConfirmBtn.textContent =
+      preview.sessionCount > 0
+        ? t('cleanup.confirm_btn', { count: preview.sessionCount })
+        : t('cleanup.confirm_btn_empty');
+  }
+}
+
+function openBulkCleanupDialog(
+  preset: { scope?: BulkCleanupScope; groupKey?: string } = {},
+): void {
+  if (el.bulkCleanupDialog.open) return;
+  populateCleanupConversationOptions(preset.groupKey);
+  const desiredScope = preset.scope ?? 'all';
+  if (desiredScope === 'conversation' && !el.cleanupScopeConv.disabled) {
+    el.cleanupScopeConv.checked = true;
+  } else if (desiredScope === 'older_than') {
+    el.cleanupScopeAge.checked = true;
+  } else {
+    el.cleanupScopeAll.checked = true;
+  }
+  el.cleanupDeleteCli.checked = true;
+  renderBulkCleanupPreview();
+  el.bulkCleanupDialog.showModal();
+}
+
+async function runBulkCleanup(): Promise<void> {
+  if (bulkCleanupBusy) return;
+  const scope = selectedCleanupScope();
+  const deleteCli = el.cleanupDeleteCli.checked;
+  const args: Record<string, unknown> = {
+    scope,
+    delete_cli_files: deleteCli,
+  };
+
+  if (scope === 'conversation') {
+    const groupKey = el.cleanupConvSelect.value;
+    const group = groupByMainConversation(jobs).find((g) => g.key === groupKey);
+    if (!group) return;
+    if (group.conversationId) {
+      args.conversation_id = group.conversationId;
+    } else if (group.workdir) {
+      args.workdir = group.workdir;
+    } else {
+      args.unlinked = true;
+    }
+  } else if (scope === 'older_than') {
+    args.older_than_days = selectedCleanupDays();
+  }
+
+  bulkCleanupBusy = true;
+  el.cleanupConfirmBtn.disabled = true;
+  el.cleanupCancelBtn.disabled = true;
+  el.cleanupConfirmBtn.textContent = t('cleanup.running');
+
+  try {
+    const res = await callAppTool<{
+      ok?: boolean;
+      deleted_sessions?: number;
+      removed_job_ids?: string[];
+      cli_deleted_count?: number;
+      warnings?: string[];
+      failed?: Array<{ job_id: string; error: string }>;
+    }>('app_bulk_delete_sessions', args);
+
+    if (res?.ok) {
+      const removedIds = new Set(res.removed_job_ids ?? []);
+      chainTurnCache.clear();
+      lastRailRenderKey = '';
+      if (selectedJobId && removedIds.has(selectedJobId)) {
+        selectedJobId = null;
+        selectedDetail = null;
+        selectedTranscript = null;
+        selectedTranscriptVersion = null;
+      }
+      el.bulkCleanupDialog.close('confirmed');
+      const count = res.deleted_sessions ?? 0;
+      const cliCount = res.cli_deleted_count ?? 0;
+      const warnParts = [
+        ...(res.warnings ?? []),
+        ...(res.failed ?? []).map((f) => `${f.job_id}: ${f.error}`),
+      ];
+      if (warnParts.length > 0) {
+        announce(t('status.cleaned_partial_warning', { sessions: count, warning: warnParts[0] }));
+      } else if (count === 0) {
+        announce(t('status.cleaned_none'));
+      } else if (!deleteCli) {
+        announce(
+          count === 1
+            ? t('status.cleaned_history_only_one')
+            : t('status.cleaned_history_only', { sessions: count }),
+        );
+      } else {
+        announce(
+          count === 1
+            ? t('status.cleaned_sessions_one', { cli: cliCount })
+            : t('status.cleaned_sessions', { sessions: count, cli: cliCount }),
+        );
+      }
+      await refreshAll();
+    }
+  } finally {
+    bulkCleanupBusy = false;
+    el.cleanupCancelBtn.disabled = false;
+    renderBulkCleanupPreview();
+  }
+}
+
+el.clearBtn.addEventListener('click', () => {
+  openBulkCleanupDialog({ scope: 'all' });
 });
+
+for (const radio of [el.cleanupScopeAll, el.cleanupScopeConv, el.cleanupScopeAge]) {
+  radio.addEventListener('change', () => renderBulkCleanupPreview());
+}
+el.cleanupConvSelect.addEventListener('change', () => {
+  el.cleanupScopeConv.checked = true;
+  renderBulkCleanupPreview();
+});
+el.cleanupDaysInput.addEventListener('input', () => {
+  el.cleanupScopeAge.checked = true;
+  renderBulkCleanupPreview();
+});
+el.cleanupDayPresets.addEventListener('click', (e) => {
+  const pill = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('.cleanup-day-pill');
+  if (!pill || !pill.dataset.days) return;
+  el.cleanupDaysInput.value = pill.dataset.days;
+  el.cleanupScopeAge.checked = true;
+  renderBulkCleanupPreview();
+});
+el.cleanupDeleteCli.addEventListener('change', () => renderBulkCleanupPreview());
+el.cleanupConfirmBtn.addEventListener('click', () => {
+  void runBulkCleanup();
+});
+el.bulkCleanupDialog.addEventListener('cancel', (e) => {
+  if (bulkCleanupBusy) e.preventDefault();
+});
+el.bulkCleanupDialog.addEventListener('close', () => {
+  el.bulkCleanupDialog.returnValue = '';
+});
+
+// Light-dismiss fallback for browsers without native <dialog closedby="any"> (Modern Web Guidance)
+if (!('closedBy' in HTMLDialogElement.prototype)) {
+  const isOutsideDialog = (e: PointerEvent, dialog: HTMLDialogElement): boolean => {
+    const r = dialog.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  let pressedOutside = false;
+  el.bulkCleanupDialog.addEventListener('pointerdown', (e) => {
+    pressedOutside = isOutsideDialog(e, el.bulkCleanupDialog);
+  });
+  el.bulkCleanupDialog.addEventListener('pointerup', (e) => {
+    if (!bulkCleanupBusy && pressedOutside && isOutsideDialog(e, el.bulkCleanupDialog)) {
+      el.bulkCleanupDialog.close();
+    }
+    pressedOutside = false;
+  });
+}
 
 interface ArmedConfirmEntry {
   timer: number;
@@ -7690,9 +8422,10 @@ el.resetConfigBtn.addEventListener('click', async () => {
     openModelIds.clear();
     selectedDiscoveredKeys.clear();
     deselectedDiscoveredKeys.clear();
+    clearedEffortPickingModels.clear();
     renderSettings(currentConfig);
     applyEffectiveLocale();
-    savedConfigSnapshotJson = lastSyncedRawJson;
+    savedConfigSnapshotJson = canonicalConfigJson(currentConfig);
     disarmRefreshConfirm();
     if (!el.discoverPanel.hidden) renderDiscoverPanel();
     const bakNote = res.backup_path ? ` (${res.backup_path})` : '';
@@ -7798,10 +8531,8 @@ for (const scalarEl of [
   el.cfgFallbackAdvisor,
   el.cfgPersistHistory,
   el.polDelegationMode,
+  el.polAgyMode,
   el.polReviewMode,
-  el.polAdvisorEffort,
-  el.polAdvisorMaxEffort,
-  el.polGatedEfforts,
   el.polExecRetries,
   el.polAdvisorRetries,
   el.polAutoFallback,
@@ -7883,6 +8614,12 @@ function applyEffectiveLocale(force = false): void {
   lastQueueRenderKey = '';
   renderJobList();
   renderEarlierEventsPill();
+  if (el.bulkCleanupDialog.open) {
+    populateCleanupConversationOptions();
+    renderBulkCleanupPreview();
+  } else {
+    syncCleanupDayPresetPills();
+  }
   if (selectedDetail) {
     renderDetailChrome(selectedDetail);
     renderThread(selectedDetail, true);
@@ -7925,15 +8662,26 @@ el.railViewList.addEventListener('click', () => {
 
 async function bootstrapLightConfig(): Promise<void> {
   if (currentConfig) return;
-  const data = await callAppTool<{ config?: UserConfig; config_path?: string; revision?: string }>('app_get_config', {});
+  const data = await callAppTool<{ config?: UserConfig; config_path?: string; config_error?: string | null; revision?: string }>('app_get_config', {});
   if (data?.config && !currentConfig) {
     currentConfig = structuredClone(data.config);
     currentConfigPath = data.config_path || '';
     if (data.revision) currentConfigRevision = data.revision;
+    if (currentConfig.policy) {
+      currentConfig.policy.delegationMode = currentConfig.policy.delegationMode || 'on-demand';
+      currentConfig.policy.agyOrchestratorMode = currentConfig.policy.agyOrchestratorMode || 'hybrid';
+    }
+    savedConfigSnapshotJson = canonicalConfigJson(currentConfig);
     applyEffectiveLocale();
     renderJobList();
     if (activeTab === 'settings' && !settingsRendered) {
       renderSettings(currentConfig);
+    }
+    if (data.config_error) {
+      showBanner(
+        `Warning: config.json failed to parse (${data.config_error}). Showing defaults — saving will back up your old file to config.json.bak.`,
+        'error',
+      );
     }
   }
 }

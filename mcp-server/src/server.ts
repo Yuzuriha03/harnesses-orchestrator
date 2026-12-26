@@ -21,7 +21,7 @@ import {
   type Job,
   type PendingFollowup,
 } from "./jobs.ts";
-import { prepareExec, prepareResume } from "./exec.ts";
+import { findProfile, prepareExec, prepareResume, resolveEffortForTarget } from "./exec.ts";
 import {
   CARD_RESOURCE_META,
   MONITOR_RESOURCE_META,
@@ -32,10 +32,13 @@ import {
 } from "./html.ts";
 import { errorMessage, formatJsonText, clipText } from "./util.ts";
 import {
+  activeDefaultProfile,
   ConfigStore,
   MASKED_ENV_VALUE,
   cloneUserConfig,
   collectHarnessEnvSecrets,
+  getEffectiveModelEfforts,
+  getModelDefaultEffort,
   maskConfigEnvSecrets,
   restoreMaskedEnvSecrets,
   validateUserConfig,
@@ -49,7 +52,7 @@ import {
 } from "./history.ts";
 import { LIVE_SIGNALS_DIRNAME, LiveSignalStore } from "./live-signals.ts";
 import { probeHarnesses } from "./probe.ts";
-import { SAFE_GIT_CONFIG_ARGS } from "./worktree.ts";
+import { findGitRoot, SAFE_GIT_CONFIG_ARGS, worktreeCwd } from "./worktree.ts";
 import { computeUsageAnalytics } from "./usage-analytics.ts";
 import { discoverModels, type ModelDiscoveryResult } from "./model-discovery.ts";
 import type {
@@ -75,7 +78,7 @@ import {
   type CliTranscriptLocation,
   type CliTranscriptReadResult,
 } from "./session-transcripts.ts";
-import { compareEffort, VALID_REASONING_EFFORTS } from "./effort.ts";
+import { VALID_REASONING_EFFORTS } from "./effort.ts";
 import type { ToolDefinition } from "./tool-definitions.ts";
 
 export { MASKED_ENV_VALUE };
@@ -169,6 +172,23 @@ function capabilitiesSupportUi(capabilities: unknown): boolean {
     );
   }
   return false;
+}
+
+/**
+ * Normalize a workdir for conversation matching: unify slashes, strip trailing
+ * slashes (except root), and lowercase only on Windows / drive / UNC paths so
+ * POSIX `/repo/Project` and `/repo/project` stay distinct on POSIX hosts.
+ */
+export function normalizeWorkdirForMatch(
+  wd: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  let n = wd.trim().replace(/\\/g, "/");
+  while (n.length > 1 && n.endsWith("/") && !/^[A-Za-z]:\/$/.test(n)) {
+    n = n.slice(0, -1);
+  }
+  const caseInsensitive = platform === "win32" || /^[A-Za-z]:\//.test(n) || n.startsWith("//");
+  return caseInsensitive ? n.toLowerCase() : n;
 }
 
 function isAppOnlyTool(definition: ToolDefinition): boolean {
@@ -664,6 +684,8 @@ export class OrchestratorServer {
   private focusSeq = 0;
   private readonly conversationTitles = new Map<string, string>();
   private readonly resolvingConversationTitles = new Set<string>();
+  // Only queued steering needs the original attachment after preparation.
+  private readonly queuedPrompts = new WeakMap<Job, string>();
   private readonly seenSecrets = new Set<string>();
   private pinnedMaxWorkers: boolean;
   private initialized = false;
@@ -752,6 +774,7 @@ export class OrchestratorServer {
     });
     this.manager.setJobTerminalHandler((job) => this.handleJobTerminal(job));
     this.manager.setJobStateChangeHandler((job) => {
+      if (job.status !== "queued") this.queuedPrompts.delete(job);
       this.liveSignals?.writeJob(job);
     });
     if (!this.pinnedMaxWorkers) {
@@ -1197,7 +1220,7 @@ export class OrchestratorServer {
     return assignAgentName({
       explicitName: explicit || null,
       label: prep.label,
-      prompt: prep.prompt,
+      prompt: prep.displayPrompt ?? prep.prompt,
       role: meta.role ?? null,
       existingNames,
     });
@@ -1363,12 +1386,13 @@ export class OrchestratorServer {
       { ...meta, role },
       options?.inherited,
     );
-    return this.manager.createJob(
+    const job = this.manager.createJob(
       {
-        prompt: prep.prompt,
+        prompt: prep.displayPrompt ?? prep.prompt,
         label: prep.label,
         backend: prep.backend,
         harness_id: prep.harness_id,
+        profile_id: prep.profile_id,
         model: prep.model,
         reasoning_effort: prep.reasoning_effort,
         workdir: prep.workdir,
@@ -1386,6 +1410,8 @@ export class OrchestratorServer {
       },
       options?.protectJobIds ? { protectJobIds: options.protectJobIds } : undefined,
     );
+    if (prep.displayPrompt) this.queuedPrompts.set(job, prep.prompt);
+    return job;
   }
 
   private fallbackSandboxForJob(job: Job): SandboxMode {
@@ -1406,7 +1432,19 @@ export class OrchestratorServer {
     );
   }
 
-  private resumeFromJob(
+  private jobEffortContext(job: Job) {
+    const sessionId = job.session_id ?? job.intendedResumeSessionId;
+    const session = sessionId ? this.manager.sessions.get(sessionId) : undefined;
+    const profile = findProfile(
+      this.currentConfig(),
+      job.model,
+      job.harness_id,
+      job.profile_id ?? session?.profile_id,
+    );
+    return { profile, inherited: job.reasoning_effort ?? session?.reasoning_effort ?? null };
+  }
+
+  private prepareResumeFromJob(
     parent: Job,
     args: {
       prompt: string;
@@ -1414,7 +1452,7 @@ export class OrchestratorServer {
       label?: string | null;
       allow_user_gated_effort?: boolean;
     },
-  ): { job: Job; prep: PreparedRun } {
+  ): PreparedRun {
     if (parent.originWorktreeFlag && !parent.worktree) {
       throw new Error(
         `Refusing to resume job ${parent.job_id}: its isolated worktree was removed. Pass an explicit workdir to resume instead of running directly in the main repository.`,
@@ -1438,10 +1476,10 @@ export class OrchestratorServer {
         prompt: args.prompt,
         session_id: sessionId,
         harness: parent.harness_id,
-        model: parent.model,
+        model: this.jobEffortContext(parent).profile?.id ?? parent.model,
         sandbox: this.fallbackSandboxForJob(parent),
-        workdir: parent.worktree ?? parent.workdir ?? undefined,
-        reasoning_effort: args.reasoning_effort ?? undefined,
+        workdir: parent.worktree ? worktreeCwd(parent.worktree, parent.workdir) : parent.workdir ?? undefined,
+        reasoning_effort: args.reasoning_effort ?? parent.reasoning_effort ?? undefined,
         label: args.label ?? undefined,
         allow_user_gated_effort: args.allow_user_gated_effort === true,
       },
@@ -1452,6 +1490,10 @@ export class OrchestratorServer {
     if (parent.worktree) {
       prep.worktree = parent.worktree;
     }
+    return prep;
+  }
+
+  private createResumedJob(parent: Job, prep: PreparedRun): Job {
     const nextJob = this.createJobFromPrep(
       prep,
       {
@@ -1467,7 +1509,7 @@ export class OrchestratorServer {
     }
     parent.steered_to_job_id = nextJob.job_id;
     nextJob.steered_from_job_id = parent.job_id;
-    return { job: nextJob, prep };
+    return nextJob;
   }
 
   private startInBackground(job: Job, prep: PreparedRun): void {
@@ -1477,73 +1519,38 @@ export class OrchestratorServer {
   }
 
   private handleJobTerminal(job: Job): void {
-    if (job.pendingFollowups.length === 0) return;
-    const first = job.pendingFollowups.shift();
-    if (!first) return;
-    const remaining = job.pendingFollowups.splice(0);
-    if (!job.session_id) {
-      job.pendingFollowups = [];
-      job.addEvent(
-        "status",
-        "Follow-up skipped",
-        `Queued follow-up skipped: job ${job.job_id} has no session_id to resume.`,
-      );
-      this.manager.persistHistorySoon();
-      return;
-    }
-    try {
-      const { job: nextJob, prep } = this.resumeFromJob(job, {
-        prompt: first.prompt,
-        reasoning_effort: first.reasoning_effort,
-        label: first.label,
-        allow_user_gated_effort: first.allow_user_gated_effort === true,
-      });
-      nextJob.pendingFollowups = remaining;
-      job.addEvent(
-        "status",
-        "Follow-up started",
-        `Automatically resumed session in job ${nextJob.job_id}.`,
-      );
-      this.manager.persistHistorySoon();
-      this.startInBackground(nextJob, prep);
-    } catch (error) {
-      job.pendingFollowups = [];
-      job.addEvent(
-        "status",
-        "Follow-up skipped",
-        `Queued follow-up skipped: ${errorMessage(error)}`,
-      );
-      this.manager.persistHistorySoon();
+    while (job.pendingFollowups.length) {
+      const first = job.pendingFollowups.shift()!;
+      try {
+        const prep = this.prepareResumeFromJob(job, first);
+        const nextJob = this.createResumedJob(job, prep);
+        nextJob.pendingFollowups = job.pendingFollowups.splice(0);
+        job.addEvent(
+          "status",
+          "Follow-up started",
+          `Automatically resumed session in job ${nextJob.job_id}.`,
+        );
+        this.manager.persistHistorySoon();
+        this.startInBackground(nextJob, prep);
+        return;
+      } catch (error) {
+        job.addEvent(
+          "error",
+          "Follow-up skipped",
+          `Queued follow-up ${first.followup_id ?? ""} skipped: ${errorMessage(error)}`,
+        );
+        this.manager.persistHistorySoon();
+      }
     }
   }
 
-  private validateAdvisorSteerEffort(
+  private validateSteerEffort(
     job: Job,
     effort: string | null | undefined,
     allowUserGatedEffort: boolean,
   ): void {
-    const trimmed = typeof effort === "string" ? effort.trim() : "";
-    if (!trimmed || job.role !== "advisor" || allowUserGatedEffort) return;
-    const config = this.currentConfig();
-    const policy = config.policy;
-    const gatedSet = new Set<string>(policy?.advisorUserGatedEfforts ?? []);
-    const profile = config.models.find(
-      (candidate) =>
-        candidate.harness === job.harness_id &&
-        (candidate.id === job.model || candidate.model === job.model),
-    );
-    for (const entry of profile?.userGatedEfforts ?? []) gatedSet.add(entry);
-    if (gatedSet.has(trimmed)) {
-      throw new Error(
-        `Advisor reasoning_effort '${trimmed}' is user-gated by policy (advisorUserGatedEfforts). Only use it when explicitly requested by the user with allow_user_gated_effort: true.`,
-      );
-    }
-    const maxProactive = policy?.advisorMaxProactiveEffort?.trim();
-    if (maxProactive && compareEffort(trimmed, maxProactive) > 0) {
-      throw new Error(
-        `Advisor reasoning_effort '${trimmed}' exceeds policy.advisorMaxProactiveEffort ('${maxProactive}'). Lower reasoning_effort or set allow_user_gated_effort: true only when explicitly requested by the user.`,
-      );
-    }
+    const { profile, inherited } = this.jobEffortContext(job);
+    resolveEffortForTarget(job.model, profile, effort ?? inherited, allowUserGatedEffort);
   }
 
   private async steerJob(args: Record<string, unknown>): Promise<ToolResult> {
@@ -1584,6 +1591,13 @@ export class OrchestratorServer {
         ? args.label.trim()
         : null;
     const allowUserGatedEffort = args.allow_user_gated_effort === true;
+    if (mode === "followup" || mode === "steer" || mode === "interrupt") {
+      try {
+        this.validateSteerEffort(job, reasoningEffort, allowUserGatedEffort);
+      } catch (error) {
+        return errorResult(errorMessage(error));
+      }
+    }
 
     if (mode === "clear_queue") {
       const clearedCount = this.manager.clearPendingFollowups(job);
@@ -1645,15 +1659,6 @@ export class OrchestratorServer {
             `Invalid reasoning_effort '${effort}'. Expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`,
           );
         }
-        try {
-          this.validateAdvisorSteerEffort(
-            job,
-            effort,
-            allowUserGatedEffort || args.allow_user_gated_effort === true,
-          );
-        } catch (error) {
-          return errorResult(errorMessage(error));
-        }
         patch.reasoning_effort = effort;
         patch.has_reasoning_effort = true;
       }
@@ -1675,6 +1680,11 @@ export class OrchestratorServer {
           job,
           selector,
           patch,
+          (item) => this.validateSteerEffort(
+            job,
+            item.reasoning_effort,
+            item.allow_user_gated_effort === true,
+          ),
         );
         const structured: Record<string, unknown> = {
           action: "steer",
@@ -1776,17 +1786,11 @@ export class OrchestratorServer {
             `queue[${i}].allow_user_gated_effort must be a boolean.`,
           );
         }
-        const itemAllow = record.allow_user_gated_effort === true;
-        if (itemEffort) {
-          try {
-            this.validateAdvisorSteerEffort(
-              job,
-              itemEffort,
-              itemAllow || allowUserGatedEffort,
-            );
-          } catch (error) {
-            return errorResult(errorMessage(error));
-          }
+        const itemAllow = (record.allow_user_gated_effort ?? allowUserGatedEffort) === true;
+        try {
+          this.validateSteerEffort(job, itemEffort, itemAllow);
+        } catch (error) {
+          return errorResult(errorMessage(error));
         }
         let followupId: string | undefined;
         if (record.followup_id !== undefined) {
@@ -1839,15 +1843,6 @@ export class OrchestratorServer {
     if (sessionLockKey) this.steeringSessions.add(sessionLockKey);
     try {
       if (mode === "followup") {
-        try {
-          this.validateAdvisorSteerEffort(
-            job,
-            reasoningEffort,
-            allowUserGatedEffort,
-          );
-        } catch (error) {
-          return errorResult(errorMessage(error));
-        }
         if (job.status === "queued" || job.status === "running") {
           let followup;
           try {
@@ -1890,16 +1885,8 @@ export class OrchestratorServer {
       }
 
       if (mode === "steer") {
-        try {
-          this.validateAdvisorSteerEffort(
-            job,
-            reasoningEffort,
-            allowUserGatedEffort,
-          );
-        } catch (error) {
-          return errorResult(errorMessage(error));
-        }
-        if (job.status === "running" && job.liveTurnHandle?.supportsLiveSteer) {
+        const changesEffort = reasoningEffort !== null && reasoningEffort !== job.reasoning_effort;
+        if (!changesEffort && job.status === "running" && job.liveTurnHandle?.supportsLiveSteer) {
           let accepted = false;
           try {
             accepted = await job.liveTurnHandle.steerLive(prompt);
@@ -1974,8 +1961,7 @@ export class OrchestratorServer {
 
       if (job.status === "queued") {
         const preserveQueue = args.preserve_queue === true;
-        const existing = preserveQueue ? [...job.pendingFollowups] : [];
-        this.manager.cancelJob(job, "Interrupted for steering.");
+        const executionPrompt = this.queuedPrompts.get(job);
         try {
           const combinedPrompt = `${job.prompt}\n\n[Updated Steering Instruction]\n${prompt}`;
           let prep: PreparedRun;
@@ -1985,9 +1971,9 @@ export class OrchestratorServer {
                 prompt: combinedPrompt,
                 session_id: job.intendedResumeSessionId,
                 harness: job.harness_id,
-                model: job.model,
+                model: this.jobEffortContext(job).profile?.id ?? job.model,
                 role: job.role ?? undefined,
-                workdir: job.worktree ?? job.workdir ?? undefined,
+                workdir: job.worktree ? worktreeCwd(job.worktree, job.workdir) : job.workdir ?? undefined,
                 reasoning_effort:
                   reasoningEffort ?? job.reasoning_effort ?? undefined,
                 sandbox: this.fallbackSandboxForJob(job),
@@ -2001,7 +1987,7 @@ export class OrchestratorServer {
             );
             if (job.worktree) {
               prep.worktree = job.worktree;
-              prep.cwd = job.worktree;
+              prep.cwd = prep.workdir;
             } else {
               prep.worktree = null;
               prep.cwd = prep.workdir;
@@ -2009,11 +1995,13 @@ export class OrchestratorServer {
           } else {
             prep = prepareExec(
               {
-                prompt: combinedPrompt,
+                prompt: executionPrompt
+                  ? `${executionPrompt}\n\n[Updated Steering Instruction]\n${prompt}`
+                  : combinedPrompt,
                 harness: job.harness_id,
-                model: job.model,
+                model: this.jobEffortContext(job).profile?.id ?? job.model,
                 role: job.role ?? undefined,
-                workdir: job.worktree ?? job.workdir ?? undefined,
+                workdir: job.worktree ? worktreeCwd(job.worktree, job.workdir) : job.workdir ?? undefined,
                 reasoning_effort:
                   reasoningEffort ?? job.reasoning_effort ?? undefined,
                 sandbox: this.fallbackSandboxForJob(job),
@@ -2024,8 +2012,11 @@ export class OrchestratorServer {
               },
               this.env,
               this.configStore,
+              { displayPrompt: executionPrompt ? combinedPrompt : undefined },
             );
           }
+          const existing = preserveQueue ? [...job.pendingFollowups] : [];
+          this.manager.cancelJob(job, "Interrupted for steering.");
           const nextJob = this.createJobFromPrep(
             prep,
             {
@@ -2065,13 +2056,20 @@ export class OrchestratorServer {
           );
         }
         const preserveQueue = args.preserve_queue === true;
+        let prepared: PreparedRun;
+        try {
+          prepared = this.prepareResumeFromJob(job, {
+            prompt, label, reasoning_effort: reasoningEffort,
+            allow_user_gated_effort: allowUserGatedEffort,
+          });
+        } catch (error) {
+          return errorResult(errorMessage(error));
+        }
         const settled = await this.manager.interruptJobForSteer(
           job,
           "Interrupted for steering.",
           { preserveQueue },
         );
-        const existing = preserveQueue ? job.pendingFollowups.splice(0) : [];
-        job.pendingFollowups = [];
         if (this.manager.isShuttingDown()) {
           return errorResult("Server is shutting down.");
         }
@@ -2088,7 +2086,8 @@ export class OrchestratorServer {
           prompt,
           reasoning_effort: reasoningEffort,
           label,
-          pendingFollowups: existing,
+          prepared,
+          pendingFollowups: preserveQueue ? job.pendingFollowups.splice(0) : [],
           allow_user_gated_effort: allowUserGatedEffort,
         });
       }
@@ -2121,6 +2120,7 @@ export class OrchestratorServer {
       prompt: string;
       reasoning_effort?: string | null;
       label?: string | null;
+      prepared?: PreparedRun;
       pendingFollowups?: PendingFollowup[];
       allow_user_gated_effort?: boolean;
     },
@@ -2128,14 +2128,8 @@ export class OrchestratorServer {
     let nextJob: Job;
     let prep: PreparedRun;
     try {
-      const resumed = this.resumeFromJob(parent, {
-        prompt: options.prompt,
-        reasoning_effort: options.reasoning_effort,
-        label: options.label,
-        allow_user_gated_effort: options.allow_user_gated_effort === true,
-      });
-      nextJob = resumed.job;
-      prep = resumed.prep;
+      prep = options.prepared ?? this.prepareResumeFromJob(parent, options);
+      nextJob = this.createResumedJob(parent, prep);
     } catch (error) {
       return errorResult(errorMessage(error));
     }
@@ -2210,8 +2204,7 @@ export class OrchestratorServer {
     args: Record<string, unknown>,
     inflight?: InflightRequest,
   ): Promise<ToolResult> {
-    const prep = prepareExec(args, this.env, this.configStore);
-    const meta = this.resolveJobConversationAndRole(args, inflight);
+    const { prep, meta } = this.prepareStart(args, inflight);
     const job = this.createJobFromPrep(prep, meta);
     inflight?.jobs.add(job);
     const runPromise = this.manager.startJob(job, prep);
@@ -2233,38 +2226,126 @@ export class OrchestratorServer {
     return null;
   }
 
-  private buildWaitCommand(
-    jobIds: string[],
-    mode: "all" | "any" = "all",
-  ): string | null {
-    if (!this.liveSignals || jobIds.length === 0) return null;
-    const waitScript = this.resolveWaitScriptPath();
-    if (!waitScript) return null;
-    const safeScript = waitScript.replace(/"/g, '\\"');
-    const safeDir = this.liveSignals.dir.replace(/"/g, '\\"');
-    return `node "${safeScript}" --dir "${safeDir}" --mode ${mode} ${jobIds.join(" ")}`;
+  private waitInstructions(jobIds: string[], mode: "all" | "any" = "all") {
+    const script = this.resolveWaitScriptPath();
+    if (!this.liveSignals || !jobIds.length || !script) return {};
+    const dir = this.liveSignals.dir;
+    const wait_args = [script, "--dir", dir, "--mode", mode, ...jobIds];
+    const quote = (value: string) => {
+      if (/^[a-zA-Z0-9_ .:/\\-]+$/.test(value)) return `"${value}"`;
+      const escape = process.platform === "win32" ? "''" : "'\\''";
+      return `'${value.replaceAll("'", escape)}'`;
+    };
+    return {
+      wait_args,
+      wait_command: `node ${quote(script)} --dir ${quote(dir)} --mode ${mode} ${jobIds.join(" ")}`,
+    };
+  }
+
+  private prepareStart(args: Record<string, unknown>, inflight?: InflightRequest) {
+    const meta = this.resolveJobConversationAndRole(args, inflight);
+    const trustedConversationId = inflight?.conversationId || this.env.ANTIGRAVITY_CONVERSATION_ID?.trim() || null;
+    const prep = prepareExec(args, this.env, this.configStore, { trustedConversationId });
+    return { prep, meta };
+  }
+
+  private startBatchAsync(args: Record<string, unknown>, inflight?: InflightRequest): ToolResult {
+    // validateToolArguments checks the batch envelope and every prompt before dispatch.
+    const tasks = args.tasks as Record<string, unknown>[];
+    const failed: { index: number; error: string }[] = [];
+    const counts = new Map<string, number>();
+    const roots = new Map<string, string | null>();
+    const pending = [];
+    for (const [index, task] of tasks.entries()) {
+      const worker = {
+        workdir: args.workdir,
+        plan_file: args.plan_file,
+        ...task,
+        conversation_id: args.conversation_id,
+        conversation_title: args.conversation_title,
+      };
+      try {
+        validateToolArguments("StartTask", worker);
+        const start = this.prepareStart(worker, inflight);
+        const { prep } = start;
+        let root = null;
+        if (
+          tasks.length > 1 &&
+          args.auto_worktree !== false &&
+          prep.role !== "advisor" &&
+          prep.sandbox !== "read-only"
+        ) {
+          if (!roots.has(prep.workdir)) {
+            const repo = findGitRoot(prep.workdir);
+            roots.set(prep.workdir, repo ? normalizeContainmentPath(repo) : null);
+          }
+          root = roots.get(prep.workdir) ?? null;
+          if (root) counts.set(root, (counts.get(root) ?? 0) + 1);
+        }
+        pending.push({ index, worker, start, root });
+      } catch (error) {
+        failed.push({ index, error: errorMessage(error) });
+      }
+    }
+
+    const jobs = [];
+    const jobIds: string[] = [];
+    const isolated: string[] = [];
+    for (const { index, worker, start, root } of pending) {
+      try {
+        const automatic =
+          root !== null && (counts.get(root) ?? 0) >= 2 && tasks[index]!.worktree === undefined;
+        // Rebuild with the isolation flag so backend and retry closures capture it.
+        const prepared = automatic
+          ? this.prepareStart({ ...worker, worktree: true }, inflight)
+          : start;
+        const job = this.launchPrepared(prepared);
+        jobs.push(job);
+        jobIds.push(job.job_id);
+        if (automatic) isolated.push(job.job_id);
+      } catch (error) {
+        failed.push({ index, error: errorMessage(error) });
+      }
+    }
+    const mode = args.wait_mode === "any" ? "any" : "all";
+    const result = {
+      ok: failed.length === 0,
+      started_count: jobs.length,
+      failed_count: failed.length,
+      job_ids: jobIds,
+      jobs,
+      failed,
+      auto_worktree_applied_ids: isolated,
+      wait_mode: mode,
+      wait_script: this.resolveWaitScriptPath(),
+      live_dir: this.liveSignals?.dir ?? null,
+      wait_command: null,
+      ...this.waitInstructions(jobIds, mode),
+    };
+    const response = textResult(formatJsonText(result), result);
+    if (!jobs.length) response.isError = true;
+    return response;
+  }
+
+  private launchPrepared({ prep, meta }: ReturnType<OrchestratorServer["prepareStart"]>) {
+    const job = this.createJobFromPrep(prep, meta);
+    const summary = job.summary();
+    this.startInBackground(job, prep);
+    return summary;
   }
 
   private startJobAsync(
     args: Record<string, unknown>,
     inflight?: InflightRequest,
   ): ToolResult {
-    const prep = prepareExec(args, this.env, this.configStore);
-    const meta = this.resolveJobConversationAndRole(args, inflight);
-    const job = this.createJobFromPrep(prep, meta);
-    const summary = job.summary();
-    const summaryRecord = summary as unknown as Record<string, unknown>;
-    void this.manager.startJob(job, prep).catch(() => {
-      // startJob already records errors on the job.
-    });
-    const waitCommand = this.buildWaitCommand([job.job_id], "all");
-    const text = `Started job ${job.job_id} (${job.backend} · ${job.model}).\n${formatJsonText(summary)}`;
+    const job = this.launchPrepared(this.prepareStart(args, inflight));
+    const text = `Started job ${job.job_id} (${job.backend} · ${job.model}).\n${formatJsonText(job)}`;
     const structured: Record<string, unknown> = {
-      job: summaryRecord,
+      job,
       job_id: job.job_id,
       job_ids: [job.job_id],
     };
-    if (waitCommand) structured.wait_command = waitCommand;
+    Object.assign(structured, this.waitInstructions([job.job_id]));
     return textResult(text, structured);
   }
 
@@ -2314,7 +2395,7 @@ export class OrchestratorServer {
         (!enrichedArgs.model || typeof enrichedArgs.model !== "string" || !enrichedArgs.model.trim())
       ) {
         enrichedArgs.harness = prior.harness_id;
-        enrichedArgs.model = prior.model;
+        enrichedArgs.model = this.jobEffortContext(prior).profile?.id ?? prior.model;
       }
       if (
         (!enrichedArgs.sandbox || typeof enrichedArgs.sandbox !== "string" || !enrichedArgs.sandbox.trim()) &&
@@ -2326,7 +2407,7 @@ export class OrchestratorServer {
         (!enrichedArgs.workdir || typeof enrichedArgs.workdir !== "string" || !enrichedArgs.workdir.trim()) &&
         (prior.worktree || prior.workdir)
       ) {
-        enrichedArgs.workdir = prior.worktree ?? prior.workdir ?? undefined;
+        enrichedArgs.workdir = prior.worktree ? worktreeCwd(prior.worktree, prior.workdir) : prior.workdir ?? undefined;
       }
     }
     const prep = prepareResume(
@@ -2386,14 +2467,13 @@ export class OrchestratorServer {
     void this.manager.startJob(job, prep).catch(() => {
       // startJob already records errors on the job.
     });
-    const waitCommand = this.buildWaitCommand([job.job_id], "all");
     const text = `Started resumed job ${displayJobTitle(job)} (${job.job_id} · ${job.backend} · ${job.model}).\n${formatJsonText(summary)}`;
     const structured: Record<string, unknown> = {
       job: summaryRecord,
       job_id: job.job_id,
       job_ids: [job.job_id],
     };
-    if (waitCommand) structured.wait_command = waitCommand;
+    Object.assign(structured, this.waitInstructions([job.job_id]));
     return textResult(text, structured);
   }
 
@@ -2517,8 +2597,7 @@ export class OrchestratorServer {
     if (missingIds.length > 0) structured.missing_ids = missingIds;
     if (cancelled) structured.cancelled = true;
     if (timedOut && activeIds.length > 0) {
-      const waitCommand = this.buildWaitCommand(activeIds, mode);
-      if (waitCommand) structured.wait_command = waitCommand;
+      Object.assign(structured, this.waitInstructions(activeIds, mode));
     }
     return textResult(blocks.join("\n\n"), structured);
   }
@@ -2946,6 +3025,7 @@ export class OrchestratorServer {
     let backend = typeof args.backend === "string" ? args.backend.trim() : "";
     let cliDeleted = false;
     let deletedPaths: string[] = [];
+    let warnings: string[] = [];
 
     if (sessionId) {
       if (!isValidTranscriptSessionId(sessionId)) {
@@ -2977,6 +3057,18 @@ export class OrchestratorServer {
         );
       }
 
+      // Re-check active status after the async sessionPool.evict yield: a new
+      // turn may have started while pool eviction was in flight.
+      this.assertSessionNotActive(sessionId);
+      if (targetJob) {
+        const currentTarget = this.manager.get(targetJob.job_id) ?? targetJob;
+        if (!isTerminalStatus(currentTarget.status) || this.manager.isJobActive(currentTarget.job_id)) {
+          throw new Error(
+            `Refusing to delete session: target is active job ${targetJob.job_id} (${currentTarget.status}); wait for it to finish or cancel it first.`,
+          );
+        }
+      }
+
       if (args.delete_cli_files !== false) {
         const env = ctx?.env ?? { ...this.env };
         const workdir = ctx?.workdir ?? (typeof args.workdir === "string" && args.workdir.trim() ? args.workdir.trim() : targetJob?.worktree ?? targetJob?.workdir ?? null);
@@ -2989,6 +3081,7 @@ export class OrchestratorServer {
         });
         cliDeleted = deleted.cli_deleted;
         deletedPaths = deleted.deleted_paths;
+        if (deleted.warnings && deleted.warnings.length > 0) warnings = [...deleted.warnings];
         backend = deleted.backend || backend;
       }
     } else {
@@ -3025,6 +3118,7 @@ export class OrchestratorServer {
       cli_deleted: cliDeleted,
       deleted_paths: deletedPaths,
     };
+    if (warnings.length > 0) structured.warnings = warnings;
     const summaryLabel = sessionId || targetJob?.job_id || "session";
     return textResult(
       `Deleted session ${summaryLabel}: removed ${removedJobIds.length} tracked job(s), native_cli_deleted=${cliDeleted}.\n${formatJsonText(structured)}`,
@@ -3055,12 +3149,14 @@ export class OrchestratorServer {
     const harnessId = source?.harness_id || ctx.harnessId || backend;
     const defaultModel = config.models.find((profile) => profile.harness === harnessId)?.model ?? "";
     const model = source?.model || sessionRecord?.model || defaultModel;
+    const profileId = source?.profile_id ?? sessionRecord?.profile_id;
     const sandbox = source?.originSandbox ?? sessionRecord?.sandbox ?? undefined;
 
     this.manager.sessions.set(newSessionId, {
       backend,
       model,
       harness_id: harnessId,
+      profile_id: profileId,
       reasoning_effort: source?.reasoning_effort ?? sessionRecord?.reasoning_effort ?? null,
       sandbox,
       role: source?.role ?? sessionRecord?.role ?? null,
@@ -3124,6 +3220,7 @@ export class OrchestratorServer {
         label,
         backend,
         harness_id: harnessId,
+        profile_id: profileId,
         model,
         reasoning_effort: source?.reasoning_effort ?? sessionRecord?.reasoning_effort ?? null,
         workdir: source?.workdir ?? ctx.workdir,
@@ -3148,6 +3245,7 @@ export class OrchestratorServer {
       backend,
       model,
       harness_id: harnessId,
+      profile_id: profileId,
       reasoning_effort: placeholder.reasoning_effort,
       sandbox,
       role: placeholder.role,
@@ -3194,6 +3292,213 @@ export class OrchestratorServer {
       ? `Cancelled job ${jobId}.`
       : `Job ${jobId} is already ${outcome.status}.`;
     return textResult(text, structured);
+  }
+
+  private async appBulkDeleteSessions(args: Record<string, unknown>): Promise<ToolResult> {
+    const scope =
+      typeof args.scope === "string" && args.scope.trim()
+        ? args.scope.trim()
+        : "all";
+    if (!["all", "conversation", "older_than", "job_ids"].includes(scope)) {
+      throw new Error(`Invalid scope '${scope}'. Expected one of: all, conversation, older_than, job_ids.`);
+    }
+    const deleteCliFiles = args.delete_cli_files !== false;
+    const allJobs = [...this.manager.jobs.values()];
+
+    // Build set of session_ids that have ANY active job across all manager jobs.
+    const activeSessionIds = new Set<string>();
+    const activeIntendedSessionIds = new Set<string>();
+    for (const job of allJobs) {
+      const active = !isTerminalStatus(job.status) || this.manager.isJobActive(job.job_id);
+      if (!active) continue;
+      if (job.session_id) activeSessionIds.add(job.session_id);
+      if (job.intendedResumeSessionId) activeIntendedSessionIds.add(job.intendedResumeSessionId);
+    }
+    const isJobActiveProtected = (job: Job): boolean =>
+      !isTerminalStatus(job.status) ||
+      this.manager.isJobActive(job.job_id) ||
+      Boolean(job.session_id && activeSessionIds.has(job.session_id)) ||
+      Boolean(job.session_id && activeIntendedSessionIds.has(job.session_id));
+
+    // Latest timestamp per session across ALL jobs sharing that session_id.
+    const jobTimestampMs = (job: Job): number =>
+      (job as Job & { ended_at_ms?: number | null }).ended_at_ms ??
+      job.finished_at_ms ??
+      job.started_at_ms;
+    const sessionLatestMs = new Map<string, number>();
+    for (const job of allJobs) {
+      if (!job.session_id) continue;
+      const ts = jobTimestampMs(job);
+      const prev = sessionLatestMs.get(job.session_id);
+      if (prev === undefined || ts > prev) sessionLatestMs.set(job.session_id, ts);
+    }
+
+    const skippedActive = new Set<string>();
+    const candidateTargets: Job[] = [];
+    const considerJob = (job: Job): void => {
+      if (isJobActiveProtected(job)) {
+        skippedActive.add(job.job_id);
+        return;
+      }
+      candidateTargets.push(job);
+    };
+
+    if (scope === "all") {
+      for (const job of allJobs) considerJob(job);
+    } else if (scope === "job_ids") {
+      const rawIds = Array.isArray(args.job_ids) ? args.job_ids : [];
+      const wanted = new Set(
+        rawIds
+          .filter((v): v is string => typeof v === "string" && Boolean(v.trim()))
+          .map((v) => v.trim()),
+      );
+      for (const job of allJobs) {
+        if (wanted.has(job.job_id)) considerJob(job);
+      }
+    } else if (scope === "older_than") {
+      const daysRaw = args.older_than_days;
+      const days = typeof daysRaw === "number" && Number.isFinite(daysRaw) && daysRaw >= 1
+        ? daysRaw
+        : (() => { throw new Error("'older_than_days' (integer >= 1) is required for scope 'older_than'."); })();
+      const cutoff = Date.now() - days * 86_400_000;
+      for (const job of allJobs) {
+        const latest = job.session_id ? (sessionLatestMs.get(job.session_id) ?? 0) : jobTimestampMs(job);
+        if (latest <= cutoff) considerJob(job);
+      }
+    } else if (scope === "conversation") {
+      const convIdArg = typeof args.conversation_id === "string" ? args.conversation_id.trim() : "";
+      const workdirArg = typeof args.workdir === "string" && args.workdir.trim() ? args.workdir : "";
+      const normWd = (wd: string): string => normalizeWorkdirForMatch(wd);
+      if (convIdArg) {
+        for (const job of allJobs) {
+          if ((job.conversation_id?.trim() || "") === convIdArg) considerJob(job);
+        }
+      } else if (workdirArg) {
+        const targetWd = normWd(workdirArg);
+        for (const job of allJobs) {
+          if (job.conversation_id?.trim()) continue;
+          if (job.workdir && normWd(job.workdir) === targetWd) considerJob(job);
+        }
+      } else if (args.unlinked === true) {
+        for (const job of allJobs) {
+          if (!job.conversation_id?.trim() && !job.workdir) considerJob(job);
+        }
+      } else {
+        throw new Error("scope 'conversation' requires 'conversation_id', 'workdir', or 'unlinked: true'.");
+      }
+    }
+
+    // Deduplicate targets by session_id (one terminal representative job_id) + sessionless job_ids.
+    const bySession = new Map<string, Job>();
+    const sessionlessTargets: Job[] = [];
+    for (const job of candidateTargets) {
+      if (job.session_id) {
+        if (!bySession.has(job.session_id)) bySession.set(job.session_id, job);
+      } else {
+        sessionlessTargets.push(job);
+      }
+    }
+
+    let deletedSessions = 0;
+    const removedJobIds = new Set<string>();
+    let cliDeletedCount = 0;
+    const deletedPaths = new Set<string>();
+    const failed: Array<{ job_id: string; session_id: string | null; error: string }> = [];
+    const warnings: string[] = [];
+
+    const deleteOne = async (job: Job, sessionId: string | null): Promise<void> => {
+      try {
+        const res = await this.appDeleteSession({
+          job_id: job.job_id,
+          ...(sessionId ? { session_id: sessionId } : {}),
+          ...(job.backend ? { backend: job.backend } : {}),
+          ...(job.harness_id ? { harness: job.harness_id } : {}),
+          ...(job.workdir ? { workdir: job.workdir } : {}),
+          delete_cli_files: deleteCliFiles,
+        });
+        const sc = (res.structuredContent ?? {}) as Record<string, unknown>;
+        if (sessionId) deletedSessions += 1;
+        if (sc.cli_deleted === true) cliDeletedCount += 1;
+        for (const id of (sc.removed_job_ids as string[] | undefined) ?? []) removedJobIds.add(id);
+        for (const p of (sc.deleted_paths as string[] | undefined) ?? []) deletedPaths.add(p);
+        for (const w of (sc.warnings as string[] | undefined) ?? []) {
+          if (!warnings.includes(w)) warnings.push(w);
+        }
+      } catch (error) {
+        failed.push({
+          job_id: job.job_id,
+          session_id: sessionId,
+          error: errorMessage(error),
+        });
+      }
+    };
+
+    const liveDir = this.liveSignals?.dir ?? path.join(this.configStore.dataDir, LIVE_SIGNALS_DIRNAME);
+    for (const [sid, repJob] of bySession) {
+      const matchedSet = new Set<string>();
+      for (const c of candidateTargets) {
+        if (c.session_id === sid) matchedSet.add(c.job_id);
+      }
+      // Re-evaluate tracked jobs at execution time (earlier deletions may have removed some).
+      const trackedJobIds = [...this.manager.jobs.values()]
+        .filter((j) => j.session_id === sid)
+        .map((j) => j.job_id);
+      const allTrackedInScope =
+        trackedJobIds.length > 0 && trackedJobIds.every((id) => matchedSet.has(id));
+
+      if (allTrackedInScope) {
+        await deleteOne(repJob, sid);
+        continue;
+      }
+
+      // Mixed-scope session: delete ONLY the matched in-scope terminal job_ids.
+      // Preserve out-of-scope jobs, SessionStore entry, and shared native CLI storage.
+      const inScopeJobIds = [...matchedSet].filter((id) => {
+        const j = this.manager.jobs.get(id);
+        return Boolean(j && isTerminalStatus(j.status) && !this.manager.isJobActive(j.job_id));
+      });
+      if (inScopeJobIds.length === 0) continue;
+      try {
+        const removed = this.manager.deleteJobs(inScopeJobIds);
+        for (const removedId of removed) {
+          removedJobIds.add(removedId);
+          try {
+            fs.rmSync(path.join(liveDir, `${removedId}.json`), { force: true });
+          } catch {
+            // Live signal cleanup is best-effort.
+          }
+        }
+      } catch (error) {
+        for (const jobId of inScopeJobIds) {
+          failed.push({ job_id: jobId, session_id: sid, error: errorMessage(error) });
+        }
+      }
+    }
+    for (const job of sessionlessTargets) {
+      // Skip if a previous appDeleteSession already removed this sessionless job.
+      if (!this.manager.jobs.has(job.job_id)) {
+        removedJobIds.add(job.job_id);
+        continue;
+      }
+      await deleteOne(job, null);
+    }
+
+    const structured: Record<string, unknown> = {
+      ok: true,
+      scope,
+      delete_cli_files: deleteCliFiles,
+      deleted_sessions: deletedSessions,
+      removed_job_ids: [...removedJobIds],
+      cli_deleted_count: cliDeletedCount,
+      deleted_paths: [...deletedPaths],
+      skipped_active_job_ids: [...skippedActive],
+      failed,
+      warnings,
+    };
+    return textResult(
+      `Bulk delete (${scope}): deleted ${deletedSessions} session(s), removed ${removedJobIds.size} job(s), skipped ${skippedActive.size} active job(s), failed ${failed.length}.\n${formatJsonText(structured)}`,
+      structured,
+    );
   }
 
   private appClearFinished(): ToolResult {
@@ -3283,7 +3588,8 @@ export class OrchestratorServer {
         aliases: profile.aliases ?? [],
         role: profile.role,
         supportedEfforts: profile.supportedEfforts ?? [],
-        defaultEffort: profile.defaultEffort ?? null,
+        allowedEfforts: getEffectiveModelEfforts(profile),
+        defaultEffort: getModelDefaultEffort(profile) ?? null,
         userGatedEfforts: profile.userGatedEfforts ?? [],
       }));
     const activeFallback = (profileId?: string): string | null => {
@@ -3293,33 +3599,11 @@ export class OrchestratorServer {
       if (!profile || !enabledHarnessIds.has(profile.harness)) return null;
       return id;
     };
-    const activeDefaultProfile = (
-      profileId: string | undefined,
-      role: "execution" | "advisor",
-    ): string | null => {
-      const id = profileId?.trim();
-      if (id) {
-        const profile = config.models.find((entry) => entry.id === id);
-        if (profile && enabledHarnessIds.has(profile.harness)) return profile.id;
-      }
-      const fallback = config.models.find(
-        (entry) =>
-          enabledHarnessIds.has(entry.harness) &&
-          (entry.role === role || entry.role === "both"),
-      );
-      return fallback?.id ?? null;
-    };
     const structured: Record<string, unknown> = {
       harnesses,
       models,
-      defaultExecutionProfile: activeDefaultProfile(
-        config.defaultExecutionProfile,
-        "execution",
-      ),
-      defaultAdvisorProfile: activeDefaultProfile(
-        config.defaultAdvisorProfile,
-        "advisor",
-      ),
+      defaultExecutionProfile: activeDefaultProfile(config, "execution")?.id ?? null,
+      defaultAdvisorProfile: activeDefaultProfile(config, "advisor")?.id ?? null,
       defaultSandbox: config.defaultSandbox ?? "workspace-write",
       fallbackExecutionProfile: activeFallback(config.fallbackExecutionProfile),
       fallbackAdvisorProfile: activeFallback(config.fallbackAdvisorProfile),
@@ -4251,6 +4535,9 @@ export class OrchestratorServer {
         case "RunTask":
           result = await this.runJobSync(args, inflight);
           break;
+        case "StartBatch":
+          result = this.startBatchAsync(args, inflight);
+          break;
         case "StartTask":
           result = this.startJobAsync(args, inflight);
           break;
@@ -4298,6 +4585,9 @@ export class OrchestratorServer {
         case "DeleteSession":
         case "app_delete_session":
           result = await this.appDeleteSession(args);
+          break;
+        case "app_bulk_delete_sessions":
+          result = await this.appBulkDeleteSessions(args);
           break;
         case "ForkSession":
         case "app_fork_session":

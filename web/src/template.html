@@ -32,7 +32,7 @@
         <div class="topbar-right">
           <button type="button" id="cancel-btn" class="danger-btn compact-btn" hidden data-i18n="btn.stop">Stop</button>
           <button type="button" id="refresh-btn" class="ghost-btn compact-btn" title="Refresh" data-i18n="btn.refresh" data-i18n-title="btn.refresh">Refresh</button>
-          <button type="button" id="clear-btn" class="ghost-btn compact-btn" title="Clear finished sessions" hidden data-i18n="btn.clear" data-i18n-title="btn.clear_finished_title">Clear</button>
+          <button type="button" id="clear-btn" class="ghost-btn compact-btn" title="Clean up finished worker sessions" hidden data-i18n="btn.clean_up" data-i18n-title="btn.clean_up_title">Clean up</button>
           <details id="more-actions-menu" class="menu-dropdown" hidden>
             <summary class="ghost-btn compact-btn menu-trigger" aria-label="More actions" title="More actions" data-i18n-aria-label="btn.more_actions" data-i18n-title="btn.more_actions">⋮</summary>
             <div class="menu-popover" role="menu">
@@ -449,6 +449,20 @@
 
                   <div class="pref-row">
                     <div class="pref-info">
+                      <label for="pol-agy-mode" class="pref-label" data-i18n="settings.agy_orchestrator_mode">AGY Orchestrator mode</label>
+                      <span class="pref-desc" data-i18n="settings.agy_orchestrator_mode_desc">How Antigravity’s Planner &amp; Executor coordinate with external CLI workers</span>
+                    </div>
+                    <div class="pref-control">
+                      <select id="pol-agy-mode" name="agyOrchestratorMode">
+                        <option value="hybrid" data-i18n="settings.agy_mode_hybrid">Hybrid (Built-in fast edits + external coding &amp; audits)</option>
+                        <option value="external-executor" data-i18n="settings.agy_mode_external">External Executor (Guard non-exempt edits to external CLIs)</option>
+                        <option value="off" data-i18n="settings.agy_mode_off">Off (Standard delegation policy only)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div class="pref-row">
+                    <div class="pref-info">
                       <label for="pol-review-mode" class="pref-label" data-i18n="settings.advisor_reviews">Advisor reviews</label>
                       <span class="pref-desc" data-i18n="settings.advisor_reviews_desc">When the orchestrator requests an independent audit</span>
                     </div>
@@ -512,29 +526,9 @@
 
                 <!-- Progressive Disclosure: Dispatch Policy -->
                 <details class="flat-disclosure">
-                  <summary class="flat-disclosure-summary" data-i18n="settings.dispatch_rules">Dispatch rules &amp; effort limits</summary>
+                  <summary class="flat-disclosure-summary" data-i18n="settings.dispatch_rules">Dispatch rules &amp; retries</summary>
                   <div class="flat-disclosure-body">
                     <div class="grid-fields">
-                      <div class="field">
-                        <label for="pol-advisor-effort" data-i18n="settings.advisor_effort">Advisor default effort</label>
-                        <select id="pol-advisor-effort" name="advisorDefaultEffort">
-                          <option value="low">low</option>
-                          <option value="medium">medium</option>
-                          <option value="high">high</option>
-                          <option value="xhigh">xhigh</option>
-                        </select>
-                      </div>
-                      <div class="field">
-                        <label for="pol-advisor-max-effort" data-i18n="settings.advisor_max_effort">Max proactive effort</label>
-                        <select id="pol-advisor-max-effort" name="advisorMaxProactiveEffort">
-                          <option value="low">low</option>
-                          <option value="medium">medium</option>
-                          <option value="high">high</option>
-                          <option value="xhigh">xhigh</option>
-                          <option value="max">max</option>
-                          <option value="ultra">ultra</option>
-                        </select>
-                      </div>
                       <div class="field">
                         <label for="pol-exec-retries" data-i18n="settings.exec_retries">Execution retries (0–3)</label>
                         <input id="pol-exec-retries" name="executionMaxRetries" type="number" min="0" max="3" required />
@@ -542,10 +536,6 @@
                       <div class="field">
                         <label for="pol-advisor-retries" data-i18n="settings.advisor_retries">Advisor retries (0–3)</label>
                         <input id="pol-advisor-retries" name="advisorMaxRetries" type="number" min="0" max="3" required />
-                      </div>
-                      <div class="field field-wide">
-                        <label for="pol-gated-efforts" data-i18n="settings.gated_efforts">User-gated advisor efforts (require explicit user request)</label>
-                        <input id="pol-gated-efforts" name="advisorUserGatedEfforts" type="text" placeholder="max, ultra, persistent" autocapitalize="none" spellcheck="false" />
                       </div>
                     </div>
                     <div class="switch-stack">
@@ -680,6 +670,76 @@
           </div>
         </div>
       </main>
+
+      <dialog id="bulk-cleanup-dialog" class="cleanup-dialog" closedby="any" aria-labelledby="bulk-cleanup-title">
+        <form id="bulk-cleanup-form" method="dialog" class="cleanup-dialog-form">
+          <header class="cleanup-dialog-head">
+            <div class="cleanup-dialog-head-copy">
+              <h1 id="bulk-cleanup-title" class="cleanup-dialog-title" data-i18n="cleanup.title">Clean up finished sessions</h1>
+              <p class="cleanup-dialog-sub" data-i18n="cleanup.subtitle">Choose which finished worker sessions to remove. Running or queued workers are never affected.</p>
+            </div>
+            <button type="submit" value="cancel" formnovalidate class="icon-btn cleanup-close-btn" aria-label="Close" title="Close" data-i18n-aria-label="btn.close" data-i18n-title="btn.close">×</button>
+          </header>
+
+          <div class="cleanup-dialog-body">
+            <fieldset class="cleanup-scope-group">
+              <legend class="visually-hidden" data-i18n="cleanup.scope_legend">Cleanup scope</legend>
+
+              <label class="cleanup-scope-option">
+                <input type="radio" name="cleanupScope" id="cleanup-scope-all" value="all" checked />
+                <span class="cleanup-scope-text" data-i18n="cleanup.scope_all">All finished sessions</span>
+                <span id="cleanup-all-count" class="rail-count mono">0</span>
+              </label>
+
+              <div class="cleanup-scope-block">
+                <label class="cleanup-scope-option">
+                  <input type="radio" name="cleanupScope" id="cleanup-scope-conv" value="conversation" />
+                  <span class="cleanup-scope-text" data-i18n="cleanup.scope_conversation">By main conversation</span>
+                </label>
+                <div id="cleanup-conv-controls" class="cleanup-subcontrols" hidden>
+                  <label for="cleanup-conv-select" class="visually-hidden" data-i18n="cleanup.conversation_label">Conversation</label>
+                  <select id="cleanup-conv-select" class="cleanup-select"></select>
+                </div>
+              </div>
+
+              <div class="cleanup-scope-block">
+                <label class="cleanup-scope-option">
+                  <input type="radio" name="cleanupScope" id="cleanup-scope-age" value="older_than" />
+                  <span class="cleanup-scope-text" data-i18n="cleanup.scope_older_than">Finished older than</span>
+                </label>
+                <div id="cleanup-age-controls" class="cleanup-subcontrols cleanup-age-row" hidden>
+                  <div id="cleanup-day-presets" class="cleanup-day-presets" role="group">
+                    <button type="button" class="cleanup-day-pill" data-days="1" aria-pressed="false">1d</button>
+                    <button type="button" class="cleanup-day-pill" data-days="3" aria-pressed="false">3d</button>
+                    <button type="button" class="cleanup-day-pill" data-days="7" aria-pressed="true">7d</button>
+                    <button type="button" class="cleanup-day-pill" data-days="14" aria-pressed="false">14d</button>
+                    <button type="button" class="cleanup-day-pill" data-days="30" aria-pressed="false">30d</button>
+                  </div>
+                  <div class="cleanup-days-input-wrap">
+                    <input id="cleanup-days-input" type="number" min="1" max="3650" step="1" value="7" class="cleanup-days-input mono" />
+                    <span class="cleanup-days-unit" data-i18n="cleanup.days_unit">days</span>
+                  </div>
+                </div>
+              </div>
+            </fieldset>
+
+            <label class="cleanup-cli-toggle">
+              <input type="checkbox" id="cleanup-delete-cli" checked />
+              <span class="cleanup-cli-copy">
+                <span class="cleanup-cli-title" data-i18n="cleanup.delete_cli">Also delete native CLI sessions</span>
+                <span class="cleanup-cli-hint" data-i18n="cleanup.delete_cli_hint">Removes transcripts and sidebar database records from Codex, Claude, Copilot, etc.</span>
+              </span>
+            </label>
+
+            <div id="cleanup-preview" class="cleanup-preview" aria-live="polite"></div>
+          </div>
+
+          <footer class="cleanup-dialog-foot">
+            <button type="submit" value="cancel" formnovalidate id="cleanup-cancel-btn" class="ghost-btn" autofocus data-i18n="btn.cancel">Cancel</button>
+            <button type="button" id="cleanup-confirm-btn" class="danger-btn" data-i18n="cleanup.confirm_btn_empty">Clean up</button>
+          </footer>
+        </form>
+      </dialog>
 
       <div id="announcer" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
     </div>

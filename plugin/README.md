@@ -8,6 +8,9 @@ Orchestrate external coding CLIs in parallel from Antigravity with a real-time *
   - **13 Native CLI Drivers with Primary Bidirectional Sessions**: Pi CLI (`--mode rpc`), OpenAI Codex CLI (`app-server --listen stdio://`), Claude Code / Qwen Code / Amp CLI (bidirectional `stream-json`), Factory Droid (`stream-jsonrpc`), and DeepSeek Harness (`dsh`), Gemini CLI, OpenCode, GitHub Copilot CLI, Cursor CLI, Kimi CLI, and Goose CLI (persistent multi-turn `acp`) — backed by a warm `LiveSessionPool` for zero-cold-start multi-turn `ResumeTask` / rework and automatic pre-turn fallback to each CLI's legacy one-shot driver.
   - **Universal ACP Protocol (`type: "acp"`)**: Connect any Agent Client Protocol coding agent over persistent JSON-RPC stdio with sandbox-enforced permissions and `session/load` resume.
   - **Custom CLI Templates (`type: "custom"`)**: Plug in any other CLI (with built-in presets for Aider, Continue CLI, Kiro CLI, and Mistral Vibe) via shell-free `argsTemplate` execution (`shell: false`).
+- **AGY Orchestrator First-Class Integration (`hooks.json` + Bundled Skills)**
+  - Native Antigravity lifecycle hooks (`SessionStart` live-policy briefing without extra tool calls, `PreToolUse` `conversation_id`/`workdir` auto-fill and optional External Executor write guardrail, `PreInvocation`/`Stop` active & failed worker notices).
+  - Configurable **AGY Orchestrator mode** (`hybrid` / `external-executor` / `off`) in **Settings**, slim high-signal `rules/AGENTS.md`, and on-demand bundled skills (`harnesses-session-ops`, `harnesses-troubleshooting`).
 - **Execution & Advisor Role Split + Configurable Delegation Modes**
   - Route coding, debugging, refactoring, tests, and parallel fan-out to your configured **Execution** model (`role: "execution"`, defaults to `sandbox: "workspace-write"`), with configurable **Delegation mode** (`on-demand` / `prefer-workers` / `strict-workers`) and warm-session `ResumeTask` rework loops.
   - Escalate high-risk diffs, architecture questions, or second-opinion audits to an independent **Advisor** model (`role: "advisor"`, defaults to `sandbox: "read-only"`), with configurable review frequency (`off` / `selective` / `always`), proactive effort caps, and user-gated efforts.
@@ -33,11 +36,13 @@ Orchestrate external coding CLIs in parallel from Antigravity with a real-time *
 
 | Tool | Purpose |
 | --- | --- |
-| `StartTask` | Launch an async background worker (`role`, `harness`, `model`, `reasoning_effort`, `sandbox`, `worktree`, `context_files`). |
+| `StartTask` | Launch an async background worker (`role`, `harness`, `model`, `reasoning_effort`, `sandbox`, `worktree`, `context_files`, `plan_file`). |
+| `StartBatch` | Launch 1–10 parallel workers in one call with shared defaults, automatic Git `worktree` isolation on overlapping repos, and a single combined `wait.mjs` command. |
 | `WaitTasks` | Wait for one or more workers (`mode: "all" \| "any"`) with zero-poll background `wait.mjs` wakeup support. |
 | `CheckTasks` | Inspect worker status, elapsed time, sandbox & transport mode, queued follow-ups, and recent redacted events (`tail_events`). |
 | `SteerTask` | Inject live mid-turn steering (`steer`), queue after the turn (`followup`), warm-interrupt and redirect (`interrupt`), or edit/reorder/remove/clear queued follow-ups (`edit_followup`, `remove_followup`, `replace_queue`, `clear_queue`). |
 | `CancelTask` | Stop queued or running workers and release pool slots immediately. |
+| `RewindSession` / `ForkSession` / `DeleteSession` | Rewind trailing errors/turns, fork native CLI sessions, or permanently delete terminal sessions from plugin history and native CLI files/SQLite databases. |
 | `RunTask` / `ResumeTask` | Run a single fast task synchronously or resume an existing worker session by `session_id`. |
 | `ListHarnesses` | Inspect enabled harnesses, model profiles, default sandbox, and live dispatch policy. |
 | `OpenMonitor` | Open the **Workers Monitor** side pane (`aux_pane` and `global`). |

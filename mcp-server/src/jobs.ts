@@ -30,7 +30,7 @@ import { SessionStore } from "./sessions.ts";
 import { terminateChild, waitForChildExit } from "./process-utils.ts";
 import { runPreparedJob } from "./runner.ts";
 import { LiveSessionPool } from "./bidirectional/index.ts";
-import { isWorktreeDirty, removeTempWorktree } from "./worktree.ts";
+import { isWorktreeDirty, normalizeWorktreePath, removeTempWorktree } from "./worktree.ts";
 import { clipText, errorMessage, singleLine } from "./util.ts";
 import {
   MAX_HISTORY_JOBS,
@@ -162,6 +162,7 @@ export interface JobParams {
   label: string | null;
   backend: Backend;
   harness_id?: string;
+  profile_id?: string;
   model: string;
   reasoning_effort: string | null;
   workdir: string | null;
@@ -191,6 +192,7 @@ export class Job implements StreamSink {
   backend: Backend;
   harness_id: string;
   model: string;
+  profile_id?: string;
   reasoning_effort: string | null;
   readonly workdir: string | null;
   readonly order: number;
@@ -253,6 +255,7 @@ export class Job implements StreamSink {
     this.backend = params.backend;
     this.harness_id = params.harness_id ?? params.backend;
     this.model = params.model;
+    this.profile_id = params.profile_id;
     this.reasoning_effort = params.reasoning_effort;
     this.workdir = params.workdir;
     this.worktree = params.worktree;
@@ -522,6 +525,7 @@ export class Job implements StreamSink {
       backend: this.backend,
       harness_id: this.harness_id,
       model: this.model,
+      profile_id: this.profile_id,
       reasoning_effort: this.reasoning_effort,
       status: this.status,
       workdir: this.workdir,
@@ -599,6 +603,7 @@ export class Job implements StreamSink {
       backend: this.backend,
       harness_id: this.harness_id,
       model: this.model,
+      profile_id: this.profile_id,
       reasoning_effort: this.reasoning_effort,
       status: this.status,
       workdir: this.workdir,
@@ -746,6 +751,7 @@ export interface CreateJobParams {
   backend: Backend;
   harness_id?: string;
   model: string;
+  profile_id?: string;
   reasoning_effort: string | null;
   workdir: string | null;
   worktree?: string | null;
@@ -968,6 +974,7 @@ export class JobManager {
       allow_user_gated_effort?: boolean;
       new_index?: number | null;
     },
+    validate?: (item: Readonly<PendingFollowup>) => void,
   ): QueuedFollowupView {
     const idx = this.locatePendingFollowup(job, selector);
     const len = job.pendingFollowups.length;
@@ -982,7 +989,7 @@ export class JobManager {
         );
       }
     }
-    const item = job.pendingFollowups[idx]!;
+    const item = { ...job.pendingFollowups[idx]! };
     if (patch.prompt !== undefined) item.prompt = patch.prompt;
     if (patch.has_reasoning_effort) {
       item.reasoning_effort = patch.reasoning_effort ?? null;
@@ -997,6 +1004,8 @@ export class JobManager {
     if (patch.allow_user_gated_effort !== undefined) {
       item.allow_user_gated_effort = patch.allow_user_gated_effort;
     }
+    validate?.(item);
+    job.pendingFollowups[idx] = item;
     let finalIndex = idx;
     if (patch.new_index !== undefined && patch.new_index !== null) {
       job.pendingFollowups.splice(idx, 1);
@@ -1140,6 +1149,7 @@ export class JobManager {
       backend: params.backend,
       harness_id: params.harness_id ?? params.backend,
       model: params.model,
+      profile_id: params.profile_id,
       reasoning_effort: params.reasoning_effort,
       workdir: params.workdir,
       worktree: params.worktree ?? null,
@@ -1160,6 +1170,7 @@ export class JobManager {
           backend: job.backend,
           model: job.model,
           harness_id: job.harness_id,
+          profile_id: job.profile_id,
           reasoning_effort: job.reasoning_effort,
           sandbox: job.originSandbox,
           role: job.role,
@@ -1219,6 +1230,7 @@ export class JobManager {
         backend: snapshot.backend,
         harness_id: snapshot.harness_id ?? snapshot.backend,
         model: snapshot.model,
+        profile_id: snapshot.profile_id,
         reasoning_effort: snapshot.reasoning_effort ?? null,
         workdir: snapshot.workdir ?? null,
         worktree: snapshot.worktree ?? null,
@@ -1269,6 +1281,7 @@ export class JobManager {
           backend: job.backend,
           model: job.model,
           harness_id: job.harness_id,
+          profile_id: job.profile_id,
           reasoning_effort: job.reasoning_effort,
           sandbox: job.originSandbox,
           role: job.role,
@@ -1438,7 +1451,7 @@ export class JobManager {
             if (nextPrep) {
               if (job.worktree) {
                 nextPrep.worktree = job.worktree;
-                nextPrep.cwd = job.worktree;
+                nextPrep.cwd = prep.cwd;
               }
               const fallbackFrom = `${job.harness_id} · ${job.model}`;
               await this.sessionPool.evict(job.harness_id, job.session_id);
@@ -1457,6 +1470,7 @@ export class JobManager {
               job.backend = nextPrep.backend;
               job.harness_id = nextPrep.harness_id;
               job.model = nextPrep.model;
+              job.profile_id = nextPrep.profile_id;
               job.reasoning_effort = nextPrep.reasoning_effort;
               job.originSandbox = nextPrep.originSandbox ?? nextPrep.sandbox;
               job.effectiveSandbox = nextPrep.sandbox;
@@ -1522,6 +1536,7 @@ export class JobManager {
             backend: job.backend,
             model: job.model,
             harness_id: job.harness_id,
+            profile_id: job.profile_id,
             reasoning_effort: job.reasoning_effort,
             sandbox: job.originSandbox,
             role: job.role,
@@ -1669,18 +1684,45 @@ export class JobManager {
   }
 
   private isWorktreeReferencedByAnyJob(worktreePath: string): boolean {
-    const needle = worktreePath.toLowerCase();
+    const needle = normalizeWorktreePath(worktreePath);
+    if (!needle) return false;
+    const descendantPrefix = needle.endsWith("/") ? needle : `${needle}/`;
     for (const job of this.jobs.values()) {
-      if (job.worktree && job.worktree.toLowerCase() === needle) {
-        return true;
+      for (const candidate of [job.worktree, job.workdir]) {
+        if (!candidate) continue;
+        const norm = normalizeWorktreePath(candidate);
+        if (norm && (norm === needle || norm.startsWith(descendantPrefix))) {
+          return true;
+        }
       }
     }
     return false;
   }
 
+  private cleanupUnreferencedCandidateWorktrees(
+    candidates: Iterable<{ worktree: string; workdir: string | null }>,
+  ): void {
+    const seen = new Map<string, { worktree: string; workdir: string | null }>();
+    for (const c of candidates) {
+      const key = normalizeWorktreePath(c.worktree);
+      if (!key || seen.has(key)) continue;
+      seen.set(key, c);
+    }
+    for (const candidate of seen.values()) {
+      const wt = candidate.worktree;
+      if (this.isWorktreeReferencedByAnyJob(wt)) continue;
+      if (isWorktreeDirty(wt, candidate.workdir)) continue;
+      removeTempWorktree(wt);
+    }
+  }
+
   deleteJobs(jobIds: readonly string[]): string[] {
     const removedIds: string[] = [];
     const candidateSessionIds = new Set<string>();
+    const candidateWorktrees: Array<{
+      worktree: string;
+      workdir: string | null;
+    }> = [];
     for (const rawId of jobIds) {
       if (typeof rawId !== "string" || !rawId) continue;
       const jobId = rawId;
@@ -1691,7 +1733,9 @@ export class JobManager {
       this.jobs.delete(jobId);
       removedIds.push(jobId);
       if (job.session_id) candidateSessionIds.add(job.session_id);
+      if (job.worktree) candidateWorktrees.push({ worktree: job.worktree, workdir: job.workdir });
     }
+    this.cleanupUnreferencedCandidateWorktrees(candidateWorktrees);
     for (const sessionId of candidateSessionIds) {
       let stillReferenced = false;
       for (const job of this.jobs.values()) {
@@ -1727,14 +1771,7 @@ export class JobManager {
         removed += 1;
       }
     }
-    for (const candidate of candidateWorktrees) {
-      const wt = candidate.worktree;
-      if (this.isWorktreeReferencedByAnyJob(wt)) continue;
-      // Never delete a worktree that still contains uncommitted changes or
-      // commits not present in the main repository (Opus H7).
-      if (isWorktreeDirty(wt, candidate.workdir)) continue;
-      removeTempWorktree(wt);
-    }
+    this.cleanupUnreferencedCandidateWorktrees(candidateWorktrees);
     if (removed > 0) this.persistHistorySoon(removedIds);
     return removed;
   }
@@ -1926,12 +1963,7 @@ export class JobManager {
       }
       this.jobs.delete(job.job_id);
     }
-    for (const candidate of prunedWorktrees) {
-      const wt = candidate.worktree;
-      if (this.isWorktreeReferencedByAnyJob(wt)) continue;
-      if (isWorktreeDirty(wt, candidate.workdir)) continue;
-      removeTempWorktree(wt);
-    }
+    this.cleanupUnreferencedCandidateWorktrees(prunedWorktrees);
     if (this.jobs.size >= this.maxStoredJobs) {
       throw new Error(
         "Job queue is full. Wait for a job to finish before retrying.",

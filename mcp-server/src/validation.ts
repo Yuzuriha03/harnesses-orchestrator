@@ -4,6 +4,7 @@ interface PropertySchema {
   type?: string;
   enum?: readonly unknown[];
   minimum?: number;
+  maxItems?: number;
   items?: { type?: string };
 }
 
@@ -82,6 +83,17 @@ export function validateToolArguments(
       }
       if (isRequired && value.length === 0) {
         throw new Error(`'${key}' must be a non-empty array.`);
+      }
+      if (prop.maxItems !== undefined && value.length > prop.maxItems) {
+        throw new Error(`'${key}' accepts at most ${prop.maxItems} items.`);
+      }
+      if (name === "StartBatch" && key === "tasks") {
+        for (const [index, task] of value.entries()) {
+          if (!task || typeof task !== "object" || Array.isArray(task) ||
+              typeof task.prompt !== "string" || !task.prompt.trim()) {
+            throw new Error(`tasks[${index}] must be an object with a non-empty prompt.`);
+          }
+        }
       }
       if (prop.items?.type === "string") {
         for (const item of value) {

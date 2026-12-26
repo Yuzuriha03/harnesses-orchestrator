@@ -810,33 +810,20 @@ test("Dispatch audit fixes: H1 sandbox preservation, H3 codex worktree, H5 singl
     const codexCmd = codexWtPrep.createCommand(path.join(mock.dir, "out.txt"));
     assert.ok(!codexCmd.includes("--worktree"));
 
-    // H7: Advisor user-gated efforts and proactive ceiling are enforced at runtime.
-    assert.throws(
-      () =>
-        prepareExec(
-          {
-            prompt: "audit",
-            role: "advisor",
-            reasoning_effort: "max",
-            workdir: mock.dir,
-          },
-          mock.env,
-          codexCfg,
-        ),
-      /user-gated/i,
-    );
-    const allowedGated = prepareExec(
-      {
-        prompt: "audit",
-        role: "advisor",
-        reasoning_effort: "max",
-        allow_user_gated_effort: true,
-        workdir: mock.dir,
-      },
-      mock.env,
-      codexCfg,
-    );
-    assert.equal(allowedGated.reasoning_effort, "max");
+    // Gating follows the selected model for both roles.
+    const gatedConfig = cloneUserConfig(codexCfg);
+    gatedConfig.defaultAdvisorProfile = "codex-default";
+    gatedConfig.defaultExecutionProfile = "codex-default";
+    for (const role of ["execution", "advisor"]) {
+      const args = { prompt: "audit", role, reasoning_effort: "max", workdir: mock.dir };
+      assert.throws(() => prepareExec(args, mock.env, gatedConfig), /user-gated/i);
+      const allowed = prepareExec(
+        { ...args, allow_user_gated_effort: true },
+        mock.env,
+        gatedConfig,
+      );
+      assert.equal(allowed.reasoning_effort, "max");
+    }
 
     // H7: advisorMaxRetries=0 disables automatic advisor fallback.
     const noRetryCfg = cloneUserConfig(codexCfg);

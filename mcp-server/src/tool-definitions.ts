@@ -47,7 +47,7 @@ const SANDBOX_ENUM = [
   "danger-full-access",
 ];
 
-const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
+const WORKER_EXEC_SCHEMA = {
   type: "object",
   properties: {
     prompt: {
@@ -82,26 +82,26 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
       type: "string",
       enum: ["execution", "advisor"],
       description:
-        "Optional dispatch role. 'execution' (or omitted) resolves defaultExecutionProfile; 'advisor' resolves defaultAdvisorProfile and defaults reasoning_effort to policy.advisorDefaultEffort. Explicit model/harness overrides win.",
+        "Optional dispatch role. 'execution' (or omitted) selects defaultExecutionProfile and 'advisor' selects defaultAdvisorProfile. Explicit model/harness overrides win. Both roles use the selected model's defaultEffort and effort restrictions.",
     },
     reasoning_effort: {
       type: "string",
       enum: EFFORT_ENUM,
       description:
-        "Optional reasoning depth within the target model's supportedEfforts (for example low, medium, high, xhigh, max, ultra, or persistent). Call ListHarnesses to inspect each configured model's supported and user-gated efforts.",
+        "Choose from the model's allowedEfforts. Defaults to its defaultEffort. See ListHarnesses for allowedEfforts and userGatedEfforts.",
     },
     allow_user_gated_effort: {
       type: "boolean",
       default: false,
       description:
-        "Set to true ONLY when the user explicitly requested an advisor reasoning_effort listed in policy.advisorUserGatedEfforts or above policy.advisorMaxProactiveEffort.",
+        "Set to true ONLY when the user explicitly requested an effort in the model's userGatedEfforts. The model's allowedEfforts still apply.",
     },
     sandbox: {
       type: "string",
       enum: SANDBOX_ENUM,
       default: "workspace-write",
       description:
-        "Sandbox policy. Codex, DeepSeek Harness (dsh), Claude, Gemini, OpenCode, Cursor, Qwen, Droid, and universal ACP harnesses support all three modes (ACP enforces permissions per tool request). Pi CLI restricts 'read-only' to tools read,grep,find,ls, and by default rejects an explicit or per-profile 'workspace-write' while using 'read-only' for an inherited 'workspace-write' default. On Windows (win32), enabling mapWorkspaceWriteToFullAccess on the Pi harness maps non-advisor execution 'workspace-write' to 'danger-full-access' (never escalated on fallback into Pi); on other platforms Pi still rejects explicit/per-profile 'workspace-write' and downgrades inherited defaults to 'read-only'. Copilot, Kimi, Amp, and Goose headless modes require 'danger-full-access'. Execution defaults to 'workspace-write' and Advisor defaults to 'read-only'. Full access can also be requested explicitly or set via per-profile or top-level defaultSandbox.",
+        "Execution defaults to workspace-write, advisors to read-only. Pi read-only uses read,grep,find,ls. Pi workspace-write requires Windows mapWorkspaceWriteToFullAccess and never escalates on fallback into Pi.",
     },
     worktree: {
       type: "boolean",
@@ -112,6 +112,10 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
       type: "boolean",
       default: true,
       description: "Allow Codex to run outside a Git repository. Defaults to true.",
+    },
+    plan_file: {
+      type: "string",
+      description: "Attach up to 24 KiB of a UTF-8 plan from workdir or this conversation's AGY brain directory.",
     },
     context_files: {
       type: "array",
@@ -132,6 +136,8 @@ const WORKER_EXEC_SCHEMA: Record<string, unknown> = {
   },
   required: ["prompt"],
 };
+
+const { conversation_id, conversation_title, ...batchTaskProperties } = WORKER_EXEC_SCHEMA.properties;
 
 const WORKER_STEER_SCHEMA: Record<string, unknown> = {
   type: "object",
@@ -202,13 +208,13 @@ const WORKER_STEER_SCHEMA: Record<string, unknown> = {
     reasoning_effort: {
       type: "string",
       enum: EFFORT_ENUM,
-      description: "Optional reasoning depth override for the steered instruction.",
+      description: "Override reasoning depth within the model's allowedEfforts.",
     },
     allow_user_gated_effort: {
       type: "boolean",
       default: false,
       description:
-        "Set to true ONLY when the user explicitly requested a user-gated advisor reasoning_effort.",
+        "Set to true ONLY when the user explicitly requested an effort in the model's userGatedEfforts.",
     },
     label: {
       type: "string",
@@ -379,6 +385,37 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     _meta: WORKER_CARD_META,
   },
   {
+    name: "StartBatch",
+    title: "Start background tasks",
+    annotations: {
+      title: "Start background tasks",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    description: "Start up to 10 workers with shared defaults. Concurrent writers in one Git repository get separate worktrees by default. Returns one wait_command.",
+    inputSchema: {
+      type: "object",
+      required: ["tasks"],
+      properties: {
+        tasks: {
+          type: "array",
+          minItems: 1,
+          maxItems: 10,
+          items: { type: "object", properties: batchTaskProperties, required: ["prompt"] },
+        },
+        workdir: batchTaskProperties.workdir,
+        plan_file: batchTaskProperties.plan_file,
+        conversation_id,
+        conversation_title,
+        auto_worktree: { type: "boolean", default: true },
+        wait_mode: { type: "string", enum: ["all", "any"], default: "all" },
+      },
+    },
+    _meta: WORKER_CARD_META,
+  },
+  {
     name: "CheckTasks",
     title: "Check task status",
     annotations: {
@@ -537,13 +574,13 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         reasoning_effort: {
           type: "string",
           enum: EFFORT_ENUM,
-          description: "Optional reasoning depth override.",
+          description: "Override the recorded effort or defaultEffort within the model's allowedEfforts.",
         },
         allow_user_gated_effort: {
           type: "boolean",
           default: false,
           description:
-            "Set to true ONLY when the user explicitly requested a user-gated advisor reasoning_effort.",
+            "Set to true ONLY when the user explicitly requested an effort in the model's userGatedEfforts.",
         },
         async: {
           type: "boolean",
@@ -637,7 +674,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       openWorldHint: false,
     },
     description:
-      "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supported/default/user-gated efforts), active default/fallback profiles, maxWorkers, and dispatch policy (delegationMode 'on-demand' | 'prefer-workers' | 'strict-workers', runtime-enforced enableParallel & advisor effort limits, autoFallback (default false; when false failed primary workers return fallback_candidate metadata to the Orchestrator instead of silently switching models), plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
+      "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supportedEfforts, allowedEfforts, defaultEffort, userGatedEfforts), active default/fallback profiles, maxWorkers, and dispatch policy (delegationMode 'on-demand' | 'prefer-workers' | 'strict-workers', runtime-enforced enableParallel, autoFallback (default false; when false failed primary workers return fallback_candidate metadata to the Orchestrator instead of silently switching models), plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -791,6 +828,56 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     description:
       "App-only tool: permanently delete a native CLI session's native files/database rows and its plugin jobs, history.json entries, live signals, and cached session routing.",
     inputSchema: DELETE_SESSION_SCHEMA,
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_bulk_delete_sessions",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    description:
+      "App-only tool: bulk delete terminal sessions/jobs (optionally native CLI session files and database rows) by scope, protecting any session with active jobs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: {
+          type: "string",
+          enum: ["all", "conversation", "older_than", "job_ids"],
+          default: "all",
+          description: "Selection scope for bulk deletion (default 'all').",
+        },
+        conversation_id: {
+          type: "string",
+          description: "Conversation id for scope='conversation'.",
+        },
+        workdir: {
+          type: "string",
+          description: "Workspace directory for scope='conversation' groups without conversation_id.",
+        },
+        unlinked: {
+          type: "boolean",
+          description: "When true for scope='conversation', match jobs with neither conversation_id nor workdir.",
+        },
+        older_than_days: {
+          type: "integer",
+          minimum: 1,
+          description: "For scope='older_than', select sessions whose latest activity is at least this many days old.",
+        },
+        job_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Explicit tracked job ids for scope='job_ids'.",
+        },
+        delete_cli_files: {
+          type: "boolean",
+          default: true,
+          description: "Also delete native CLI on-disk files/database rows (default true).",
+        },
+      },
+    },
     _meta: APP_ONLY_META,
   },
   {

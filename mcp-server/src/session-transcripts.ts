@@ -145,6 +145,7 @@ export function isValidTranscriptSessionId(value: unknown): value is string {
     typeof value === "string" &&
     value.trim().length > 0 &&
     value.trim() === value &&
+    !value.startsWith(".") &&
     !value.includes("..") &&
     !value.includes("/") &&
     !value.includes("\\") &&
@@ -415,15 +416,7 @@ export function locateCliTranscript(
       const files = collectFiles(
         sessionsRoot,
         4,
-        (file, name) => {
-          if (!name.endsWith(".jsonl") && !name.endsWith(".jsonl.zst")) return false;
-          return (
-            name === `${sessionId}.jsonl` ||
-            name === `${sessionId}.jsonl.zst` ||
-            name.endsWith(`-${sessionId}.jsonl`) ||
-            name.endsWith(`-${sessionId}.jsonl.zst`)
-          );
-        },
+        (_file, name) => isCodexRolloutFileForSession(name, sessionId),
       );
       const best = sortNewestFirst(files)[0];
       return best ? makeLocation(backend, sessionId, best, "jsonl", { compressed: isZstdFile(best) }) : null;
@@ -1337,6 +1330,27 @@ function tableColumns(db: { prepare: (sql: string) => { all: (...args: unknown[]
   } catch {
     return [];
   }
+}
+
+/** Strict schema introspection for writable cleanup: propagate SQLite errors (locks/corruption). */
+function tableNamesStrict(db: { prepare: (sql: string) => { all: (...args: unknown[]) => unknown[] } }): string[] {
+  const rows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as AnyRecord[];
+  return rows.map((row) => String(row.name)).filter(Boolean);
+}
+
+function tableColumnsStrict(
+  db: { prepare: (sql: string) => { all: (...args: unknown[]) => unknown[] } },
+  table: string,
+): string[] {
+  const rows = db.prepare(`PRAGMA table_info(${quoteIdent(table)})`).all() as AnyRecord[];
+  return rows.map((row) => String(row.name)).filter(Boolean);
+}
+
+/** Exact Codex rollout filename matcher: <sid>.jsonl[.zst] or rollout-<ts>-<sid>.jsonl[.zst]. */
+function isCodexRolloutFileForSession(name: string, sessionId: string): boolean {
+  if (name === `${sessionId}.jsonl` || name === `${sessionId}.jsonl.zst`) return true;
+  const match = /^rollout-\d{4}-\d{2}-\d{2}T(?:\d{2}-\d{2}-\d{2}|\d{2}:\d{2}:\d{2})(?:[.-]\d+Z?)?Z?-(.+?)\.jsonl(?:\.zst)?$/.exec(name);
+  return Boolean(match && match[1] === sessionId);
 }
 
 function findColumn(columns: string[], candidates: string[]): string | null {
@@ -2443,6 +2457,7 @@ export interface DeleteCliSessionResult {
   session_id: string;
   cli_deleted: boolean;
   deleted_paths: string[];
+  warnings?: string[];
 }
 
 function removeFileIfPresent(targetPath: string, out: string[]): void {
@@ -2461,6 +2476,24 @@ function removeFileIfPresent(targetPath: string, out: string[]): void {
  * explicitly matches an expected session directory name (never a parent
  * container like `projects/`, `sessions/`, `session-state/`, or `chats/`).
  */
+const SHARED_INFRA_DIR_NAMES = new Set([
+  "session-state",
+  "session-operation-locks",
+  "sessions",
+  "archived_sessions",
+  "projects",
+  "chats",
+  "agent-transcripts",
+  "session-env",
+  "file-history",
+  "rewind-snapshots",
+  "session_projcache",
+  "storages",
+  "sqlite",
+  "thread-writer-locks",
+  "storage",
+]);
+
 function removeSessionDirGuarded(
   dirPath: string,
   allowedBasenames: readonly string[],
@@ -2468,6 +2501,7 @@ function removeSessionDirGuarded(
 ): boolean {
   const resolved = path.resolve(dirPath);
   const base = path.basename(resolved);
+  if (base.startsWith(".") || SHARED_INFRA_DIR_NAMES.has(base)) return false;
   if (!allowedBasenames.includes(base)) return false;
   const parent = path.dirname(resolved);
   if (!parent || parent === resolved) return false;
@@ -2508,6 +2542,87 @@ function openSqliteReadWrite(dbPath: string): SqliteWritableDb | null {
   }
 }
 
+function formatCompanionSqliteWarning(dbPath: string, error: unknown): string {
+  const msg = errorMessageText(error);
+  const concise = msg.length > 200 ? `${msg.slice(0, 197)}...` : msg;
+  return `SQLite cleanup skipped for ${dbPath}: ${concise}`;
+}
+
+function errorMessageText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function withCompanionSqliteDb(
+  dbPath: string,
+  warnings: string[],
+  deletedPaths: string[],
+  fn: (db: SqliteWritableDb) => number,
+): void {
+  if (!isExistingFile(dbPath)) return;
+  const db = openSqliteReadWrite(dbPath);
+  if (!db) {
+    warnings.push(`SQLite cleanup skipped for ${dbPath}: cannot open database (node:sqlite unavailable or locked)`);
+    return;
+  }
+  let totalChanges = 0;
+  let committed = false;
+  try {
+    db.exec("PRAGMA busy_timeout = 3000;");
+    db.exec("PRAGMA foreign_keys = ON;");
+    db.exec("BEGIN");
+    try {
+      totalChanges = fn(db);
+      db.exec("COMMIT");
+      committed = true;
+    } catch (error) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback failure
+      }
+      throw error;
+    }
+  } catch (error) {
+    warnings.push(formatCompanionSqliteWarning(dbPath, error));
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // ignore close failure
+    }
+  }
+  if (committed && totalChanges > 0 && !deletedPaths.includes(dbPath)) {
+    deletedPaths.push(dbPath);
+  }
+}
+
+function makeTableHelper(db: SqliteWritableDb) {
+  const names = tableNamesStrict(db);
+  const lower = new Map(names.map((name) => [name.toLowerCase(), name]));
+  const colsCache = new Map<string, string[]>();
+  const findTable = (table: string): string | null => lower.get(table.toLowerCase()) ?? null;
+  const findCols = (table: string | null): string[] => {
+    if (!table) return [];
+    const cached = colsCache.get(table);
+    if (cached) return cached;
+    const cols = tableColumnsStrict(db, table);
+    colsCache.set(table, cols);
+    return cols;
+  };
+  const hasCol = (table: string | null, col: string): boolean =>
+    Boolean(table && findCols(table).some((c) => c.toLowerCase() === col.toLowerCase()));
+  const runDelete = (sql: string, params: unknown[]): number => {
+    const res = db.prepare(sql).run(...params);
+    return Number(res?.changes ?? 0);
+  };
+  const deleteWhereCol = (table: string, col: string, value: unknown): number => {
+    const t = findTable(table);
+    if (!hasCol(t, col)) return 0;
+    return runDelete(`DELETE FROM ${quoteIdent(t!)} WHERE ${quoteIdent(col)} = ?`, [value]);
+  };
+  return { findTable, findCols, hasCol, runDelete, deleteWhereCol };
+}
+
 function deleteSqliteSessionRows(backend: string, dbPath: string, sessionId: string): number {
   const db = openSqliteReadWrite(dbPath);
   if (!db) {
@@ -2515,9 +2630,11 @@ function deleteSqliteSessionRows(backend: string, dbPath: string, sessionId: str
   }
   let totalChanges = 0;
   try {
+    db.exec("PRAGMA busy_timeout = 3000;");
+    db.exec("PRAGMA foreign_keys = ON;");
     db.exec("BEGIN");
     try {
-      const names = tableNames(db);
+      const names = tableNamesStrict(db);
       const lower = new Map(names.map((name) => [name.toLowerCase(), name]));
       const runDelete = (sql: string, params: unknown[]): number => {
         const res = db.prepare(sql).run(...params);
@@ -2529,12 +2646,12 @@ function deleteSqliteSessionRows(backend: string, dbPath: string, sessionId: str
         const partTable = lower.get("part") ?? lower.get("parts");
         const sessionTable = lower.get("session") ?? lower.get("sessions");
 
-        const messageCols = messageTable ? tableColumns(db, messageTable) : [];
+        const messageCols = messageTable ? tableColumnsStrict(db, messageTable) : [];
         const messageSidCol = findColumn(messageCols, ["session_id", "sessionID", "sessionId"]);
         const messageIdCol = findColumn(messageCols, ["id", "message_id", "messageID"]);
 
         if (partTable) {
-          const partCols = tableColumns(db, partTable);
+          const partCols = tableColumnsStrict(db, partTable);
           const partSidCol = findColumn(partCols, ["session_id", "sessionID", "sessionId"]);
           const partMessageCol = findColumn(partCols, ["message_id", "messageID"]);
           if (partMessageCol && messageTable && messageIdCol && messageSidCol) {
@@ -2556,8 +2673,20 @@ function deleteSqliteSessionRows(backend: string, dbPath: string, sessionId: str
             [sessionId],
           );
         }
+        for (const auxName of ["todo", "session_share", "permission"]) {
+          const auxTable = lower.get(auxName);
+          if (!auxTable) continue;
+          const auxCols = tableColumnsStrict(db, auxTable);
+          const auxSidCol = findColumn(auxCols, ["session_id", "sessionID", "sessionId"]);
+          if (auxSidCol) {
+            totalChanges += runDelete(
+              `DELETE FROM ${quoteIdent(auxTable)} WHERE ${quoteIdent(auxSidCol)} = ?`,
+              [sessionId],
+            );
+          }
+        }
         if (sessionTable) {
-          const sessionCols = tableColumns(db, sessionTable);
+          const sessionCols = tableColumnsStrict(db, sessionTable);
           const sessionIdCol = findColumn(sessionCols, ["id", "session_id", "sessionId"]);
           if (sessionIdCol) {
             totalChanges += runDelete(
@@ -2571,7 +2700,7 @@ function deleteSqliteSessionRows(backend: string, dbPath: string, sessionId: str
         const messageTable = lower.get("messages") ?? lower.get("message");
         const sessionTable = lower.get("sessions") ?? lower.get("session");
         if (messageTable) {
-          const messageCols = tableColumns(db, messageTable);
+          const messageCols = tableColumnsStrict(db, messageTable);
           const sidCol = findColumn(messageCols, ["session_id", "sessionId"]);
           if (sidCol) {
             totalChanges += runDelete(
@@ -2581,7 +2710,7 @@ function deleteSqliteSessionRows(backend: string, dbPath: string, sessionId: str
           }
         }
         if (sessionTable) {
-          const sessionCols = tableColumns(db, sessionTable);
+          const sessionCols = tableColumnsStrict(db, sessionTable);
           const idCol = findColumn(sessionCols, ["id", "session_id", "sessionId"]);
           if (idCol) {
             totalChanges += runDelete(
@@ -2611,6 +2740,478 @@ function deleteSqliteSessionRows(backend: string, dbPath: string, sessionId: str
   return totalChanges;
 }
 
+/**
+ * Guard shared index files against concurrent CLI appends between read and write.
+ * Checks mtimeMs + size before reading and right before writing; retries up to 2
+ * times if modified in between. On persistent contention, pushes a warning and skips.
+ */
+const CONCURRENCY_SLEEP_VIEW = new Int32Array(new SharedArrayBuffer(4));
+
+function fileStatSignature(filePath: string): string | null {
+  try {
+    const st = fs.statSync(filePath);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return null;
+  }
+}
+
+function briefRetryPause(): void {
+  try {
+    Atomics.wait(CONCURRENCY_SLEEP_VIEW, 0, 0, 15);
+  } catch {
+    // Ignore platforms where Atomics.wait is unavailable.
+  }
+}
+
+function rewriteFileWithConcurrencyGuard(
+  filePath: string,
+  computeNextContent: () => string | null,
+  outDeleted: string[] | undefined,
+  warnings: string[],
+): boolean {
+  if (!isExistingFile(filePath)) return false;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const sigBefore = fileStatSignature(filePath);
+    if (!sigBefore) return false;
+    const nextContent = computeNextContent();
+    if (nextContent === null) return false;
+    const sigRightBeforeWrite = fileStatSignature(filePath);
+    if (sigBefore === sigRightBeforeWrite) {
+      atomicWriteFileSync(filePath, nextContent);
+      if (outDeleted && !outDeleted.includes(filePath)) outDeleted.push(filePath);
+      return true;
+    }
+    briefRetryPause();
+  }
+  warnings.push(`Skipped updating ${filePath}: file changed concurrently during cleanup`);
+  return false;
+}
+
+/**
+ * Filter a JSONL text file via an atomic write ONLY when at least one line changed.
+ * Preserves non-JSON lines, surviving line content, and original line endings.
+ */
+function filterJsonlFileAtomic(
+  filePath: string,
+  shouldDrop: (parsed: AnyRecord) => boolean,
+  outDeleted?: string[],
+  warnings: string[] = [],
+): boolean {
+  return rewriteFileWithConcurrencyGuard(
+    filePath,
+    () => {
+      const raw = fs.readFileSync(filePath, "utf8");
+      // Reconstruct exact line/ending pairs.
+      const segments: Array<{ line: string; eol: string }> = [];
+      let offset = 0;
+      while (offset < raw.length) {
+        let end = offset;
+        while (end < raw.length && raw[end] !== "\n" && raw[end] !== "\r") end += 1;
+        let eol = "";
+        if (end < raw.length) {
+          eol = raw[end] === "\r" && raw[end + 1] === "\n" ? "\r\n" : raw[end];
+        }
+        segments.push({ line: raw.slice(offset, end), eol });
+        offset = end + eol.length;
+      }
+
+      const kept: string[] = [];
+      let changed = false;
+      for (const seg of segments) {
+        let drop = false;
+        if (seg.line.trim()) {
+          try {
+            const parsed = JSON.parse(seg.line) as unknown;
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && shouldDrop(parsed as AnyRecord)) {
+              drop = true;
+            }
+          } catch {
+            // Preserve non-JSON lines verbatim.
+          }
+        }
+        if (drop) {
+          changed = true;
+        } else {
+          kept.push(seg.line + seg.eol);
+        }
+      }
+      return changed ? kept.join("") : null;
+    },
+    outDeleted,
+    warnings,
+  );
+}
+
+function filterJsonArrayFileAtomic(
+  filePath: string,
+  shouldDrop: (item: AnyRecord) => boolean,
+  outDeleted?: string[],
+  warnings: string[] = [],
+): boolean {
+  return rewriteFileWithConcurrencyGuard(
+    filePath,
+    () => {
+      try {
+        const raw = fs.readFileSync(filePath, "utf8");
+        const parsed = JSON.parse(raw) as unknown;
+        if (!Array.isArray(parsed)) return null;
+        const kept = parsed.filter(
+          (item) => !(item && typeof item === "object" && shouldDrop(item as AnyRecord)),
+        );
+        if (kept.length === parsed.length) return null;
+        return JSON.stringify(kept, null, 2);
+      } catch {
+        return null;
+      }
+    },
+    outDeleted,
+    warnings,
+  );
+}
+
+function cleanupCodexCompanions(
+  home: string,
+  env: NodeJS.ProcessEnv,
+  sessionId: string,
+  location: CliTranscriptLocation | null,
+  deletedPaths: string[],
+  warnings: string[],
+): void {
+  void location;
+  const base = env.CODEX_HOME ? expandHomeDir(env.CODEX_HOME, home) : path.join(home, ".codex");
+
+  for (const sub of ["sessions", "archived_sessions"]) {
+    for (const file of collectFiles(path.join(base, sub), 4, (_p, name) => isCodexRolloutFileForSession(name, sessionId))) {
+      removeFileIfPresent(file, deletedPaths);
+    }
+  }
+
+  removeFileIfPresent(path.join(base, "thread-writer-locks", `${sessionId}.lock`), deletedPaths);
+
+  // session_index.jsonl: remove entries with .id === sessionId (also check file-based index locations)
+  filterJsonlFileAtomic(
+    path.join(base, "session_index.jsonl"),
+    (obj) => obj.id === sessionId,
+    deletedPaths,
+    warnings,
+  );
+
+  // sqlite/codex.db (Codex Desktop sidebar database)
+  withCompanionSqliteDb(path.join(base, "sqlite", "codex.db"), warnings, deletedPaths, (db) => {
+    const { findTable, hasCol, runDelete, deleteWhereCol } = makeTableHelper(db);
+    let changes = 0;
+    for (const table of [
+      "local_thread_catalog",
+      "local_thread_catalog_scan_entries",
+      "thread_timeline_ledger",
+      "active_chat_turns",
+      "automation_runs",
+      "inbox_items",
+      "live_visualization_suggestions",
+      "local_heartbeat_runs",
+    ]) {
+      changes += deleteWhereCol(table, "thread_id", sessionId);
+    }
+    if (changes > 0) {
+      const metaTable = findTable("local_thread_catalog_metadata");
+      if (hasCol(metaTable, "catalog_revision") && hasCol(metaTable, "id")) {
+        runDelete(
+          `UPDATE ${quoteIdent(metaTable!)} SET catalog_revision = catalog_revision + 1 WHERE id = 1`,
+          [],
+        );
+      }
+    }
+    return changes;
+  });
+
+  // Versioned SQLite DBs in top-level base only.
+  let versionedFiles: string[] = [];
+  try {
+    versionedFiles = fs.readdirSync(base).filter((name) => {
+      const full = path.join(base, name);
+      try {
+        return fs.statSync(full).isFile();
+      } catch {
+        return false;
+      }
+    });
+  } catch {
+    versionedFiles = [];
+  }
+
+  for (const name of versionedFiles) {
+    const full = path.join(base, name);
+    if (/^state_\d+\.sqlite$/.test(name)) {
+      withCompanionSqliteDb(full, warnings, deletedPaths, (db) => {
+        const { findTable, hasCol, runDelete, deleteWhereCol } = makeTableHelper(db);
+        let changes = 0;
+        for (const t of ["thread_attachments", "guardian_review_feedback", "thread_dynamic_tools", "thread_read_receipts"]) {
+          changes += deleteWhereCol(t, "thread_id", sessionId);
+        }
+        const edgeTable = findTable("thread_spawn_edges");
+        if (hasCol(edgeTable, "parent_thread_id") && hasCol(edgeTable, "child_thread_id")) {
+          changes += runDelete(
+            `DELETE FROM ${quoteIdent(edgeTable!)} WHERE parent_thread_id = ? OR child_thread_id = ?`,
+            [sessionId, sessionId],
+          );
+        } else if (hasCol(edgeTable, "parent_thread_id")) {
+          changes += deleteWhereCol("thread_spawn_edges", "parent_thread_id", sessionId);
+        } else if (hasCol(edgeTable, "child_thread_id")) {
+          changes += deleteWhereCol("thread_spawn_edges", "child_thread_id", sessionId);
+        }
+        changes += deleteWhereCol("session_model_ids", "session_id", sessionId);
+        changes += deleteWhereCol("threads", "id", sessionId);
+        return changes;
+      });
+    } else if (/^thread_history_\d+\.sqlite$/.test(name)) {
+      withCompanionSqliteDb(full, warnings, deletedPaths, (db) => {
+        const { deleteWhereCol } = makeTableHelper(db);
+        let changes = 0;
+        for (const t of ["thread_items", "thread_turns", "thread_realtime_items", "thread_history_projection_state"]) {
+          changes += deleteWhereCol(t, "thread_id", sessionId);
+        }
+        return changes;
+      });
+    } else if (/^turn_metadata_\d+\.sqlite$/.test(name)) {
+      withCompanionSqliteDb(full, warnings, deletedPaths, (db) => {
+        const { findTable, hasCol, runDelete, deleteWhereCol } = makeTableHelper(db);
+        let changes = 0;
+        const facts = findTable("facts");
+        const turns = findTable("turns");
+        if (hasCol(facts, "turn") && hasCol(turns, "id") && hasCol(turns, "rollout")) {
+          changes += runDelete(
+            `DELETE FROM ${quoteIdent(facts!)} WHERE turn IN (SELECT id FROM ${quoteIdent(turns!)} WHERE rollout = ?)`,
+            [sessionId],
+          );
+        }
+        changes += deleteWhereCol("turns", "rollout", sessionId);
+        return changes;
+      });
+    } else if (/^queue_\d+\.sqlite$/.test(name)) {
+      withCompanionSqliteDb(full, warnings, deletedPaths, (db) => {
+        const { deleteWhereCol } = makeTableHelper(db);
+        return deleteWhereCol("queued_items", "thread_id", sessionId) +
+          deleteWhereCol("queued_thread_revisions", "thread_id", sessionId);
+      });
+    } else if (/^goals_\d+\.sqlite$/.test(name)) {
+      withCompanionSqliteDb(full, warnings, deletedPaths, (db) => {
+        const { deleteWhereCol } = makeTableHelper(db);
+        return deleteWhereCol("thread_goal_continuation_deferrals", "thread_id", sessionId) +
+          deleteWhereCol("thread_goals", "thread_id", sessionId);
+      });
+    } else if (/^memories(?:_v\d+)?_\d+\.sqlite$/.test(name)) {
+      withCompanionSqliteDb(full, warnings, deletedPaths, (db) => {
+        const { deleteWhereCol } = makeTableHelper(db);
+        return deleteWhereCol("stage1_outputs", "thread_id", sessionId);
+      });
+    } else if (/^logs_\d+\.sqlite$/.test(name)) {
+      withCompanionSqliteDb(full, warnings, deletedPaths, (db) => {
+        const { deleteWhereCol } = makeTableHelper(db);
+        return deleteWhereCol("logs", "thread_id", sessionId);
+      });
+    }
+  }
+
+  withCompanionSqliteDb(path.join(base, ".codex-global-state.sqlite"), warnings, deletedPaths, (db) => {
+    const { findTable, findCols, hasCol, runDelete } = makeTableHelper(db);
+    const settings = findTable("settings");
+    if (!hasCol(settings, "key")) return 0;
+    const keyCol = findCols(settings).find((c) => c.toLowerCase() === "key")!;
+    const keys = [
+      `thread-tab-routes-v1:${sessionId}`,
+      `thread-reference-capability:${sessionId}`,
+      `thread-client-id-v1:local%3A${sessionId}`,
+      `pending-side-chat-title:["local","${sessionId}"]`,
+    ];
+    let changes = 0;
+    for (const key of keys) {
+      changes += runDelete(`DELETE FROM ${quoteIdent(settings!)} WHERE ${quoteIdent(keyCol)} = ?`, [key]);
+    }
+    return changes;
+  });
+}
+
+function cleanupClaudeCompanions(
+  home: string,
+  env: NodeJS.ProcessEnv,
+  sessionId: string,
+  location: CliTranscriptLocation | null,
+  deletedPaths: string[],
+  warnings: string[],
+): void {
+  const base = env.CLAUDE_CONFIG_DIR ? expandHomeDir(env.CLAUDE_CONFIG_DIR, home) : path.join(home, ".claude");
+  const projectsRoot = path.join(base, "projects");
+  if (location) {
+    removeFileIfPresent(location.path, deletedPaths);
+    const dir = path.dirname(location.path);
+    removeSessionDirGuarded(path.join(dir, sessionId), [sessionId], deletedPaths);
+  }
+  // Also sweep any other project dirs that may hold the same session id.
+  for (const projectDir of listImmediateSubdirs(projectsRoot)) {
+    removeFileIfPresent(path.join(projectDir, `${sessionId}.jsonl`), deletedPaths);
+    removeSessionDirGuarded(path.join(projectDir, sessionId), [sessionId], deletedPaths);
+  }
+  removeSessionDirGuarded(path.join(base, "session-env", sessionId), [sessionId], deletedPaths);
+  removeSessionDirGuarded(path.join(base, "file-history", sessionId), [sessionId], deletedPaths);
+  filterJsonlFileAtomic(path.join(base, "history.jsonl"), (obj) => obj.sessionId === sessionId, deletedPaths, warnings);
+
+  const indexTargets: string[] = [];
+  if (location) {
+    indexTargets.push(path.join(path.dirname(location.path), "sessions-index.json"));
+  } else {
+    for (const dir of listImmediateSubdirs(projectsRoot)) {
+      indexTargets.push(path.join(dir, "sessions-index.json"));
+    }
+  }
+  for (const indexPath of indexTargets) {
+    if (!isExistingFile(indexPath)) continue;
+    rewriteFileWithConcurrencyGuard(
+      indexPath,
+      () => {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(indexPath, "utf8")) as unknown;
+          if (Array.isArray(parsed)) {
+            const kept = parsed.filter((entry) => !(entry && typeof entry === "object" && (entry as AnyRecord).sessionId === sessionId));
+            return kept.length !== parsed.length ? JSON.stringify(kept, null, 2) : null;
+          }
+          if (parsed && typeof parsed === "object" && Array.isArray((parsed as AnyRecord).entries)) {
+            const obj = parsed as AnyRecord;
+            const entries = obj.entries as unknown[];
+            const kept = entries.filter((entry) => !(entry && typeof entry === "object" && (entry as AnyRecord).sessionId === sessionId));
+            return kept.length !== entries.length ? JSON.stringify({ ...obj, entries: kept }, null, 2) : null;
+          }
+        } catch {
+          // Ignore malformed index files.
+        }
+        return null;
+      },
+      deletedPaths,
+      warnings,
+    );
+  }
+}
+
+function cleanupCopilotCompanions(
+  home: string,
+  env: NodeJS.ProcessEnv,
+  sessionId: string,
+  location: CliTranscriptLocation | null,
+  deletedPaths: string[],
+  warnings: string[],
+): void {
+  const base = env.COPILOT_HOME ? expandHomeDir(env.COPILOT_HOME, home) : path.join(home, ".copilot");
+  const canRemoveCopilotSessionDir = (dir: string): boolean => {
+    if (sessionId.startsWith(".") || path.basename(dir) !== sessionId) return false;
+    return isExistingFile(path.join(dir, "events.jsonl")) || isExistingFile(path.join(dir, "workspace.yaml"));
+  };
+  if (location) {
+    const dir = path.dirname(location.path);
+    if (path.basename(location.path) === "events.jsonl" && path.basename(dir) === sessionId) {
+      if (canRemoveCopilotSessionDir(dir)) {
+        removeSessionDirGuarded(dir, [sessionId], deletedPaths);
+      } else {
+        removeFileIfPresent(location.path, deletedPaths);
+      }
+    } else {
+      removeFileIfPresent(location.path, deletedPaths);
+    }
+  }
+  const copilotSessionDir = path.join(base, "session-state", sessionId);
+  if (canRemoveCopilotSessionDir(copilotSessionDir)) {
+    removeSessionDirGuarded(copilotSessionDir, [sessionId], deletedPaths);
+  }
+  removeFileIfPresent(path.join(base, "chats", `${sessionId}.jsonl`), deletedPaths);
+  removeFileIfPresent(path.join(base, "session-state", ".session-operation-locks", `${sessionId}.lock`), deletedPaths);
+
+  withCompanionSqliteDb(path.join(base, "session-store.db"), warnings, deletedPaths, (db) => {
+    const { deleteWhereCol } = makeTableHelper(db);
+    let changes = 0;
+    for (const table of [
+      "assistant_usage_events",
+      "checkpoints",
+      "forge_trajectory_events",
+      "session_files",
+      "session_refs",
+      "turns",
+      "search_index",
+    ]) {
+      changes += deleteWhereCol(table, "session_id", sessionId);
+    }
+    changes += deleteWhereCol("sessions", "id", sessionId);
+    return changes;
+  });
+}
+
+function isDshGroupDirName(name: string): boolean {
+  return name.startsWith("--") || (name.startsWith("-") && name.endsWith("-"));
+}
+
+function dshDirLooksLikeSessionLeaf(dir: string, sessionId: string, bareSid: string): boolean {
+  const base = path.basename(dir);
+  if (!base || base.startsWith(".") || isDshGroupDirName(base)) return false;
+  const allowedLeafNames = [...new Set([sessionId, bareSid, `session-${bareSid}`])];
+  if (!allowedLeafNames.includes(base)) return false;
+  if (base === `session-${bareSid}`) return true;
+  // Non-canonical leaf name must actually contain session data files.
+  return safeReaddir(dir).some(
+    (entry) => entry.isFile() && /\.(jsonl|json)(\.zst|\.zstd)?$/i.test(entry.name),
+  );
+}
+
+function cleanupDshCompanions(
+  home: string,
+  env: NodeJS.ProcessEnv,
+  sessionId: string,
+  location: CliTranscriptLocation | null,
+  deletedPaths: string[],
+): void {
+  const base = env.DSH_HOME ? expandHomeDir(env.DSH_HOME, home) : path.join(home, ".dsh");
+  const bareSid = dshBareSid(sessionId);
+  const allowedLeafNames = [...new Set([sessionId, bareSid, `session-${bareSid}`])];
+  if (location) {
+    const dir = path.dirname(location.path);
+    if (dshDirLooksLikeSessionLeaf(dir, sessionId, bareSid)) {
+      removeSessionDirGuarded(dir, allowedLeafNames, deletedPaths);
+    } else {
+      removeFileIfPresent(location.path, deletedPaths);
+    }
+  }
+  // Also remove per-session leaf dirs strictly INSIDE session project groups (never group dirs themselves).
+  const sessionsRoot = path.join(base, "sessions");
+  for (const groupDir of listImmediateSubdirs(sessionsRoot)) {
+    for (const leafName of allowedLeafNames) {
+      const leafDir = path.join(groupDir, leafName);
+      if (!dshDirLooksLikeSessionLeaf(leafDir, sessionId, bareSid)) continue;
+      removeSessionDirGuarded(leafDir, allowedLeafNames, deletedPaths);
+    }
+  }
+  for (const rewind of [
+    path.join(base, "rewind-snapshots", `session-${bareSid}`),
+    path.join(base, "rewind-snapshots", sessionId),
+  ]) {
+    if (!removeSessionDirGuarded(rewind, [sessionId, `session-${bareSid}`], deletedPaths)) {
+      removeFileIfPresent(rewind, deletedPaths);
+    }
+  }
+  const cacheRoot = path.join(base, "storages", "session_projcache");
+  for (const entry of safeReaddir(cacheRoot)) {
+    const name = entry.name;
+    const matches =
+      name === sessionId ||
+      name === `session-${bareSid}` ||
+      name.startsWith(`${sessionId}.`) ||
+      name.startsWith(`session-${bareSid}.`);
+    if (!matches) continue;
+    const full = path.join(cacheRoot, name);
+    if (entry.isDirectory()) {
+      removeSessionDirGuarded(full, [name], deletedPaths);
+    } else {
+      removeFileIfPresent(full, deletedPaths);
+    }
+  }
+}
+
 export function deleteCliSession(
   backendOrOptions: string | (DeleteCliSessionOptions & { backend: string; session_id?: string; sessionId?: string }),
   sessionIdInput?: string | DeleteCliSessionOptions,
@@ -2632,25 +3233,19 @@ export function deleteCliSession(
   assertValidSessionId(sessionId);
 
   const location = locateCliTranscript(backend, sessionId, options);
-  if (!location) {
-    return {
-      ok: true,
-      backend,
-      session_id: sessionId,
-      cli_deleted: false,
-      deleted_paths: [],
-    };
-  }
-
+  const env = options.env ?? process.env;
+  const home = resolveHome(options);
   const deletedPaths: string[] = [];
-  const effectiveBackend = location.backend || backend;
-  const locPath = path.resolve(location.path);
-  const bareSid = dshBareSid(sessionId);
+  const warnings: string[] = [];
+  const effectiveBackend = location?.backend || backend;
+  const locPath = location ? path.resolve(location.path) : null;
 
-  if (location.format === "sqlite") {
-    const changes = deleteSqliteSessionRows(effectiveBackend, locPath, sessionId);
-    if (changes > 0) deletedPaths.push(locPath);
-    invalidateTranscriptCache(locPath);
+  if (location && location.format === "sqlite") {
+    // Primary SQLite transcript store: errors MUST propagate so plugin tracking
+    // is never wiped while the primary native session rows remain intact.
+    const changes = deleteSqliteSessionRows(effectiveBackend, locPath!, sessionId);
+    if (changes > 0) deletedPaths.push(locPath!);
+    invalidateTranscriptCache(locPath!);
     return {
       ok: true,
       backend: effectiveBackend,
@@ -2661,49 +3256,54 @@ export function deleteCliSession(
   }
 
   switch (effectiveBackend) {
-    case "claude": {
-      removeFileIfPresent(locPath, deletedPaths);
-      removeSessionDirGuarded(path.join(path.dirname(locPath), sessionId), [sessionId], deletedPaths);
+    case "claude":
+      cleanupClaudeCompanions(home, env, sessionId, location, deletedPaths, warnings);
       break;
-    }
-    case "codex": {
-      let stem = locPath;
-      if (stem.endsWith(".jsonl.zst")) stem = stem.slice(0, -".jsonl.zst".length);
-      else if (stem.endsWith(".jsonl")) stem = stem.slice(0, -".jsonl".length);
-      removeFileIfPresent(`${stem}.jsonl`, deletedPaths);
-      removeFileIfPresent(`${stem}.jsonl.zst`, deletedPaths);
-      removeFileIfPresent(locPath, deletedPaths);
-      break;
-    }
-    case "pi": {
-      removeFileIfPresent(locPath, deletedPaths);
-      break;
-    }
-    case "dsh": {
-      const dir = path.dirname(locPath);
-      const parentName = path.basename(dir);
-      if (parentName === sessionId || parentName === `session-${bareSid}`) {
-        removeSessionDirGuarded(dir, [sessionId, `session-${bareSid}`], deletedPaths);
-      } else {
-        removeFileIfPresent(locPath, deletedPaths);
+    case "codex":
+      if (locPath) {
+        let stem = locPath;
+        if (stem.endsWith(".jsonl.zst")) stem = stem.slice(0, -".jsonl.zst".length);
+        else if (stem.endsWith(".jsonl")) stem = stem.slice(0, -".jsonl".length);
+        removeFileIfPresent(`${stem}.jsonl`, deletedPaths);
+        removeFileIfPresent(`${stem}.jsonl.zst`, deletedPaths);
       }
+      cleanupCodexCompanions(home, env, sessionId, location, deletedPaths, warnings);
       break;
-    }
-    case "copilot": {
-      const dir = path.dirname(locPath);
-      if (path.basename(locPath) === "events.jsonl" && path.basename(dir) === sessionId) {
-        removeSessionDirGuarded(dir, [sessionId], deletedPaths);
-      } else {
-        removeFileIfPresent(locPath, deletedPaths);
-      }
+    case "pi":
+      if (locPath) removeFileIfPresent(locPath, deletedPaths);
       break;
-    }
+    case "dsh":
+      cleanupDshCompanions(home, env, sessionId, location, deletedPaths);
+      break;
+    case "copilot":
+      cleanupCopilotCompanions(home, env, sessionId, location, deletedPaths, warnings);
+      break;
     case "gemini":
     case "qwen": {
-      removeFileIfPresent(locPath, deletedPaths);
+      if (locPath) removeFileIfPresent(locPath, deletedPaths);
+      if (effectiveBackend === "gemini") {
+        const base = env.GEMINI_CLI_HOME ? expandHomeDir(env.GEMINI_CLI_HOME, home) : path.join(home, ".gemini");
+        const logsTargets = new Set<string>();
+        if (locPath) {
+          // locPath: <base>/tmp/<project>/chats/<file> or <base>/projects/<project>/...
+          // Project dir is parent of `chats/` (or parent dir for projects/).
+          let dir = path.dirname(locPath);
+          if (path.basename(dir) === "chats") dir = path.dirname(dir);
+          logsTargets.add(path.join(dir, "logs.json"));
+        }
+        if (!location) {
+          for (const dir of listImmediateSubdirs(path.join(base, "tmp"))) {
+            logsTargets.add(path.join(dir, "logs.json"));
+          }
+        }
+        for (const logsFile of logsTargets) {
+          filterJsonArrayFileAtomic(logsFile, (item) => item.sessionId === sessionId, deletedPaths, warnings);
+        }
+      }
       break;
     }
     case "kimi": {
+      if (!locPath) break;
       let cursor = path.dirname(locPath);
       for (let depth = 0; depth < 5 && path.basename(cursor) !== sessionId; depth += 1) {
         const parent = path.dirname(cursor);
@@ -2717,58 +3317,73 @@ export function deleteCliSession(
       }
       break;
     }
-    case "droid": {
-      removeFileIfPresent(locPath, deletedPaths);
-      removeFileIfPresent(path.join(path.dirname(locPath), `${sessionId}.settings.json`), deletedPaths);
+    case "droid":
+      if (locPath) {
+        removeFileIfPresent(locPath, deletedPaths);
+        removeFileIfPresent(path.join(path.dirname(locPath), `${sessionId}.settings.json`), deletedPaths);
+      }
       break;
-    }
     case "cursor": {
-      const dir = path.dirname(locPath);
-      if (path.basename(dir) === sessionId && path.basename(path.dirname(dir)) === "agent-transcripts") {
-        removeSessionDirGuarded(dir, [sessionId], deletedPaths);
-      } else if (path.basename(locPath) === `${sessionId}.jsonl` && path.basename(dir) === "agent-transcripts") {
-        removeFileIfPresent(locPath, deletedPaths);
-        removeSessionDirGuarded(path.join(dir, sessionId), [sessionId], deletedPaths);
-      } else {
-        removeFileIfPresent(locPath, deletedPaths);
+      const base = env.CURSOR_HOME ? expandHomeDir(env.CURSOR_HOME, home) : path.join(home, ".cursor");
+      if (locPath) {
+        const dir = path.dirname(locPath);
+        if (path.basename(dir) === sessionId && path.basename(path.dirname(dir)) === "agent-transcripts") {
+          removeSessionDirGuarded(dir, [sessionId], deletedPaths);
+        } else if (path.basename(locPath) === `${sessionId}.jsonl` && path.basename(dir) === "agent-transcripts") {
+          removeFileIfPresent(locPath, deletedPaths);
+          removeSessionDirGuarded(path.join(dir, sessionId), [sessionId], deletedPaths);
+        } else {
+          removeFileIfPresent(locPath, deletedPaths);
+        }
+      }
+      // Also sweep all project agent-transcripts dirs for <sid>.jsonl and <sid>/.
+      for (const projectDir of listImmediateSubdirs(path.join(base, "projects"))) {
+        const transcriptsDir = path.join(projectDir, "agent-transcripts");
+        removeFileIfPresent(path.join(transcriptsDir, `${sessionId}.jsonl`), deletedPaths);
+        removeSessionDirGuarded(path.join(transcriptsDir, sessionId), [sessionId], deletedPaths);
+      }
+      const chatsRoot = path.join(base, "chats");
+      for (const chatDir of listImmediateSubdirs(chatsRoot)) {
+        removeSessionDirGuarded(path.join(chatDir, sessionId), [sessionId], deletedPaths);
       }
       break;
     }
     case "opencode": {
-      if (location.format === "opencode-dir") {
-        const dir = locPath;
+      if (location && location.format === "opencode-dir") {
+        const dir = location.path;
         removeSessionDirGuarded(dir, [sessionId], deletedPaths);
-        // Also remove matching storage/session/*/<sid>.json metadata files.
         const storageDir = path.dirname(path.dirname(dir));
         const sessionStorageRoot = path.join(storageDir, "session");
         const sessionContainers = [sessionStorageRoot, ...listImmediateSubdirs(sessionStorageRoot)];
         for (const container of sessionContainers) {
           removeFileIfPresent(path.join(container, `${sessionId}.json`), deletedPaths);
         }
-      } else {
+      } else if (locPath) {
         removeFileIfPresent(locPath, deletedPaths);
       }
       break;
     }
-    case "goose": {
-      removeFileIfPresent(locPath, deletedPaths);
+    case "goose":
+      if (locPath) removeFileIfPresent(locPath, deletedPaths);
       break;
-    }
-    default: {
-      // Unknown/unmanaged backends only remove the single located transcript file.
-      if (location.capabilities.delete) removeFileIfPresent(locPath, deletedPaths);
+    default:
+      if (location && locPath && location.capabilities.delete) removeFileIfPresent(locPath, deletedPaths);
       break;
-    }
   }
 
-  invalidateTranscriptCache(location.path);
+  if (location) invalidateTranscriptCache(location.path);
   for (const p of deletedPaths) invalidateTranscriptCache(p);
 
-  return {
+  return withWarnings({
     ok: true,
     backend: effectiveBackend,
     session_id: sessionId,
     cli_deleted: deletedPaths.length > 0,
     deleted_paths: deletedPaths,
-  };
+  }, warnings);
+}
+
+function withWarnings(result: DeleteCliSessionResult, warnings: string[]): DeleteCliSessionResult {
+  if (warnings.length > 0) result.warnings = [...new Set(warnings)];
+  return result;
 }
