@@ -475,7 +475,7 @@ export class StreamJsonSession implements LiveBidirectionalSession {
   private deadMessage(): string {
     if (this.stdio.spawnError) return this.stdio.spawnError.message;
     const stderr = this.stdio.stderrText.trim();
-    if (stderr) return stderr.slice(-2000);
+    if (stderr) return stderr;
     if (this.stdio.exited) {
       const code = this.stdio.exitCode;
       const signal = this.stdio.exitSignal;
@@ -626,7 +626,7 @@ export class StreamJsonSession implements LiveBidirectionalSession {
   ): void {
     const detail =
       this.stdio.spawnError?.message ||
-      this.stdio.stderrText.trim().slice(-2000) ||
+      this.stdio.stderrText.trim() ||
       `${this.protocol} process exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
     const turn = this.activeTurn;
     if (turn && !turn.settled) {

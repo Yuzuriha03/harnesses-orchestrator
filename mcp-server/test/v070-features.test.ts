@@ -1783,3 +1783,47 @@ process.exit(0);
     setup.cleanup();
   }
 });
+
+test("fallback persists implicit execution role for the job, session, resume and steer", async () => {
+  const setup = setupFallbackEnv({
+    primaryScript: 'process.exit(2);',
+    fallbackScript: 'console.log(JSON.stringify({ type: "result", session_id: "fallback-session", result: "ok" }));',
+    configure(config) {
+      config.policy.autoFallback = true;
+      config.fallbackExecutionProfile = "fallback-model";
+      const harness = config.harnesses["fallback-custom"]!;
+      harness.outputMode = "jsonl";
+      harness.resumeArgsTemplate = [...harness.argsTemplate!, "{{session_id}}"];
+      const fallback = config.models.find((profile) => profile.id === "fallback-model")!;
+      fallback.role = "advisor";
+      fallback.roleEfforts = {
+        execution: { allowedEfforts: ["low"] },
+        advisor: { allowedEfforts: ["high"] },
+      };
+    },
+  });
+  const server = new OrchestratorServer({ env: setup.env, disableHistory: true });
+  try {
+    const result = await callTool(server, 1, "RunTask", { prompt: "switch", workdir: setup.dir });
+    assert.notEqual(result.isError, true, result.content[0].text);
+    const job = server.manager.get(result.structuredContent.job_id)!;
+    assert.equal(job.fallback_used, true);
+    assert.equal(job.role, "execution");
+    assert.equal(job.reasoning_effort, "low");
+    assert.equal(job.session_id, "fallback-session");
+    assert.equal(server.manager.sessions.get(job.session_id)?.role, "execution");
+    for (const tool of ["ResumeTask", "SteerTask"]) {
+      const target = tool === "ResumeTask" ? { session_id: job.session_id } : { job_id: job.job_id };
+      const continued = await callTool(server, 2, tool, { ...target, prompt: "continue", reasoning_effort: "low" });
+      assert.notEqual(continued.isError, true, continued.content[0].text);
+      const followup = server.manager.get(continued.structuredContent.job_id)!;
+      await followup.done;
+      assert.equal(followup.status, "done", followup.error ?? "");
+      assert.equal(followup.role, "execution");
+      assert.equal(followup.reasoning_effort, "low");
+    }
+  } finally {
+    await server.shutdownAndWait(2500);
+    setup.cleanup();
+  }
+});

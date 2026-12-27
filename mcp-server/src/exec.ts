@@ -83,7 +83,15 @@ import {
   resolveCustomTemplateValues,
 } from "./backends/custom.ts";
 import { createTempWorkspace, worktreeCwd } from "./worktree.ts";
-import type { SessionStore } from "./sessions.ts";
+import {
+  consumePlanGrant,
+  isStrictlyInsidePath,
+  isSupportedPlanName,
+  isValidConversationId,
+  normalizeContainmentPath,
+  type PlanGrantTool,
+} from "./plan-grants.ts";
+import type { SessionRecord, SessionStore } from "./sessions.ts";
 import {
   probeBidirectionalCapability,
   type DetectedBidirectionalCapability,
@@ -95,6 +103,7 @@ import {
   getEffectiveHomeDir,
   getEffectiveModelEfforts,
   getModelDefaultEffort,
+  getModelUserGatedEfforts,
   type HarnessConfig,
   type ModelProfile,
   type UserConfig,
@@ -107,23 +116,6 @@ function optionString(args: Record<string, unknown>, key: string): string {
 
 export const MAX_CONTEXT_FILES = 32;
 
-function normalizeForPathCompare(value: string): string {
-  const normalized = path.normalize(value);
-  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
-}
-
-function isStrictlyInsidePath(root: string, target: string): boolean {
-  const rel = path.relative(
-    normalizeForPathCompare(root),
-    normalizeForPathCompare(target),
-  );
-  if (!rel || rel === ".") return false;
-  if (rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-    return false;
-  }
-  return true;
-}
-
 function formatContextFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   const kb = bytes / 1024;
@@ -134,7 +126,6 @@ function formatContextFileSize(bytes: number): string {
 }
 
 export const MAX_PLAN_FILE_BYTES = 24576;
-const SENSITIVE_PLAN_NAME = /^\.env|secret|token|credential|password|id_(?:rsa|dsa|ecdsa|ed25519)|(?:^|[._-])(?:auth|private[-_]?key|api[-_]?key|netrc|npmrc|pypirc|pem|key)(?:[._-]|$)/i;
 
 function planAllowed(target: string, local: boolean, id: string, env: NodeJS.ProcessEnv, home: string): boolean {
   const roots = ["antigravity", "antigravity-cli", "antigravity-ide"].map(
@@ -147,7 +138,7 @@ function planAllowed(target: string, local: boolean, id: string, env: NodeJS.Pro
     const brain = fs.realpathSync(root);
     if (!isStrictlyInsidePath(brain, target)) continue;
     // Brain ownership takes precedence even when the caller selects an ancestor workdir.
-    if (!/^[A-Za-z0-9._-]{1,128}$/.test(id) || id.includes("..") || id === ".") return false;
+    if (!isValidConversationId(id)) return false;
     const [owner] = path.relative(brain, target).split(path.sep);
     if (owner !== id || !isStrictlyInsidePath(path.join(brain, id), target)) return false;
     inBrain = true;
@@ -155,10 +146,16 @@ function planAllowed(target: string, local: boolean, id: string, env: NodeJS.Pro
   return local || inBrain;
 }
 
+interface PlanAuthorization {
+  grantConversationId?: string | null;
+  grantTool?: PlanGrantTool;
+  authorizedPlanPaths?: ReadonlySet<string>;
+}
+
 export function resolvePlanFile(
   workdir: string,
   rawPlanFile: unknown,
-  options: { conversationId?: string | null; env?: NodeJS.ProcessEnv; home?: string } = {},
+  options: PlanAuthorization & { conversationId?: string | null; env?: NodeJS.ProcessEnv; home?: string } = {},
 ): { path: string | null; header: string } {
   if (rawPlanFile === undefined) return { path: null, header: "" };
   if (typeof rawPlanFile !== "string") throw new Error("'plan_file' must be a string.");
@@ -175,15 +172,34 @@ export function resolvePlanFile(
   const local = isStrictlyInsidePath(realWorkdir, target);
   const env = options.env ?? process.env;
   const home = options.home ?? getEffectiveHomeDir(env);
-  if (!planAllowed(target, local, options.conversationId ?? "", env, home)) {
-    throw new Error("Refusing plan_file outside workdir and the current conversation's brain directory.");
+  const preAuthorized = options.authorizedPlanPaths?.has(normalizeContainmentPath(target)) === true;
+  if (options.authorizedPlanPaths !== undefined && !preAuthorized) {
+    throw new Error("'plan_file' changed during batch preparation.");
   }
-  for (const name of [path.basename(file), path.basename(target)]) {
-    if (SENSITIVE_PLAN_NAME.test(name) || !/\.(?:md|markdown|txt|json|ya?ml)$/i.test(name) || /[:\r\n]/.test(name)) {
-      throw new Error("Unsafe or unsupported plan_file name. Use a non-secret text plan.");
+  const directlyAllowed = !preAuthorized && planAllowed(target, local, options.conversationId ?? "", env, home);
+  const supported = isSupportedPlanName(path.basename(file)) && isSupportedPlanName(path.basename(target));
+  const stat = fs.statSync(target, { bigint: true });
+  let grantConsumed = false;
+  if (directlyAllowed && options.grantTool) {
+    // Retire a hook ticket even when the workdir or trusted host already grants access.
+    const conversationId = options.grantConversationId || options.conversationId || "";
+    if (isValidConversationId(conversationId)) {
+      consumePlanGrant({ target, conversationId, tool: options.grantTool, env });
     }
   }
-  const stat = fs.statSync(target, { bigint: true });
+  if (!preAuthorized && !directlyAllowed) {
+    if (options.grantTool && options.grantConversationId && supported && stat.isFile()) {
+      grantConsumed = consumePlanGrant({
+        target, conversationId: options.grantConversationId, tool: options.grantTool, env,
+      });
+    }
+    if (!grantConsumed) {
+      throw new Error("Refusing plan_file outside workdir and the current conversation's brain directory.");
+    }
+  }
+  if (!supported) {
+    throw new Error("Unsafe or unsupported plan_file name. Use a non-secret text plan.");
+  }
   if (!stat.isFile()) throw new Error("'plan_file' must be a regular file.");
   const fd = fs.openSync(target, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   try {
@@ -194,7 +210,7 @@ export function resolvePlanFile(
       current !== target || !opened.isFile() ||
       opened.ino !== stat.ino || opened.dev !== stat.dev ||
       opened.ino !== verified.ino || opened.dev !== verified.dev ||
-      !planAllowed(current, local, options.conversationId ?? "", env, home)
+      (!preAuthorized && !grantConsumed && !planAllowed(current, local, options.conversationId ?? "", env, home))
     ) {
       throw new Error("'plan_file' changed while opening.");
     }
@@ -670,27 +686,31 @@ export function resolveEffortForTarget(
   profile: ModelProfile | undefined,
   requestedRaw: string | null,
   allowUserGatedEffort: boolean,
+  role?: DispatchRole,
 ): string | null {
-  const explicit = requestedRaw?.trim();
-  const effort = explicit || (getModelDefaultEffort(profile) ?? MODEL_DEFAULT_EFFORT[model]);
-  if (!effort) return null;
-
-  const configured = getEffectiveModelEfforts(profile);
+  const override = role && profile?.roleEfforts?.[role];
+  const roleLabel = override ? ` for role '${role}'` : "";
+  const configured = getEffectiveModelEfforts(profile, role);
   const effectiveAllowed: readonly string[] | undefined =
     configured.length ? configured : MODEL_SUPPORTED_EFFORTS[model];
+  const fallback = MODEL_DEFAULT_EFFORT[model];
+  const defaultEffort = getModelDefaultEffort(profile, role) ??
+    (!override && fallback && (!effectiveAllowed || effectiveAllowed.includes(fallback)) ? fallback : null);
+  const effort = requestedRaw?.trim() || defaultEffort;
+  if (!effort) return null;
   if (effectiveAllowed && !effectiveAllowed.includes(effort)) {
     throw new Error(
-      `Error: reasoning_effort '${effort}' is not allowed on '${profile?.id || model}' (allowed: ${effectiveAllowed.join(", ")}).`,
+      `Error: reasoning_effort '${effort}' is not allowed on '${profile?.id || model}'${roleLabel} (allowed: ${effectiveAllowed.join(", ")}).`,
     );
   }
   if (!(VALID_REASONING_EFFORTS as readonly string[]).includes(effort)) {
     throw new Error(
-      `Error: invalid reasoning_effort '${effort}'. Expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`,
+      `Error: invalid reasoning_effort '${effort}'${roleLabel}. Expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`,
     );
   }
-  if (!allowUserGatedEffort && profile?.userGatedEfforts?.includes(effort)) {
+  if (!allowUserGatedEffort && getModelUserGatedEfforts(profile, role).includes(effort)) {
     throw new Error(
-      `reasoning_effort '${effort}' is user-gated on model '${profile.id}' (userGatedEfforts). Only use it when explicitly requested by the user with allow_user_gated_effort: true.`,
+      `reasoning_effort '${effort}' is user-gated on model '${profile?.id || model}'${roleLabel} (userGatedEfforts). Only use it when explicitly requested by the user with allow_user_gated_effort: true.`,
     );
   }
   return effort;
@@ -1084,7 +1104,8 @@ export function prepareExec(
   args: Record<string, unknown>,
   env: NodeJS.ProcessEnv = process.env,
   configInput?: ConfigInput,
-  internal: {
+  internal: PlanAuthorization & {
+    inheritedRole?: DispatchRole;
     fromFallback?: boolean;
     existingWorktree?: string | null;
     fallbackContextFiles?: string[];
@@ -1102,10 +1123,7 @@ export function prepareExec(
   const explicitHarness = optionString(args, "harness");
   const requestedModel = optionString(args, "model");
   const roleArg = optionString(args, "role");
-  const role = (roleArg || undefined) as
-    | "execution"
-    | "advisor"
-    | undefined;
+  const role = (roleArg || internal.inheritedRole) as DispatchRole | undefined;
   const target = resolveHarnessTarget(config, explicitHarness, requestedModel, {
     env,
     hasFile,
@@ -1119,24 +1137,30 @@ export function prepareExec(
   const model =
     harness.type === "pi" ? canonicalPiModel(target.model) : target.model;
 
+  const isAdvisor = role === "advisor" ||
+    (!role && !!(explicitHarness || requestedModel) && profile?.role === "advisor");
   const requestedEffort = optionString(args, "reasoning_effort");
+  const effectiveEffortRole: DispatchRole = isAdvisor ? "advisor" : "execution";
   const effort = resolveEffortForTarget(
     model,
     profile,
     requestedEffort,
     args.allow_user_gated_effort === true,
+    effectiveEffortRole,
   );
 
   const { workdir, explicit: explicitWorkdir } = resolveWorkdir(args);
   const platform = internal.platform ?? process.platform;
-  const isAdvisor = role === "advisor" || (!role && profile?.role === "advisor");
   const allowWindowsPiWorkspaceWrite =
     harness.type === "pi" &&
     platform === "win32" &&
     harness.mapWorkspaceWriteToFullAccess === true &&
     !isAdvisor &&
     internal.fromFallback !== true;
-  const effectiveRole = isAdvisor ? "advisor" : role;
+  // Record inferred execution when a later resume could otherwise pick a different policy.
+  const effectiveRole = isAdvisor || profile?.role === "advisor" || profile?.roleEfforts
+    ? effectiveEffortRole
+    : role;
   const resolvedSandbox = resolveSandbox(
     args,
     profile,
@@ -1168,6 +1192,7 @@ export function prepareExec(
   let context: { relativePaths: string[]; header: string };
   let prompt: string;
   let displayPrompt = internal.displayPrompt;
+  let planFilePath: string | null = null;
   if (internal.fromFallback) {
     context = {
       relativePaths: [...(internal.fallbackContextFiles ?? [])],
@@ -1177,11 +1202,15 @@ export function prepareExec(
   } else {
     context = resolveContextFiles(workdir, args.context_files);
     const plan = resolvePlanFile(workdir, args.plan_file, {
+      grantConversationId: internal.grantConversationId,
+      grantTool: internal.grantTool,
+      authorizedPlanPaths: internal.authorizedPlanPaths,
       conversationId: internal.trustedConversationId === undefined
         ? env.ANTIGRAVITY_CONVERSATION_ID?.trim()
         : internal.trustedConversationId,
       env,
     });
+    planFilePath = plan.path;
     if (plan.path) {
       const root = fs.realpathSync(workdir);
       const displayPath = isStrictlyInsidePath(root, plan.path) ? path.relative(root, plan.path) : plan.path;
@@ -1201,12 +1230,13 @@ export function prepareExec(
             : (config.policy?.executionMaxRetries ?? 1),
         ),
       );
+  const fallbackRole: DispatchRole = effectiveRole ?? effectiveEffortRole;
   const fallbackTarget =
     internal.fromFallback === true
       ? null
       : resolveFallbackTarget({
           config,
-          role: effectiveRole,
+          role: fallbackRole,
           currentHarness: harness,
           currentModel: model,
         });
@@ -1220,7 +1250,7 @@ export function prepareExec(
         env,
         platform,
         args,
-        role: effectiveRole,
+        role: fallbackRole,
         // The Windows Pi conversion applies only to the Pi invocation.
         resolvedSandbox,
         currentHarness: harness,
@@ -1242,6 +1272,7 @@ export function prepareExec(
     reasoning_effort: effort,
     prompt,
     displayPrompt,
+    planFilePath,
     label: resolveLabel(args),
     agent_name: resolveRequestedAgentName(args),
     ...(effectiveRole ? { role: effectiveRole } as const : {}),
@@ -1829,6 +1860,11 @@ export function prepareResume(
   sessions?: SessionStore,
   configInput?: ConfigInput,
   platform: NodeJS.Platform = process.platform,
+  internal: {
+    recorded?: SessionRecord;
+    inheritedRole?: DispatchRole;
+    preserveCliDefault?: boolean;
+  } = {},
 ): PreparedRun {
   const prompt = optionString(args, "prompt");
   if (!prompt) {
@@ -1846,7 +1882,7 @@ export function prepareResume(
   const { config, hasFile } = resolveConfigContext(env, configInput);
   const explicitHarness = optionString(args, "harness");
   const explicitModel = optionString(args, "model");
-  const recorded = sessionId ? sessions?.get(sessionId) : undefined;
+  const recorded = internal.recorded ?? (sessionId ? sessions?.get(sessionId) : undefined);
   const recordedHarness = recorded?.harness_id ?? recorded?.backend;
   const sameHarness = !explicitHarness || explicitHarness === recordedHarness;
   const sameModel = !explicitModel || explicitModel === recorded?.model ||
@@ -1870,15 +1906,23 @@ export function prepareResume(
   const model =
     harness.type === "pi" ? canonicalPiModel(target.model) : target.model;
   const roleArg = optionString(args, "role");
-  const isAdvisor =
-    roleArg === "advisor" ||
+  if (roleArg && roleArg !== "execution" && roleArg !== "advisor") {
+    throw new Error(`Invalid role '${roleArg}'. Expected one of: execution, advisor.`);
+  }
+  const isAdvisorSandbox = roleArg === "advisor" ||
     (!roleArg && (recorded?.role === "advisor" || profile?.role === "advisor"));
+  const effectiveEffortRole: DispatchRole = roleArg === "execution" || roleArg === "advisor"
+    ? roleArg
+    : internal.inheritedRole ?? recorded?.role ?? (profile?.role === "advisor" ? "advisor" : "execution");
   const requestedEffort = optionString(args, "reasoning_effort");
+  const inheritEffort = !internal.preserveCliDefault &&
+    (!recorded?.role || recorded.role === effectiveEffortRole);
   const effort = resolveEffortForTarget(
     model,
     profile,
-    requestedEffort || recorded?.reasoning_effort || null,
+    requestedEffort || (inheritEffort && recorded?.reasoning_effort) || null,
     args.allow_user_gated_effort === true,
+    effectiveEffortRole,
   );
 
   const { workdir, explicit: explicitWorkdir } = resolveWorkdir(args);
@@ -1886,8 +1930,7 @@ export function prepareResume(
   const worktree =
     explicitWorkdir &&
     recordedWorktree &&
-    normalizeForPathCompare(path.resolve(workdir)) !==
-      normalizeForPathCompare(path.resolve(recordedWorktree))
+    normalizeContainmentPath(workdir) !== normalizeContainmentPath(recordedWorktree)
       ? null
       : recordedWorktree;
   const requestedSandbox = optionString(args, "sandbox");
@@ -1895,18 +1938,18 @@ export function prepareResume(
     harness.type === "pi" &&
     platform === "win32" &&
     harness.mapWorkspaceWriteToFullAccess === true &&
-    !isAdvisor;
+    !isAdvisorSandbox;
   let resolvedSandbox: SandboxMode;
-  if (isAdvisor && !requestedSandbox) {
+  if (isAdvisorSandbox && !requestedSandbox) {
     resolvedSandbox = "read-only";
   } else {
     resolvedSandbox = (
       requestedSandbox ||
       recorded?.sandbox ||
       profile?.defaultSandbox ||
-      (isAdvisor ? "read-only" : undefined) ||
+      (isAdvisorSandbox ? "read-only" : undefined) ||
       config.defaultSandbox ||
-      (isAdvisor ? "read-only" : "workspace-write")
+      (isAdvisorSandbox ? "read-only" : "workspace-write")
     ) as SandboxMode;
   }
   if (
@@ -1938,7 +1981,7 @@ export function prepareResume(
     prompt,
     label: resolveLabel(args),
     agent_name: resolveRequestedAgentName(args) ?? recorded?.agent_name ?? null,
-    ...(isAdvisor ? { role: "advisor" as const } : {}),
+    ...(isAdvisorSandbox || profile?.roleEfforts || profile?.role === "advisor" ? { role: effectiveEffortRole } : {}),
     workdir,
     worktree,
     cwd: worktree ?? workdir,

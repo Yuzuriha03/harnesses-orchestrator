@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { JobManager, isTerminalStatus } from "../src/jobs.ts";
 import { SessionStore } from "../src/sessions.ts";
-import { MAX_EVENT_TEXT_CHARS, MAX_EVENTS_PER_JOB } from "../src/config.ts";
+import { MAX_ACTIVITY_CHARS, MAX_EVENTS_PER_JOB } from "../src/config.ts";
 
 function createManager(options: Record<string, unknown> = {}) {
   let now = 10_000;
@@ -65,7 +65,7 @@ test("JobManager creates queued jobs with summaries newest-first", () => {
   assert.equal(second.summary().elapsed_seconds, 1);
 });
 
-test("Job events increment seq, clip text, and bound history", () => {
+test("Job events preserve full text, increment seq, and bound event count", () => {
   const { manager } = createManager();
   const job = manager.createJob({
     prompt: "events",
@@ -77,16 +77,22 @@ test("Job events increment seq, clip text, and bound history", () => {
     worktree: null,
   });
 
-  job.addEvent("message", "Message", "a".repeat(MAX_EVENT_TEXT_CHARS + 500));
-  assert.equal(job.lastSeq, 2);
-  assert.equal(job.events[1]?.text.length, MAX_EVENT_TEXT_CHARS);
-  assert.equal(job.events[1]?.seq, 2);
+  for (const kind of ["message", "tool_result"] as const) {
+    const text = kind + "\n" + "a".repeat(20_000) + "\nend";
+    const seq = job.lastSeq + 1;
+    job.addEvent(kind, "Message", text);
+    assert.equal(job.lastSeq, seq);
+    assert.equal(job.events.at(-1)?.seq, seq);
+    assert.equal(job.events.at(-1)?.text, text);
+    assert.ok(job.last_activity.length <= MAX_ACTIVITY_CHARS);
+    assert.ok(!job.last_activity.includes("\n"));
+  }
 
   for (let i = 0; i < MAX_EVENTS_PER_JOB + 25; i += 1) {
     job.addEvent("stderr", "stderr", `line ${i}`);
   }
   assert.equal(job.events.length, MAX_EVENTS_PER_JOB);
-  assert.equal(job.lastSeq, 2 + MAX_EVENTS_PER_JOB + 25);
+  assert.equal(job.lastSeq, 3 + MAX_EVENTS_PER_JOB + 25);
   assert.equal(job.events[0]?.seq, job.lastSeq - MAX_EVENTS_PER_JOB + 1);
 
   const since = job.events.filter((event) => event.seq > job.lastSeq - 5);

@@ -7,7 +7,7 @@ export const SUPPORTED_PROTOCOL_VERSIONS = [
 export const PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
 export const SERVER_INFO = {
   name: "harnesses-orchestrator",
-  version: "1.0.1",
+  version: "1.0.2",
 } as const;
 
 export const MONITOR_URI = "ui://harnesses-orchestrator/monitor.html";
@@ -24,11 +24,9 @@ export const WORKER_CARD_DESCRIPTION =
 export const MAX_TIMEOUT_SECONDS = 86400;
 export const MAX_STORED_JOBS = 100;
 export const MAX_EVENTS_PER_JOB = 2000;
-export const MAX_EVENT_TEXT_CHARS = 8192;
 export const PROMPT_PREVIEW_CHARS = 180;
 export const MAX_SESSIONS = 500;
 export const MAX_ACTIVITY_CHARS = 240;
-export const MAX_STDERR_TAIL_CHARS = 4000;
 
 export const MAX_WORKERS_LIMIT = 32;
 

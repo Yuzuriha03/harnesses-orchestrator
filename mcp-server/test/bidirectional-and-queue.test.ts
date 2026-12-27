@@ -1456,9 +1456,10 @@ test("PiRpcSession: live SteerTask(mode=steer) returns steered_live and sends st
     );
     await delay(30);
 
+    const instruction = "live instruction\n" + "x".repeat(20_000) + " end";
     const steered = await callTool(server, 2, "SteerTask", {
       job_id: jobId,
-      prompt: "live instruction",
+      prompt: instruction,
       mode: "steer",
     });
     assert.notEqual(steered.isError, true);
@@ -1474,7 +1475,7 @@ test("PiRpcSession: live SteerTask(mode=steer) returns steered_live and sends st
     assert.ok(
       job.events.some(
         (event) =>
-          event.kind === "status" && event.title === "Live steer injected",
+          event.kind === "status" && event.title === "Live steer injected" && event.text === instruction,
       ),
     );
 
@@ -1483,7 +1484,7 @@ test("PiRpcSession: live SteerTask(mode=steer) returns steered_live and sends st
     const steerEntry = log.find((entry) => entry.event === "steer");
     assert.ok(promptEntry);
     assert.ok(steerEntry);
-    assert.equal(steerEntry.message, "live instruction");
+    assert.equal(steerEntry.message, instruction);
     assert.equal(steerEntry.activeTurn, 1);
     assert.equal(steerEntry.pid, promptEntry.pid);
 
@@ -3055,6 +3056,98 @@ test("live effort changes queue on the selected profile and drain skips a newly 
 });
 
 for (const role of ["advisor", "execution"] as const) {
+  test(`roleEfforts enforce ${role} on resume, steering and queue mutations`, async () => {
+    const dir = tmpDir("harnesses-role-efforts-");
+    const env = { ...process.env, HARNESSES_DATA_DIR: dir, CODEX_CLI_PATH: process.execPath };
+    const server = new OrchestratorServer({ env, disableHistory: true, disableLiveSignals: true });
+    server.manager.startJob = async () => {};
+    try {
+      const config = server.configStore.getConfig();
+      const profile = config.models.find((entry) => entry.id === "codex-default")!;
+      profile.roleEfforts = {
+        execution: { allowedEfforts: ["low", "medium"], defaultEffort: "medium" },
+        advisor: { allowedEfforts: ["high", "xhigh", "ultra"], defaultEffort: "high", userGatedEfforts: ["ultra"] },
+      };
+      config.defaultAdvisorProfile = profile.id;
+      server.configStore.save(config);
+      const valid = role === "advisor" ? "xhigh" : "low";
+      const invalid = role === "advisor" ? "medium" : "high";
+      for (const tool of ["StartTask", "RunTask", "StartBatch"]) {
+        const args = { prompt: "reject", role, reasoning_effort: invalid, allow_user_gated_effort: true };
+        const result = await callTool(server, 1, tool, tool === "StartBatch" ? { tasks: [args] } : args);
+        assert.equal(result.isError, true, tool);
+        assert.match(result.content[0].text, new RegExp(`for role '${role}'`));
+      }
+      assert.equal(server.manager.jobs.size, 0);
+      const start = await callTool(server, 1, "StartTask", { prompt: "initial", workdir: dir, role });
+      assert.notEqual(start.isError, true, start.content[0].text);
+      const job = server.manager.get(start.structuredContent.job_id)!;
+      assert.equal(job.reasoning_effort, role === "advisor" ? "high" : "medium");
+      const steer = (args: Record<string, unknown>) =>
+        callTool(server, 2, "SteerTask", { job_id: job.job_id, ...args });
+      const queued = await steer({ prompt: "keep", mode: "followup", reasoning_effort: valid });
+      assert.notEqual(queued.isError, true, queued.content[0].text);
+      const before = structuredClone(job.pendingFollowups);
+      for (const [effort, allow] of [[invalid, true], ["ultra", role === "execution"]] as const) {
+        for (const mode of ["followup", "steer", "interrupt", "edit_followup", "replace_queue"]) {
+          const item = { prompt: "blocked", reasoning_effort: effort };
+          const request = mode === "replace_queue" ? { queue: [item] }
+            : mode === "edit_followup" ? { ...item, followup_index: 0 } : item;
+          const result = await steer({ mode, ...request, allow_user_gated_effort: allow });
+          assert.equal(result.isError, true, mode);
+          assert.match(result.content[0].text, new RegExp(`for role '${role}'`), mode);
+          assert.deepEqual(job.pendingFollowups, before);
+          assert.equal(job.status, "queued");
+        }
+      }
+      const interrupt = await steer({ mode: "interrupt", prompt: "replace", reasoning_effort: valid });
+      assert.notEqual(interrupt.isError, true, interrupt.content[0].text);
+      const parent = server.manager.get(interrupt.structuredContent.job_id)!;
+      assert.equal(parent.role, role);
+      assert.equal(parent.reasoning_effort, valid);
+      parent.status = "done";
+      parent.session_id = "role-session";
+      const resume = (effort: string, allow = false) => callTool(server, 3, "ResumeTask", {
+        session_id: parent.session_id, prompt: "resume", reasoning_effort: effort, allow_user_gated_effort: allow,
+      });
+      const blocked = await resume(invalid, true);
+      assert.match(blocked.content[0].text, new RegExp(`not allowed.*for role '${role}'`));
+      if (role === "advisor") {
+        assert.match((await resume("ultra")).content[0].text, /user-gated.*for role 'advisor'/);
+      }
+      const resumed = await resume(role === "advisor" ? "ultra" : valid, true);
+      assert.notEqual(resumed.isError, true, resumed.content[0].text);
+      const next = server.manager.get(resumed.structuredContent.job_id)!;
+      assert.equal(next.role, role);
+      assert.equal(next.reasoning_effort, role === "advisor" ? "ultra" : valid);
+      server.manager.sessions.set("role-session", { backend: "codex", model: profile.model, role });
+      next.role = null;
+      const updated = await callTool(server, 4, "SteerTask", {
+        job_id: next.job_id, mode: "interrupt", prompt: "change resume", reasoning_effort: valid,
+      });
+      assert.notEqual(updated.isError, true, updated.content[0].text);
+      const replacement = server.manager.get(updated.structuredContent.job_id)!;
+      assert.equal(replacement.role, role);
+      assert.equal(replacement.reasoning_effort, valid);
+      replacement.status = "done";
+      replacement.session_id = "role-session";
+      // A parent job's role takes priority over stale session metadata.
+      server.manager.sessions.set("role-session", {
+        backend: "codex", model: profile.model, role: role === "advisor" ? "execution" : "advisor",
+      });
+      const followup = await callTool(server, 5, "SteerTask", {
+        job_id: replacement.job_id, mode: "followup", prompt: "continue", reasoning_effort: valid,
+      });
+      assert.notEqual(followup.isError, true, followup.content[0].text);
+      const continued = server.manager.get(followup.structuredContent.job_id)!;
+      assert.equal(continued.role, role);
+      assert.equal(continued.reasoning_effort, valid);
+    } finally {
+      await server.shutdownAndWait(2500);
+      cleanupDir(dir);
+    }
+  });
+
   test(`Model gating applies to ${role} edit_followup and replace_queue`, async () => {
     const dir = tmpDir("harnesses-advisor-queue-");
     const dataDir = path.join(dir, "data");
@@ -3256,6 +3349,66 @@ test("Advisor audit regressions: read-only flag escapes, env-var shell escapes, 
       );
     }
   } finally {
+    cleanupDir(dir);
+  }
+});
+
+test("running advisor enforces roleEfforts during live Pi steering and follow-up drain", async () => {
+  const dir = tmpDir("harnesses-live-role-effort-");
+  const logPath = path.join(dir, "pi.log");
+  const env = {
+    ...process.env, HARNESSES_DATA_DIR: dir, MOCK_LOG: logPath,
+    PI_CLI_JS: writeScript(dir, "mock-pi.mjs", MOCK_PI_RPC),
+  };
+  const server = new OrchestratorServer({ env, disableHistory: true, disableLiveSignals: true });
+  try {
+    const config = server.configStore.getConfig();
+    const profile = config.models.find((entry) => entry.id === "pi-default")!;
+    profile.role = "both";
+    profile.roleEfforts = {
+      execution: { allowedEfforts: ["low"] },
+      advisor: { allowedEfforts: ["high", "xhigh"], defaultEffort: "high" },
+    };
+    server.configStore.save(config);
+    const started = await callTool(server, 1, "StartTask", {
+      prompt: "HOLD audit", model: profile.id, role: "advisor", workdir: dir,
+    });
+    const job = server.manager.get(started.structuredContent.job_id)!;
+    await waitFor(
+      () =>
+        job.status === "running" &&
+        !!job.session_id &&
+        !!job.liveTurnHandle?.supportsLiveSteer &&
+        readLog(logPath).some((entry) => entry.event === "turn_waiting"),
+    );
+    await delay(30);
+    const steer = (mode: string, prompt: string, reasoning_effort: string) =>
+      callTool(server, 2, "SteerTask", { job_id: job.job_id, mode, prompt, reasoning_effort });
+    for (const mode of ["steer", "followup", "interrupt"]) {
+      const rejected = await steer(mode, "blocked", "low");
+      assert.match(rejected.content[0].text, /not allowed.*for role 'advisor'/);
+    }
+    assert.equal(job.pendingFollowups.length, 0);
+    const live = await steer("steer", "live", "high");
+    assert.equal(live.structuredContent.delivery, "live");
+    assert.deepEqual(readLog(logPath).filter((row) => row.event === "steer").map((row) => row.message), ["live"]);
+    await steer("followup", "first", "xhigh");
+    await steer("followup", "tail", "high");
+    profile.roleEfforts.advisor = { allowedEfforts: ["high"] };
+    server.configStore.save(config);
+    const replacement = await callTool(server, 3, "SteerTask", {
+      job_id: job.job_id, mode: "interrupt", prompt: "finish", preserve_queue: true,
+    });
+    const resumed = server.manager.get(replacement.structuredContent.job_id)!;
+    await waitFor(() => !!resumed.steered_to_job_id);
+    assert.ok(resumed.events.some((event) => event.title === "Follow-up skipped" && event.text.includes("for role 'advisor'")));
+    const tail = server.manager.get(resumed.steered_to_job_id!)!;
+    await waitFor(() => tail.status === "done");
+    assert.equal(tail.role, "advisor");
+    assert.equal(tail.reasoning_effort, "high");
+    assert.equal(tail.prompt, "tail");
+  } finally {
+    await server.shutdownAndWait(2500);
     cleanupDir(dir);
   }
 });

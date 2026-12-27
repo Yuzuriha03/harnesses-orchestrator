@@ -9,7 +9,6 @@ import { assertWindowsCommandSafe } from "../process-utils.ts";
 const TOKEN_REGEX = /\{\{\s*(prompt|model|effort|workdir|session_id|sandbox)\s*\}\}/g;
 const PLACEHOLDER_ONLY_REGEX =
   /^\s*(?:\{\{\s*(?:prompt|model|effort|workdir|session_id|sandbox)\s*\}\}\s*)+$/;
-const MAX_FALLBACK_TEXT_BYTES = 256 * 1024;
 
 export interface CustomArgsValues {
   prompt?: string;
@@ -191,7 +190,6 @@ export class CustomStreamParser {
   private readonly seenToolResults = new Set<string>();
   private readonly toolNames = new Map<string, string>();
   private readonly fallbackTextLines: string[] = [];
-  private fallbackTextBytes = 0;
   private streamText = "";
   private lastEmittedMessage = "";
 
@@ -206,12 +204,12 @@ export class CustomStreamParser {
     try {
       const parsed: unknown = JSON.parse(trimmed);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        this.appendFallbackLine(line);
+        this.fallbackTextLines.push(line);
         return;
       }
       event = parsed as Record<string, unknown>;
     } catch {
-      this.appendFallbackLine(line);
+      this.fallbackTextLines.push(line);
       return;
     }
     this.feedEvent(event);
@@ -393,27 +391,6 @@ export class CustomStreamParser {
         this.sink.markGenerationEnd?.();
       }
     }
-  }
-
-  private appendFallbackLine(line: string): void {
-    if (!line.trim()) return;
-    let remaining = MAX_FALLBACK_TEXT_BYTES - this.fallbackTextBytes;
-    if (remaining <= 0) return;
-    if (this.fallbackTextLines.length > 0) {
-      remaining -= 1;
-      if (remaining <= 0) return;
-      this.fallbackTextBytes += 1;
-    }
-    let text = line;
-    if (Buffer.byteLength(text, "utf8") > remaining) {
-      text = text.slice(0, remaining);
-      while (text.length > 0 && Buffer.byteLength(text, "utf8") > remaining) {
-        text = text.slice(0, -1);
-      }
-    }
-    if (!text) return;
-    this.fallbackTextLines.push(text);
-    this.fallbackTextBytes += Buffer.byteLength(text, "utf8");
   }
 
   private handleMessageContent(

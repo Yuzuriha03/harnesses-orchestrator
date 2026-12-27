@@ -10,7 +10,11 @@ import {
   DEFAULT_HARNESSES,
   DEFAULT_MODELS,
   atomicWriteFileSync,
+  cloneUserConfig,
   defaultUserConfig,
+  getEffectiveModelEfforts,
+  getModelDefaultEffort,
+  getModelUserGatedEfforts,
   loadUserConfig,
   parseUserConfigJson,
   saveUserConfig,
@@ -26,6 +30,7 @@ import {
   isWithinWorktreeRoot,
 } from "../src/server.ts";
 import { JobManager } from "../src/jobs.ts";
+import { SessionStore } from "../src/sessions.ts";
 import {
   HISTORY_FILENAME,
   HistoryStore,
@@ -391,6 +396,124 @@ test("exact profile IDs beat aliases and sessions retain restrictions across sha
     await server.shutdownAndWait(2500);
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("roleEfforts validate independently, preserve empty overrides and clone deeply", () => {
+  const config = defaultUserConfig({});
+  const profile = config.models.find((entry) => entry.id === "codex-default")!;
+  profile.supportedEfforts = ["low", "medium", "high", "ultra"];
+  profile.allowedEfforts = ["low", "medium"];
+  profile.userGatedEfforts = ["low"];
+  const validate = (roleEfforts: unknown, migrateLegacyEffortOverlap = false) =>
+    validateUserConfig({
+      ...config,
+      models: config.models.map((item) => item === profile ? { ...item, roleEfforts } : item),
+    }, { migrateLegacyEffortOverlap }).models.find((item) => item.id === profile.id)!;
+
+  assert.equal(validate({}).roleEfforts, undefined);
+  const partial = validate({ advisor: { allowedEfforts: [] } });
+  assert.deepEqual(partial.roleEfforts, { advisor: {} });
+  for (const role of [undefined, "execution"] as const) {
+    assert.deepEqual(getEffectiveModelEfforts(partial, role), ["low", "medium"]);
+    assert.equal(getModelDefaultEffort(partial, role), "medium");
+    assert.deepEqual(getModelUserGatedEfforts(partial, role), ["low"]);
+  }
+  assert.deepEqual(getEffectiveModelEfforts(partial, "advisor"), profile.supportedEfforts);
+  assert.equal(getModelDefaultEffort(partial, "advisor"), undefined);
+  assert.deepEqual(getModelUserGatedEfforts(partial, "advisor"), []);
+  const full = validate({
+    execution: { allowedEfforts: ["low", "low"] },
+    advisor: { allowedEfforts: ["high", "ultra", "high"], defaultEffort: "high", userGatedEfforts: ["ultra", "ultra"] },
+  });
+  assert.equal(getModelDefaultEffort(full, "execution"), "low");
+  assert.deepEqual(full.roleEfforts?.advisor, {
+    allowedEfforts: ["high", "ultra"], defaultEffort: "high", userGatedEfforts: ["ultra"],
+  });
+  const copy = cloneUserConfig({ ...config, models: [full] }).models[0]!;
+  assert.deepEqual(copy, full);
+  copy.roleEfforts!.execution!.allowedEfforts!.push("medium");
+  copy.roleEfforts!.advisor!.allowedEfforts!.pop();
+  copy.roleEfforts!.advisor!.userGatedEfforts!.pop();
+  assert.deepEqual(getEffectiveModelEfforts(full, "execution"), ["low"]);
+  assert.deepEqual(getEffectiveModelEfforts(full, "advisor"), ["high", "ultra"]);
+  assert.deepEqual(getModelUserGatedEfforts(full, "advisor"), ["ultra"]);
+
+  for (const invalid of [null, [], "high", false, 1]) {
+    assert.throws(() => validate(invalid), /roleEfforts.*expected an object/);
+    assert.throws(() => validate({ execution: invalid }), /roleEfforts.execution.*expected an object/);
+  }
+  assert.throws(() => validate({ both: {} }), /roleEfforts.both.*unknown field/);
+  for (const [entry, error] of [
+    [{ supportedEfforts: [] }, /supportedEfforts.*unknown field/],
+    [{ allowedEfforts: "high" }, /allowedEfforts.*array/],
+    [{ allowedEfforts: ["bogus"] }, /allowedEfforts.*expected one of/],
+    [{ allowedEfforts: ["max"] }, /allowedEfforts.*supportedEfforts/],
+    [{ defaultEffort: 1 }, /defaultEffort.*non-empty/],
+    [{ defaultEffort: "bogus" }, /defaultEffort.*expected one of/],
+    [{ defaultEffort: "max" }, /defaultEffort.*supportedEfforts/],
+    [{ allowedEfforts: ["low"], defaultEffort: "high" }, /defaultEffort.*allowedEfforts/],
+    [{ userGatedEfforts: null }, /userGatedEfforts.*array/],
+    [{ userGatedEfforts: ["bogus"] }, /userGatedEfforts.*expected one of/],
+    [{ userGatedEfforts: ["max"] }, /userGatedEfforts.*supportedEfforts/],
+    [{ allowedEfforts: ["low"], userGatedEfforts: ["high"] }, /userGatedEfforts.*allowedEfforts/],
+  ] as const) {
+    assert.throws(() => validate({ advisor: entry }), error);
+  }
+  const overlap = { defaultEffort: "high", userGatedEfforts: ["high", "ultra"] };
+  assert.throws(() => validate({ advisor: overlap }), /roleEfforts.advisor.defaultEffort.*cannot be/);
+  assert.deepEqual(validate({ advisor: overlap }, true).roleEfforts?.advisor?.userGatedEfforts, ["ultra"]);
+  for (const defaultEffort of [undefined, "high"]) {
+    const locked = { allowedEfforts: ["high"], defaultEffort, userGatedEfforts: ["high"] };
+    assert.throws(() => validate({ execution: locked }, true), /defaultEffort cannot be/);
+  }
+});
+
+test("codex-astra applies slot and explicit roles across dispatch and resume", () => {
+  const env = { CODEX_CLI_PATH: process.execPath };
+  const config = defaultUserConfig(env);
+  const profile = config.models.find((entry) => entry.id === "codex-default")!;
+  profile.id = "codex-astra";
+  config.defaultExecutionProfile = config.defaultAdvisorProfile = profile.id;
+  profile.roleEfforts = {
+    execution: { allowedEfforts: ["low", "medium"], defaultEffort: "medium" },
+    advisor: {
+      allowedEfforts: ["high", "xhigh", "max", "ultra", "persistent"],
+      defaultEffort: "high", userGatedEfforts: ["max", "ultra", "persistent"],
+    },
+  };
+  const start = (args = {}) => prepareExec({ prompt: "test", ...args }, env, config);
+  const model = profile.id;
+  for (const target of [{}, { role: "execution" }, { model }, { model, role: "execution" }]) {
+    assert.equal(start(target).reasoning_effort, "medium");
+    assert.equal(start({ ...target, reasoning_effort: "low" }).reasoning_effort, "low");
+    for (const reasoning_effort of ["high", "xhigh", "ultra"]) {
+      assert.throws(() => start({ ...target, reasoning_effort, allow_user_gated_effort: true }), /not allowed.*for role 'execution'/);
+    }
+  }
+  for (const target of [{ role: "advisor" }, { model, role: "advisor" }]) {
+    assert.equal(start(target).reasoning_effort, "high");
+    assert.equal(start({ ...target, reasoning_effort: "xhigh" }).reasoning_effort, "xhigh");
+    for (const reasoning_effort of ["low", "medium"]) {
+      assert.throws(() => start({ ...target, reasoning_effort }), /not allowed.*for role 'advisor'/);
+    }
+    for (const reasoning_effort of ["max", "ultra", "persistent"]) {
+      assert.throws(() => start({ ...target, reasoning_effort }), /user-gated.*for role 'advisor'/);
+      assert.equal(start({ ...target, reasoning_effort, allow_user_gated_effort: true }).reasoning_effort, reasoning_effort);
+    }
+  }
+  profile.role = "advisor";
+  assert.equal(start().role, "execution");
+  assert.equal(start().reasoning_effort, "medium");
+  assert.equal(start({ model }).reasoning_effort, "high");
+  assert.equal(start({ model, role: "execution" }).reasoning_effort, "medium");
+  const sessions = new SessionStore();
+  sessions.set("s", { backend: "codex", model: profile.model, role: "execution" });
+  const resume = (args = {}) => prepareResume({ prompt: "more", session_id: "s", ...args }, env, sessions, config);
+  assert.equal(resume().reasoning_effort, "medium");
+  assert.equal(resume({ role: "advisor" }).reasoning_effort, "high");
+  profile.roleEfforts.advisor = {};
+  assert.equal(start({ model }).reasoning_effort, null);
+  assert.equal(start({ model, reasoning_effort: "ultra" }).reasoning_effort, "ultra");
 });
 
 test("model effort restrictions validate subsets, locks and user gates", () => {

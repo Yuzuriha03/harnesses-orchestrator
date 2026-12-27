@@ -361,7 +361,7 @@ test("CancelTask cancels a single job_id with default reason and handles finishe
   }
 });
 
-test("CancelTask accepts multiple job_ids, dedupes them, trims/clips reason, clears follow-ups, and releases pool slots", async () => {
+test("CancelTask accepts multiple job_ids, dedupes them, trims the full reason, clears follow-ups, and releases pool slots", async () => {
   const mock = makeMockEnv();
   const server = new OrchestratorServer({
     env: mock.env,
@@ -434,8 +434,8 @@ test("CancelTask accepts multiple job_ids, dedupes them, trims/clips reason, cle
     );
     assert.equal(runningJob.status, "cancelled");
     assert.equal(queuedJob.status, "cancelled");
-    assert.equal(runningJob.error, "r".repeat(200));
-    assert.equal(queuedJob.error, "r".repeat(200));
+    assert.equal(runningJob.error, longReason.trim());
+    assert.equal(queuedJob.error, longReason.trim());
     assert.equal(runningJob.pendingFollowups.length, 0);
     assert.equal(queuedJob.pendingFollowups.length, 0);
 
@@ -479,7 +479,7 @@ test("CancelTask accepts multiple job_ids, dedupes them, trims/clips reason, cle
       ),
       [{ job_id: runningId, cancelled: false, status: "cancelled" }],
     );
-    assert.equal(runningJob.error, "r".repeat(200));
+    assert.equal(runningJob.error, longReason.trim());
   } finally {
     await server.shutdownAndWait(2500);
     mock.cleanup();
@@ -705,13 +705,10 @@ test("CheckTasks(tail_events) returns bounded redacted recent events while omitt
         Object.keys(event).sort(),
         ["kind", "seq", "text", "title", "ts_ms"],
       );
-      assert.ok(event.text.length <= 400);
       assert.equal(String(event.text).includes(secret), false);
       assert.equal(String(event.title).includes(secret), false);
     }
-    assert.ok(recent[0]?.text.endsWith("…"));
-    assert.equal(recent[0]?.text.length, 400);
-    assert.ok(recent[0]?.text.includes("[REDACTED]"));
+    assert.equal(recent[0]?.text, `prefix [REDACTED] ${"x".repeat(600)}`);
     assert.ok(recent[1]?.text.includes("[REDACTED]"));
     assert.ok(recent[2]?.text.includes("[REDACTED]"));
     const serialized = JSON.stringify(tailed);

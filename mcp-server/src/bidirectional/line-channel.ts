@@ -283,7 +283,7 @@ export class StdioChild {
 
     this.child.stderr?.on("data", (chunk: Buffer | string) => {
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      this.stderrText = (this.stderrText + text).slice(-65536);
+      this.stderrText += text;
     });
 
     this.child.on("error", (error: Error) => {

@@ -47,6 +47,9 @@ const SANDBOX_ENUM = [
   "danger-full-access",
 ];
 
+const EFFORT_POLICY = "Use roleEfforts[role] when configured, otherwise the model's top-level allowedEfforts, defaultEffort and userGatedEfforts.";
+const GATED_EFFORT = "Set true only for a user-requested gated effort. allowedEfforts still applies. " + EFFORT_POLICY;
+
 const WORKER_EXEC_SCHEMA = {
   type: "object",
   properties: {
@@ -82,19 +85,18 @@ const WORKER_EXEC_SCHEMA = {
       type: "string",
       enum: ["execution", "advisor"],
       description:
-        "Optional dispatch role. 'execution' (or omitted) selects defaultExecutionProfile and 'advisor' selects defaultAdvisorProfile. Explicit model/harness overrides win. Both roles use the selected model's defaultEffort and effort restrictions.",
+        "Optional dispatch role. 'execution' (or omitted) selects defaultExecutionProfile and 'advisor' selects defaultAdvisorProfile. Explicit model/harness overrides win. An explicit advisor-only profile implies advisor when role is omitted. " + EFFORT_POLICY,
     },
     reasoning_effort: {
       type: "string",
       enum: EFFORT_ENUM,
       description:
-        "Choose from the model's allowedEfforts. Defaults to its defaultEffort. See ListHarnesses for allowedEfforts and userGatedEfforts.",
+        "Choose an allowed effort or omit for the effective default. See ListHarnesses. " + EFFORT_POLICY,
     },
     allow_user_gated_effort: {
       type: "boolean",
       default: false,
-      description:
-        "Set to true ONLY when the user explicitly requested an effort in the model's userGatedEfforts. The model's allowedEfforts still apply.",
+      description: GATED_EFFORT,
     },
     sandbox: {
       type: "string",
@@ -191,9 +193,9 @@ const WORKER_STEER_SCHEMA: Record<string, unknown> = {
         type: "object",
         properties: {
           prompt: { type: "string" },
-          reasoning_effort: { type: "string", enum: EFFORT_ENUM },
+          reasoning_effort: { type: "string", enum: EFFORT_ENUM, description: EFFORT_POLICY },
           label: { type: "string" },
-          allow_user_gated_effort: { type: "boolean" },
+          allow_user_gated_effort: { type: "boolean", description: GATED_EFFORT },
           followup_id: { type: "string" },
         },
         required: ["prompt"],
@@ -208,13 +210,12 @@ const WORKER_STEER_SCHEMA: Record<string, unknown> = {
     reasoning_effort: {
       type: "string",
       enum: EFFORT_ENUM,
-      description: "Override reasoning depth within the model's allowedEfforts.",
+      description: "Override reasoning depth for the job's role. " + EFFORT_POLICY,
     },
     allow_user_gated_effort: {
       type: "boolean",
       default: false,
-      description:
-        "Set to true ONLY when the user explicitly requested an effort in the model's userGatedEfforts.",
+      description: GATED_EFFORT,
     },
     label: {
       type: "string",
@@ -380,7 +381,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       openWorldHint: true,
     },
     description:
-      "Start a configured CLI harness task asynchronously in the bounded background worker pool and immediately return a job summary. Use with WaitTasks for parallel execution.",
+      "Start a configured CLI harness task asynchronously in the bounded background worker pool and immediately return a job summary. Optional roleEfforts override model effort settings for the selected role. Use with WaitTasks for parallel execution.",
     inputSchema: WORKER_EXEC_SCHEMA,
     _meta: WORKER_CARD_META,
   },
@@ -529,13 +530,18 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       openWorldHint: true,
     },
     description:
-      "Resume a previous worker session with a follow-up prompt across the 13 native CLI harnesses (Pi, Codex, Claude, Gemini, OpenCode, DeepSeek Harness, Copilot, Cursor, Qwen, Kimi, Droid, Amp, Goose — using each CLI's native resume flag/continue mode), the universal 'acp' harness (session/load with an explicit session_id), or custom harnesses (resumeArgsTemplate). DeepSeek Harness and Droid require an explicit session_id. Routes to the originally recorded backend/model when model is omitted.",
+      "Resume a previous worker session with a follow-up prompt across the 13 native CLI harnesses (Pi, Codex, Claude, Gemini, OpenCode, DeepSeek Harness, Copilot, Cursor, Qwen, Kimi, Droid, Amp, Goose — using each CLI's native resume flag/continue mode), the universal 'acp' harness (session/load with an explicit session_id), or custom harnesses (resumeArgsTemplate). DeepSeek Harness and Droid require an explicit session_id. Routes to the originally recorded backend/model when model is omitted. Optional roleEfforts apply to the resumed role.",
     inputSchema: {
       type: "object",
       properties: {
         prompt: {
           type: "string",
           description: "Follow-up instruction for the resumed worker session.",
+        },
+        role: {
+          type: "string",
+          enum: ["execution", "advisor"],
+          description: "Optional dispatch role override ('execution' or 'advisor'). Omit to inherit the recorded session's role. Controls effective roleEfforts policy and advisor read-only sandbox protection. " + EFFORT_POLICY,
         },
         session_id: {
           type: "string",
@@ -574,13 +580,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         reasoning_effort: {
           type: "string",
           enum: EFFORT_ENUM,
-          description: "Override the recorded effort or defaultEffort within the model's allowedEfforts.",
+          description: "Override the same-role session effort or use the new role's default when switching roles. " + EFFORT_POLICY,
         },
         allow_user_gated_effort: {
           type: "boolean",
           default: false,
-          description:
-            "Set to true ONLY when the user explicitly requested an effort in the model's userGatedEfforts.",
+          description: GATED_EFFORT,
         },
         async: {
           type: "boolean",
@@ -659,7 +664,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       openWorldHint: true,
     },
     description:
-      "Steer a running, queued, or finished worker session. Modes: 'followup' (default) queues an instruction that auto-resumes the same session after the current turn; 'steer' injects live mid-turn steering when the backend supports it and automatically falls back to front-of-queue delivery otherwise; 'interrupt' stops the current turn and resumes immediately with the new instruction (requires an already-emitted session_id for running jobs); 'clear_queue' clears pending follow-ups; 'edit_followup' edits and/or reorders a queued follow-up; 'remove_followup' removes one queued follow-up; 'replace_queue' replaces the entire queued follow-up list. The Orchestrator decides which mode fits best.",
+      "Steer a running, queued, or finished worker session. Modes: 'followup' (default) queues an instruction that auto-resumes the same session after the current turn; 'steer' injects live mid-turn steering when the backend supports it and automatically falls back to front-of-queue delivery otherwise; 'interrupt' stops the current turn and resumes immediately with the new instruction (requires an already-emitted session_id for running jobs); 'clear_queue' clears pending follow-ups; 'edit_followup' edits and/or reorders a queued follow-up; 'remove_followup' removes one queued follow-up; 'replace_queue' replaces the entire queued follow-up list. Optional roleEfforts apply to the job's role, including queued follow-ups.",
     inputSchema: WORKER_STEER_SCHEMA,
     _meta: WORKER_CARD_META,
   },
@@ -674,7 +679,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       openWorldHint: false,
     },
     description:
-      "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supportedEfforts, allowedEfforts, defaultEffort, userGatedEfforts), active default/fallback profiles, maxWorkers, and dispatch policy (delegationMode 'on-demand' | 'prefer-workers' | 'strict-workers', runtime-enforced enableParallel, autoFallback (default false; when false failed primary workers return fallback_candidate metadata to the Orchestrator instead of silently switching models), plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
+      "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supportedEfforts, allowedEfforts, defaultEffort, userGatedEfforts, optional roleEfforts overrides for execution and advisor), active default/fallback profiles, maxWorkers, and dispatch policy (delegationMode 'on-demand' | 'prefer-workers' | 'strict-workers', runtime-enforced enableParallel, autoFallback (default false; when false failed primary workers return fallback_candidate metadata to the Orchestrator instead of silently switching models), plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
     inputSchema: {
       type: "object",
       properties: {},

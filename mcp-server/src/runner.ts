@@ -29,7 +29,6 @@ import {
   terminateChild,
   terminateProcessGroup,
 } from "./process-utils.ts";
-import { MAX_STDERR_TAIL_CHARS } from "./config.ts";
 import { errorMessage } from "./util.ts";
 import {
   runBidirectionalTurn,
@@ -287,7 +286,7 @@ function runAcpJob(
 
   return new Promise<RunOutcome>((resolve) => {
     let settled = false;
-    let stderrTail = "";
+    let stderrText = "";
     let graceTimer: ReturnType<typeof setTimeout> | null = null;
     let outReader: LineReader | null = null;
     let errReader: LineReader | null = null;
@@ -415,7 +414,7 @@ function runAcpJob(
         errorDetail = doneResult.error.trim();
       } else if (!finalMessage) {
         errorDetail =
-          stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || "No final message.";
+          stderrText.trim() || "No final message.";
       }
       const failed = Boolean(errorDetail);
       if (
@@ -458,13 +457,13 @@ function runAcpJob(
         errorDetail = driverError;
       } else if (code !== 0) {
         errorDetail =
-          stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) ||
+          stderrText.trim() ||
           `${label} exited with code ${code ?? "unknown"}.`;
       } else {
         // ACP process exited without returning a session/prompt response:
         // never promote partial streamed text as a successful completion (Opus M2 / Codex H7).
         errorDetail =
-          stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) ||
+          stderrText.trim() ||
           `${label} exited before completing session/prompt.`;
       }
       const failed = Boolean(errorDetail);
@@ -567,7 +566,7 @@ function runAcpJob(
       const finalMessage = (driver?.finalMessage ?? "").trim();
       const driverError = (driver?.error ?? "").trim();
       const detail =
-        driverError || stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || reason;
+        driverError || stderrText.trim() || reason;
       if (job.status === "running" && !driverError) {
         job.addEvent("error", `${label} transport error`, detail);
       }
@@ -640,7 +639,7 @@ function runAcpJob(
     if (child.stderr) {
       errReader = attachLineReader(child.stderr, (line) => {
         if (!line.trim()) return;
-        stderrTail = (stderrTail + line + "\n").slice(-MAX_STDERR_TAIL_CHARS);
+        stderrText += line + "\n";
         if (job.status !== "running") return;
         job.addEvent("stderr", "stderr", line);
       });
@@ -870,7 +869,7 @@ function runOneShotPreparedJob(
 
   return new Promise<RunOutcome>((resolve) => {
     let settled = false;
-    let stderrTail = "";
+    let stderrText = "";
     let closeGraceTimer: ReturnType<typeof setTimeout> | null = null;
     let cancelGraceTimer: ReturnType<typeof setTimeout> | null = null;
     let abortHandler: (() => void) | null = null;
@@ -978,15 +977,15 @@ function runOneShotPreparedJob(
         errorDetail = parser.error;
       } else if (code !== 0) {
         errorDetail =
-          stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) ||
+          stderrText.trim() ||
           `${label} exited with code ${code ?? "unknown"}.`;
       } else if (incompleteStream) {
         errorDetail =
-          stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) ||
+          stderrText.trim() ||
           `${label} exited cleanly before emitting a terminal completion result (incomplete stream).`;
       } else if (!finalMessage) {
         errorDetail =
-          stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || "No final message.";
+          stderrText.trim() || "No final message.";
       }
 
       const failed =
@@ -1100,7 +1099,7 @@ function runOneShotPreparedJob(
     if (child.stderr) {
       errReader = attachLineReader(child.stderr, (line) => {
         if (!line.trim()) return;
-        stderrTail = (stderrTail + line + "\n").slice(-MAX_STDERR_TAIL_CHARS);
+        stderrText += line + "\n";
         if (job.status !== "running") return;
         job.addEvent("stderr", "stderr", line);
       });

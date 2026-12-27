@@ -309,7 +309,10 @@ test("AcpSessionDriver runs initialize, set_model fallback, streaming, tools, pe
     method: "initialize",
     params: {
       protocolVersion: 1,
-      clientInfo: { name: "harnesses-orchestrator", version: "1.0.0" },
+      clientInfo: {
+        name: "harnesses-orchestrator",
+        version: JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version,
+      },
       clientCapabilities: {},
     },
   });

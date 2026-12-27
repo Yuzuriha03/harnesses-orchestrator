@@ -179,7 +179,7 @@ export class DroidJsonRpcSession implements LiveBidirectionalSession {
   private deadMessage(): string {
     if (this.stdio.spawnError) return this.stdio.spawnError.message;
     const stderr = this.stdio.stderrText.trim();
-    if (stderr) return stderr.slice(-2000);
+    if (stderr) return stderr;
     if (this.stdio.exited) {
       const code = this.stdio.exitCode;
       const signal = this.stdio.exitSignal;
@@ -745,7 +745,7 @@ export class DroidJsonRpcSession implements LiveBidirectionalSession {
   ): void {
     const detail =
       this.stdio.spawnError?.message ||
-      this.stdio.stderrText.trim().slice(-2000) ||
+      this.stdio.stderrText.trim() ||
       `Droid JSON-RPC process exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
     for (const [id, entry] of [...this.pending.entries()]) {
       this.pending.delete(id);

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 
 // mcp-server/src/server.ts
-import fs18 from "node:fs";
+import fs19 from "node:fs";
 import os9 from "node:os";
-import path20 from "node:path";
+import path21 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 import { spawnSync as spawnSync5 } from "node:child_process";
 
@@ -17,7 +17,7 @@ var SUPPORTED_PROTOCOL_VERSIONS = [
 var PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
 var SERVER_INFO = {
   name: "harnesses-orchestrator",
-  version: "1.0.1"
+  version: "1.0.2"
 };
 var MONITOR_URI = "ui://harnesses-orchestrator/monitor.html";
 var MONITOR_MIME = "text/html;profile=mcp-app";
@@ -29,11 +29,9 @@ var WORKER_CARD_DESCRIPTION = "Inline live status card for delegated CLI workers
 var MAX_TIMEOUT_SECONDS = 86400;
 var MAX_STORED_JOBS = 100;
 var MAX_EVENTS_PER_JOB = 2e3;
-var MAX_EVENT_TEXT_CHARS = 8192;
 var PROMPT_PREVIEW_CHARS = 180;
 var MAX_SESSIONS = 500;
 var MAX_ACTIVITY_CHARS = 240;
-var MAX_STDERR_TAIL_CHARS = 4e3;
 var MAX_WORKERS_LIMIT = 32;
 function getMaxWorkers(env = process.env) {
   const raw = env.HARNESSES_MAX_WORKERS ?? env.CODEX_MAX_WORKERS ?? "10";
@@ -354,6 +352,8 @@ var SANDBOX_ENUM = [
   "workspace-write",
   "danger-full-access"
 ];
+var EFFORT_POLICY = "Use roleEfforts[role] when configured, otherwise the model's top-level allowedEfforts, defaultEffort and userGatedEfforts.";
+var GATED_EFFORT = "Set true only for a user-requested gated effort. allowedEfforts still applies. " + EFFORT_POLICY;
 var WORKER_EXEC_SCHEMA = {
   type: "object",
   properties: {
@@ -384,17 +384,17 @@ var WORKER_EXEC_SCHEMA = {
     role: {
       type: "string",
       enum: ["execution", "advisor"],
-      description: "Optional dispatch role. 'execution' (or omitted) selects defaultExecutionProfile and 'advisor' selects defaultAdvisorProfile. Explicit model/harness overrides win. Both roles use the selected model's defaultEffort and effort restrictions."
+      description: "Optional dispatch role. 'execution' (or omitted) selects defaultExecutionProfile and 'advisor' selects defaultAdvisorProfile. Explicit model/harness overrides win. An explicit advisor-only profile implies advisor when role is omitted. " + EFFORT_POLICY
     },
     reasoning_effort: {
       type: "string",
       enum: EFFORT_ENUM,
-      description: "Choose from the model's allowedEfforts. Defaults to its defaultEffort. See ListHarnesses for allowedEfforts and userGatedEfforts."
+      description: "Choose an allowed effort or omit for the effective default. See ListHarnesses. " + EFFORT_POLICY
     },
     allow_user_gated_effort: {
       type: "boolean",
       default: false,
-      description: "Set to true ONLY when the user explicitly requested an effort in the model's userGatedEfforts. The model's allowedEfforts still apply."
+      description: GATED_EFFORT
     },
     sandbox: {
       type: "string",
@@ -478,9 +478,9 @@ var WORKER_STEER_SCHEMA = {
         type: "object",
         properties: {
           prompt: { type: "string" },
-          reasoning_effort: { type: "string", enum: EFFORT_ENUM },
+          reasoning_effort: { type: "string", enum: EFFORT_ENUM, description: EFFORT_POLICY },
           label: { type: "string" },
-          allow_user_gated_effort: { type: "boolean" },
+          allow_user_gated_effort: { type: "boolean", description: GATED_EFFORT },
           followup_id: { type: "string" }
         },
         required: ["prompt"]
@@ -494,12 +494,12 @@ var WORKER_STEER_SCHEMA = {
     reasoning_effort: {
       type: "string",
       enum: EFFORT_ENUM,
-      description: "Override reasoning depth within the model's allowedEfforts."
+      description: "Override reasoning depth for the job's role. " + EFFORT_POLICY
     },
     allow_user_gated_effort: {
       type: "boolean",
       default: false,
-      description: "Set to true ONLY when the user explicitly requested an effort in the model's userGatedEfforts."
+      description: GATED_EFFORT
     },
     label: {
       type: "string",
@@ -659,7 +659,7 @@ var TOOL_DEFINITIONS = [
       idempotentHint: false,
       openWorldHint: true
     },
-    description: "Start a configured CLI harness task asynchronously in the bounded background worker pool and immediately return a job summary. Use with WaitTasks for parallel execution.",
+    description: "Start a configured CLI harness task asynchronously in the bounded background worker pool and immediately return a job summary. Optional roleEfforts override model effort settings for the selected role. Use with WaitTasks for parallel execution.",
     inputSchema: WORKER_EXEC_SCHEMA,
     _meta: WORKER_CARD_META
   },
@@ -800,13 +800,18 @@ var TOOL_DEFINITIONS = [
       idempotentHint: false,
       openWorldHint: true
     },
-    description: "Resume a previous worker session with a follow-up prompt across the 13 native CLI harnesses (Pi, Codex, Claude, Gemini, OpenCode, DeepSeek Harness, Copilot, Cursor, Qwen, Kimi, Droid, Amp, Goose \u2014 using each CLI's native resume flag/continue mode), the universal 'acp' harness (session/load with an explicit session_id), or custom harnesses (resumeArgsTemplate). DeepSeek Harness and Droid require an explicit session_id. Routes to the originally recorded backend/model when model is omitted.",
+    description: "Resume a previous worker session with a follow-up prompt across the 13 native CLI harnesses (Pi, Codex, Claude, Gemini, OpenCode, DeepSeek Harness, Copilot, Cursor, Qwen, Kimi, Droid, Amp, Goose \u2014 using each CLI's native resume flag/continue mode), the universal 'acp' harness (session/load with an explicit session_id), or custom harnesses (resumeArgsTemplate). DeepSeek Harness and Droid require an explicit session_id. Routes to the originally recorded backend/model when model is omitted. Optional roleEfforts apply to the resumed role.",
     inputSchema: {
       type: "object",
       properties: {
         prompt: {
           type: "string",
           description: "Follow-up instruction for the resumed worker session."
+        },
+        role: {
+          type: "string",
+          enum: ["execution", "advisor"],
+          description: "Optional dispatch role override ('execution' or 'advisor'). Omit to inherit the recorded session's role. Controls effective roleEfforts policy and advisor read-only sandbox protection. " + EFFORT_POLICY
         },
         session_id: {
           type: "string",
@@ -840,12 +845,12 @@ var TOOL_DEFINITIONS = [
         reasoning_effort: {
           type: "string",
           enum: EFFORT_ENUM,
-          description: "Override the recorded effort or defaultEffort within the model's allowedEfforts."
+          description: "Override the same-role session effort or use the new role's default when switching roles. " + EFFORT_POLICY
         },
         allow_user_gated_effort: {
           type: "boolean",
           default: false,
-          description: "Set to true ONLY when the user explicitly requested an effort in the model's userGatedEfforts."
+          description: GATED_EFFORT
         },
         async: {
           type: "boolean",
@@ -917,7 +922,7 @@ var TOOL_DEFINITIONS = [
       idempotentHint: false,
       openWorldHint: true
     },
-    description: "Steer a running, queued, or finished worker session. Modes: 'followup' (default) queues an instruction that auto-resumes the same session after the current turn; 'steer' injects live mid-turn steering when the backend supports it and automatically falls back to front-of-queue delivery otherwise; 'interrupt' stops the current turn and resumes immediately with the new instruction (requires an already-emitted session_id for running jobs); 'clear_queue' clears pending follow-ups; 'edit_followup' edits and/or reorders a queued follow-up; 'remove_followup' removes one queued follow-up; 'replace_queue' replaces the entire queued follow-up list. The Orchestrator decides which mode fits best.",
+    description: "Steer a running, queued, or finished worker session. Modes: 'followup' (default) queues an instruction that auto-resumes the same session after the current turn; 'steer' injects live mid-turn steering when the backend supports it and automatically falls back to front-of-queue delivery otherwise; 'interrupt' stops the current turn and resumes immediately with the new instruction (requires an already-emitted session_id for running jobs); 'clear_queue' clears pending follow-ups; 'edit_followup' edits and/or reorders a queued follow-up; 'remove_followup' removes one queued follow-up; 'replace_queue' replaces the entire queued follow-up list. Optional roleEfforts apply to the job's role, including queued follow-ups.",
     inputSchema: WORKER_STEER_SCHEMA,
     _meta: WORKER_CARD_META
   },
@@ -931,7 +936,7 @@ var TOOL_DEFINITIONS = [
       idempotentHint: true,
       openWorldHint: false
     },
-    description: "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supportedEfforts, allowedEfforts, defaultEffort, userGatedEfforts), active default/fallback profiles, maxWorkers, and dispatch policy (delegationMode 'on-demand' | 'prefer-workers' | 'strict-workers', runtime-enforced enableParallel, autoFallback (default false; when false failed primary workers return fallback_candidate metadata to the Orchestrator instead of silently switching models), plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
+    description: "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supportedEfforts, allowedEfforts, defaultEffort, userGatedEfforts, optional roleEfforts overrides for execution and advisor), active default/fallback profiles, maxWorkers, and dispatch policy (delegationMode 'on-demand' | 'prefer-workers' | 'strict-workers', runtime-enforced enableParallel, autoFallback (default false; when false failed primary workers return fallback_candidate metadata to the Orchestrator instead of silently switching models), plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
     inputSchema: {
       type: "object",
       properties: {}
@@ -1560,6 +1565,9 @@ var SessionStore = class {
     if (record.role === "execution" || record.role === "advisor") {
       stored.role = record.role;
     }
+    if (record.workdir) stored.workdir = record.workdir;
+    if (record.created_at_ms !== void 0) stored.created_at_ms = record.created_at_ms;
+    if (record.updated_at_ms !== void 0) stored.updated_at_ms = record.updated_at_ms;
     if (record.worktree) {
       stored.worktree = record.worktree;
     }
@@ -1591,6 +1599,18 @@ var SessionStore = class {
     this.records.delete(sessionId);
     this.records.set(sessionId, existing);
     return { ...existing };
+  }
+  latestMatchingId(matches) {
+    let latest;
+    let latestTime = -Infinity;
+    for (const [id, record] of this.records) {
+      const time = record.updated_at_ms ?? record.created_at_ms ?? 0;
+      if (time >= latestTime && matches(record)) {
+        latest = id;
+        latestTime = time;
+      }
+    }
+    return latest;
   }
   get size() {
     return this.records.size;
@@ -8138,7 +8158,6 @@ var AcpSessionDriver = class {
 import path7 from "node:path";
 var TOKEN_REGEX = /\{\{\s*(prompt|model|effort|workdir|session_id|sandbox)\s*\}\}/g;
 var PLACEHOLDER_ONLY_REGEX = /^\s*(?:\{\{\s*(?:prompt|model|effort|workdir|session_id|sandbox)\s*\}\}\s*)+$/;
-var MAX_FALLBACK_TEXT_BYTES = 256 * 1024;
 function findCustomCommand(harness, env = process.env) {
   const command = harness.command?.trim();
   if (!command) {
@@ -8258,7 +8277,6 @@ var CustomStreamParser = class {
   seenToolResults = /* @__PURE__ */ new Set();
   toolNames = /* @__PURE__ */ new Map();
   fallbackTextLines = [];
-  fallbackTextBytes = 0;
   streamText = "";
   lastEmittedMessage = "";
   constructor(sink) {
@@ -8271,12 +8289,12 @@ var CustomStreamParser = class {
     try {
       const parsed = JSON.parse(trimmed);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        this.appendFallbackLine(line);
+        this.fallbackTextLines.push(line);
         return;
       }
       event = parsed;
     } catch {
-      this.appendFallbackLine(line);
+      this.fallbackTextLines.push(line);
       return;
     }
     this.feedEvent(event);
@@ -8396,26 +8414,6 @@ var CustomStreamParser = class {
         this.sink.markGenerationEnd?.();
       }
     }
-  }
-  appendFallbackLine(line) {
-    if (!line.trim()) return;
-    let remaining = MAX_FALLBACK_TEXT_BYTES - this.fallbackTextBytes;
-    if (remaining <= 0) return;
-    if (this.fallbackTextLines.length > 0) {
-      remaining -= 1;
-      if (remaining <= 0) return;
-      this.fallbackTextBytes += 1;
-    }
-    let text = line;
-    if (Buffer.byteLength(text, "utf8") > remaining) {
-      text = text.slice(0, remaining);
-      while (text.length > 0 && Buffer.byteLength(text, "utf8") > remaining) {
-        text = text.slice(0, -1);
-      }
-    }
-    if (!text) return;
-    this.fallbackTextLines.push(text);
-    this.fallbackTextBytes += Buffer.byteLength(text, "utf8");
   }
   handleMessageContent(content, delta, allowAssistant = true) {
     let pendingText = "";
@@ -9292,7 +9290,7 @@ var StdioChild = class {
     }
     this.child.stderr?.on("data", (chunk) => {
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      this.stderrText = (this.stderrText + text).slice(-65536);
+      this.stderrText += text;
     });
     this.child.on("error", (error) => {
       this.spawnError = error instanceof Error ? error : new Error(String(error));
@@ -9559,7 +9557,7 @@ var PiRpcSession = class {
   deadMessage() {
     if (this.stdio.spawnError) return this.stdio.spawnError.message;
     const stderr = this.stdio.stderrText.trim();
-    if (stderr) return stderr.slice(-2e3);
+    if (stderr) return stderr;
     const code = this.stdio.exitCode;
     const signal = this.stdio.exitSignal;
     if (this.stdio.exited) {
@@ -9678,7 +9676,7 @@ var PiRpcSession = class {
     turn.settleWaiters.clear();
   }
   handleExit(code, signal) {
-    const detail = this.stdio.spawnError?.message || this.stdio.stderrText.trim().slice(-2e3) || `Pi RPC process exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
+    const detail = this.stdio.spawnError?.message || this.stdio.stderrText.trim() || `Pi RPC process exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
     for (const [id, entry] of [...this.pending.entries()]) {
       this.pending.delete(id);
       if (entry.timer !== void 0) clearTimeout(entry.timer);
@@ -10127,14 +10125,14 @@ function candidatePathsFromParams(params) {
         if (typeof entry === "string") {
           if (pathKeys.has(keyHint) && entry.trim()) paths.push(entry.trim());
         } else if (isPlainObject2(entry)) {
-          const path21 = firstString8(
+          const path22 = firstString8(
             entry.path,
             entry.file_path,
             entry.filePath,
             entry.file,
             entry.target_path
           );
-          if (path21) paths.push(path21);
+          if (path22) paths.push(path22);
           else collect(entry, keyHint, depth + 1);
         }
       }
@@ -10227,7 +10225,7 @@ var CodexAppServerSession = class {
   deadMessage() {
     if (this.stdio.spawnError) return this.stdio.spawnError.message;
     const stderr = this.stdio.stderrText.trim();
-    if (stderr) return stderr.slice(-2e3);
+    if (stderr) return stderr;
     if (this.stdio.exited) {
       const code = this.stdio.exitCode;
       const signal = this.stdio.exitSignal;
@@ -10815,7 +10813,7 @@ var CodexAppServerSession = class {
     turn.settleWaiters.clear();
   }
   handleExit(code, signal) {
-    const detail = this.stdio.spawnError?.message || this.stdio.stderrText.trim().slice(-2e3) || `Codex app-server exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
+    const detail = this.stdio.spawnError?.message || this.stdio.stderrText.trim() || `Codex app-server exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
     for (const [id, entry] of [...this.pending.entries()]) {
       this.pending.delete(id);
       if (entry.timer !== void 0) clearTimeout(entry.timer);
@@ -11404,7 +11402,7 @@ var StreamJsonSession = class {
   deadMessage() {
     if (this.stdio.spawnError) return this.stdio.spawnError.message;
     const stderr = this.stdio.stderrText.trim();
-    if (stderr) return stderr.slice(-2e3);
+    if (stderr) return stderr;
     if (this.stdio.exited) {
       const code = this.stdio.exitCode;
       const signal = this.stdio.exitSignal;
@@ -11535,7 +11533,7 @@ var StreamJsonSession = class {
     turn.settleWaiters.clear();
   }
   handleExit(code, signal) {
-    const detail = this.stdio.spawnError?.message || this.stdio.stderrText.trim().slice(-2e3) || `${this.protocol} process exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
+    const detail = this.stdio.spawnError?.message || this.stdio.stderrText.trim() || `${this.protocol} process exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
     const turn = this.activeTurn;
     if (turn && !turn.settled) {
       const hadActivity = turn.tracker.activityEmitted();
@@ -11754,7 +11752,7 @@ var DroidJsonRpcSession = class {
   deadMessage() {
     if (this.stdio.spawnError) return this.stdio.spawnError.message;
     const stderr = this.stdio.stderrText.trim();
-    if (stderr) return stderr.slice(-2e3);
+    if (stderr) return stderr;
     if (this.stdio.exited) {
       const code = this.stdio.exitCode;
       const signal = this.stdio.exitSignal;
@@ -12163,7 +12161,7 @@ var DroidJsonRpcSession = class {
     turn.settleWaiters.clear();
   }
   handleExit(code, signal) {
-    const detail = this.stdio.spawnError?.message || this.stdio.stderrText.trim().slice(-2e3) || `Droid JSON-RPC process exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
+    const detail = this.stdio.spawnError?.message || this.stdio.stderrText.trim() || `Droid JSON-RPC process exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
     for (const [id, entry] of [...this.pending.entries()]) {
       this.pending.delete(id);
       entry.reject(new Error(detail));
@@ -12504,7 +12502,7 @@ var AcpPersistentSession = class {
   deadMessage() {
     if (this.stdio.spawnError) return this.stdio.spawnError.message;
     const stderr = this.stdio.stderrText.trim();
-    if (stderr) return stderr.slice(-2e3);
+    if (stderr) return stderr;
     if (this.stdio.exited) {
       const code = this.stdio.exitCode;
       const signal = this.stdio.exitSignal;
@@ -12808,7 +12806,7 @@ var AcpPersistentSession = class {
     });
   }
   handleExit(code, signal) {
-    const detail = this.stdio.spawnError?.message || this.stdio.stderrText.trim().slice(-2e3) || `ACP process exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
+    const detail = this.stdio.spawnError?.message || this.stdio.stderrText.trim() || `ACP process exited (code ${code ?? "null"}${signal ? `, signal ${signal}` : ""}).`;
     for (const [id, entry] of [...this.pending.entries()]) {
       this.pending.delete(id);
       entry.reject(new Error(detail));
@@ -13631,7 +13629,7 @@ function runAcpJob(job, prep, spawnEnv) {
   }
   return new Promise((resolve) => {
     let settled = false;
-    let stderrTail = "";
+    let stderrText = "";
     let graceTimer = null;
     let outReader = null;
     let errReader = null;
@@ -13741,7 +13739,7 @@ function runAcpJob(job, prep, spawnEnv) {
       if (doneResult.error && doneResult.error.trim()) {
         errorDetail = doneResult.error.trim();
       } else if (!finalMessage) {
-        errorDetail = stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || "No final message.";
+        errorDetail = stderrText.trim() || "No final message.";
       }
       const failed = Boolean(errorDetail);
       if (failed && job.status === "running" && !(doneResult.error && doneResult.error.trim())) {
@@ -13778,9 +13776,9 @@ function runAcpJob(job, prep, spawnEnv) {
       if (driverError) {
         errorDetail = driverError;
       } else if (code !== 0) {
-        errorDetail = stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || `${label} exited with code ${code ?? "unknown"}.`;
+        errorDetail = stderrText.trim() || `${label} exited with code ${code ?? "unknown"}.`;
       } else {
-        errorDetail = stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || `${label} exited before completing session/prompt.`;
+        errorDetail = stderrText.trim() || `${label} exited before completing session/prompt.`;
       }
       const failed = Boolean(errorDetail);
       if (failed && job.status === "running" && !driverError) {
@@ -13869,7 +13867,7 @@ function runAcpJob(job, prep, spawnEnv) {
       driver?.finalize();
       const finalMessage = (driver?.finalMessage ?? "").trim();
       const driverError = (driver?.error ?? "").trim();
-      const detail = driverError || stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || reason;
+      const detail = driverError || stderrText.trim() || reason;
       if (job.status === "running" && !driverError) {
         job.addEvent("error", `${label} transport error`, detail);
       }
@@ -13936,7 +13934,7 @@ function runAcpJob(job, prep, spawnEnv) {
     if (child.stderr) {
       errReader = attachLineReader(child.stderr, (line) => {
         if (!line.trim()) return;
-        stderrTail = (stderrTail + line + "\n").slice(-MAX_STDERR_TAIL_CHARS);
+        stderrText += line + "\n";
         if (job.status !== "running") return;
         job.addEvent("stderr", "stderr", line);
       });
@@ -14132,7 +14130,7 @@ function runOneShotPreparedJob(job, prep, env = process.env) {
   const parser = createParser(prep, job);
   return new Promise((resolve) => {
     let settled = false;
-    let stderrTail = "";
+    let stderrText = "";
     let closeGraceTimer = null;
     let cancelGraceTimer = null;
     let abortHandler = null;
@@ -14213,11 +14211,11 @@ function runOneShotPreparedJob(job, prep, env = process.env) {
       if (parser.error) {
         errorDetail = parser.error;
       } else if (code !== 0) {
-        errorDetail = stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || `${label} exited with code ${code ?? "unknown"}.`;
+        errorDetail = stderrText.trim() || `${label} exited with code ${code ?? "unknown"}.`;
       } else if (incompleteStream) {
-        errorDetail = stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || `${label} exited cleanly before emitting a terminal completion result (incomplete stream).`;
+        errorDetail = stderrText.trim() || `${label} exited cleanly before emitting a terminal completion result (incomplete stream).`;
       } else if (!finalMessage) {
-        errorDetail = stderrTail.trim().slice(-MAX_STDERR_TAIL_CHARS) || "No final message.";
+        errorDetail = stderrText.trim() || "No final message.";
       }
       const failed = code !== 0 || Boolean(parser.error) || incompleteStream || !finalMessage;
       if (failed && job.status === "running") {
@@ -14317,7 +14315,7 @@ function runOneShotPreparedJob(job, prep, env = process.env) {
     if (child.stderr) {
       errReader = attachLineReader(child.stderr, (line) => {
         if (!line.trim()) return;
-        stderrTail = (stderrTail + line + "\n").slice(-MAX_STDERR_TAIL_CHARS);
+        stderrText += line + "\n";
         if (job.status !== "running") return;
         job.addEvent("stderr", "stderr", line);
       });
@@ -14667,11 +14665,19 @@ function defaultDispatchPolicy() {
     enableParallel: DEFAULT_DISPATCH_POLICY.enableParallel
   };
 }
-function getEffectiveModelEfforts(profile) {
-  return profile?.allowedEfforts?.length ? profile.allowedEfforts : profile?.supportedEfforts ?? [];
+function effortPolicy(profile, role) {
+  return (role && profile?.roleEfforts?.[role]) ?? profile;
 }
-function getModelDefaultEffort(profile) {
-  return profile?.allowedEfforts?.length === 1 ? profile.allowedEfforts[0] : profile?.defaultEffort;
+function getEffectiveModelEfforts(profile, role) {
+  const allowed = effortPolicy(profile, role)?.allowedEfforts;
+  return allowed?.length ? allowed : profile?.supportedEfforts ?? [];
+}
+function getModelDefaultEffort(profile, role) {
+  const policy = effortPolicy(profile, role);
+  return policy?.allowedEfforts?.length === 1 ? policy.allowedEfforts[0] : policy?.defaultEffort;
+}
+function getModelUserGatedEfforts(profile, role) {
+  return effortPolicy(profile, role)?.userGatedEfforts ?? [];
 }
 var MASKED_ENV_VALUE = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
 var HARNESS_TYPES = [
@@ -14964,6 +14970,7 @@ function cloneModel(model) {
   if (model.userGatedEfforts !== void 0) {
     copy.userGatedEfforts = [...model.userGatedEfforts];
   }
+  if (model.roleEfforts) copy.roleEfforts = structuredClone(model.roleEfforts);
   if (model.defaultSandbox !== void 0) {
     copy.defaultSandbox = model.defaultSandbox;
   }
@@ -15388,6 +15395,46 @@ var diskLoadOptions = {
   lenientUiLocale: true,
   migrateLegacyEffortOverlap: true
 };
+function effortList(value, label) {
+  if (value === void 0) return void 0;
+  if (!Array.isArray(value)) schemaError(label, "expected an array of strings.");
+  return value.map((entry, i) => validateEffortString(entry, `${label}[${i}]`));
+}
+function validateEffortPolicy(record, pathLabel, supported, options, role) {
+  const validated = {};
+  const allowed = effortList(record.allowedEfforts, `${pathLabel}.allowedEfforts`);
+  if (allowed?.length) {
+    if (supported?.length && allowed.some((entry) => !supported.includes(entry))) {
+      schemaError(`${pathLabel}.allowedEfforts`, "must be included in supportedEfforts.");
+    }
+    validated.allowedEfforts = [...new Set(allowed)];
+  }
+  const effectiveEfforts = getEffectiveModelEfforts({ ...validated, supportedEfforts: supported });
+  const source = validated.allowedEfforts ? "allowedEfforts" : "supportedEfforts";
+  if (record.defaultEffort !== void 0) {
+    validated.defaultEffort = validateEffortString(record.defaultEffort, `${pathLabel}.defaultEffort`);
+    if (effectiveEfforts.length && !effectiveEfforts.includes(validated.defaultEffort)) {
+      schemaError(`${pathLabel}.defaultEffort`, `must be included in ${source}.`);
+    }
+  }
+  const gated = effortList(record.userGatedEfforts, `${pathLabel}.userGatedEfforts`);
+  if (gated) {
+    if (effectiveEfforts.length && gated.some((entry) => !effectiveEfforts.includes(entry))) {
+      schemaError(`${pathLabel}.userGatedEfforts`, `must be included in ${source}.`);
+    }
+    const defaultEffort = getModelDefaultEffort(validated);
+    const uniqueGates = new Set(gated);
+    if (defaultEffort && uniqueGates.has(defaultEffort)) {
+      const lockedRole = role && validated.allowedEfforts?.length === 1;
+      if (!options.migrateLegacyEffortOverlap || !validated.defaultEffort || lockedRole) {
+        schemaError(`${pathLabel}.defaultEffort`, "defaultEffort cannot be in userGatedEfforts.");
+      }
+      uniqueGates.delete(defaultEffort);
+    }
+    validated.userGatedEfforts = [...uniqueGates];
+  }
+  return validated;
+}
 function validateModelProfile(raw, index, pathLabel, options, harnessIds) {
   const record = assertObject(raw, pathLabel);
   rejectUnknownKeys(
@@ -15403,6 +15450,7 @@ function validateModelProfile(raw, index, pathLabel, options, harnessIds) {
       "allowedEfforts",
       "defaultEffort",
       "userGatedEfforts",
+      "roleEfforts",
       "defaultSandbox",
       "userAdded"
     ],
@@ -15429,44 +15477,21 @@ function validateModelProfile(raw, index, pathLabel, options, harnessIds) {
   const profile = { id, label, harness, model, role };
   const aliases = optionalStringArray(record, "aliases", pathLabel);
   if (aliases !== void 0) profile.aliases = aliases;
-  function effortList(key) {
-    const value = record[key];
-    if (value === void 0) return void 0;
-    const label2 = `${pathLabel}.${key}`;
-    if (!Array.isArray(value)) schemaError(label2, "expected an array of strings.");
-    return value.map((entry, i) => validateEffortString(entry, `${label2}[${i}]`));
-  }
-  const supported = effortList("supportedEfforts");
+  const supported = effortList(record.supportedEfforts, `${pathLabel}.supportedEfforts`);
   if (supported) profile.supportedEfforts = [...new Set(supported)];
-  const allowed = effortList("allowedEfforts");
-  if (allowed?.length) {
-    if (supported?.length && allowed.some((entry) => !supported.includes(entry))) {
-      schemaError(`${pathLabel}.allowedEfforts`, "must be included in supportedEfforts.");
+  Object.assign(profile, validateEffortPolicy(record, pathLabel, supported, options));
+  if (record.roleEfforts !== void 0) {
+    const label2 = `${pathLabel}.roleEfforts`;
+    const roles = assertObject(record.roleEfforts, label2);
+    rejectUnknownKeys(roles, ["execution", "advisor"], label2);
+    for (const roleKey of ["execution", "advisor"]) {
+      if (!Object.hasOwn(roles, roleKey)) continue;
+      const roleLabel = `${label2}.${roleKey}`;
+      const entry = assertObject(roles[roleKey], roleLabel);
+      rejectUnknownKeys(entry, ["allowedEfforts", "defaultEffort", "userGatedEfforts"], roleLabel);
+      profile.roleEfforts ??= {};
+      profile.roleEfforts[roleKey] = validateEffortPolicy(entry, roleLabel, supported, options, roleKey);
     }
-    profile.allowedEfforts = [...new Set(allowed)];
-  }
-  const effectiveEfforts = getEffectiveModelEfforts(profile);
-  const source = profile.allowedEfforts ? "allowedEfforts" : "supportedEfforts";
-  if (record.defaultEffort !== void 0) {
-    profile.defaultEffort = validateEffortString(record.defaultEffort, `${pathLabel}.defaultEffort`);
-    if (effectiveEfforts.length && !effectiveEfforts.includes(profile.defaultEffort)) {
-      schemaError(`${pathLabel}.defaultEffort`, `must be included in ${source}.`);
-    }
-  }
-  const gated = effortList("userGatedEfforts");
-  if (gated) {
-    if (effectiveEfforts.length && gated.some((entry) => !effectiveEfforts.includes(entry))) {
-      schemaError(`${pathLabel}.userGatedEfforts`, `must be included in ${source}.`);
-    }
-    const defaultEffort = getModelDefaultEffort(profile);
-    const uniqueGates = new Set(gated);
-    if (defaultEffort && uniqueGates.has(defaultEffort)) {
-      if (!options.migrateLegacyEffortOverlap || !profile.defaultEffort) {
-        schemaError(`${pathLabel}.defaultEffort`, "defaultEffort cannot be in userGatedEfforts.");
-      }
-      uniqueGates.delete(defaultEffort);
-    }
-    profile.userGatedEfforts = [...uniqueGates];
   }
   if (record.defaultSandbox !== void 0) {
     const sandbox = requireString(record, "defaultSandbox", pathLabel);
@@ -16001,29 +16026,16 @@ var ConfigStore = class _ConfigStore {
 // mcp-server/src/history.ts
 var HISTORY_FILENAME = "history.json";
 var MAX_HISTORY_JOBS = 50;
-var MAX_HISTORY_PROMPT_CHARS = 4e3;
-var MAX_HISTORY_OUTPUT_CHARS = 8e3;
-var MAX_HISTORY_ERROR_CHARS = 4e3;
 var MAX_HISTORY_EVENTS = 50;
-var MAX_HISTORY_EVENT_TEXT_CHARS = 1e3;
-function truncateHistoryText(text, maxChars) {
-  if (text === null || text === void 0) return null;
-  if (text.length <= maxChars) return text;
-  const suffix = "\n\u2026[truncated]";
-  return `${text.slice(0, Math.max(0, maxChars - suffix.length))}${suffix}`;
-}
 function truncateSnapshot(snapshot) {
   return {
     ...snapshot,
-    prompt: clipText(snapshot.prompt ?? "", MAX_HISTORY_PROMPT_CHARS),
-    final_output: truncateHistoryText(
-      snapshot.final_output,
-      MAX_HISTORY_OUTPUT_CHARS
-    ),
-    error: truncateHistoryText(snapshot.error, MAX_HISTORY_ERROR_CHARS),
+    prompt: snapshot.prompt ?? "",
+    final_output: snapshot.final_output ?? null,
+    error: snapshot.error ?? null,
     events: snapshot.events ? snapshot.events.slice(-MAX_HISTORY_EVENTS).map((event) => ({
       ...event,
-      text: clipText(event.text ?? "", MAX_HISTORY_EVENT_TEXT_CHARS)
+      text: event.text ?? ""
     })) : void 0
   };
 }
@@ -17128,7 +17140,7 @@ var Job = class {
   }
   addEvent(kind, title, text) {
     const safeTitle = title || kind;
-    const clipped = clipText(text ?? "", MAX_EVENT_TEXT_CHARS);
+    const fullText = text ?? "";
     this.lastSeq += 1;
     const now = this.now();
     const event = {
@@ -17136,7 +17148,7 @@ var Job = class {
       ts_ms: now,
       kind,
       title: safeTitle,
-      text: clipped
+      text: fullText
     };
     this.events.push(event);
     if (this.events.length > MAX_EVENTS_PER_JOB) {
@@ -17145,7 +17157,7 @@ var Job = class {
     if (this.status === "running" && this.first_token_at_ms === null && isSubstantiveEventKind(kind)) {
       this.first_token_at_ms = now;
     }
-    this.last_activity = makeActivity(safeTitle, clipped);
+    this.last_activity = makeActivity(safeTitle, fullText);
     this.last_event_at_ms = now;
     this.notifyActivity();
   }
@@ -17161,6 +17173,15 @@ var Job = class {
       this.onActivity?.();
     } catch {
     }
+  }
+  sessionLocation() {
+    if (!this.workdir && !this.worktree && !this.originWorktreeFlag) return {};
+    return {
+      workdir: this.workdir,
+      created_at_ms: this.started_at_ms,
+      updated_at_ms: this.finished_at_ms ?? this.last_event_at_ms,
+      origin_worktree: this.originWorktreeFlag
+    };
   }
   setSessionId(sessionId) {
     const id = sessionId.trim();
@@ -17255,11 +17276,10 @@ var Job = class {
     }
     ensureFollowupId(followup);
     this.pendingFollowups.push(followup);
-    const preview = singleLine(followup.prompt).slice(0, PROMPT_PREVIEW_CHARS);
     this.addEvent(
       "status",
       "Follow-up queued",
-      `Queued follow-up: ${preview}`
+      `Queued follow-up: ${followup.prompt}`
     );
   }
   queuedFollowupViews() {
@@ -17537,11 +17557,10 @@ var JobManager = class _JobManager {
     } else {
       job.pendingFollowups.push(item);
     }
-    const preview = singleLine(item.prompt).slice(0, PROMPT_PREVIEW_CHARS);
     job.addEvent(
       "status",
       position === "front" ? "Steer queued next" : "Follow-up queued",
-      `Queued follow-up: ${preview}`
+      `Queued follow-up: ${item.prompt}`
     );
     this.emitJobStateChange(job);
     this.persistHistorySoon();
@@ -17608,11 +17627,10 @@ var JobManager = class _JobManager {
       job.pendingFollowups.splice(patch.new_index, 0, item);
       finalIndex = patch.new_index;
     }
-    const preview = singleLine(item.prompt).slice(0, PROMPT_PREVIEW_CHARS);
     job.addEvent(
       "status",
       "Follow-up updated",
-      `Updated queued follow-up ${item.followup_id}: ${preview}`
+      `Updated queued follow-up ${item.followup_id}: ${item.prompt}`
     );
     this.emitJobStateChange(job);
     this.persistHistorySoon();
@@ -17623,11 +17641,10 @@ var JobManager = class _JobManager {
     const item = job.pendingFollowups[idx];
     const view = makeFollowupView(item, idx);
     job.pendingFollowups.splice(idx, 1);
-    const preview = singleLine(item.prompt).slice(0, PROMPT_PREVIEW_CHARS);
     job.addEvent(
       "status",
       "Follow-up removed",
-      `Removed queued follow-up ${item.followup_id}: ${preview}`
+      `Removed queued follow-up ${item.followup_id}: ${item.prompt}`
     );
     this.emitJobStateChange(job);
     this.persistHistorySoon();
@@ -17738,6 +17755,7 @@ var JobManager = class _JobManager {
           reasoning_effort: job.reasoning_effort,
           sandbox: job.originSandbox,
           role: job.role,
+          ...job.sessionLocation(),
           worktree: job.worktree,
           agent_name: job.agent_name
         });
@@ -17828,8 +17846,8 @@ var JobManager = class _JobManager {
           reasoning_effort: job.reasoning_effort,
           sandbox: job.originSandbox,
           role: job.role,
+          ...job.sessionLocation(),
           worktree: job.worktree,
-          origin_worktree: job.originWorktreeFlag,
           agent_name: job.agent_name,
           conversation_id: job.conversation_id,
           conversation_title: job.conversation_title
@@ -17981,6 +17999,7 @@ var JobManager = class _JobManager {
               job.model = nextPrep.model;
               job.profile_id = nextPrep.profile_id;
               job.reasoning_effort = nextPrep.reasoning_effort;
+              if (nextPrep.role) job.role = nextPrep.role;
               job.originSandbox = nextPrep.originSandbox ?? nextPrep.sandbox;
               job.effectiveSandbox = nextPrep.sandbox;
               activePrep = nextPrep;
@@ -18039,6 +18058,7 @@ var JobManager = class _JobManager {
             reasoning_effort: job.reasoning_effort,
             sandbox: job.originSandbox,
             role: job.role,
+            ...job.sessionLocation(),
             worktree: job.worktree,
             agent_name: job.agent_name
           });
@@ -18425,28 +18445,99 @@ var JobManager = class _JobManager {
 };
 
 // mcp-server/src/exec.ts
+import fs14 from "node:fs";
+import path16 from "node:path";
+
+// mcp-server/src/plan-grants.ts
 import fs13 from "node:fs";
 import path15 from "node:path";
+var PLAN_GRANT_TTL_MS = 3e4;
+var SENSITIVE_PLAN_NAME = /^\.env|secret|token|credential|password|id_(?:rsa|dsa|ecdsa|ed25519)|(?:^|[._-])(?:auth|private[-_]?key|api[-_]?key|netrc|npmrc|pypirc|pem|key)(?:[._-]|$)/i;
+var GRANT_TOOLS = ["StartTask", "RunTask", "StartBatch"];
+function isGrantTool(value) {
+  return GRANT_TOOLS.some((tool) => value === tool);
+}
+function isSupportedPlanName(name) {
+  return !SENSITIVE_PLAN_NAME.test(name) && /\.(?:md|markdown|txt|json|ya?ml)$/i.test(name) && !/[:\r\n]/.test(name);
+}
+function isValidConversationId(id) {
+  return typeof id === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(id) && !id.includes("..") && id !== ".";
+}
+function normalizeContainmentPath(value) {
+  const resolved = path15.resolve(value);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+function isStrictlyInsidePath(root, target) {
+  const rel = path15.relative(normalizeContainmentPath(root), normalizeContainmentPath(target));
+  return !!rel && rel !== ".." && !rel.startsWith(".." + path15.sep) && !path15.isAbsolute(rel);
+}
+function planDataDir(env) {
+  return env.PLUGIN_DATA?.trim() || resolveDataDir(env);
+}
+function resolvePlanGrantsDir(env = process.env) {
+  return path15.join(planDataDir(env), "plan-grants");
+}
+function validGrants(dir, now) {
+  const grants = [];
+  for (const name of fs13.readdirSync(dir)) {
+    const temporary = name.startsWith("grant-") && name.endsWith(".tmp");
+    if (!temporary && !name.endsWith(".json")) continue;
+    const file = path15.join(dir, name);
+    try {
+      const stat = fs13.lstatSync(file);
+      if (!stat.isFile()) continue;
+      if (temporary) {
+        if (now - stat.mtimeMs > PLAN_GRANT_TTL_MS) fs13.unlinkSync(file);
+        continue;
+      }
+      const data = fs13.readFileSync(file, "utf8");
+      let grant;
+      try {
+        grant = JSON.parse(data);
+      } catch {
+        grant = null;
+      }
+      if (grant?.v !== 1 || typeof grant.target !== "string" || !grant.target || typeof grant.conversationId !== "string" || !isValidConversationId(grant.conversationId) || !isGrantTool(grant.tool) || typeof grant.expiresAt !== "number" || !Number.isFinite(grant.expiresAt) || grant.expiresAt < now) {
+        fs13.unlinkSync(file);
+        continue;
+      }
+      grants.push({ file, target: grant.target, conversationId: grant.conversationId, tool: grant.tool });
+    } catch {
+    }
+  }
+  return grants;
+}
+function consumePlanGrant({
+  target,
+  conversationId,
+  tool,
+  env,
+  now = Date.now()
+}) {
+  if (!isValidConversationId(conversationId) || !isGrantTool(tool)) return false;
+  const dir = resolvePlanGrantsDir(env);
+  try {
+    if (!fs13.lstatSync(dir).isDirectory()) return false;
+    for (const grant of validGrants(dir, now)) {
+      if (grant.conversationId !== conversationId || grant.tool !== tool || normalizeContainmentPath(grant.target) !== normalizeContainmentPath(target)) continue;
+      try {
+        fs13.unlinkSync(grant.file);
+        return true;
+      } catch (error) {
+        if (error.code !== "ENOENT") return false;
+      }
+    }
+  } catch {
+  }
+  return false;
+}
+
+// mcp-server/src/exec.ts
 function optionString(args, key) {
   const value = args[key];
   return typeof value === "string" ? value.trim() : "";
 }
 var MAX_CONTEXT_FILES = 32;
-function normalizeForPathCompare(value) {
-  const normalized = path15.normalize(value);
-  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
-}
-function isStrictlyInsidePath(root, target) {
-  const rel = path15.relative(
-    normalizeForPathCompare(root),
-    normalizeForPathCompare(target)
-  );
-  if (!rel || rel === ".") return false;
-  if (rel === ".." || rel.startsWith(`..${path15.sep}`) || path15.isAbsolute(rel)) {
-    return false;
-  }
-  return true;
-}
 function formatContextFileSize(bytes) {
   if (bytes < 1024) return `${bytes} B`;
   const kb = bytes / 1024;
@@ -18456,20 +18547,19 @@ function formatContextFileSize(bytes) {
   return `${(mb / 1024).toFixed(1)} GB`;
 }
 var MAX_PLAN_FILE_BYTES = 24576;
-var SENSITIVE_PLAN_NAME = /^\.env|secret|token|credential|password|id_(?:rsa|dsa|ecdsa|ed25519)|(?:^|[._-])(?:auth|private[-_]?key|api[-_]?key|netrc|npmrc|pypirc|pem|key)(?:[._-]|$)/i;
 function planAllowed(target, local, id, env, home) {
   const roots = ["antigravity", "antigravity-cli", "antigravity-ide"].map(
-    (name) => path15.join(home, ".gemini", name, "brain")
+    (name) => path16.join(home, ".gemini", name, "brain")
   );
   if (env.AGY_BRAIN_DIR?.trim()) roots.push(env.AGY_BRAIN_DIR.trim());
   let inBrain = false;
   for (const root of roots) {
-    if (!fs13.existsSync(root)) continue;
-    const brain = fs13.realpathSync(root);
+    if (!fs14.existsSync(root)) continue;
+    const brain = fs14.realpathSync(root);
     if (!isStrictlyInsidePath(brain, target)) continue;
-    if (!/^[A-Za-z0-9._-]{1,128}$/.test(id) || id.includes("..") || id === ".") return false;
-    const [owner] = path15.relative(brain, target).split(path15.sep);
-    if (owner !== id || !isStrictlyInsidePath(path15.join(brain, id), target)) return false;
+    if (!isValidConversationId(id)) return false;
+    const [owner] = path16.relative(brain, target).split(path16.sep);
+    if (owner !== id || !isStrictlyInsidePath(path16.join(brain, id), target)) return false;
     inBrain = true;
   }
   return local || inBrain;
@@ -18479,39 +18569,60 @@ function resolvePlanFile(workdir, rawPlanFile, options = {}) {
   if (typeof rawPlanFile !== "string") throw new Error("'plan_file' must be a string.");
   const file = rawPlanFile.trim();
   if (!file) return { path: null, header: "" };
-  const realWorkdir = fs13.realpathSync(workdir);
-  const candidate = path15.resolve(workdir, file);
+  const realWorkdir = fs14.realpathSync(workdir);
+  const candidate = path16.resolve(workdir, file);
   let target;
   try {
-    target = fs13.realpathSync(candidate);
+    target = fs14.realpathSync(candidate);
   } catch {
     throw new Error(`Cannot resolve plan_file: ${file}`);
   }
   const local = isStrictlyInsidePath(realWorkdir, target);
   const env = options.env ?? process.env;
   const home = options.home ?? getEffectiveHomeDir(env);
-  if (!planAllowed(target, local, options.conversationId ?? "", env, home)) {
-    throw new Error("Refusing plan_file outside workdir and the current conversation's brain directory.");
+  const preAuthorized = options.authorizedPlanPaths?.has(normalizeContainmentPath(target)) === true;
+  if (options.authorizedPlanPaths !== void 0 && !preAuthorized) {
+    throw new Error("'plan_file' changed during batch preparation.");
   }
-  for (const name of [path15.basename(file), path15.basename(target)]) {
-    if (SENSITIVE_PLAN_NAME.test(name) || !/\.(?:md|markdown|txt|json|ya?ml)$/i.test(name) || /[:\r\n]/.test(name)) {
-      throw new Error("Unsafe or unsupported plan_file name. Use a non-secret text plan.");
+  const directlyAllowed = !preAuthorized && planAllowed(target, local, options.conversationId ?? "", env, home);
+  const supported = isSupportedPlanName(path16.basename(file)) && isSupportedPlanName(path16.basename(target));
+  const stat = fs14.statSync(target, { bigint: true });
+  let grantConsumed = false;
+  if (directlyAllowed && options.grantTool) {
+    const conversationId = options.grantConversationId || options.conversationId || "";
+    if (isValidConversationId(conversationId)) {
+      consumePlanGrant({ target, conversationId, tool: options.grantTool, env });
     }
   }
-  const stat = fs13.statSync(target, { bigint: true });
+  if (!preAuthorized && !directlyAllowed) {
+    if (options.grantTool && options.grantConversationId && supported && stat.isFile()) {
+      grantConsumed = consumePlanGrant({
+        target,
+        conversationId: options.grantConversationId,
+        tool: options.grantTool,
+        env
+      });
+    }
+    if (!grantConsumed) {
+      throw new Error("Refusing plan_file outside workdir and the current conversation's brain directory.");
+    }
+  }
+  if (!supported) {
+    throw new Error("Unsafe or unsupported plan_file name. Use a non-secret text plan.");
+  }
   if (!stat.isFile()) throw new Error("'plan_file' must be a regular file.");
-  const fd = fs13.openSync(target, fs13.constants.O_RDONLY | fs13.constants.O_NONBLOCK);
+  const fd = fs14.openSync(target, fs14.constants.O_RDONLY | fs14.constants.O_NONBLOCK);
   try {
-    const opened = fs13.fstatSync(fd, { bigint: true });
-    const current = fs13.realpathSync(candidate);
-    const verified = fs13.statSync(current, { bigint: true });
-    if (current !== target || !opened.isFile() || opened.ino !== stat.ino || opened.dev !== stat.dev || opened.ino !== verified.ino || opened.dev !== verified.dev || !planAllowed(current, local, options.conversationId ?? "", env, home)) {
+    const opened = fs14.fstatSync(fd, { bigint: true });
+    const current = fs14.realpathSync(candidate);
+    const verified = fs14.statSync(current, { bigint: true });
+    if (current !== target || !opened.isFile() || opened.ino !== stat.ino || opened.dev !== stat.dev || opened.ino !== verified.ino || opened.dev !== verified.dev || !preAuthorized && !grantConsumed && !planAllowed(current, local, options.conversationId ?? "", env, home)) {
       throw new Error("'plan_file' changed while opening.");
     }
     const buffer = Buffer.alloc(MAX_PLAN_FILE_BYTES + 1);
     let size = 0;
     while (size < buffer.length) {
-      const count = fs13.readSync(fd, buffer, size, buffer.length - size, null);
+      const count = fs14.readSync(fd, buffer, size, buffer.length - size, null);
       if (!count) break;
       size += count;
     }
@@ -18521,14 +18632,14 @@ function resolvePlanFile(workdir, rawPlanFile, options = {}) {
     if (/[\x00-\x08\x0b\x0e-\x1f]/.test(content)) throw new Error("'plan_file' must be UTF-8 text.");
     if (truncated) content += `
 [Truncated at ${MAX_PLAN_FILE_BYTES} bytes]`;
-    const displayPath2 = local ? path15.relative(realWorkdir, target) : target;
+    const displayPath2 = local ? path16.relative(realWorkdir, target) : target;
     return {
       path: target,
       header: `[Attached Plan \u2014 follow this specification faithfully (source: ${displayPath2})]
 ${content}`
     };
   } finally {
-    fs13.closeSync(fd);
+    fs14.closeSync(fd);
   }
 }
 function resolveContextFiles(workdir, rawFiles) {
@@ -18555,10 +18666,10 @@ function resolveContextFiles(workdir, rawFiles) {
   if (candidates.length === 0) {
     return { relativePaths: [], header: "" };
   }
-  const resolvedWorkdir = path15.resolve(workdir);
+  const resolvedWorkdir = path16.resolve(workdir);
   let realRoot;
   try {
-    realRoot = fs13.realpathSync(resolvedWorkdir);
+    realRoot = fs14.realpathSync(resolvedWorkdir);
   } catch {
     throw new Error(`Working directory cannot be resolved: ${workdir}`);
   }
@@ -18566,10 +18677,10 @@ function resolveContextFiles(workdir, rawFiles) {
   const relativePaths = [];
   const lines = [];
   for (const candidate of candidates) {
-    const target = path15.resolve(resolvedWorkdir, candidate);
+    const target = path16.resolve(resolvedWorkdir, candidate);
     let stat;
     try {
-      stat = fs13.statSync(target);
+      stat = fs14.statSync(target);
     } catch {
       throw new Error(`Context file does not exist: ${candidate}`);
     }
@@ -18578,16 +18689,16 @@ function resolveContextFiles(workdir, rawFiles) {
     }
     let realTarget;
     try {
-      realTarget = fs13.realpathSync(target);
+      realTarget = fs14.realpathSync(target);
     } catch {
       throw new Error(`Context file cannot be resolved: ${candidate}`);
     }
     if (!isStrictlyInsidePath(realRoot, realTarget)) {
       throw new Error(`Refusing context file outside workdir: ${candidate}`);
     }
-    const relRaw = path15.relative(resolvedWorkdir, target);
+    const relRaw = path16.relative(resolvedWorkdir, target);
     const rel = relRaw.split(/[\\/]+/).join("/");
-    if (!rel || rel === "." || rel === ".." || rel.startsWith("../") || path15.isAbsolute(rel)) {
+    if (!rel || rel === "." || rel === ".." || rel.startsWith("../") || path16.isAbsolute(rel)) {
       throw new Error(`Refusing context file outside workdir: ${candidate}`);
     }
     if (seen.has(rel)) continue;
@@ -18687,7 +18798,7 @@ function resolveWorkdir(rawArgs) {
   if (!raw) {
     return { workdir: process.cwd(), explicit: false };
   }
-  const resolved = path15.resolve(raw);
+  const resolved = path16.resolve(raw);
   if (!isDirectory(resolved)) {
     throw new Error(`Working directory does not exist: ${raw}`);
   }
@@ -18842,25 +18953,28 @@ function resolveHarnessTarget(config, explicitHarnessRaw, rawModelRaw, options =
   }
   return resolveDefaultProfileTarget(config, "execution");
 }
-function resolveEffortForTarget(model, profile, requestedRaw, allowUserGatedEffort) {
-  const explicit = requestedRaw?.trim();
-  const effort = explicit || (getModelDefaultEffort(profile) ?? MODEL_DEFAULT_EFFORT[model]);
-  if (!effort) return null;
-  const configured = getEffectiveModelEfforts(profile);
+function resolveEffortForTarget(model, profile, requestedRaw, allowUserGatedEffort, role) {
+  const override = role && profile?.roleEfforts?.[role];
+  const roleLabel = override ? ` for role '${role}'` : "";
+  const configured = getEffectiveModelEfforts(profile, role);
   const effectiveAllowed = configured.length ? configured : MODEL_SUPPORTED_EFFORTS[model];
+  const fallback = MODEL_DEFAULT_EFFORT[model];
+  const defaultEffort = getModelDefaultEffort(profile, role) ?? (!override && fallback && (!effectiveAllowed || effectiveAllowed.includes(fallback)) ? fallback : null);
+  const effort = requestedRaw?.trim() || defaultEffort;
+  if (!effort) return null;
   if (effectiveAllowed && !effectiveAllowed.includes(effort)) {
     throw new Error(
-      `Error: reasoning_effort '${effort}' is not allowed on '${profile?.id || model}' (allowed: ${effectiveAllowed.join(", ")}).`
+      `Error: reasoning_effort '${effort}' is not allowed on '${profile?.id || model}'${roleLabel} (allowed: ${effectiveAllowed.join(", ")}).`
     );
   }
   if (!VALID_REASONING_EFFORTS.includes(effort)) {
     throw new Error(
-      `Error: invalid reasoning_effort '${effort}'. Expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`
+      `Error: invalid reasoning_effort '${effort}'${roleLabel}. Expected one of: ${VALID_REASONING_EFFORTS.join(", ")}.`
     );
   }
-  if (!allowUserGatedEffort && profile?.userGatedEfforts?.includes(effort)) {
+  if (!allowUserGatedEffort && getModelUserGatedEfforts(profile, role).includes(effort)) {
     throw new Error(
-      `reasoning_effort '${effort}' is user-gated on model '${profile.id}' (userGatedEfforts). Only use it when explicitly requested by the user with allow_user_gated_effort: true.`
+      `reasoning_effort '${effort}' is user-gated on model '${profile?.id || model}'${roleLabel} (userGatedEfforts). Only use it when explicitly requested by the user with allow_user_gated_effort: true.`
     );
   }
   return effort;
@@ -18946,8 +19060,8 @@ function resolveCommandResolvedPath(command) {
   const first = command[0];
   if (!first) return void 0;
   if (command.length > 1) {
-    const base = path15.basename(first).toLowerCase();
-    if (base === "node" || base === "node.exe" || path15.resolve(first) === path15.resolve(process.execPath)) {
+    const base = path16.basename(first).toLowerCase();
+    if (base === "node" || base === "node.exe" || path16.resolve(first) === path16.resolve(process.execPath)) {
       return command[1];
     }
   }
@@ -19149,7 +19263,7 @@ function prepareExec(args, env = process.env, configInput, internal = {}) {
   const explicitHarness = optionString(args, "harness");
   const requestedModel = optionString(args, "model");
   const roleArg = optionString(args, "role");
-  const role = roleArg || void 0;
+  const role = roleArg || internal.inheritedRole;
   const target = resolveHarnessTarget(config, explicitHarness, requestedModel, {
     env,
     hasFile,
@@ -19161,18 +19275,20 @@ function prepareExec(args, env = process.env, configInput, internal = {}) {
     ...harness.env ?? {}
   };
   const model = harness.type === "pi" ? canonicalPiModel(target.model) : target.model;
+  const isAdvisor = role === "advisor" || !role && !!(explicitHarness || requestedModel) && profile?.role === "advisor";
   const requestedEffort = optionString(args, "reasoning_effort");
+  const effectiveEffortRole = isAdvisor ? "advisor" : "execution";
   const effort = resolveEffortForTarget(
     model,
     profile,
     requestedEffort,
-    args.allow_user_gated_effort === true
+    args.allow_user_gated_effort === true,
+    effectiveEffortRole
   );
   const { workdir, explicit: explicitWorkdir } = resolveWorkdir(args);
   const platform = internal.platform ?? process.platform;
-  const isAdvisor = role === "advisor" || !role && profile?.role === "advisor";
   const allowWindowsPiWorkspaceWrite = harness.type === "pi" && platform === "win32" && harness.mapWorkspaceWriteToFullAccess === true && !isAdvisor && internal.fromFallback !== true;
-  const effectiveRole = isAdvisor ? "advisor" : role;
+  const effectiveRole = isAdvisor || profile?.role === "advisor" || profile?.roleEfforts ? effectiveEffortRole : role;
   const resolvedSandbox = resolveSandbox(
     args,
     profile,
@@ -19194,6 +19310,7 @@ function prepareExec(args, env = process.env, configInput, internal = {}) {
   let context;
   let prompt;
   let displayPrompt = internal.displayPrompt;
+  let planFilePath = null;
   if (internal.fromFallback) {
     context = {
       relativePaths: [...internal.fallbackContextFiles ?? []],
@@ -19203,12 +19320,16 @@ function prepareExec(args, env = process.env, configInput, internal = {}) {
   } else {
     context = resolveContextFiles(workdir, args.context_files);
     const plan = resolvePlanFile(workdir, args.plan_file, {
+      grantConversationId: internal.grantConversationId,
+      grantTool: internal.grantTool,
+      authorizedPlanPaths: internal.authorizedPlanPaths,
       conversationId: internal.trustedConversationId === void 0 ? env.ANTIGRAVITY_CONVERSATION_ID?.trim() : internal.trustedConversationId,
       env
     });
+    planFilePath = plan.path;
     if (plan.path) {
-      const root = fs13.realpathSync(workdir);
-      const displayPath2 = isStrictlyInsidePath(root, plan.path) ? path15.relative(root, plan.path) : plan.path;
+      const root = fs14.realpathSync(workdir);
+      const displayPath2 = isStrictlyInsidePath(root, plan.path) ? path16.relative(root, plan.path) : plan.path;
       displayPrompt = [context.header, `[Attached Plan: ${displayPath2}]`, rawPrompt].filter(Boolean).join("\n\n");
     }
     prompt = [context.header, plan.header, rawPrompt].filter(Boolean).join("\n\n");
@@ -19221,9 +19342,10 @@ function prepareExec(args, env = process.env, configInput, internal = {}) {
       effectiveRole === "advisor" ? config.policy?.advisorMaxRetries ?? 1 : config.policy?.executionMaxRetries ?? 1
     )
   );
+  const fallbackRole = effectiveRole ?? effectiveEffortRole;
   const fallbackTarget = internal.fromFallback === true ? null : resolveFallbackTarget({
     config,
-    role: effectiveRole,
+    role: fallbackRole,
     currentHarness: harness,
     currentModel: model
   });
@@ -19233,7 +19355,7 @@ function prepareExec(args, env = process.env, configInput, internal = {}) {
     env,
     platform,
     args,
-    role: effectiveRole,
+    role: fallbackRole,
     // The Windows Pi conversion applies only to the Pi invocation.
     resolvedSandbox,
     currentHarness: harness,
@@ -19255,6 +19377,7 @@ function prepareExec(args, env = process.env, configInput, internal = {}) {
     reasoning_effort: effort,
     prompt,
     displayPrompt,
+    planFilePath,
     label: resolveLabel(args),
     agent_name: resolveRequestedAgentName(args),
     ...effectiveRole ? { role: effectiveRole } : {},
@@ -19772,7 +19895,7 @@ function prepareExec(args, env = process.env, configInput, internal = {}) {
       throw new Error(`Unsupported harness type: ${String(harness.type)}`);
   }
 }
-function prepareResume(args, env = process.env, sessions, configInput, platform = process.platform) {
+function prepareResume(args, env = process.env, sessions, configInput, platform = process.platform, internal = {}) {
   const prompt = optionString(args, "prompt");
   if (!prompt) {
     throw new Error("'prompt' is required.");
@@ -19787,7 +19910,7 @@ function prepareResume(args, env = process.env, sessions, configInput, platform 
   const { config, hasFile } = resolveConfigContext(env, configInput);
   const explicitHarness = optionString(args, "harness");
   const explicitModel = optionString(args, "model");
-  const recorded = sessionId ? sessions?.get(sessionId) : void 0;
+  const recorded = internal.recorded ?? (sessionId ? sessions?.get(sessionId) : void 0);
   const recordedHarness = recorded?.harness_id ?? recorded?.backend;
   const sameHarness = !explicitHarness || explicitHarness === recordedHarness;
   const sameModel = !explicitModel || explicitModel === recorded?.model || recorded?.backend === "pi" && canonicalPiModel(explicitModel) === canonicalPiModel(recorded.model);
@@ -19806,24 +19929,30 @@ function prepareResume(args, env = process.env, sessions, configInput, platform 
   };
   const model = harness.type === "pi" ? canonicalPiModel(target.model) : target.model;
   const roleArg = optionString(args, "role");
-  const isAdvisor = roleArg === "advisor" || !roleArg && (recorded?.role === "advisor" || profile?.role === "advisor");
+  if (roleArg && roleArg !== "execution" && roleArg !== "advisor") {
+    throw new Error(`Invalid role '${roleArg}'. Expected one of: execution, advisor.`);
+  }
+  const isAdvisorSandbox = roleArg === "advisor" || !roleArg && (recorded?.role === "advisor" || profile?.role === "advisor");
+  const effectiveEffortRole = roleArg === "execution" || roleArg === "advisor" ? roleArg : internal.inheritedRole ?? recorded?.role ?? (profile?.role === "advisor" ? "advisor" : "execution");
   const requestedEffort = optionString(args, "reasoning_effort");
+  const inheritEffort = !internal.preserveCliDefault && (!recorded?.role || recorded.role === effectiveEffortRole);
   const effort = resolveEffortForTarget(
     model,
     profile,
-    requestedEffort || recorded?.reasoning_effort || null,
-    args.allow_user_gated_effort === true
+    requestedEffort || inheritEffort && recorded?.reasoning_effort || null,
+    args.allow_user_gated_effort === true,
+    effectiveEffortRole
   );
   const { workdir, explicit: explicitWorkdir } = resolveWorkdir(args);
   const recordedWorktree = recorded?.worktree ?? null;
-  const worktree = explicitWorkdir && recordedWorktree && normalizeForPathCompare(path15.resolve(workdir)) !== normalizeForPathCompare(path15.resolve(recordedWorktree)) ? null : recordedWorktree;
+  const worktree = explicitWorkdir && recordedWorktree && normalizeContainmentPath(workdir) !== normalizeContainmentPath(recordedWorktree) ? null : recordedWorktree;
   const requestedSandbox = optionString(args, "sandbox");
-  const allowWindowsPiWorkspaceWrite = harness.type === "pi" && platform === "win32" && harness.mapWorkspaceWriteToFullAccess === true && !isAdvisor;
+  const allowWindowsPiWorkspaceWrite = harness.type === "pi" && platform === "win32" && harness.mapWorkspaceWriteToFullAccess === true && !isAdvisorSandbox;
   let resolvedSandbox;
-  if (isAdvisor && !requestedSandbox) {
+  if (isAdvisorSandbox && !requestedSandbox) {
     resolvedSandbox = "read-only";
   } else {
-    resolvedSandbox = requestedSandbox || recorded?.sandbox || profile?.defaultSandbox || (isAdvisor ? "read-only" : void 0) || config.defaultSandbox || (isAdvisor ? "read-only" : "workspace-write");
+    resolvedSandbox = requestedSandbox || recorded?.sandbox || profile?.defaultSandbox || (isAdvisorSandbox ? "read-only" : void 0) || config.defaultSandbox || (isAdvisorSandbox ? "read-only" : "workspace-write");
   }
   if (harness.type === "pi" && !allowWindowsPiWorkspaceWrite && !requestedSandbox && !profile?.defaultSandbox && resolvedSandbox === "workspace-write") {
     resolvedSandbox = "read-only";
@@ -19845,7 +19974,7 @@ function prepareResume(args, env = process.env, sessions, configInput, platform 
     prompt,
     label: resolveLabel(args),
     agent_name: resolveRequestedAgentName(args) ?? recorded?.agent_name ?? null,
-    ...isAdvisor ? { role: "advisor" } : {},
+    ...isAdvisorSandbox || profile?.roleEfforts || profile?.role === "advisor" ? { role: effectiveEffortRole } : {},
     workdir,
     worktree,
     cwd: worktree ?? workdir,
@@ -20400,8 +20529,8 @@ function prepareResume(args, env = process.env, sessions, configInput, platform 
 }
 
 // mcp-server/src/html.ts
-import fs14 from "node:fs";
-import path16 from "node:path";
+import fs15 from "node:fs";
+import path17 from "node:path";
 import { fileURLToPath } from "node:url";
 var FALLBACK_MONITOR_HTML = `<!doctype html>
 <html lang="en">
@@ -20447,21 +20576,21 @@ var FALLBACK_MONITOR_HTML = `<!doctype html>
 </html>
 `;
 function defaultScriptDir() {
-  return path16.dirname(fileURLToPath(import.meta.url));
+  return path17.dirname(fileURLToPath(import.meta.url));
 }
 function resolveMonitorHtml(options = {}) {
   const env = options.env ?? process.env;
   const envPath = env.HARNESSES_APP_HTML?.trim();
   if (envPath) {
     try {
-      return fs14.readFileSync(envPath, "utf8");
+      return fs15.readFileSync(envPath, "utf8");
     } catch {
     }
   }
   const scriptDir = options.scriptDir ?? defaultScriptDir();
-  const candidate = path16.resolve(scriptDir, "..", "ui", "monitor.html");
+  const candidate = path17.resolve(scriptDir, "..", "ui", "monitor.html");
   try {
-    return fs14.readFileSync(candidate, "utf8");
+    return fs15.readFileSync(candidate, "utf8");
   } catch {
   }
   return FALLBACK_MONITOR_HTML;
@@ -20524,14 +20653,14 @@ function resolveWorkerCardHtml(options = {}) {
   const envPath = env.HARNESSES_CARD_HTML?.trim();
   if (envPath) {
     try {
-      return fs14.readFileSync(envPath, "utf8");
+      return fs15.readFileSync(envPath, "utf8");
     } catch {
     }
   }
   const scriptDir = options.scriptDir ?? defaultScriptDir();
-  const candidate = path16.resolve(scriptDir, "..", "ui", "worker-card.html");
+  const candidate = path17.resolve(scriptDir, "..", "ui", "worker-card.html");
   try {
-    return fs14.readFileSync(candidate, "utf8");
+    return fs15.readFileSync(candidate, "utf8");
   } catch {
   }
   return FALLBACK_WORKER_CARD_HTML;
@@ -20547,8 +20676,8 @@ function workerCardResourceDescriptor() {
 }
 
 // mcp-server/src/live-signals.ts
-import fs15 from "node:fs";
-import path17 from "node:path";
+import fs16 from "node:fs";
+import path18 from "node:path";
 function isTerminalJobStatus(status) {
   return status === "done" || status === "error" || status === "cancelled";
 }
@@ -20565,7 +20694,7 @@ var LiveSignalStore = class {
   now;
   writesSincePrune = 0;
   constructor(options) {
-    this.dir = path17.resolve(options.dir);
+    this.dir = path18.resolve(options.dir);
     this.redactSecrets = options.redactSecrets;
     this.now = options.now ?? (() => Date.now());
   }
@@ -20574,7 +20703,7 @@ var LiveSignalStore = class {
   }
   signalPath(jobId) {
     if (!isSafeJobId(jobId)) return null;
-    return path17.join(this.dir, `${jobId}.json`);
+    return path18.join(this.dir, `${jobId}.json`);
   }
   writeJob(job) {
     const filePath = this.signalPath(job.job_id);
@@ -20585,7 +20714,7 @@ var LiveSignalStore = class {
         redactTextSecrets(job.last_activity || "", secrets),
         240
       );
-      const safeError = job.error ? clipText(redactTextSecrets(job.error, secrets), 400) : null;
+      const safeError = job.error ? redactTextSecrets(job.error, secrets) : null;
       const payload = {
         job_id: job.job_id,
         conversation_id: job.conversation_id ?? null,
@@ -20617,17 +20746,17 @@ var LiveSignalStore = class {
   }
   pruneStale() {
     try {
-      if (!fs15.existsSync(this.dir)) return;
-      const entries = fs15.readdirSync(this.dir, { withFileTypes: true }).filter((d) => d.isFile() && d.name.endsWith(".json") && (!d.name.startsWith(".") || d.name.startsWith(".hook-state-")));
+      if (!fs16.existsSync(this.dir)) return;
+      const entries = fs16.readdirSync(this.dir, { withFileTypes: true }).filter((d) => d.isFile() && d.name.endsWith(".json") && (!d.name.startsWith(".") || d.name.startsWith(".hook-state-")));
       if (entries.length === 0) return;
       const cutoff = this.now() - SIGNAL_TTL_MS;
       const dated = [];
       for (const entry of entries) {
-        const filePath = path17.join(this.dir, entry.name);
+        const filePath = path18.join(this.dir, entry.name);
         try {
-          const stat = fs15.statSync(filePath);
+          const stat = fs16.statSync(filePath);
           if (stat.mtimeMs < cutoff) {
-            fs15.rmSync(filePath, { force: true });
+            fs16.rmSync(filePath, { force: true });
           } else if (!entry.name.startsWith(".")) {
             dated.push({ filePath, mtimeMs: stat.mtimeMs });
           }
@@ -20639,7 +20768,7 @@ var LiveSignalStore = class {
         const excess = dated.length - MAX_SIGNAL_FILES;
         for (const { filePath } of dated.slice(0, excess)) {
           try {
-            fs15.rmSync(filePath, { force: true });
+            fs16.rmSync(filePath, { force: true });
           } catch {
           }
         }
@@ -20897,8 +21026,8 @@ async function probeHarnesses(config, options = {}) {
 }
 
 // mcp-server/src/model-discovery.ts
-import fs16 from "node:fs";
-import path18 from "node:path";
+import fs17 from "node:fs";
+import path19 from "node:path";
 var DISCOVERY_COMMAND_TIMEOUT_MS = 5e3;
 var DISCOVERY_STDOUT_LIMIT_CHARS = 256 * 1024;
 var DISCOVERY_STDERR_LIMIT_CHARS = 32 * 1024;
@@ -21033,38 +21162,38 @@ ${candidate.label}`;
   return false;
 }
 function displayPath(filePath, home) {
-  const resolvedFile = path18.resolve(filePath);
-  const resolvedHome = path18.resolve(home);
-  const relative = path18.relative(resolvedHome, resolvedFile);
-  if (relative && !relative.startsWith("..") && !path18.isAbsolute(relative)) {
-    return `~/${relative.split(path18.sep).join("/")}`;
+  const resolvedFile = path19.resolve(filePath);
+  const resolvedHome = path19.resolve(home);
+  const relative = path19.relative(resolvedHome, resolvedFile);
+  if (relative && !relative.startsWith("..") && !path19.isAbsolute(relative)) {
+    return `~/${relative.split(path19.sep).join("/")}`;
   }
   if (!relative) return "~";
-  return path18.basename(resolvedFile) || "config";
+  return path19.basename(resolvedFile) || "config";
 }
 function expandHomePath(raw, home) {
   const value = raw.trim();
   if (value === "~") return home;
   if (value.startsWith("~/") || value.startsWith("~\\")) {
-    return path18.join(home, value.slice(2));
+    return path19.join(home, value.slice(2));
   }
   return value;
 }
 function resolveDirectorySetting(raw, home, fallback) {
   const value = raw?.trim();
   if (!value) return fallback;
-  return path18.resolve(expandHomePath(value, home));
+  return path19.resolve(expandHomePath(value, home));
 }
 function readTextFile(filePath) {
   try {
-    if (!fs16.statSync(filePath).isFile()) {
+    if (!fs17.statSync(filePath).isFile()) {
       return { text: null, exists: false, error: null };
     }
   } catch {
     return { text: null, exists: false, error: null };
   }
   try {
-    return { text: fs16.readFileSync(filePath, "utf8"), exists: true, error: null };
+    return { text: fs17.readFileSync(filePath, "utf8"), exists: true, error: null };
   } catch (error) {
     const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "read_error";
     return { text: null, exists: true, error: code };
@@ -21178,9 +21307,9 @@ function pathLooksLikeStubShim(resolvedPath) {
 }
 function fileLooksLikeStubShim(filePath) {
   try {
-    const stat = fs16.statSync(filePath);
+    const stat = fs17.statSync(filePath);
     if (!stat.isFile() || stat.size > 512 * 1024) return false;
-    const text = fs16.readFileSync(filePath, "utf8");
+    const text = fs17.readFileSync(filePath, "utf8");
     return STUB_SHIM_CONTENT_RE.test(text);
   } catch {
     return false;
@@ -21375,9 +21504,9 @@ async function discoverPi(harness, env, home) {
   const agentDir = resolveDirectorySetting(
     env.PI_CODING_AGENT_DIR,
     home,
-    path18.join(home, ".pi", "agent")
+    path19.join(home, ".pi", "agent")
   );
-  const modelsPath = path18.join(agentDir, "models.json");
+  const modelsPath = path19.join(agentDir, "models.json");
   const modelsSource = displayPath(modelsPath, home);
   const file = readTextFile(modelsPath);
   if (file.exists && file.text !== null) {
@@ -21400,7 +21529,7 @@ async function discoverPi(harness, env, home) {
   } else if (file.error) {
     errors.push(`Failed to read ${modelsSource}: ${file.error}`);
   }
-  const settingsPath = path18.join(agentDir, "settings.json");
+  const settingsPath = path19.join(agentDir, "settings.json");
   const settingsSource = displayPath(settingsPath, home);
   const settingsFile = readTextFile(settingsPath);
   if (settingsFile.exists && settingsFile.text !== null) {
@@ -21566,9 +21695,9 @@ async function discoverCodex(harness, env, home) {
   const codexHome = resolveDirectorySetting(
     env.CODEX_HOME,
     home,
-    path18.join(home, ".codex")
+    path19.join(home, ".codex")
   );
-  const configPath = path18.join(codexHome, "config.toml");
+  const configPath = path19.join(codexHome, "config.toml");
   const configSource = displayPath(configPath, home);
   let configSummary = {
     model: null,
@@ -21585,17 +21714,17 @@ async function discoverCodex(harness, env, home) {
   const catalogPaths = [];
   const addCatalogPath = (candidate) => {
     if (!candidate) return;
-    const resolved = path18.resolve(candidate);
-    if (catalogPaths.some((existing) => path18.resolve(existing) === resolved)) return;
+    const resolved = path19.resolve(candidate);
+    if (catalogPaths.some((existing) => path19.resolve(existing) === resolved)) return;
     catalogPaths.push(resolved);
   };
   const explicitCatalogSetting = Boolean(configSummary.modelCatalogJson);
   if (explicitCatalogSetting) {
     const expanded = expandHomePath(configSummary.modelCatalogJson ?? "", home);
-    const resolved = path18.isAbsolute(expanded) ? path18.resolve(expanded) : path18.resolve(codexHome, expanded);
+    const resolved = path19.isAbsolute(expanded) ? path19.resolve(expanded) : path19.resolve(codexHome, expanded);
     let isRegularFile = false;
     try {
-      isRegularFile = fs16.statSync(resolved).isFile();
+      isRegularFile = fs17.statSync(resolved).isFile();
     } catch {
       isRegularFile = false;
     }
@@ -21607,8 +21736,8 @@ async function discoverCodex(harness, env, home) {
       );
     }
   } else {
-    addCatalogPath(path18.join(codexHome, "models_cache.json"));
-    addCatalogPath(path18.join(codexHome, "models.json"));
+    addCatalogPath(path19.join(codexHome, "models_cache.json"));
+    addCatalogPath(path19.join(codexHome, "models.json"));
   }
   const mergeCandidate = (candidate) => {
     const key = candidate.model.toLowerCase();
@@ -22150,12 +22279,12 @@ async function discoverDsh(harness, env, home) {
   const dshHome = resolveDirectorySetting(
     env.DSH_HOME,
     home,
-    path18.join(home, ".dsh")
+    path19.join(home, ".dsh")
   );
   const inheritDesktop = harness.inheritDesktopProviders === true || env.DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS === "1" || env.DSH_HEADLESS_INHERIT_DESKTOP_PROVIDERS?.toLowerCase() === "true";
   const patchFiles = [
-    ...inheritDesktop ? [path18.join(dshHome, "profiles", "desktop", "cordis.patch.yml")] : [],
-    path18.join(dshHome, "profiles", "headless", "cordis.patch.yml")
+    ...inheritDesktop ? [path19.join(dshHome, "profiles", "desktop", "cordis.patch.yml")] : [],
+    path19.join(dshHome, "profiles", "headless", "cordis.patch.yml")
   ];
   for (const patchFile of patchFiles) {
     const source = displayPath(patchFile, home);
@@ -22339,9 +22468,9 @@ async function discoverClaude(harness, env, home) {
   const claudeHome = resolveDirectorySetting(
     env.CLAUDE_CONFIG_DIR,
     home,
-    path18.join(home, ".claude")
+    path19.join(home, ".claude")
   );
-  const settingsPath = path18.join(claudeHome, "settings.json");
+  const settingsPath = path19.join(claudeHome, "settings.json");
   const settingsSource = displayPath(settingsPath, home);
   const settingsFile = readTextFile(settingsPath);
   const settingsExists = settingsFile.exists;
@@ -22423,7 +22552,7 @@ async function discoverGemini(harness, env, home) {
   const sources = [];
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
-  const settingsPath = path18.join(home, ".gemini", "settings.json");
+  const settingsPath = path19.join(home, ".gemini", "settings.json");
   const settingsSource = displayPath(settingsPath, home);
   const settingsFile = readTextFile(settingsPath);
   const settingsExists = settingsFile.exists;
@@ -22545,10 +22674,10 @@ async function discoverOpencode(harness, env, home) {
   const errors = [];
   const modelsByKey = /* @__PURE__ */ new Map();
   let authoritativeCatalog = false;
-  const configPaths = [path18.join(home, ".config", "opencode", "opencode.json")];
+  const configPaths = [path19.join(home, ".config", "opencode", "opencode.json")];
   if (process.platform === "win32" && env.APPDATA?.trim()) {
-    const appDataConfig = path18.join(env.APPDATA.trim(), "opencode", "opencode.json");
-    if (!configPaths.some((existing) => path18.resolve(existing) === path18.resolve(appDataConfig))) {
+    const appDataConfig = path19.join(env.APPDATA.trim(), "opencode", "opencode.json");
+    if (!configPaths.some((existing) => path19.resolve(existing) === path19.resolve(appDataConfig))) {
       configPaths.push(appDataConfig);
     }
   }
@@ -22843,11 +22972,11 @@ async function discoverCopilot(harness, env, home) {
   const configFile = readLocalConfigModels(
     [
       {
-        filePath: path18.join(home, ".copilot", "config.json"),
+        filePath: path19.join(home, ".copilot", "config.json"),
         parse: parseCopilotConfigJson
       },
       {
-        filePath: path18.join(home, ".copilot", "settings.json"),
+        filePath: path19.join(home, ".copilot", "settings.json"),
         parse: parseCopilotConfigJson
       }
     ],
@@ -22880,15 +23009,15 @@ async function discoverCursor(harness, env, home) {
   const configFile = readLocalConfigModels(
     [
       {
-        filePath: path18.join(home, ".cursor", "cli-config.json"),
+        filePath: path19.join(home, ".cursor", "cli-config.json"),
         parse: parseCursorConfigJson
       },
       {
-        filePath: path18.join(home, ".cursor", "config.json"),
+        filePath: path19.join(home, ".cursor", "config.json"),
         parse: parseCursorConfigJson
       },
       {
-        filePath: path18.join(home, ".cursor", "agent", "config.json"),
+        filePath: path19.join(home, ".cursor", "agent", "config.json"),
         parse: parseCursorConfigJson
       }
     ],
@@ -22921,11 +23050,11 @@ async function discoverQwen(harness, env, home) {
   const configFile = readLocalConfigModels(
     [
       {
-        filePath: path18.join(home, ".qwen", "settings.json"),
+        filePath: path19.join(home, ".qwen", "settings.json"),
         parse: parseQwenSettingsJson
       },
       {
-        filePath: path18.join(home, ".qwen", "config.json"),
+        filePath: path19.join(home, ".qwen", "config.json"),
         parse: parseQwenSettingsJson
       }
     ],
@@ -22958,11 +23087,11 @@ async function discoverKimi(harness, env, home) {
   const configFile = readLocalConfigModels(
     [
       {
-        filePath: path18.join(home, ".kimi", "config.json"),
+        filePath: path19.join(home, ".kimi", "config.json"),
         parse: parseKimiConfigJson
       },
       {
-        filePath: path18.join(home, ".kimi", "config.toml"),
+        filePath: path19.join(home, ".kimi", "config.toml"),
         parse: (text, source) => parseKimiConfigToml(text, { source })
       }
     ],
@@ -22995,11 +23124,11 @@ async function discoverDroid(harness, env, home) {
   const configFile = readLocalConfigModels(
     [
       {
-        filePath: path18.join(home, ".factory", "config.json"),
+        filePath: path19.join(home, ".factory", "config.json"),
         parse: parseDroidConfigJson
       },
       {
-        filePath: path18.join(home, ".factory", "settings.json"),
+        filePath: path19.join(home, ".factory", "settings.json"),
         parse: parseDroidConfigJson
       }
     ],
@@ -23040,19 +23169,19 @@ async function discoverAmp(harness, env, home) {
   const configFile = readLocalConfigModels(
     [
       {
-        filePath: path18.join(home, ".amp", "config.json"),
+        filePath: path19.join(home, ".amp", "config.json"),
         parse: parseAmpConfigJson
       },
       {
-        filePath: path18.join(home, ".amp", "settings.json"),
+        filePath: path19.join(home, ".amp", "settings.json"),
         parse: parseAmpConfigJson
       },
       {
-        filePath: path18.join(home, ".config", "amp", "settings.json"),
+        filePath: path19.join(home, ".config", "amp", "settings.json"),
         parse: parseAmpConfigJson
       },
       {
-        filePath: path18.join(home, ".config", "amp", "config.json"),
+        filePath: path19.join(home, ".config", "amp", "config.json"),
         parse: parseAmpConfigJson
       }
     ],
@@ -23084,17 +23213,17 @@ async function discoverGoose(harness, env, home) {
   const modelsByKey = /* @__PURE__ */ new Map();
   const specs = [
     {
-      filePath: path18.join(home, ".config", "goose", "config.yaml"),
+      filePath: path19.join(home, ".config", "goose", "config.yaml"),
       parse: (text, source) => parseGooseConfigYaml(text, { source })
     },
     {
-      filePath: path18.join(home, ".config", "goose", "config.json"),
+      filePath: path19.join(home, ".config", "goose", "config.json"),
       parse: parseGooseConfigJson
     }
   ];
   if (env.APPDATA?.trim()) {
     specs.push({
-      filePath: path18.join(
+      filePath: path19.join(
         env.APPDATA.trim(),
         "Block",
         "goose",
@@ -23421,9 +23550,9 @@ async function discoverModels(config, options = {}) {
 }
 
 // mcp-server/src/session-transcripts.ts
-import fs17 from "node:fs";
+import fs18 from "node:fs";
 import os8 from "node:os";
-import path19 from "node:path";
+import path20 from "node:path";
 import zlib from "node:zlib";
 import { StringDecoder as StringDecoder3 } from "node:string_decoder";
 import { randomUUID as randomUUID2 } from "node:crypto";
@@ -23512,21 +23641,21 @@ function normalizeLocateOptions(input) {
 function resolveHome(options) {
   const env = options.env ?? process.env;
   const candidate = options.home || env.HOME || env.USERPROFILE || os8.homedir();
-  return path19.resolve(candidate);
+  return path20.resolve(candidate);
 }
 function expandHomeDir(value, home) {
   if (value === "~") return home;
   if (value.startsWith("~/") || value.startsWith("~\\")) {
-    return path19.join(home, value.slice(2));
+    return path20.join(home, value.slice(2));
   }
   return value;
 }
 function cwdValues(options) {
   const raw = options.cwd || options.workdir;
-  return raw && raw.trim() ? [path19.resolve(raw), raw] : [];
+  return raw && raw.trim() ? [path20.resolve(raw), raw] : [];
 }
 function encodedCwdVariants(cwd) {
-  const norm = path19.resolve(cwd);
+  const norm = path20.resolve(cwd);
   const slash = norm.replace(/\\/g, "/");
   const dash = slash.replace(/[^A-Za-z0-9]/g, "-");
   const compact = slash.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "");
@@ -23540,7 +23669,7 @@ function encodedCwdVariants(cwd) {
 }
 function safeStat(target) {
   try {
-    return fs17.statSync(target);
+    return fs18.statSync(target);
   } catch {
     return null;
   }
@@ -23555,20 +23684,20 @@ function isExistingDir(target) {
 }
 function safeReaddir(dir) {
   try {
-    return fs17.readdirSync(dir, { withFileTypes: true });
+    return fs18.readdirSync(dir, { withFileTypes: true });
   } catch {
     return [];
   }
 }
 function listImmediateSubdirs(dir) {
-  return safeReaddir(dir).filter((entry) => entry.isDirectory()).map((entry) => path19.join(dir, entry.name));
+  return safeReaddir(dir).filter((entry) => entry.isDirectory()).map((entry) => path20.join(dir, entry.name));
 }
 function orderedCwdDirs(root, options) {
   const all = listImmediateSubdirs(root);
   const preferred = [];
   for (const cwd of cwdValues(options)) {
     for (const encoded of encodedCwdVariants(cwd)) {
-      const candidate = path19.join(root, encoded);
+      const candidate = path20.join(root, encoded);
       if (isExistingDir(candidate) && !preferred.includes(candidate)) {
         preferred.push(candidate);
       }
@@ -23584,7 +23713,7 @@ function collectFiles(root, maxDepth, predicate, limit = MAX_SCAN_ENTRIES) {
     const current = queue.shift();
     visited += 1;
     for (const entry of safeReaddir(current.dir)) {
-      const full = path19.join(current.dir, entry.name);
+      const full = path20.join(current.dir, entry.name);
       if (entry.isDirectory()) {
         if (current.depth < maxDepth) {
           queue.push({ dir: full, depth: current.depth + 1 });
@@ -23615,18 +23744,18 @@ function makeLocation(backend, sessionId, filePath, format, extra = {}) {
 function opencodeDataDirs(env, home) {
   const dirs = [];
   if (env.OPENCODE_DATA_DIR) dirs.push(expandHomeDir(env.OPENCODE_DATA_DIR, home));
-  if (env.XDG_DATA_HOME) dirs.push(path19.join(expandHomeDir(env.XDG_DATA_HOME, home), "opencode"));
-  dirs.push(path19.join(home, ".local", "share", "opencode"));
-  if (env.LOCALAPPDATA) dirs.push(path19.join(env.LOCALAPPDATA, "opencode"));
+  if (env.XDG_DATA_HOME) dirs.push(path20.join(expandHomeDir(env.XDG_DATA_HOME, home), "opencode"));
+  dirs.push(path20.join(home, ".local", "share", "opencode"));
+  if (env.LOCALAPPDATA) dirs.push(path20.join(env.LOCALAPPDATA, "opencode"));
   return [...new Set(dirs)];
 }
 function gooseDataDirs(env, home) {
   const dirs = [];
   if (env.GOOSE_DATA_DIR) dirs.push(expandHomeDir(env.GOOSE_DATA_DIR, home));
-  if (env.XDG_DATA_HOME) dirs.push(path19.join(expandHomeDir(env.XDG_DATA_HOME, home), "goose"));
-  dirs.push(path19.join(home, ".local", "share", "goose"));
-  if (env.APPDATA) dirs.push(path19.join(env.APPDATA, "Block", "goose", "data"));
-  dirs.push(path19.join(home, "Library", "Application Support", "Block", "goose", "data"));
+  if (env.XDG_DATA_HOME) dirs.push(path20.join(expandHomeDir(env.XDG_DATA_HOME, home), "goose"));
+  dirs.push(path20.join(home, ".local", "share", "goose"));
+  if (env.APPDATA) dirs.push(path20.join(env.APPDATA, "Block", "goose", "data"));
+  dirs.push(path20.join(home, "Library", "Application Support", "Block", "goose", "data"));
   return [...new Set(dirs)];
 }
 function locateCliTranscript(backend, sessionId, inputOptions) {
@@ -23638,26 +23767,26 @@ function locateCliTranscript(backend, sessionId, inputOptions) {
   if (!caps.read) return null;
   switch (backend) {
     case "claude": {
-      const base = env.CLAUDE_CONFIG_DIR ? expandHomeDir(env.CLAUDE_CONFIG_DIR, home) : path19.join(home, ".claude");
-      const projectsRoot = path19.join(base, "projects");
+      const base = env.CLAUDE_CONFIG_DIR ? expandHomeDir(env.CLAUDE_CONFIG_DIR, home) : path20.join(home, ".claude");
+      const projectsRoot = path20.join(base, "projects");
       const candidates = [];
       for (const cwd of cwdValues(options)) {
         for (const encoded of encodedCwdVariants(cwd)) {
-          candidates.push(path19.join(projectsRoot, encoded, `${sessionId}.jsonl`));
+          candidates.push(path20.join(projectsRoot, encoded, `${sessionId}.jsonl`));
         }
       }
       for (const candidate of candidates) {
         if (isExistingFile(candidate)) return makeLocation(backend, sessionId, candidate, "jsonl");
       }
       for (const dir of listImmediateSubdirs(projectsRoot)) {
-        const candidate = path19.join(dir, `${sessionId}.jsonl`);
+        const candidate = path20.join(dir, `${sessionId}.jsonl`);
         if (isExistingFile(candidate)) return makeLocation(backend, sessionId, candidate, "jsonl");
       }
       return null;
     }
     case "codex": {
-      const base = env.CODEX_HOME ? expandHomeDir(env.CODEX_HOME, home) : path19.join(home, ".codex");
-      const sessionsRoot = path19.join(base, "sessions");
+      const base = env.CODEX_HOME ? expandHomeDir(env.CODEX_HOME, home) : path20.join(home, ".codex");
+      const sessionsRoot = path20.join(base, "sessions");
       const files = collectFiles(
         sessionsRoot,
         4,
@@ -23667,25 +23796,25 @@ function locateCliTranscript(backend, sessionId, inputOptions) {
       return best ? makeLocation(backend, sessionId, best, "jsonl", { compressed: isZstdFile(best) }) : null;
     }
     case "pi": {
-      const base = env.PI_CODING_AGENT_DIR ? expandHomeDir(env.PI_CODING_AGENT_DIR, home) : path19.join(home, ".pi", "agent");
-      const sessionsRoot = path19.join(base, "sessions");
+      const base = env.PI_CODING_AGENT_DIR ? expandHomeDir(env.PI_CODING_AGENT_DIR, home) : path20.join(home, ".pi", "agent");
+      const sessionsRoot = path20.join(base, "sessions");
       const matchesName = (name) => name === `${sessionId}.jsonl` || name.endsWith(`_${sessionId}.jsonl`);
       for (const dir of orderedCwdDirs(sessionsRoot, options)) {
-        const matches = safeReaddir(dir).filter((entry) => (entry.isFile() || entry.isSymbolicLink()) && matchesName(entry.name)).map((entry) => path19.join(dir, entry.name)).filter(isExistingFile);
+        const matches = safeReaddir(dir).filter((entry) => (entry.isFile() || entry.isSymbolicLink()) && matchesName(entry.name)).map((entry) => path20.join(dir, entry.name)).filter(isExistingFile);
         const best = sortNewestFirst(matches)[0];
         if (best) return makeLocation(backend, sessionId, best, "jsonl");
       }
       return null;
     }
     case "dsh": {
-      const base = env.DSH_HOME ? expandHomeDir(env.DSH_HOME, home) : path19.join(home, ".dsh");
+      const base = env.DSH_HOME ? expandHomeDir(env.DSH_HOME, home) : path20.join(home, ".dsh");
       const bareSid = sessionId.startsWith("session-") ? sessionId.slice("session-".length) : sessionId;
       if (!isValidTranscriptSessionId(bareSid)) return null;
-      const sessionsRoot = path19.join(base, "sessions");
+      const sessionsRoot = path20.join(base, "sessions");
       const groupDirs = [sessionsRoot, ...orderedCwdDirs(sessionsRoot, options)];
       const candidates = [];
       const considerFile = (file) => {
-        const name = path19.basename(file);
+        const name = path20.basename(file);
         if (!/\.jsonl(?:\.zstd|\.zst)?$/.test(name)) return;
         if (!isExistingFile(file)) return;
         const versionMatch = /^session\.v(\d+)\.jsonl/.exec(name);
@@ -23698,18 +23827,18 @@ function locateCliTranscript(backend, sessionId, inputOptions) {
       for (const groupDir of groupDirs) {
         if (!isExistingDir(groupDir)) continue;
         const folders = [
-          path19.join(groupDir, `session-${bareSid}`),
-          path19.join(groupDir, bareSid),
-          path19.join(groupDir, sessionId)
+          path20.join(groupDir, `session-${bareSid}`),
+          path20.join(groupDir, bareSid),
+          path20.join(groupDir, sessionId)
         ];
         for (const folder of [...new Set(folders)]) {
           if (!isExistingDir(folder)) continue;
           for (const entry of safeReaddir(folder)) {
-            considerFile(path19.join(folder, entry.name));
+            considerFile(path20.join(folder, entry.name));
           }
         }
         for (const entry of safeReaddir(groupDir)) {
-          if (entry.name.includes(bareSid)) considerFile(path19.join(groupDir, entry.name));
+          if (entry.name.includes(bareSid)) considerFile(path20.join(groupDir, entry.name));
         }
       }
       candidates.sort((a, b) => b.version - a.version || b.mtime - a.mtime || b.file.localeCompare(a.file));
@@ -23717,18 +23846,18 @@ function locateCliTranscript(backend, sessionId, inputOptions) {
       return best ? makeLocation(backend, sessionId, best, "jsonl", { compressed: isZstdFile(best) }) : null;
     }
     case "copilot": {
-      const base = env.COPILOT_HOME ? expandHomeDir(env.COPILOT_HOME, home) : path19.join(home, ".copilot");
-      const primary = path19.join(base, "session-state", sessionId, "events.jsonl");
+      const base = env.COPILOT_HOME ? expandHomeDir(env.COPILOT_HOME, home) : path20.join(home, ".copilot");
+      const primary = path20.join(base, "session-state", sessionId, "events.jsonl");
       if (isExistingFile(primary)) return makeLocation(backend, sessionId, primary, "jsonl");
-      const fallback = path19.join(base, "chats", `${sessionId}.jsonl`);
+      const fallback = path20.join(base, "chats", `${sessionId}.jsonl`);
       if (isExistingFile(fallback)) return makeLocation(backend, sessionId, fallback, "jsonl");
       return null;
     }
     case "gemini":
     case "qwen": {
-      const base = backend === "gemini" ? env.GEMINI_CLI_HOME ? expandHomeDir(env.GEMINI_CLI_HOME, home) : path19.join(home, ".gemini") : env.QWEN_HOME ? expandHomeDir(env.QWEN_HOME, home) : path19.join(home, ".qwen");
+      const base = backend === "gemini" ? env.GEMINI_CLI_HOME ? expandHomeDir(env.GEMINI_CLI_HOME, home) : path20.join(home, ".gemini") : env.QWEN_HOME ? expandHomeDir(env.QWEN_HOME, home) : path20.join(home, ".qwen");
       const matches = [];
-      for (const root of [path19.join(base, "tmp"), path19.join(base, "projects")]) {
+      for (const root of [path20.join(base, "tmp"), path20.join(base, "projects")]) {
         for (const file of collectFiles(
           root,
           4,
@@ -23736,7 +23865,7 @@ function locateCliTranscript(backend, sessionId, inputOptions) {
             if (!name.includes(sessionId)) return false;
             if (!name.endsWith(".jsonl") && !name.endsWith(".json")) return false;
             if (backend === "qwen" && root.endsWith("projects") && !(name.startsWith(`${sessionId}.`) || name.includes(sessionId))) return false;
-            return path19.basename(path19.dirname(filePath)) === "chats" || root.endsWith("projects");
+            return path20.basename(path20.dirname(filePath)) === "chats" || root.endsWith("projects");
           }
         )) {
           matches.push(file);
@@ -23751,22 +23880,22 @@ function locateCliTranscript(backend, sessionId, inputOptions) {
       for (const value of [env.KIMI_CODE_HOME, env.KIMI_HOME]) {
         if (value) bases.push(expandHomeDir(value, home));
       }
-      bases.push(path19.join(home, ".kimi-code"), path19.join(home, ".kimi"));
+      bases.push(path20.join(home, ".kimi-code"), path20.join(home, ".kimi"));
       const suffixes = [
-        path19.join("agents", "main", "wire.jsonl"),
+        path20.join("agents", "main", "wire.jsonl"),
         "wire.jsonl",
         "context.jsonl"
       ];
       for (const base of [...new Set(bases)]) {
-        const sessionsRoot = path19.join(base, "sessions");
+        const sessionsRoot = path20.join(base, "sessions");
         const sessionDirs = [];
         for (const groupDir of listImmediateSubdirs(sessionsRoot)) {
-          sessionDirs.push(path19.join(groupDir, sessionId));
+          sessionDirs.push(path20.join(groupDir, sessionId));
         }
-        sessionDirs.push(path19.join(sessionsRoot, sessionId));
+        sessionDirs.push(path20.join(sessionsRoot, sessionId));
         for (const sessionDir of sessionDirs) {
           for (const suffix of suffixes) {
-            const candidate = path19.join(sessionDir, suffix);
+            const candidate = path20.join(sessionDir, suffix);
             if (isExistingFile(candidate)) return makeLocation(backend, sessionId, candidate, "jsonl");
           }
         }
@@ -23774,11 +23903,11 @@ function locateCliTranscript(backend, sessionId, inputOptions) {
       return null;
     }
     case "droid": {
-      const base = env.FACTORY_HOME ? expandHomeDir(env.FACTORY_HOME, home) : path19.join(home, ".factory");
-      const candidates = [path19.join(base, "sessions", `${sessionId}.jsonl`)];
-      for (const root of [path19.join(base, "sessions"), path19.join(base, "projects")]) {
+      const base = env.FACTORY_HOME ? expandHomeDir(env.FACTORY_HOME, home) : path20.join(home, ".factory");
+      const candidates = [path20.join(base, "sessions", `${sessionId}.jsonl`)];
+      for (const root of [path20.join(base, "sessions"), path20.join(base, "projects")]) {
         for (const dir of listImmediateSubdirs(root)) {
-          candidates.push(path19.join(dir, `${sessionId}.jsonl`));
+          candidates.push(path20.join(dir, `${sessionId}.jsonl`));
         }
       }
       for (const candidate of candidates) {
@@ -23787,14 +23916,14 @@ function locateCliTranscript(backend, sessionId, inputOptions) {
       return null;
     }
     case "cursor": {
-      const base = env.CURSOR_HOME ? expandHomeDir(env.CURSOR_HOME, home) : path19.join(home, ".cursor");
-      for (const projectDir of listImmediateSubdirs(path19.join(base, "projects"))) {
-        const transcriptsDir = path19.join(projectDir, "agent-transcripts");
-        const flat = path19.join(transcriptsDir, `${sessionId}.jsonl`);
+      const base = env.CURSOR_HOME ? expandHomeDir(env.CURSOR_HOME, home) : path20.join(home, ".cursor");
+      for (const projectDir of listImmediateSubdirs(path20.join(base, "projects"))) {
+        const transcriptsDir = path20.join(projectDir, "agent-transcripts");
+        const flat = path20.join(transcriptsDir, `${sessionId}.jsonl`);
         if (isExistingFile(flat)) return makeLocation(backend, sessionId, flat, "jsonl");
-        const nestedDir = path19.join(transcriptsDir, sessionId);
+        const nestedDir = path20.join(transcriptsDir, sessionId);
         if (isExistingDir(nestedDir)) {
-          const nested = safeReaddir(nestedDir).filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl") && entry.name !== "subagents").map((entry) => path19.join(nestedDir, entry.name)).filter((file) => !file.split(path19.sep).includes("subagents"));
+          const nested = safeReaddir(nestedDir).filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl") && entry.name !== "subagents").map((entry) => path20.join(nestedDir, entry.name)).filter((file) => !file.split(path20.sep).includes("subagents"));
           const best = sortNewestFirst(nested)[0];
           if (best) return makeLocation(backend, sessionId, best, "jsonl");
         }
@@ -23803,14 +23932,14 @@ function locateCliTranscript(backend, sessionId, inputOptions) {
     }
     case "opencode": {
       for (const dataDir of opencodeDataDirs(env, home)) {
-        const legacyDir = path19.join(dataDir, "storage", "message", sessionId);
+        const legacyDir = path20.join(dataDir, "storage", "message", sessionId);
         if (isExistingDir(legacyDir) && safeReaddir(legacyDir).some((entry) => entry.isFile() && entry.name.endsWith(".json"))) {
           return makeLocation(backend, sessionId, legacyDir, "opencode-dir", {
             dataDir,
             capabilities: { read: true, rewind: true, fork: true, delete: true }
           });
         }
-        const dbPath = path19.join(dataDir, "opencode.db");
+        const dbPath = path20.join(dataDir, "opencode.db");
         if (isExistingFile(dbPath) && sqliteTranscriptDbUsable(dbPath, "opencode")) {
           return makeLocation(backend, sessionId, dbPath, "sqlite", {
             dataDir,
@@ -23822,14 +23951,14 @@ function locateCliTranscript(backend, sessionId, inputOptions) {
     }
     case "goose": {
       for (const dataDir of gooseDataDirs(env, home)) {
-        const legacy = path19.join(dataDir, "sessions", `${sessionId}.jsonl`);
+        const legacy = path20.join(dataDir, "sessions", `${sessionId}.jsonl`);
         if (isExistingFile(legacy)) {
           return makeLocation(backend, sessionId, legacy, "jsonl", {
             dataDir,
             capabilities: { read: true, rewind: true, fork: true, delete: true }
           });
         }
-        const dbPath = path19.join(dataDir, "sessions", "sessions.db");
+        const dbPath = path20.join(dataDir, "sessions", "sessions.db");
         if (isExistingFile(dbPath) && sqliteTranscriptDbUsable(dbPath, "goose")) {
           return makeLocation(backend, sessionId, dbPath, "sqlite", {
             dataDir,
@@ -23848,24 +23977,24 @@ function atomicWriteData(targetPath, data) {
     atomicWriteFileSync(targetPath, data);
     return;
   }
-  const dir = path19.dirname(targetPath);
-  fs17.mkdirSync(dir, { recursive: true, mode: 448 });
+  const dir = path20.dirname(targetPath);
+  fs18.mkdirSync(dir, { recursive: true, mode: 448 });
   try {
-    fs17.chmodSync(dir, 448);
+    fs18.chmodSync(dir, 448);
   } catch {
   }
   const tmpPath = `${targetPath}.${process.pid}.${randomUUID2()}.tmp`;
   try {
-    fs17.writeFileSync(tmpPath, data, { mode: 384, flag: "wx" });
+    fs18.writeFileSync(tmpPath, data, { mode: 384, flag: "wx" });
     try {
-      fs17.chmodSync(tmpPath, 384);
+      fs18.chmodSync(tmpPath, 384);
     } catch {
     }
     let renamed = false;
     let lastError;
     for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
-        fs17.renameSync(tmpPath, targetPath);
+        fs18.renameSync(tmpPath, targetPath);
         renamed = true;
         break;
       } catch (error) {
@@ -23883,7 +24012,7 @@ function atomicWriteData(targetPath, data) {
     if (!renamed) throw lastError instanceof Error ? lastError : new Error("Atomic rename failed.");
   } finally {
     try {
-      fs17.rmSync(tmpPath, { force: true });
+      fs18.rmSync(tmpPath, { force: true });
     } catch {
     }
   }
@@ -23913,20 +24042,20 @@ function decodeFileBuffer(filePath, raw, maxBytes) {
   return { text: slice.toString("utf8"), truncated };
 }
 function readBoundedBuffer(filePath, maxBytes) {
-  const stat = fs17.statSync(filePath);
+  const stat = fs18.statSync(filePath);
   const length = Math.min(stat.size, maxBytes);
-  const fd = fs17.openSync(filePath, "r");
+  const fd = fs18.openSync(filePath, "r");
   try {
     const buffer = Buffer.alloc(length);
     let offset = 0;
     while (offset < length) {
-      const read = fs17.readSync(fd, buffer, offset, length - offset, offset);
+      const read = fs18.readSync(fd, buffer, offset, length - offset, offset);
       if (read === 0) break;
       offset += read;
     }
     return offset === length ? buffer : buffer.subarray(0, offset);
   } finally {
-    fs17.closeSync(fd);
+    fs18.closeSync(fd);
   }
 }
 var transcriptCache = /* @__PURE__ */ new Map();
@@ -23936,7 +24065,7 @@ function invalidateTranscriptCache(filePath) {
     return;
   }
   for (const key of transcriptCache.keys()) {
-    if (key.startsWith(`${filePath}\0`) || key.startsWith(`${filePath}${path19.sep}`)) {
+    if (key.startsWith(`${filePath}\0`) || key.startsWith(`${filePath}${path20.sep}`)) {
       transcriptCache.delete(key);
     }
   }
@@ -24625,10 +24754,10 @@ function dispatchRecord(backend, obj, rawLine, ts, out, codexState) {
   }
 }
 function readOpenCodeDir(location, out) {
-  const entries = safeReaddir(location.path).filter((entry) => entry.isFile() && entry.name.endsWith(".json")).map((entry) => path19.join(location.path, entry.name)).filter(isExistingFile);
+  const entries = safeReaddir(location.path).filter((entry) => entry.isFile() && entry.name.endsWith(".json")).map((entry) => path20.join(location.path, entry.name)).filter(isExistingFile);
   const loaded = entries.map((file) => {
     try {
-      const parsed = asRecord9(JSON.parse(fs17.readFileSync(file, "utf8")));
+      const parsed = asRecord9(JSON.parse(fs18.readFileSync(file, "utf8")));
       return parsed ? { file, obj: rowPayload(parsed), mtime: safeStat(file)?.mtimeMs ?? 0 } : null;
     } catch {
       return null;
@@ -24644,12 +24773,12 @@ function readOpenCodeDir(location, out) {
   loaded.forEach(({ obj }, index) => {
     const id = firstString10(obj.id, obj.messageID);
     if (dataDir && id) {
-      const partDir = path19.join(dataDir, "storage", "part", id);
-      const parts = safeReaddir(partDir).filter((e) => e.isFile() && e.name.endsWith(".json")).map((e) => path19.join(partDir, e.name)).sort();
+      const partDir = path20.join(dataDir, "storage", "part", id);
+      const parts = safeReaddir(partDir).filter((e) => e.isFile() && e.name.endsWith(".json")).map((e) => path20.join(partDir, e.name)).sort();
       const partObjs = [];
       for (const partFile of parts) {
         try {
-          const parsed = asRecord9(JSON.parse(fs17.readFileSync(partFile, "utf8")));
+          const parsed = asRecord9(JSON.parse(fs18.readFileSync(partFile, "utf8")));
           if (parsed) partObjs.push(rowPayload(parsed));
         } catch {
         }
@@ -24669,7 +24798,7 @@ function readOpenCodeDir(location, out) {
 }
 function parseLocationPayload(location, maxBytes) {
   if (location.format === "sqlite") {
-    const stat2 = fs17.statSync(location.path);
+    const stat2 = fs18.statSync(location.path);
     const out2 = new EventCollector(stat2.mtimeMs);
     const count = readSqliteEvents(location, out2);
     return {
@@ -24683,7 +24812,7 @@ function parseLocationPayload(location, maxBytes) {
     const out2 = new EventCollector(safeStat(location.path)?.mtimeMs ?? Date.now());
     const { count, messages } = readOpenCodeDir(location, out2);
     const files = safeReaddir(location.path).filter((e) => e.isFile() && e.name.endsWith(".json")).map((e) => {
-      const s = safeStat(path19.join(location.path, e.name));
+      const s = safeStat(path20.join(location.path, e.name));
       return `${e.name}:${s?.mtimeMs ?? 0}:${s?.size ?? 0}`;
     }).sort().join("|");
     const stat2 = safeStat(location.path);
@@ -24697,7 +24826,7 @@ function parseLocationPayload(location, maxBytes) {
   if (isPlainJsonlLocation(location)) {
     return parsePlainJsonlStream(location, maxBytes);
   }
-  const stat = fs17.statSync(location.path);
+  const stat = fs18.statSync(location.path);
   const raw = readBoundedBuffer(location.path, maxBytes);
   const { text, truncated } = decodeFileBuffer(location.path, raw, maxBytes);
   const version = `${stat.mtimeMs}:${stat.size}`;
@@ -24746,7 +24875,7 @@ function splitPhysicalLines(text) {
 }
 var JSONL_STREAM_CHUNK_BYTES = 64 * 1024;
 function forEachJsonlLineSync(filePath, onLine, maxBytes = Number.POSITIVE_INFINITY) {
-  const fd = fs17.openSync(filePath, "r");
+  const fd = fs18.openSync(filePath, "r");
   try {
     const buffer = Buffer.allocUnsafe(JSONL_STREAM_CHUNK_BYTES);
     const decoder = new StringDecoder3("utf8");
@@ -24757,7 +24886,7 @@ function forEachJsonlLineSync(filePath, onLine, maxBytes = Number.POSITIVE_INFIN
     let reachedEof = false;
     while (fileOffset < byteLimit) {
       const readLength = Math.min(buffer.length, byteLimit - fileOffset);
-      const bytesRead = fs17.readSync(fd, buffer, 0, readLength, fileOffset);
+      const bytesRead = fs18.readSync(fd, buffer, 0, readLength, fileOffset);
       if (bytesRead === 0) {
         reachedEof = true;
         break;
@@ -24784,14 +24913,14 @@ function forEachJsonlLineSync(filePath, onLine, maxBytes = Number.POSITIVE_INFIN
     }
     return lineNumber;
   } finally {
-    fs17.closeSync(fd);
+    fs18.closeSync(fd);
   }
 }
 function isPlainJsonlLocation(location) {
   return location.format === "jsonl" && !location.compressed && !isZstdFile(location.path);
 }
 function parsePlainJsonlStream(location, maxBytes) {
-  const stat = fs17.statSync(location.path);
+  const stat = fs18.statSync(location.path);
   const version = `${stat.mtimeMs}:${stat.size}`;
   const signature = `${location.path}\0${stat.mtimeMs}\0${stat.size}`;
   const out = new EventCollector(stat.mtimeMs);
@@ -25012,25 +25141,25 @@ function resolveKeepCount(read, rawLinesLength, modeInput, toLine, toSeq, dropTu
   return { keep, mode };
 }
 function createBackup(fileOrDir, backend, sessionId, backupDir) {
-  const safeDir = backupDir || path19.join(path19.dirname(fileOrDir), ".transcript-backups");
-  fs17.mkdirSync(safeDir, { recursive: true, mode: 448 });
+  const safeDir = backupDir || path20.join(path20.dirname(fileOrDir), ".transcript-backups");
+  fs18.mkdirSync(safeDir, { recursive: true, mode: 448 });
   try {
-    fs17.chmodSync(safeDir, 448);
+    fs18.chmodSync(safeDir, 448);
   } catch {
   }
   let stamp = Date.now();
-  let backupPath = path19.join(safeDir, `${backend}-${sessionId}-${stamp}.bak`);
-  while (fs17.existsSync(backupPath)) {
+  let backupPath = path20.join(safeDir, `${backend}-${sessionId}-${stamp}.bak`);
+  while (fs18.existsSync(backupPath)) {
     stamp += 1;
-    backupPath = path19.join(safeDir, `${backend}-${sessionId}-${stamp}.bak`);
+    backupPath = path20.join(safeDir, `${backend}-${sessionId}-${stamp}.bak`);
   }
   const stat = safeStat(fileOrDir);
   if (stat?.isDirectory()) {
-    fs17.cpSync(fileOrDir, backupPath, { recursive: true });
+    fs18.cpSync(fileOrDir, backupPath, { recursive: true });
   } else {
-    fs17.copyFileSync(fileOrDir, backupPath);
+    fs18.copyFileSync(fileOrDir, backupPath);
     try {
-      fs17.chmodSync(backupPath, 384);
+      fs18.chmodSync(backupPath, 384);
     } catch {
     }
   }
@@ -25122,7 +25251,7 @@ function rewindCliSession(backendOrOptions, sessionIdInput, optionsInput = {}) {
     if (linesAfter < 1) throw new Error("Refusing rewind that would remove the session header.");
     const backupPath2 = createBackup(location.path, backend, sessionId, backupDir);
     for (const file of files.slice(linesAfter)) {
-      fs17.rmSync(file, { force: true });
+      fs18.rmSync(file, { force: true });
     }
     invalidateTranscriptCache(location.path);
     const afterRead2 = readCliTranscript(location, options);
@@ -25246,48 +25375,48 @@ function dshBareSid(sessionId) {
 function computeForkTargetPath(location, bareUuid, nativeNewId) {
   const { backend, path: sourcePath, format } = location;
   const ext = isZstdFile(sourcePath) ? sourcePath.endsWith(".zstd") ? ".jsonl.zstd" : ".jsonl.zst" : ".jsonl";
-  const dir = path19.dirname(sourcePath);
+  const dir = path20.dirname(sourcePath);
   const stamp = isoStampForFilename();
   switch (backend) {
     case "claude":
-      return path19.join(dir, `${nativeNewId}.jsonl`);
+      return path20.join(dir, `${nativeNewId}.jsonl`);
     case "codex":
-      return path19.join(dir, `rollout-${stamp}-${bareUuid}.jsonl${ext.endsWith(".zst") ? ".zst" : ""}`);
+      return path20.join(dir, `rollout-${stamp}-${bareUuid}.jsonl${ext.endsWith(".zst") ? ".zst" : ""}`);
     case "pi":
-      return path19.join(dir, `${stamp}_${bareUuid}.jsonl`);
+      return path20.join(dir, `${stamp}_${bareUuid}.jsonl`);
     case "dsh": {
-      const parentName = path19.basename(dir);
-      const containerParent = parentName === `session-${dshBareSid(location.sessionId)}` || parentName.startsWith("session-") ? path19.dirname(dir) : dir;
-      return path19.join(containerParent, `session-${bareUuid}`, `session.v4${ext}`);
+      const parentName = path20.basename(dir);
+      const containerParent = parentName === `session-${dshBareSid(location.sessionId)}` || parentName.startsWith("session-") ? path20.dirname(dir) : dir;
+      return path20.join(containerParent, `session-${bareUuid}`, `session.v4${ext}`);
     }
     case "copilot": {
-      if (path19.basename(sourcePath) === "events.jsonl" && path19.basename(path19.dirname(dir)) === "session-state") {
-        return path19.join(path19.dirname(dir), nativeNewId, "events.jsonl");
+      if (path20.basename(sourcePath) === "events.jsonl" && path20.basename(path20.dirname(dir)) === "session-state") {
+        return path20.join(path20.dirname(dir), nativeNewId, "events.jsonl");
       }
-      return path19.join(dir, "session-state", nativeNewId, "events.jsonl");
+      return path20.join(dir, "session-state", nativeNewId, "events.jsonl");
     }
     case "gemini":
     case "qwen": {
       const suffix = format === "json" || sourcePath.endsWith(".json") && !sourcePath.endsWith(".jsonl") ? ".json" : ".jsonl";
-      return path19.join(dir, `session-${stamp}-${bareUuid}${suffix}`);
+      return path20.join(dir, `session-${stamp}-${bareUuid}${suffix}`);
     }
     case "opencode":
-      return path19.join(path19.dirname(sourcePath), nativeNewId);
+      return path20.join(path20.dirname(sourcePath), nativeNewId);
     case "kimi": {
       const norm = sourcePath.replace(/\\/g, "/");
       const marker = "/agents/main/wire.jsonl";
       let sessionDir;
       if (norm.endsWith(marker)) {
-        sessionDir = path19.dirname(path19.dirname(path19.dirname(sourcePath)));
+        sessionDir = path20.dirname(path20.dirname(path20.dirname(sourcePath)));
       } else {
         sessionDir = dir;
       }
-      const groupDir = path19.dirname(sessionDir);
-      const relFile = path19.relative(sessionDir, sourcePath);
-      return path19.join(groupDir, bareUuid, relFile);
+      const groupDir = path20.dirname(sessionDir);
+      const relFile = path20.relative(sessionDir, sourcePath);
+      return path20.join(groupDir, bareUuid, relFile);
     }
     default:
-      return path19.join(dir, `${bareUuid}.jsonl`);
+      return path20.join(dir, `${bareUuid}.jsonl`);
   }
 }
 function forkCliSession(backendOrOptions, sessionIdInput, optionsInput = {}) {
@@ -25343,14 +25472,14 @@ function forkCliSession(backendOrOptions, sessionIdInput, optionsInput = {}) {
   const targetPath = computeForkTargetPath(location, bareUuid, nativeNewId);
   if (isExistingFile(targetPath)) throw new Error(`Fork target unexpectedly already exists: ${targetPath}`);
   if (location.format === "opencode-dir") {
-    fs17.mkdirSync(targetPath, { recursive: false, mode: 448 });
+    fs18.mkdirSync(targetPath, { recursive: false, mode: 448 });
     const { files } = readOpenCodeDir(location, new EventCollector(Date.now()));
     const selected = keepLines === null ? files : files.slice(0, keepLines);
     selected.forEach((file, idx) => {
-      const rawObj = asRecord9(JSON.parse(fs17.readFileSync(file, "utf8"))) ?? {};
+      const rawObj = asRecord9(JSON.parse(fs18.readFileSync(file, "utf8"))) ?? {};
       const next = replaceTopLevelIds(rawObj, sessionId, nativeNewId, ["sessionID", "session_id", "sessionId"]);
       if (next.id !== void 0) next.id = `fork_${randomUUID2().replace(/-/g, "").slice(0, 20)}_${idx}`;
-      atomicWriteData(path19.join(targetPath, path19.basename(file)), `${JSON.stringify(next, null, 2)}
+      atomicWriteData(path20.join(targetPath, path20.basename(file)), `${JSON.stringify(next, null, 2)}
 `);
     });
     invalidateTranscriptCache(targetPath);
@@ -25389,11 +25518,11 @@ function forkCliSession(backendOrOptions, sessionIdInput, optionsInput = {}) {
     atomicWriteData(targetPath, encodeFileContent(targetPath, rewritten));
   }
   if (backend === "copilot") {
-    const sourceWorkspace = path19.join(path19.dirname(location.path), "workspace.yaml");
+    const sourceWorkspace = path20.join(path20.dirname(location.path), "workspace.yaml");
     if (isExistingFile(sourceWorkspace)) {
-      let yaml = fs17.readFileSync(sourceWorkspace, "utf8");
+      let yaml = fs18.readFileSync(sourceWorkspace, "utf8");
       yaml = yaml.replace(/^(\s*id\s*:\s*).*$/m, `$1${nativeNewId}`);
-      atomicWriteData(path19.join(path19.dirname(targetPath), "workspace.yaml"), yaml);
+      atomicWriteData(path20.join(path20.dirname(targetPath), "workspace.yaml"), yaml);
     }
   }
   const newFormat = targetPath.endsWith(".json") && !targetPath.endsWith(".jsonl") ? "json" : "jsonl";
@@ -25415,12 +25544,12 @@ function forkCliSession(backendOrOptions, sessionIdInput, optionsInput = {}) {
 }
 function removeFileIfPresent(targetPath, out) {
   try {
-    const lst = fs17.lstatSync(targetPath);
+    const lst = fs18.lstatSync(targetPath);
     if (lst.isDirectory() && !lst.isSymbolicLink()) return;
   } catch {
     return;
   }
-  fs17.rmSync(targetPath, { force: true });
+  fs18.rmSync(targetPath, { force: true });
   if (!out.includes(targetPath)) out.push(targetPath);
 }
 var SHARED_INFRA_DIR_NAMES = /* @__PURE__ */ new Set([
@@ -25441,16 +25570,16 @@ var SHARED_INFRA_DIR_NAMES = /* @__PURE__ */ new Set([
   "storage"
 ]);
 function removeSessionDirGuarded(dirPath, allowedBasenames, out) {
-  const resolved = path19.resolve(dirPath);
-  const base = path19.basename(resolved);
+  const resolved = path20.resolve(dirPath);
+  const base = path20.basename(resolved);
   if (base.startsWith(".") || SHARED_INFRA_DIR_NAMES.has(base)) return false;
   if (!allowedBasenames.includes(base)) return false;
-  const parent = path19.dirname(resolved);
+  const parent = path20.dirname(resolved);
   if (!parent || parent === resolved) return false;
   try {
-    const lst = fs17.lstatSync(resolved);
+    const lst = fs18.lstatSync(resolved);
     if (lst.isSymbolicLink()) {
-      fs17.unlinkSync(resolved);
+      fs18.unlinkSync(resolved);
       if (!out.includes(resolved)) out.push(resolved);
       return true;
     }
@@ -25458,7 +25587,7 @@ function removeSessionDirGuarded(dirPath, allowedBasenames, out) {
   } catch {
     return false;
   }
-  fs17.rmSync(resolved, { recursive: true, force: true });
+  fs18.rmSync(resolved, { recursive: true, force: true });
   if (!out.includes(resolved)) out.push(resolved);
   return true;
 }
@@ -25652,7 +25781,7 @@ function deleteSqliteSessionRows(backend, dbPath, sessionId) {
 var CONCURRENCY_SLEEP_VIEW = new Int32Array(new SharedArrayBuffer(4));
 function fileStatSignature(filePath) {
   try {
-    const st = fs17.statSync(filePath);
+    const st = fs18.statSync(filePath);
     return `${st.mtimeMs}:${st.size}`;
   } catch {
     return null;
@@ -25686,7 +25815,7 @@ function filterJsonlFileAtomic(filePath, shouldDrop, outDeleted, warnings = []) 
   return rewriteFileWithConcurrencyGuard(
     filePath,
     () => {
-      const raw = fs17.readFileSync(filePath, "utf8");
+      const raw = fs18.readFileSync(filePath, "utf8");
       const segments = [];
       let offset = 0;
       while (offset < raw.length) {
@@ -25729,7 +25858,7 @@ function filterJsonArrayFileAtomic(filePath, shouldDrop, outDeleted, warnings = 
     filePath,
     () => {
       try {
-        const raw = fs17.readFileSync(filePath, "utf8");
+        const raw = fs18.readFileSync(filePath, "utf8");
         const parsed = JSON.parse(raw);
         if (!Array.isArray(parsed)) return null;
         const kept = parsed.filter(
@@ -25747,20 +25876,20 @@ function filterJsonArrayFileAtomic(filePath, shouldDrop, outDeleted, warnings = 
 }
 function cleanupCodexCompanions(home, env, sessionId, location, deletedPaths, warnings) {
   void location;
-  const base = env.CODEX_HOME ? expandHomeDir(env.CODEX_HOME, home) : path19.join(home, ".codex");
+  const base = env.CODEX_HOME ? expandHomeDir(env.CODEX_HOME, home) : path20.join(home, ".codex");
   for (const sub of ["sessions", "archived_sessions"]) {
-    for (const file of collectFiles(path19.join(base, sub), 4, (_p, name) => isCodexRolloutFileForSession(name, sessionId))) {
+    for (const file of collectFiles(path20.join(base, sub), 4, (_p, name) => isCodexRolloutFileForSession(name, sessionId))) {
       removeFileIfPresent(file, deletedPaths);
     }
   }
-  removeFileIfPresent(path19.join(base, "thread-writer-locks", `${sessionId}.lock`), deletedPaths);
+  removeFileIfPresent(path20.join(base, "thread-writer-locks", `${sessionId}.lock`), deletedPaths);
   filterJsonlFileAtomic(
-    path19.join(base, "session_index.jsonl"),
+    path20.join(base, "session_index.jsonl"),
     (obj) => obj.id === sessionId,
     deletedPaths,
     warnings
   );
-  withCompanionSqliteDb(path19.join(base, "sqlite", "codex.db"), warnings, deletedPaths, (db) => {
+  withCompanionSqliteDb(path20.join(base, "sqlite", "codex.db"), warnings, deletedPaths, (db) => {
     const { findTable, hasCol, runDelete, deleteWhereCol } = makeTableHelper(db);
     let changes = 0;
     for (const table of [
@@ -25788,10 +25917,10 @@ function cleanupCodexCompanions(home, env, sessionId, location, deletedPaths, wa
   });
   let versionedFiles = [];
   try {
-    versionedFiles = fs17.readdirSync(base).filter((name) => {
-      const full = path19.join(base, name);
+    versionedFiles = fs18.readdirSync(base).filter((name) => {
+      const full = path20.join(base, name);
       try {
-        return fs17.statSync(full).isFile();
+        return fs18.statSync(full).isFile();
       } catch {
         return false;
       }
@@ -25800,7 +25929,7 @@ function cleanupCodexCompanions(home, env, sessionId, location, deletedPaths, wa
     versionedFiles = [];
   }
   for (const name of versionedFiles) {
-    const full = path19.join(base, name);
+    const full = path20.join(base, name);
     if (/^state_\d+\.sqlite$/.test(name)) {
       withCompanionSqliteDb(full, warnings, deletedPaths, (db) => {
         const { findTable, hasCol, runDelete, deleteWhereCol } = makeTableHelper(db);
@@ -25869,7 +25998,7 @@ function cleanupCodexCompanions(home, env, sessionId, location, deletedPaths, wa
       });
     }
   }
-  withCompanionSqliteDb(path19.join(base, ".codex-global-state.sqlite"), warnings, deletedPaths, (db) => {
+  withCompanionSqliteDb(path20.join(base, ".codex-global-state.sqlite"), warnings, deletedPaths, (db) => {
     const { findTable, findCols, hasCol, runDelete } = makeTableHelper(db);
     const settings = findTable("settings");
     if (!hasCol(settings, "key")) return 0;
@@ -25888,26 +26017,26 @@ function cleanupCodexCompanions(home, env, sessionId, location, deletedPaths, wa
   });
 }
 function cleanupClaudeCompanions(home, env, sessionId, location, deletedPaths, warnings) {
-  const base = env.CLAUDE_CONFIG_DIR ? expandHomeDir(env.CLAUDE_CONFIG_DIR, home) : path19.join(home, ".claude");
-  const projectsRoot = path19.join(base, "projects");
+  const base = env.CLAUDE_CONFIG_DIR ? expandHomeDir(env.CLAUDE_CONFIG_DIR, home) : path20.join(home, ".claude");
+  const projectsRoot = path20.join(base, "projects");
   if (location) {
     removeFileIfPresent(location.path, deletedPaths);
-    const dir = path19.dirname(location.path);
-    removeSessionDirGuarded(path19.join(dir, sessionId), [sessionId], deletedPaths);
+    const dir = path20.dirname(location.path);
+    removeSessionDirGuarded(path20.join(dir, sessionId), [sessionId], deletedPaths);
   }
   for (const projectDir of listImmediateSubdirs(projectsRoot)) {
-    removeFileIfPresent(path19.join(projectDir, `${sessionId}.jsonl`), deletedPaths);
-    removeSessionDirGuarded(path19.join(projectDir, sessionId), [sessionId], deletedPaths);
+    removeFileIfPresent(path20.join(projectDir, `${sessionId}.jsonl`), deletedPaths);
+    removeSessionDirGuarded(path20.join(projectDir, sessionId), [sessionId], deletedPaths);
   }
-  removeSessionDirGuarded(path19.join(base, "session-env", sessionId), [sessionId], deletedPaths);
-  removeSessionDirGuarded(path19.join(base, "file-history", sessionId), [sessionId], deletedPaths);
-  filterJsonlFileAtomic(path19.join(base, "history.jsonl"), (obj) => obj.sessionId === sessionId, deletedPaths, warnings);
+  removeSessionDirGuarded(path20.join(base, "session-env", sessionId), [sessionId], deletedPaths);
+  removeSessionDirGuarded(path20.join(base, "file-history", sessionId), [sessionId], deletedPaths);
+  filterJsonlFileAtomic(path20.join(base, "history.jsonl"), (obj) => obj.sessionId === sessionId, deletedPaths, warnings);
   const indexTargets = [];
   if (location) {
-    indexTargets.push(path19.join(path19.dirname(location.path), "sessions-index.json"));
+    indexTargets.push(path20.join(path20.dirname(location.path), "sessions-index.json"));
   } else {
     for (const dir of listImmediateSubdirs(projectsRoot)) {
-      indexTargets.push(path19.join(dir, "sessions-index.json"));
+      indexTargets.push(path20.join(dir, "sessions-index.json"));
     }
   }
   for (const indexPath of indexTargets) {
@@ -25916,7 +26045,7 @@ function cleanupClaudeCompanions(home, env, sessionId, location, deletedPaths, w
       indexPath,
       () => {
         try {
-          const parsed = JSON.parse(fs17.readFileSync(indexPath, "utf8"));
+          const parsed = JSON.parse(fs18.readFileSync(indexPath, "utf8"));
           if (Array.isArray(parsed)) {
             const kept = parsed.filter((entry) => !(entry && typeof entry === "object" && entry.sessionId === sessionId));
             return kept.length !== parsed.length ? JSON.stringify(kept, null, 2) : null;
@@ -25937,14 +26066,14 @@ function cleanupClaudeCompanions(home, env, sessionId, location, deletedPaths, w
   }
 }
 function cleanupCopilotCompanions(home, env, sessionId, location, deletedPaths, warnings) {
-  const base = env.COPILOT_HOME ? expandHomeDir(env.COPILOT_HOME, home) : path19.join(home, ".copilot");
+  const base = env.COPILOT_HOME ? expandHomeDir(env.COPILOT_HOME, home) : path20.join(home, ".copilot");
   const canRemoveCopilotSessionDir = (dir) => {
-    if (sessionId.startsWith(".") || path19.basename(dir) !== sessionId) return false;
-    return isExistingFile(path19.join(dir, "events.jsonl")) || isExistingFile(path19.join(dir, "workspace.yaml"));
+    if (sessionId.startsWith(".") || path20.basename(dir) !== sessionId) return false;
+    return isExistingFile(path20.join(dir, "events.jsonl")) || isExistingFile(path20.join(dir, "workspace.yaml"));
   };
   if (location) {
-    const dir = path19.dirname(location.path);
-    if (path19.basename(location.path) === "events.jsonl" && path19.basename(dir) === sessionId) {
+    const dir = path20.dirname(location.path);
+    if (path20.basename(location.path) === "events.jsonl" && path20.basename(dir) === sessionId) {
       if (canRemoveCopilotSessionDir(dir)) {
         removeSessionDirGuarded(dir, [sessionId], deletedPaths);
       } else {
@@ -25954,13 +26083,13 @@ function cleanupCopilotCompanions(home, env, sessionId, location, deletedPaths, 
       removeFileIfPresent(location.path, deletedPaths);
     }
   }
-  const copilotSessionDir = path19.join(base, "session-state", sessionId);
+  const copilotSessionDir = path20.join(base, "session-state", sessionId);
   if (canRemoveCopilotSessionDir(copilotSessionDir)) {
     removeSessionDirGuarded(copilotSessionDir, [sessionId], deletedPaths);
   }
-  removeFileIfPresent(path19.join(base, "chats", `${sessionId}.jsonl`), deletedPaths);
-  removeFileIfPresent(path19.join(base, "session-state", ".session-operation-locks", `${sessionId}.lock`), deletedPaths);
-  withCompanionSqliteDb(path19.join(base, "session-store.db"), warnings, deletedPaths, (db) => {
+  removeFileIfPresent(path20.join(base, "chats", `${sessionId}.jsonl`), deletedPaths);
+  removeFileIfPresent(path20.join(base, "session-state", ".session-operation-locks", `${sessionId}.lock`), deletedPaths);
+  withCompanionSqliteDb(path20.join(base, "session-store.db"), warnings, deletedPaths, (db) => {
     const { deleteWhereCol } = makeTableHelper(db);
     let changes = 0;
     for (const table of [
@@ -25982,7 +26111,7 @@ function isDshGroupDirName(name) {
   return name.startsWith("--") || name.startsWith("-") && name.endsWith("-");
 }
 function dshDirLooksLikeSessionLeaf(dir, sessionId, bareSid) {
-  const base = path19.basename(dir);
+  const base = path20.basename(dir);
   if (!base || base.startsWith(".") || isDshGroupDirName(base)) return false;
   const allowedLeafNames = [.../* @__PURE__ */ new Set([sessionId, bareSid, `session-${bareSid}`])];
   if (!allowedLeafNames.includes(base)) return false;
@@ -25992,39 +26121,39 @@ function dshDirLooksLikeSessionLeaf(dir, sessionId, bareSid) {
   );
 }
 function cleanupDshCompanions(home, env, sessionId, location, deletedPaths) {
-  const base = env.DSH_HOME ? expandHomeDir(env.DSH_HOME, home) : path19.join(home, ".dsh");
+  const base = env.DSH_HOME ? expandHomeDir(env.DSH_HOME, home) : path20.join(home, ".dsh");
   const bareSid = dshBareSid(sessionId);
   const allowedLeafNames = [.../* @__PURE__ */ new Set([sessionId, bareSid, `session-${bareSid}`])];
   if (location) {
-    const dir = path19.dirname(location.path);
+    const dir = path20.dirname(location.path);
     if (dshDirLooksLikeSessionLeaf(dir, sessionId, bareSid)) {
       removeSessionDirGuarded(dir, allowedLeafNames, deletedPaths);
     } else {
       removeFileIfPresent(location.path, deletedPaths);
     }
   }
-  const sessionsRoot = path19.join(base, "sessions");
+  const sessionsRoot = path20.join(base, "sessions");
   for (const groupDir of listImmediateSubdirs(sessionsRoot)) {
     for (const leafName of allowedLeafNames) {
-      const leafDir = path19.join(groupDir, leafName);
+      const leafDir = path20.join(groupDir, leafName);
       if (!dshDirLooksLikeSessionLeaf(leafDir, sessionId, bareSid)) continue;
       removeSessionDirGuarded(leafDir, allowedLeafNames, deletedPaths);
     }
   }
   for (const rewind of [
-    path19.join(base, "rewind-snapshots", `session-${bareSid}`),
-    path19.join(base, "rewind-snapshots", sessionId)
+    path20.join(base, "rewind-snapshots", `session-${bareSid}`),
+    path20.join(base, "rewind-snapshots", sessionId)
   ]) {
     if (!removeSessionDirGuarded(rewind, [sessionId, `session-${bareSid}`], deletedPaths)) {
       removeFileIfPresent(rewind, deletedPaths);
     }
   }
-  const cacheRoot = path19.join(base, "storages", "session_projcache");
+  const cacheRoot = path20.join(base, "storages", "session_projcache");
   for (const entry of safeReaddir(cacheRoot)) {
     const name = entry.name;
     const matches = name === sessionId || name === `session-${bareSid}` || name.startsWith(`${sessionId}.`) || name.startsWith(`session-${bareSid}.`);
     if (!matches) continue;
-    const full = path19.join(cacheRoot, name);
+    const full = path20.join(cacheRoot, name);
     if (entry.isDirectory()) {
       removeSessionDirGuarded(full, [name], deletedPaths);
     } else {
@@ -26052,7 +26181,7 @@ function deleteCliSession(backendOrOptions, sessionIdInput, optionsInput = {}) {
   const deletedPaths = [];
   const warnings = [];
   const effectiveBackend = location?.backend || backend;
-  const locPath = location ? path19.resolve(location.path) : null;
+  const locPath = location ? path20.resolve(location.path) : null;
   if (location && location.format === "sqlite") {
     const changes = deleteSqliteSessionRows(effectiveBackend, locPath, sessionId);
     if (changes > 0) deletedPaths.push(locPath);
@@ -26092,16 +26221,16 @@ function deleteCliSession(backendOrOptions, sessionIdInput, optionsInput = {}) {
     case "qwen": {
       if (locPath) removeFileIfPresent(locPath, deletedPaths);
       if (effectiveBackend === "gemini") {
-        const base = env.GEMINI_CLI_HOME ? expandHomeDir(env.GEMINI_CLI_HOME, home) : path19.join(home, ".gemini");
+        const base = env.GEMINI_CLI_HOME ? expandHomeDir(env.GEMINI_CLI_HOME, home) : path20.join(home, ".gemini");
         const logsTargets = /* @__PURE__ */ new Set();
         if (locPath) {
-          let dir = path19.dirname(locPath);
-          if (path19.basename(dir) === "chats") dir = path19.dirname(dir);
-          logsTargets.add(path19.join(dir, "logs.json"));
+          let dir = path20.dirname(locPath);
+          if (path20.basename(dir) === "chats") dir = path20.dirname(dir);
+          logsTargets.add(path20.join(dir, "logs.json"));
         }
         if (!location) {
-          for (const dir of listImmediateSubdirs(path19.join(base, "tmp"))) {
-            logsTargets.add(path19.join(dir, "logs.json"));
+          for (const dir of listImmediateSubdirs(path20.join(base, "tmp"))) {
+            logsTargets.add(path20.join(dir, "logs.json"));
           }
         }
         for (const logsFile of logsTargets) {
@@ -26112,13 +26241,13 @@ function deleteCliSession(backendOrOptions, sessionIdInput, optionsInput = {}) {
     }
     case "kimi": {
       if (!locPath) break;
-      let cursor = path19.dirname(locPath);
-      for (let depth = 0; depth < 5 && path19.basename(cursor) !== sessionId; depth += 1) {
-        const parent = path19.dirname(cursor);
+      let cursor = path20.dirname(locPath);
+      for (let depth = 0; depth < 5 && path20.basename(cursor) !== sessionId; depth += 1) {
+        const parent = path20.dirname(cursor);
         if (parent === cursor) break;
         cursor = parent;
       }
-      if (path19.basename(cursor) === sessionId && removeSessionDirGuarded(cursor, [sessionId], deletedPaths)) {
+      if (path20.basename(cursor) === sessionId && removeSessionDirGuarded(cursor, [sessionId], deletedPaths)) {
       } else {
         removeFileIfPresent(locPath, deletedPaths);
       }
@@ -26127,30 +26256,30 @@ function deleteCliSession(backendOrOptions, sessionIdInput, optionsInput = {}) {
     case "droid":
       if (locPath) {
         removeFileIfPresent(locPath, deletedPaths);
-        removeFileIfPresent(path19.join(path19.dirname(locPath), `${sessionId}.settings.json`), deletedPaths);
+        removeFileIfPresent(path20.join(path20.dirname(locPath), `${sessionId}.settings.json`), deletedPaths);
       }
       break;
     case "cursor": {
-      const base = env.CURSOR_HOME ? expandHomeDir(env.CURSOR_HOME, home) : path19.join(home, ".cursor");
+      const base = env.CURSOR_HOME ? expandHomeDir(env.CURSOR_HOME, home) : path20.join(home, ".cursor");
       if (locPath) {
-        const dir = path19.dirname(locPath);
-        if (path19.basename(dir) === sessionId && path19.basename(path19.dirname(dir)) === "agent-transcripts") {
+        const dir = path20.dirname(locPath);
+        if (path20.basename(dir) === sessionId && path20.basename(path20.dirname(dir)) === "agent-transcripts") {
           removeSessionDirGuarded(dir, [sessionId], deletedPaths);
-        } else if (path19.basename(locPath) === `${sessionId}.jsonl` && path19.basename(dir) === "agent-transcripts") {
+        } else if (path20.basename(locPath) === `${sessionId}.jsonl` && path20.basename(dir) === "agent-transcripts") {
           removeFileIfPresent(locPath, deletedPaths);
-          removeSessionDirGuarded(path19.join(dir, sessionId), [sessionId], deletedPaths);
+          removeSessionDirGuarded(path20.join(dir, sessionId), [sessionId], deletedPaths);
         } else {
           removeFileIfPresent(locPath, deletedPaths);
         }
       }
-      for (const projectDir of listImmediateSubdirs(path19.join(base, "projects"))) {
-        const transcriptsDir = path19.join(projectDir, "agent-transcripts");
-        removeFileIfPresent(path19.join(transcriptsDir, `${sessionId}.jsonl`), deletedPaths);
-        removeSessionDirGuarded(path19.join(transcriptsDir, sessionId), [sessionId], deletedPaths);
+      for (const projectDir of listImmediateSubdirs(path20.join(base, "projects"))) {
+        const transcriptsDir = path20.join(projectDir, "agent-transcripts");
+        removeFileIfPresent(path20.join(transcriptsDir, `${sessionId}.jsonl`), deletedPaths);
+        removeSessionDirGuarded(path20.join(transcriptsDir, sessionId), [sessionId], deletedPaths);
       }
-      const chatsRoot = path19.join(base, "chats");
+      const chatsRoot = path20.join(base, "chats");
       for (const chatDir of listImmediateSubdirs(chatsRoot)) {
-        removeSessionDirGuarded(path19.join(chatDir, sessionId), [sessionId], deletedPaths);
+        removeSessionDirGuarded(path20.join(chatDir, sessionId), [sessionId], deletedPaths);
       }
       break;
     }
@@ -26158,11 +26287,11 @@ function deleteCliSession(backendOrOptions, sessionIdInput, optionsInput = {}) {
       if (location && location.format === "opencode-dir") {
         const dir = location.path;
         removeSessionDirGuarded(dir, [sessionId], deletedPaths);
-        const storageDir = path19.dirname(path19.dirname(dir));
-        const sessionStorageRoot = path19.join(storageDir, "session");
+        const storageDir = path20.dirname(path20.dirname(dir));
+        const sessionStorageRoot = path20.join(storageDir, "session");
         const sessionContainers = [sessionStorageRoot, ...listImmediateSubdirs(sessionStorageRoot)];
         for (const container of sessionContainers) {
-          removeFileIfPresent(path19.join(container, `${sessionId}.json`), deletedPaths);
+          removeFileIfPresent(path20.join(container, `${sessionId}.json`), deletedPaths);
         }
       } else if (locPath) {
         removeFileIfPresent(locPath, deletedPaths);
@@ -26306,21 +26435,6 @@ function formatJobBlock(job) {
   if (job.worktree) lines.push(`[worktree: ${job.worktree}]`);
   return lines.join("\n");
 }
-function clipWithEllipsis(text, maxChars) {
-  if (text.length <= maxChars) return text;
-  return `${text.slice(0, Math.max(0, maxChars - 1))}\u2026`;
-}
-var MAX_APP_MESSAGE_TEXT = 8e3;
-var MAX_APP_EVENT_TEXT = 1500;
-function clipMonitorEvent(event) {
-  return {
-    ...event,
-    text: clipText(
-      event.text ?? "",
-      event.kind === "message" || event.kind === "error" ? MAX_APP_MESSAGE_TEXT : MAX_APP_EVENT_TEXT
-    )
-  };
-}
 function paginateEventsForMonitor(allEvents, opts) {
   const { beforeSeq, limit, resetEvents, isCli } = opts;
   const effectiveSince = resetEvents ? 0 : opts.sinceSeq;
@@ -26342,7 +26456,7 @@ function paginateEventsForMonitor(allEvents, opts) {
     const firstReturned = page[0]?.seq ?? null;
     has_more_before = firstReturned !== null && allEvents.length > 0 && allEvents[0].seq < firstReturned;
   }
-  const events = page.map(clipMonitorEvent);
+  const events = page.map((event) => ({ ...event, text: event.text ?? "" }));
   return {
     events,
     total_events: allEvents.length,
@@ -26432,27 +26546,27 @@ function shouldSuppressDefaultTestHistory(env, dataDir) {
     return false;
   }
   const realHome = process.env.USERPROFILE?.trim() || process.env.HOME?.trim() || os9.homedir();
-  const defaultDir = path20.resolve(
-    path20.join(realHome, ".gemini", "harnesses-orchestrator")
+  const defaultDir = path21.resolve(
+    path21.join(realHome, ".gemini", "harnesses-orchestrator")
   );
-  return path20.resolve(dataDir) === defaultDir;
+  return path21.resolve(dataDir) === defaultDir;
 }
 function getWorktreeRoot() {
-  return path20.resolve(os9.tmpdir(), "harnesses-worktrees");
+  return path21.resolve(os9.tmpdir(), "harnesses-worktrees");
 }
 function resolveContainedWorktreePath(worktreePath, root = getWorktreeRoot()) {
   const normalize = (value) => process.platform === "win32" ? value.toLowerCase() : value;
   let realRoot;
   let realTarget;
   try {
-    realRoot = fs18.realpathSync(path20.resolve(root));
-    realTarget = fs18.realpathSync(path20.resolve(worktreePath));
+    realRoot = fs19.realpathSync(path21.resolve(root));
+    realTarget = fs19.realpathSync(path21.resolve(worktreePath));
   } catch {
     return null;
   }
-  const rel = path20.relative(normalize(realRoot), normalize(realTarget));
+  const rel = path21.relative(normalize(realRoot), normalize(realTarget));
   if (!rel || rel === "." || rel === "..") return null;
-  if (rel.startsWith(`..${path20.sep}`) || path20.isAbsolute(rel)) return null;
+  if (rel.startsWith(`..${path21.sep}`) || path21.isAbsolute(rel)) return null;
   return realTarget;
 }
 function runGit(args, options = {}) {
@@ -26496,17 +26610,13 @@ function runGitBuffer(args, options = {}) {
   }
   return { status: result.status, stdout, stderr };
 }
-function normalizeContainmentPath(value) {
-  const resolved = path20.resolve(value);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
 function isContainedPath(root, candidate, allowEqual) {
-  const rel = path20.relative(
+  const rel = path21.relative(
     normalizeContainmentPath(root),
     normalizeContainmentPath(candidate)
   );
   if (!rel || rel === ".") return allowEqual;
-  if (rel === ".." || rel.startsWith(`..${path20.sep}`) || path20.isAbsolute(rel)) {
+  if (rel === ".." || rel.startsWith(`..${path21.sep}`) || path21.isAbsolute(rel)) {
     return false;
   }
   return true;
@@ -26557,15 +26667,15 @@ function resolveWorktreeDiffBase(worktreePath, mainWorktree) {
 }
 function verifyWorktreeGitPointer(worktreePath, mainWorktree) {
   try {
-    const pointerPath = path20.join(worktreePath, ".git");
+    const pointerPath = path21.join(worktreePath, ".git");
     let stat;
     try {
-      stat = fs18.lstatSync(pointerPath);
+      stat = fs19.lstatSync(pointerPath);
     } catch {
       return false;
     }
     if (stat.isSymbolicLink() || !stat.isFile()) return false;
-    const content = fs18.readFileSync(pointerPath, "utf8");
+    const content = fs19.readFileSync(pointerPath, "utf8");
     let target = null;
     for (const rawLine of content.split(/\r?\n/)) {
       const line = rawLine.trim();
@@ -26578,7 +26688,7 @@ function verifyWorktreeGitPointer(worktreePath, mainWorktree) {
     if (!target) return false;
     let realTarget;
     try {
-      realTarget = fs18.realpathSync(path20.resolve(worktreePath, target));
+      realTarget = fs19.realpathSync(path21.resolve(worktreePath, target));
     } catch {
       return false;
     }
@@ -26592,15 +26702,15 @@ function verifyWorktreeGitPointer(worktreePath, mainWorktree) {
     if (!common.error && common.status === 0) {
       const rawCommon = common.stdout.trim();
       if (rawCommon) {
-        const commonDir = path20.resolve(mainWorktree, rawCommon);
-        candidateRoots.push(path20.join(commonDir, "worktrees"));
+        const commonDir = path21.resolve(mainWorktree, rawCommon);
+        candidateRoots.push(path21.join(commonDir, "worktrees"));
       }
     }
-    candidateRoots.push(path20.join(mainWorktree, ".git", "worktrees"));
+    candidateRoots.push(path21.join(mainWorktree, ".git", "worktrees"));
     for (const root of candidateRoots) {
       let realRoot;
       try {
-        realRoot = fs18.realpathSync(root);
+        realRoot = fs19.realpathSync(root);
       } catch {
         continue;
       }
@@ -26613,7 +26723,7 @@ function verifyWorktreeGitPointer(worktreePath, mainWorktree) {
 }
 function realpathNormalized(value) {
   try {
-    return normalizeContainmentPath(fs18.realpathSync(path20.resolve(value)));
+    return normalizeContainmentPath(fs19.realpathSync(path21.resolve(value)));
   } catch {
     return null;
   }
@@ -26654,7 +26764,7 @@ var OrchestratorServer = class _OrchestratorServer {
     );
     const suppressHistory = options.disableHistory === true || suppressDefaultFiles;
     const historyStore = options.historyStore ?? (suppressHistory ? void 0 : new HistoryStore({
-      path: path20.join(this.configStore.dataDir, HISTORY_FILENAME),
+      path: path21.join(this.configStore.dataDir, HISTORY_FILENAME),
       isEnabled: isHistoryEnabled,
       redactSecrets: historySecrets,
       persistThinking
@@ -26667,7 +26777,7 @@ var OrchestratorServer = class _OrchestratorServer {
     }
     const suppressLive = options.disableLiveSignals === true || !options.liveDir && suppressDefaultFiles;
     this.liveSignals = suppressLive ? void 0 : new LiveSignalStore({
-      dir: options.liveDir ?? path20.join(this.configStore.dataDir, LIVE_SIGNALS_DIRNAME),
+      dir: options.liveDir ?? path21.join(this.configStore.dataDir, LIVE_SIGNALS_DIRNAME),
       redactSecrets: historySecrets
     });
     this.liveSignals?.pruneStale();
@@ -27179,7 +27289,7 @@ var OrchestratorServer = class _OrchestratorServer {
         originSandbox: prep.originSandbox ?? prep.sandbox,
         effectiveSandbox: prep.sandbox,
         originWorktreeFlag: prep.useWorktree === true || Boolean(prep.worktree),
-        intendedResumeSessionId: prep.resumeSessionId ?? null,
+        intendedResumeSessionId: prep.resumeSessionId ?? prep.intendedResumeSessionId ?? null,
         context_files: prep.contextFiles,
         conversation_id: meta.conversation_id ?? null,
         conversation_title: meta.conversation_title ?? null,
@@ -27211,7 +27321,8 @@ var OrchestratorServer = class _OrchestratorServer {
       job.harness_id,
       job.profile_id ?? session?.profile_id
     );
-    return { profile, inherited: job.reasoning_effort ?? session?.reasoning_effort ?? null };
+    const role = job.role ?? session?.role ?? (profile?.role === "advisor" ? "advisor" : "execution");
+    return { profile, role, inherited: job.reasoning_effort };
   }
   prepareResumeFromJob(parent, args) {
     if (parent.originWorktreeFlag && !parent.worktree) {
@@ -27232,13 +27343,14 @@ var OrchestratorServer = class _OrchestratorServer {
         `Session ${sessionId} already has an active job (${activeForSession.job_id}); wait for it to finish before resuming.`
       );
     }
+    const { profile, role } = this.jobEffortContext(parent);
     const prep = prepareResume(
       {
         prompt: args.prompt,
         session_id: sessionId,
         harness: parent.harness_id,
-        model: this.jobEffortContext(parent).profile?.id ?? parent.model,
-        sandbox: this.fallbackSandboxForJob(parent),
+        model: profile?.id ?? parent.model,
+        sandbox: profile?.role === "advisor" ? void 0 : this.fallbackSandboxForJob(parent),
         workdir: parent.worktree ? worktreeCwd(parent.worktree, parent.workdir) : parent.workdir ?? void 0,
         reasoning_effort: args.reasoning_effort ?? parent.reasoning_effort ?? void 0,
         label: args.label ?? void 0,
@@ -27246,7 +27358,9 @@ var OrchestratorServer = class _OrchestratorServer {
       },
       this.env,
       this.manager.sessions,
-      this.configStore
+      this.configStore,
+      process.platform,
+      { inheritedRole: role, preserveCliDefault: args.reasoning_effort == null && parent.reasoning_effort === null }
     );
     if (parent.worktree) {
       prep.worktree = parent.worktree;
@@ -27301,8 +27415,8 @@ var OrchestratorServer = class _OrchestratorServer {
     }
   }
   validateSteerEffort(job, effort, allowUserGatedEffort) {
-    const { profile, inherited } = this.jobEffortContext(job);
-    resolveEffortForTarget(job.model, profile, effort ?? inherited, allowUserGatedEffort);
+    const { profile, inherited, role } = this.jobEffortContext(job);
+    resolveEffortForTarget(job.model, profile, effort ?? inherited, allowUserGatedEffort, role);
   }
   async steerJob(args) {
     const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
@@ -27600,7 +27714,7 @@ var OrchestratorServer = class _OrchestratorServer {
           }
           if (accepted) {
             job.steered_live_count += 1;
-            job.addEvent("status", "Live steer injected", clipText(prompt, 240));
+            job.addEvent("status", "Live steer injected", prompt);
             this.manager.persistHistorySoon();
             const structured = {
               action: "steer",
@@ -27671,6 +27785,8 @@ var OrchestratorServer = class _OrchestratorServer {
 
 [Updated Steering Instruction]
 ${prompt}`;
+          const { profile, role } = this.jobEffortContext(job);
+          const sandbox = profile?.role === "advisor" ? void 0 : this.fallbackSandboxForJob(job);
           let prep;
           if (job.intendedResumeSessionId) {
             prep = prepareResume(
@@ -27678,18 +27794,19 @@ ${prompt}`;
                 prompt: combinedPrompt,
                 session_id: job.intendedResumeSessionId,
                 harness: job.harness_id,
-                model: this.jobEffortContext(job).profile?.id ?? job.model,
-                role: job.role ?? void 0,
+                model: profile?.id ?? job.model,
                 workdir: job.worktree ? worktreeCwd(job.worktree, job.workdir) : job.workdir ?? void 0,
                 reasoning_effort: reasoningEffort ?? job.reasoning_effort ?? void 0,
-                sandbox: this.fallbackSandboxForJob(job),
+                sandbox,
                 label: label ?? job.label ?? void 0,
                 agent_name: job.agent_name ?? void 0,
                 allow_user_gated_effort: allowUserGatedEffort
               },
               this.env,
               this.manager.sessions,
-              this.configStore
+              this.configStore,
+              process.platform,
+              { inheritedRole: role, preserveCliDefault: reasoningEffort == null && job.reasoning_effort === null }
             );
             if (job.worktree) {
               prep.worktree = job.worktree;
@@ -27706,11 +27823,10 @@ ${prompt}`;
 [Updated Steering Instruction]
 ${prompt}` : combinedPrompt,
                 harness: job.harness_id,
-                model: this.jobEffortContext(job).profile?.id ?? job.model,
-                role: job.role ?? void 0,
+                model: profile?.id ?? job.model,
                 workdir: job.worktree ? worktreeCwd(job.worktree, job.workdir) : job.workdir ?? void 0,
                 reasoning_effort: reasoningEffort ?? job.reasoning_effort ?? void 0,
-                sandbox: this.fallbackSandboxForJob(job),
+                sandbox: sandbox ?? "read-only",
                 ...job.originWorktreeFlag ? { worktree: true } : {},
                 label: label ?? job.label ?? void 0,
                 agent_name: job.agent_name ?? void 0,
@@ -27718,7 +27834,7 @@ ${prompt}` : combinedPrompt,
               },
               this.env,
               this.configStore,
-              { displayPrompt: executionPrompt ? combinedPrompt : void 0 }
+              { inheritedRole: role, displayPrompt: executionPrompt ? combinedPrompt : void 0 }
             );
           }
           const existing = preserveQueue ? [...job.pendingFollowups] : [];
@@ -27886,7 +28002,7 @@ Detached from host wait; worker continues running in the background (job_id: ${j
     return result;
   }
   async runJobSync(args, inflight) {
-    const { prep, meta } = this.prepareStart(args, inflight);
+    const { prep, meta } = this.prepareStart(args, inflight, { grantTool: "RunTask" });
     const job = this.createJobFromPrep(prep, meta);
     inflight?.jobs.add(job);
     const runPromise = this.manager.startJob(job, prep);
@@ -27894,15 +28010,15 @@ Detached from host wait; worker continues running in the background (job_id: ${j
     return this.formatSyncJobResult(job);
   }
   resolveWaitScriptPath() {
-    const moduleDir = path20.dirname(fileURLToPath2(import.meta.url));
+    const moduleDir = path21.dirname(fileURLToPath2(import.meta.url));
     const candidates = [
-      ...this.scriptDir ? [path20.join(this.scriptDir, "wait.mjs")] : [],
-      path20.join(moduleDir, "wait.mjs"),
-      path20.resolve(moduleDir, "..", "dist", "wait.mjs"),
-      path20.resolve(moduleDir, "..", "..", "plugin", "bin", "wait.mjs")
+      ...this.scriptDir ? [path21.join(this.scriptDir, "wait.mjs")] : [],
+      path21.join(moduleDir, "wait.mjs"),
+      path21.resolve(moduleDir, "..", "dist", "wait.mjs"),
+      path21.resolve(moduleDir, "..", "..", "plugin", "bin", "wait.mjs")
     ];
     for (const candidate of candidates) {
-      if (fs18.existsSync(candidate)) return candidate;
+      if (fs19.existsSync(candidate)) return candidate;
     }
     return null;
   }
@@ -27921,10 +28037,15 @@ Detached from host wait; worker continues running in the background (job_id: ${j
       wait_command: `node ${quote(script)} --dir ${quote(dir)} --mode ${mode} ${jobIds.join(" ")}`
     };
   }
-  prepareStart(args, inflight) {
+  prepareStart(args, inflight, options = { grantTool: "StartTask" }) {
     const meta = this.resolveJobConversationAndRole(args, inflight);
     const trustedConversationId = inflight?.conversationId || this.env.ANTIGRAVITY_CONVERSATION_ID?.trim() || null;
-    const prep = prepareExec(args, this.env, this.configStore, { trustedConversationId });
+    const grantConversationId = typeof args.conversation_id === "string" ? args.conversation_id.trim() || null : null;
+    const prep = prepareExec(args, this.env, this.configStore, {
+      ...options,
+      trustedConversationId,
+      grantConversationId: trustedConversationId && trustedConversationId !== grantConversationId ? null : grantConversationId
+    });
     return { prep, meta };
   }
   startBatchAsync(args, inflight) {
@@ -27935,15 +28056,15 @@ Detached from host wait; worker continues running in the background (job_id: ${j
     const pending = [];
     for (const [index, task] of tasks.entries()) {
       const worker = {
-        workdir: args.workdir,
-        plan_file: args.plan_file,
         ...task,
+        workdir: typeof task.workdir === "string" && !task.workdir.trim() ? args.workdir : task.workdir ?? args.workdir,
+        plan_file: typeof task.plan_file === "string" && !task.plan_file.trim() ? args.plan_file : task.plan_file ?? args.plan_file,
         conversation_id: args.conversation_id,
         conversation_title: args.conversation_title
       };
       try {
         validateToolArguments("StartTask", worker);
-        const start = this.prepareStart(worker, inflight);
+        const start = this.prepareStart(worker, inflight, { grantTool: "StartBatch" });
         const { prep } = start;
         let root = null;
         if (tasks.length > 1 && args.auto_worktree !== false && prep.role !== "advisor" && prep.sandbox !== "read-only") {
@@ -27965,7 +28086,11 @@ Detached from host wait; worker continues running in the background (job_id: ${j
     for (const { index, worker, start, root } of pending) {
       try {
         const automatic = root !== null && (counts.get(root) ?? 0) >= 2 && tasks[index].worktree === void 0;
-        const prepared = automatic ? this.prepareStart({ ...worker, worktree: true }, inflight) : start;
+        const authorizedPath = start.prep.planFilePath;
+        const prepared = automatic ? this.prepareStart({ ...worker, worktree: true }, inflight, {
+          grantTool: "StartBatch",
+          authorizedPlanPaths: authorizedPath ? /* @__PURE__ */ new Set([normalizeContainmentPath(authorizedPath)]) : void 0
+        }) : start;
         const job = this.launchPrepared(prepared);
         jobs.push(job);
         jobIds.push(job.job_id);
@@ -28011,45 +28136,77 @@ ${formatJsonText(job)}`;
     Object.assign(structured, this.waitInstructions([job.job_id]));
     return textResult(text, structured);
   }
+  findLastResume(args) {
+    const { harness } = resolveHarnessTarget(
+      this.currentConfig(),
+      typeof args.harness === "string" ? args.harness : "",
+      typeof args.model === "string" ? args.model : "",
+      { env: this.env, hasFile: this.configStore.hasConfigFile() }
+    );
+    const requestedDir = typeof args.workdir === "string" ? args.workdir.trim() : "";
+    const workdir = normalizeContainmentPath(requestedDir || process.cwd());
+    const matches = (dir) => !!dir && normalizeContainmentPath(dir) === workdir;
+    let prior;
+    for (const job of this.manager.jobs.values()) {
+      const jobSessionId = job.session_id ?? job.intendedResumeSessionId;
+      if (!jobSessionId || !job.session_id && isTerminalStatus(job.status)) continue;
+      if (job.harness_id !== harness.id || !(matches(job.workdir) || matches(job.worktree))) continue;
+      if (!prior || (job.finished_at_ms ?? job.started_at_ms) >= (prior.finished_at_ms ?? prior.started_at_ms)) {
+        prior = job;
+      }
+    }
+    if (prior) return { prior, id: prior.session_id ?? prior.intendedResumeSessionId };
+    const id = this.manager.sessions.latestMatchingId(
+      (record) => (record.harness_id ?? record.backend) === harness.id && (matches(record.workdir) || matches(record.worktree))
+    );
+    return { prior: void 0, id };
+  }
   buildResumePrepAndMeta(args, inflight) {
     const rawSessionId = typeof args.session_id === "string" && args.session_id.trim() ? args.session_id.trim() : null;
-    if (rawSessionId) {
-      if (this.steeringSessions.has(rawSessionId)) {
-        throw new Error(
-          `Session ${rawSessionId} is currently being steered; wait for steering to complete.`
-        );
+    const { prior, id } = rawSessionId ? { prior: this.findLatestJobForSession(rawSessionId), id: rawSessionId } : this.findLastResume(args);
+    if (id) {
+      if (this.steeringSessions.has(id)) {
+        throw new Error(`Session ${id} is currently being steered; wait for steering to complete.`);
       }
-      const active = this.findActiveJobForSession(rawSessionId);
+      const active = this.findActiveJobForSession(id);
       if (active) {
         throw new Error(
-          `Session ${rawSessionId} already has an active job (${active.job_id}); wait for it to finish or use SteerTask.`
+          `Session ${id} already has an active job (${active.job_id}); wait for it to finish or use SteerTask.`
         );
       }
     }
-    const prior = this.findLatestJobForSession(rawSessionId);
-    if (prior?.originWorktreeFlag && !prior.worktree && !(typeof args.workdir === "string" && args.workdir.trim())) {
+    const session = id ? this.manager.sessions.get(id) : void 0;
+    const recorded = prior ? {
+      backend: prior.backend,
+      harness_id: prior.harness_id,
+      profile_id: prior.profile_id ?? session?.profile_id,
+      model: prior.model,
+      role: prior.role ?? session?.role,
+      reasoning_effort: prior.reasoning_effort,
+      sandbox: prior.originSandbox ?? session?.sandbox,
+      agent_name: prior.agent_name ?? session?.agent_name,
+      worktree: prior.worktree,
+      workdir: prior.workdir,
+      origin_worktree: prior.originWorktreeFlag
+    } : session;
+    const explicitWorkdir = typeof args.workdir === "string" && args.workdir.trim() ? args.workdir.trim() : null;
+    if (recorded?.origin_worktree && !recorded.worktree && !explicitWorkdir) {
+      const source = prior ? `job ${prior.job_id}` : `session ${id}`;
       throw new Error(
-        `Refusing to resume job ${prior.job_id}: its isolated worktree was removed. Pass an explicit workdir to resume instead of running directly in the main repository.`
+        `Refusing to resume ${source}: its isolated worktree was removed. Pass an explicit workdir to resume instead of running directly in the main repository.`
       );
     }
     const enrichedArgs = { ...args };
-    if (prior) {
-      if ((!enrichedArgs.harness || typeof enrichedArgs.harness !== "string" || !enrichedArgs.harness.trim()) && (!enrichedArgs.model || typeof enrichedArgs.model !== "string" || !enrichedArgs.model.trim())) {
-        enrichedArgs.harness = prior.harness_id;
-        enrichedArgs.model = this.jobEffortContext(prior).profile?.id ?? prior.model;
-      }
-      if ((!enrichedArgs.sandbox || typeof enrichedArgs.sandbox !== "string" || !enrichedArgs.sandbox.trim()) && prior.originSandbox) {
-        enrichedArgs.sandbox = prior.originSandbox;
-      }
-      if ((!enrichedArgs.workdir || typeof enrichedArgs.workdir !== "string" || !enrichedArgs.workdir.trim()) && (prior.worktree || prior.workdir)) {
-        enrichedArgs.workdir = prior.worktree ? worktreeCwd(prior.worktree, prior.workdir) : prior.workdir ?? void 0;
-      }
+    if (!explicitWorkdir && recorded && (prior || !rawSessionId)) {
+      enrichedArgs.workdir = recorded.worktree ? worktreeCwd(recorded.worktree, recorded.workdir ?? null) : recorded.workdir;
     }
     const prep = prepareResume(
       enrichedArgs,
       this.env,
       this.manager.sessions,
-      this.configStore
+      this.configStore,
+      process.platform,
+      { recorded }
     );
     if (!rawSessionId) {
       const activeHarnessJob = [...this.manager.jobs.values()].find(
@@ -28061,19 +28218,10 @@ ${formatJsonText(job)}`;
         );
       }
     }
-    const explicitWorkdir = typeof args.workdir === "string" && args.workdir.trim() ? args.workdir.trim() : null;
-    if (prior?.worktree) {
-      if (!explicitWorkdir) {
-        prep.worktree = prior.worktree;
-      } else if (normalizeContainmentPath(path20.resolve(explicitWorkdir)) !== normalizeContainmentPath(path20.resolve(prior.worktree))) {
-        prep.worktree = null;
-      } else {
-        prep.worktree = prior.worktree;
-      }
-    } else if (prior && !prior.worktree) {
-      prep.worktree = null;
-    }
+    if (recorded?.worktree && !explicitWorkdir) prep.worktree = recorded.worktree;
+    if (!rawSessionId && id) prep.intendedResumeSessionId = id;
     const meta = this.resolveJobConversationAndRole(args, inflight, prior);
+    meta.role ??= recorded?.role ?? null;
     return { prep, meta, prior };
   }
   startResumeAsync(args, inflight) {
@@ -28230,10 +28378,7 @@ ${formatJsonText(summary)}`;
         ts_ms: event.ts_ms,
         kind: event.kind,
         title: redactTextSecrets(event.title, secrets),
-        text: clipWithEllipsis(
-          redactTextSecrets(event.text ?? "", secrets),
-          400
-        ),
+        text: redactTextSecrets(event.text ?? "", secrets),
         ...event.raw_line !== void 0 ? { raw_line: event.raw_line } : {}
       }));
       return {
@@ -28299,7 +28444,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       return errorResult("Provide 'job_id' or a non-empty 'job_ids' array.");
     }
     const rawReason = typeof args.reason === "string" ? args.reason.trim() : "";
-    const reason = rawReason ? rawReason.slice(0, 200) : "Cancelled by orchestrator.";
+    const reason = rawReason || "Cancelled by orchestrator.";
     const results = [];
     const matchedJobs = [];
     const missing = [];
@@ -28374,7 +28519,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
     const explicitLimit = typeof args.limit === "number" && Number.isFinite(args.limit) && args.limit > 0 ? Math.min(300, Math.max(1, Math.floor(args.limit))) : null;
     const live = this.resolveLiveJobTranscript(job);
     if (live) {
-      const resetEvents = typeof args.known_version === "string" && args.known_version !== live.version;
+      const resetEvents = typeof args.known_version === "string" && args.known_version !== live.version || (sinceSeq > 0 || beforeSeq !== null) && (typeof args.known_version !== "string" || !args.known_version.trim());
       const page2 = paginateEventsForMonitor(live.events, {
         sinceSeq,
         beforeSeq,
@@ -28384,7 +28529,10 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       });
       const detail = job.detail();
       detail.event_count = live.events.length;
-      if (live.final_output !== null || !live.has_trailing_error) {
+      const hasLaterSessionJob = Boolean(job.session_id) && [...this.manager.jobs.values()].some(
+        (other) => other.job_id !== job.job_id && other.session_id === job.session_id && (other.started_at_ms > job.started_at_ms || other.steered_from_job_id === job.job_id)
+      );
+      if (!hasLaterSessionJob && (live.final_output !== null || !live.has_trailing_error)) {
         detail.final_output = live.final_output;
       }
       if (live.last_activity) detail.last_activity = live.last_activity;
@@ -28497,7 +28645,7 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       ...typeof args.to_line === "number" ? { to_line: args.to_line } : {},
       ...typeof args.to_seq === "number" ? { to_seq: args.to_seq } : {},
       ...typeof args.drop_turns === "number" ? { drop_turns: args.drop_turns } : {},
-      backupDir: path20.join(this.configStore.dataDir, "session-backups")
+      backupDir: path21.join(this.configStore.dataDir, "session-backups")
     });
     for (const candidate of this.manager.jobs.values()) {
       if (candidate.session_id !== ctx.sessionId) continue;
@@ -28603,10 +28751,10 @@ Missing job ids: ${missing.join(", ")}` : formatJsonText(jobs);
       targetJobIds.push(targetJob.job_id);
     }
     const removedJobIds = this.manager.deleteJobs(targetJobIds);
-    const liveDir = this.liveSignals?.dir ?? path20.join(this.configStore.dataDir, LIVE_SIGNALS_DIRNAME);
+    const liveDir = this.liveSignals?.dir ?? path21.join(this.configStore.dataDir, LIVE_SIGNALS_DIRNAME);
     for (const removedId of removedJobIds) {
       try {
-        fs18.rmSync(path20.join(liveDir, `${removedId}.json`), { force: true });
+        fs19.rmSync(path21.join(liveDir, `${removedId}.json`), { force: true });
       } catch {
       }
     }
@@ -28655,6 +28803,8 @@ ${formatJsonText(structured)}`,
       reasoning_effort: source?.reasoning_effort ?? sessionRecord?.reasoning_effort ?? null,
       sandbox,
       role: source?.role ?? sessionRecord?.role ?? null,
+      workdir: source?.workdir ?? sessionRecord?.workdir,
+      created_at_ms: Date.now(),
       worktree: source?.worktree ?? sessionRecord?.worktree ?? null,
       origin_worktree: source?.originWorktreeFlag ?? sessionRecord?.origin_worktree,
       agent_name: source?.agent_name ?? sessionRecord?.agent_name ?? null,
@@ -28732,6 +28882,8 @@ ${formatJsonText({ new_session_id: newSessionId, job_id: dispatchedJobId })}`,
       reasoning_effort: placeholder.reasoning_effort,
       sandbox,
       role: placeholder.role,
+      workdir: placeholder.workdir,
+      created_at_ms: placeholder.started_at_ms,
       worktree: placeholder.worktree,
       origin_worktree: placeholder.originWorktreeFlag,
       agent_name: placeholder.agent_name,
@@ -28887,7 +29039,7 @@ ${formatJsonText({ new_session_id: newSessionId, job_id: dispatchedJobId })}`,
         });
       }
     };
-    const liveDir = this.liveSignals?.dir ?? path20.join(this.configStore.dataDir, LIVE_SIGNALS_DIRNAME);
+    const liveDir = this.liveSignals?.dir ?? path21.join(this.configStore.dataDir, LIVE_SIGNALS_DIRNAME);
     for (const [sid, repJob] of bySession) {
       const matchedSet = /* @__PURE__ */ new Set();
       for (const c of candidateTargets) {
@@ -28909,7 +29061,7 @@ ${formatJsonText({ new_session_id: newSessionId, job_id: dispatchedJobId })}`,
         for (const removedId of removed) {
           removedJobIds.add(removedId);
           try {
-            fs18.rmSync(path20.join(liveDir, `${removedId}.json`), { force: true });
+            fs19.rmSync(path21.join(liveDir, `${removedId}.json`), { force: true });
           } catch {
           }
         }
@@ -29015,7 +29167,16 @@ ${formatJsonText(structured)}`,
       supportedEfforts: profile.supportedEfforts ?? [],
       allowedEfforts: getEffectiveModelEfforts(profile),
       defaultEffort: getModelDefaultEffort(profile) ?? null,
-      userGatedEfforts: profile.userGatedEfforts ?? []
+      userGatedEfforts: getModelUserGatedEfforts(profile),
+      ...profile.roleEfforts && {
+        roleEfforts: Object.fromEntries(
+          ["execution", "advisor"].filter((role) => profile.roleEfforts?.[role]).map((role) => [role, {
+            allowedEfforts: getEffectiveModelEfforts(profile, role),
+            defaultEffort: getModelDefaultEffort(profile, role) ?? null,
+            userGatedEfforts: getModelUserGatedEfforts(profile, role)
+          }])
+        )
+      }
     }));
     const activeFallback = (profileId) => {
       const id = profileId?.trim();
@@ -29241,8 +29402,8 @@ ${formatJsonText(structured)}`,
         error: `Refusing worktree action: cannot resolve main worktree for ${worktreePath}.`
       };
     }
-    const mainWorktree = path20.resolve(rawMain);
-    if (!fs18.existsSync(mainWorktree)) {
+    const mainWorktree = path21.resolve(rawMain);
+    if (!fs19.existsSync(mainWorktree)) {
       return {
         mainWorktree: null,
         error: `Refusing worktree action: main worktree does not exist (${mainWorktree}).`
@@ -29254,7 +29415,7 @@ ${formatJsonText(structured)}`,
         error: `Refusing worktree action: main worktree equals tracked worktree (${worktreePath}).`
       };
     }
-    if (job.workdir && fs18.existsSync(job.workdir)) {
+    if (job.workdir && fs19.existsSync(job.workdir)) {
       const top = runGit([
         "-C",
         job.workdir,
@@ -29274,7 +29435,7 @@ ${formatJsonText(structured)}`,
           error: `Refusing worktree action: empty repository root for job workdir ${job.workdir}.`
         };
       }
-      const expectedMain = path20.resolve(job.workdir, rawExpected);
+      const expectedMain = path21.resolve(job.workdir, rawExpected);
       const expectedReal = realpathNormalized(expectedMain);
       const actualReal = realpathNormalized(mainWorktree);
       if (!expectedReal || !actualReal || expectedReal !== actualReal) {
@@ -29311,7 +29472,7 @@ ${formatJsonText(structured)}`,
         `Refusing worktree action: path is outside or cannot be resolved within ${root} (${job.worktree}).`
       );
     }
-    if (!fs18.existsSync(worktreePath)) {
+    if (!fs19.existsSync(worktreePath)) {
       return errorResult(`Tracked worktree no longer exists: ${worktreePath}`);
     }
     let verifiedMainWorktree = null;
@@ -29437,8 +29598,8 @@ ${formatJsonText(structured)}`,
         `Refusing worktree apply: cannot resolve main worktree for ${worktreePath}.`
       );
     }
-    const mainWorktree = path20.resolve(rawMain);
-    if (!fs18.existsSync(mainWorktree)) {
+    const mainWorktree = path21.resolve(rawMain);
+    if (!fs19.existsSync(mainWorktree)) {
       return errorResult(
         `Refusing worktree apply: main worktree does not exist (${mainWorktree}).`
       );
@@ -29518,16 +29679,16 @@ ${formatJsonText(structured)}`,
       const conflicts = [];
       let patchFile = null;
       if (trackedPatch.length > 0) {
-        tempDir = fs18.mkdtempSync(path20.join(os9.tmpdir(), "harnesses-apply-"));
-        patchFile = path20.join(tempDir, "tracked.patch");
-        const fd = fs18.openSync(patchFile, "wx", 384);
+        tempDir = fs19.mkdtempSync(path21.join(os9.tmpdir(), "harnesses-apply-"));
+        patchFile = path21.join(tempDir, "tracked.patch");
+        const fd = fs19.openSync(patchFile, "wx", 384);
         try {
-          fs18.writeFileSync(fd, trackedPatch);
+          fs19.writeFileSync(fd, trackedPatch);
         } finally {
-          fs18.closeSync(fd);
+          fs19.closeSync(fd);
         }
         try {
-          fs18.chmodSync(patchFile, 384);
+          fs19.chmodSync(patchFile, 384);
         } catch {
         }
         const check = spawnSync5(
@@ -29561,8 +29722,8 @@ ${formatJsonText(structured)}`,
       let realMain;
       let realWorktree;
       try {
-        realMain = fs18.realpathSync(mainWorktree);
-        realWorktree = fs18.realpathSync(worktreePath);
+        realMain = fs19.realpathSync(mainWorktree);
+        realWorktree = fs19.realpathSync(worktreePath);
       } catch (error) {
         return errorResult(
           `Failed to resolve worktree paths: ${errorMessage(error)}`
@@ -29570,7 +29731,7 @@ ${formatJsonText(structured)}`,
       }
       const validatedUntracked = [];
       for (const rel of untracked) {
-        if (path20.isAbsolute(rel)) {
+        if (path21.isAbsolute(rel)) {
           conflicts.push(`Untracked file path is unsafe: ${rel}`);
           continue;
         }
@@ -29579,14 +29740,14 @@ ${formatJsonText(structured)}`,
           conflicts.push(`Untracked file path is unsafe: ${rel}`);
           continue;
         }
-        const src = path20.resolve(worktreePath, rel);
+        const src = path21.resolve(worktreePath, rel);
         if (!isContainedPath(worktreePath, src, false)) {
           conflicts.push(`Untracked file path escapes worktree: ${rel}`);
           continue;
         }
         let srcStat;
         try {
-          srcStat = fs18.lstatSync(src);
+          srcStat = fs19.lstatSync(src);
         } catch {
           conflicts.push(`Untracked file cannot be read: ${rel}`);
           continue;
@@ -29597,7 +29758,7 @@ ${formatJsonText(structured)}`,
         }
         let realSrc;
         try {
-          realSrc = fs18.realpathSync(src);
+          realSrc = fs19.realpathSync(src);
         } catch {
           conflicts.push(`Untracked file cannot be resolved: ${rel}`);
           continue;
@@ -29606,20 +29767,20 @@ ${formatJsonText(structured)}`,
           conflicts.push(`Untracked file escapes worktree via symlink: ${rel}`);
           continue;
         }
-        const dest = path20.resolve(mainWorktree, rel);
+        const dest = path21.resolve(mainWorktree, rel);
         if (!isContainedPath(mainWorktree, dest, false)) {
           conflicts.push(`Untracked file path escapes workspace: ${rel}`);
           continue;
         }
         let ancestor = dest;
-        while (!fs18.existsSync(ancestor)) {
-          const parent = path20.dirname(ancestor);
+        while (!fs19.existsSync(ancestor)) {
+          const parent = path21.dirname(ancestor);
           if (parent === ancestor) break;
           ancestor = parent;
         }
         let realAncestor;
         try {
-          realAncestor = fs18.realpathSync(ancestor);
+          realAncestor = fs19.realpathSync(ancestor);
         } catch {
           conflicts.push(`Untracked file ancestor cannot be resolved: ${rel}`);
           continue;
@@ -29629,10 +29790,10 @@ ${formatJsonText(structured)}`,
           continue;
         }
         let needsCopy = true;
-        if (fs18.existsSync(dest)) {
+        if (fs19.existsSync(dest)) {
           let destStat;
           try {
-            destStat = fs18.lstatSync(dest);
+            destStat = fs19.lstatSync(dest);
           } catch {
             conflicts.push(
               `Untracked file already exists in workspace: ${rel}`
@@ -29647,7 +29808,7 @@ ${formatJsonText(structured)}`,
           }
           let realDest;
           try {
-            realDest = fs18.realpathSync(dest);
+            realDest = fs19.realpathSync(dest);
           } catch {
             conflicts.push(
               `Untracked file already exists in workspace: ${rel}`
@@ -29660,7 +29821,7 @@ ${formatJsonText(structured)}`,
           }
           let identical = false;
           try {
-            identical = fs18.readFileSync(src).equals(fs18.readFileSync(dest));
+            identical = fs19.readFileSync(src).equals(fs19.readFileSync(dest));
           } catch {
             identical = false;
           }
@@ -29705,8 +29866,8 @@ ${formatJsonText(structured)}`,
       const untrackedCopied = [];
       for (const entry of validatedUntracked) {
         if (!entry.needsCopy) continue;
-        fs18.mkdirSync(path20.dirname(entry.dest), { recursive: true });
-        fs18.copyFileSync(entry.src, entry.dest);
+        fs19.mkdirSync(path21.dirname(entry.dest), { recursive: true });
+        fs19.copyFileSync(entry.src, entry.dest);
         untrackedCopied.push(entry.rel);
       }
       const names = runGit(diffNameArgs);
@@ -29732,7 +29893,7 @@ ${formatJsonText(structured)}`,
     } finally {
       if (tempDir) {
         try {
-          fs18.rmSync(tempDir, { recursive: true, force: true });
+          fs19.rmSync(tempDir, { recursive: true, force: true });
         } catch {
         }
       }

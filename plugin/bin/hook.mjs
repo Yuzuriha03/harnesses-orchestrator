@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
 // mcp-server/src/hook-cli.ts
-import fs2 from "node:fs";
-import path2 from "node:path";
+import fs3 from "node:fs";
+import path3 from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash as createHash2 } from "node:crypto";
 
@@ -76,11 +76,19 @@ function defaultDispatchPolicy() {
     enableParallel: DEFAULT_DISPATCH_POLICY.enableParallel
   };
 }
-function getEffectiveModelEfforts(profile) {
-  return profile?.allowedEfforts?.length ? profile.allowedEfforts : profile?.supportedEfforts ?? [];
+function effortPolicy(profile, role) {
+  return (role && profile?.roleEfforts?.[role]) ?? profile;
 }
-function getModelDefaultEffort(profile) {
-  return profile?.allowedEfforts?.length === 1 ? profile.allowedEfforts[0] : profile?.defaultEffort;
+function getEffectiveModelEfforts(profile, role) {
+  const allowed = effortPolicy(profile, role)?.allowedEfforts;
+  return allowed?.length ? allowed : profile?.supportedEfforts ?? [];
+}
+function getModelDefaultEffort(profile, role) {
+  const policy = effortPolicy(profile, role);
+  return policy?.allowedEfforts?.length === 1 ? policy.allowedEfforts[0] : policy?.defaultEffort;
+}
+function getModelUserGatedEfforts(profile, role) {
+  return effortPolicy(profile, role)?.userGatedEfforts ?? [];
 }
 var HARNESS_TYPES = [
   "pi",
@@ -372,6 +380,7 @@ function cloneModel(model) {
   if (model.userGatedEfforts !== void 0) {
     copy.userGatedEfforts = [...model.userGatedEfforts];
   }
+  if (model.roleEfforts) copy.roleEfforts = structuredClone(model.roleEfforts);
   if (model.defaultSandbox !== void 0) {
     copy.defaultSandbox = model.defaultSandbox;
   }
@@ -746,6 +755,46 @@ var diskLoadOptions = {
   lenientUiLocale: true,
   migrateLegacyEffortOverlap: true
 };
+function effortList(value, label) {
+  if (value === void 0) return void 0;
+  if (!Array.isArray(value)) schemaError(label, "expected an array of strings.");
+  return value.map((entry, i) => validateEffortString(entry, `${label}[${i}]`));
+}
+function validateEffortPolicy(record, pathLabel, supported, options, role) {
+  const validated = {};
+  const allowed = effortList(record.allowedEfforts, `${pathLabel}.allowedEfforts`);
+  if (allowed?.length) {
+    if (supported?.length && allowed.some((entry) => !supported.includes(entry))) {
+      schemaError(`${pathLabel}.allowedEfforts`, "must be included in supportedEfforts.");
+    }
+    validated.allowedEfforts = [...new Set(allowed)];
+  }
+  const effectiveEfforts = getEffectiveModelEfforts({ ...validated, supportedEfforts: supported });
+  const source = validated.allowedEfforts ? "allowedEfforts" : "supportedEfforts";
+  if (record.defaultEffort !== void 0) {
+    validated.defaultEffort = validateEffortString(record.defaultEffort, `${pathLabel}.defaultEffort`);
+    if (effectiveEfforts.length && !effectiveEfforts.includes(validated.defaultEffort)) {
+      schemaError(`${pathLabel}.defaultEffort`, `must be included in ${source}.`);
+    }
+  }
+  const gated = effortList(record.userGatedEfforts, `${pathLabel}.userGatedEfforts`);
+  if (gated) {
+    if (effectiveEfforts.length && gated.some((entry) => !effectiveEfforts.includes(entry))) {
+      schemaError(`${pathLabel}.userGatedEfforts`, `must be included in ${source}.`);
+    }
+    const defaultEffort = getModelDefaultEffort(validated);
+    const uniqueGates = new Set(gated);
+    if (defaultEffort && uniqueGates.has(defaultEffort)) {
+      const lockedRole = role && validated.allowedEfforts?.length === 1;
+      if (!options.migrateLegacyEffortOverlap || !validated.defaultEffort || lockedRole) {
+        schemaError(`${pathLabel}.defaultEffort`, "defaultEffort cannot be in userGatedEfforts.");
+      }
+      uniqueGates.delete(defaultEffort);
+    }
+    validated.userGatedEfforts = [...uniqueGates];
+  }
+  return validated;
+}
 function validateModelProfile(raw, index, pathLabel, options, harnessIds) {
   const record = assertObject(raw, pathLabel);
   rejectUnknownKeys(
@@ -761,6 +810,7 @@ function validateModelProfile(raw, index, pathLabel, options, harnessIds) {
       "allowedEfforts",
       "defaultEffort",
       "userGatedEfforts",
+      "roleEfforts",
       "defaultSandbox",
       "userAdded"
     ],
@@ -787,44 +837,21 @@ function validateModelProfile(raw, index, pathLabel, options, harnessIds) {
   const profile = { id, label, harness, model, role };
   const aliases = optionalStringArray(record, "aliases", pathLabel);
   if (aliases !== void 0) profile.aliases = aliases;
-  function effortList(key) {
-    const value = record[key];
-    if (value === void 0) return void 0;
-    const label2 = `${pathLabel}.${key}`;
-    if (!Array.isArray(value)) schemaError(label2, "expected an array of strings.");
-    return value.map((entry, i) => validateEffortString(entry, `${label2}[${i}]`));
-  }
-  const supported = effortList("supportedEfforts");
+  const supported = effortList(record.supportedEfforts, `${pathLabel}.supportedEfforts`);
   if (supported) profile.supportedEfforts = [...new Set(supported)];
-  const allowed = effortList("allowedEfforts");
-  if (allowed?.length) {
-    if (supported?.length && allowed.some((entry) => !supported.includes(entry))) {
-      schemaError(`${pathLabel}.allowedEfforts`, "must be included in supportedEfforts.");
+  Object.assign(profile, validateEffortPolicy(record, pathLabel, supported, options));
+  if (record.roleEfforts !== void 0) {
+    const label2 = `${pathLabel}.roleEfforts`;
+    const roles = assertObject(record.roleEfforts, label2);
+    rejectUnknownKeys(roles, ["execution", "advisor"], label2);
+    for (const roleKey of ["execution", "advisor"]) {
+      if (!Object.hasOwn(roles, roleKey)) continue;
+      const roleLabel = `${label2}.${roleKey}`;
+      const entry = assertObject(roles[roleKey], roleLabel);
+      rejectUnknownKeys(entry, ["allowedEfforts", "defaultEffort", "userGatedEfforts"], roleLabel);
+      profile.roleEfforts ??= {};
+      profile.roleEfforts[roleKey] = validateEffortPolicy(entry, roleLabel, supported, options, roleKey);
     }
-    profile.allowedEfforts = [...new Set(allowed)];
-  }
-  const effectiveEfforts = getEffectiveModelEfforts(profile);
-  const source = profile.allowedEfforts ? "allowedEfforts" : "supportedEfforts";
-  if (record.defaultEffort !== void 0) {
-    profile.defaultEffort = validateEffortString(record.defaultEffort, `${pathLabel}.defaultEffort`);
-    if (effectiveEfforts.length && !effectiveEfforts.includes(profile.defaultEffort)) {
-      schemaError(`${pathLabel}.defaultEffort`, `must be included in ${source}.`);
-    }
-  }
-  const gated = effortList("userGatedEfforts");
-  if (gated) {
-    if (effectiveEfforts.length && gated.some((entry) => !effectiveEfforts.includes(entry))) {
-      schemaError(`${pathLabel}.userGatedEfforts`, `must be included in ${source}.`);
-    }
-    const defaultEffort = getModelDefaultEffort(profile);
-    const uniqueGates = new Set(gated);
-    if (defaultEffort && uniqueGates.has(defaultEffort)) {
-      if (!options.migrateLegacyEffortOverlap || !profile.defaultEffort) {
-        schemaError(`${pathLabel}.defaultEffort`, "defaultEffort cannot be in userGatedEfforts.");
-      }
-      uniqueGates.delete(defaultEffort);
-    }
-    profile.userGatedEfforts = [...uniqueGates];
   }
   if (record.defaultSandbox !== void 0) {
     const sandbox = requireString(record, "defaultSandbox", pathLabel);
@@ -1116,6 +1143,101 @@ function atomicWriteFileSync(targetPath, content) {
   }
 }
 
+// mcp-server/src/plan-grants.ts
+import fs2 from "node:fs";
+import path2 from "node:path";
+import { randomBytes } from "node:crypto";
+var PLAN_GRANT_TTL_MS = 3e4;
+var SENSITIVE_PLAN_NAME = /^\.env|secret|token|credential|password|id_(?:rsa|dsa|ecdsa|ed25519)|(?:^|[._-])(?:auth|private[-_]?key|api[-_]?key|netrc|npmrc|pypirc|pem|key)(?:[._-]|$)/i;
+var GRANT_TOOLS = ["StartTask", "RunTask", "StartBatch"];
+function isGrantTool(value) {
+  return GRANT_TOOLS.some((tool) => value === tool);
+}
+function isSupportedPlanName(name) {
+  return !SENSITIVE_PLAN_NAME.test(name) && /\.(?:md|markdown|txt|json|ya?ml)$/i.test(name) && !/[:\r\n]/.test(name);
+}
+function isValidConversationId(id) {
+  return typeof id === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(id) && !id.includes("..") && id !== ".";
+}
+function normalizeContainmentPath(value) {
+  const resolved = path2.resolve(value);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+function isStrictlyInsidePath(root, target) {
+  const rel = path2.relative(normalizeContainmentPath(root), normalizeContainmentPath(target));
+  return !!rel && rel !== ".." && !rel.startsWith(".." + path2.sep) && !path2.isAbsolute(rel);
+}
+function planDataDir(env) {
+  return env.PLUGIN_DATA?.trim() || resolveDataDir(env);
+}
+function resolvePlanGrantsDir(env = process.env) {
+  return path2.join(planDataDir(env), "plan-grants");
+}
+function validGrants(dir, now) {
+  const grants = [];
+  for (const name of fs2.readdirSync(dir)) {
+    const temporary = name.startsWith("grant-") && name.endsWith(".tmp");
+    if (!temporary && !name.endsWith(".json")) continue;
+    const file = path2.join(dir, name);
+    try {
+      const stat = fs2.lstatSync(file);
+      if (!stat.isFile()) continue;
+      if (temporary) {
+        if (now - stat.mtimeMs > PLAN_GRANT_TTL_MS) fs2.unlinkSync(file);
+        continue;
+      }
+      const data = fs2.readFileSync(file, "utf8");
+      let grant;
+      try {
+        grant = JSON.parse(data);
+      } catch {
+        grant = null;
+      }
+      if (grant?.v !== 1 || typeof grant.target !== "string" || !grant.target || typeof grant.conversationId !== "string" || !isValidConversationId(grant.conversationId) || !isGrantTool(grant.tool) || typeof grant.expiresAt !== "number" || !Number.isFinite(grant.expiresAt) || grant.expiresAt < now) {
+        fs2.unlinkSync(file);
+        continue;
+      }
+      grants.push({ file, target: grant.target, conversationId: grant.conversationId, tool: grant.tool });
+    } catch {
+    }
+  }
+  return grants;
+}
+function issuePlanGrant({
+  target,
+  conversationId,
+  tool,
+  count = 1,
+  env,
+  now = Date.now()
+}) {
+  if (!isValidConversationId(conversationId) || !isGrantTool(tool)) return [];
+  const dir = resolvePlanGrantsDir(env);
+  fs2.mkdirSync(dir, { recursive: true, mode: 448 });
+  if (!fs2.lstatSync(dir).isDirectory()) return [];
+  validGrants(dir, now);
+  const data = JSON.stringify({ v: 1, target, conversationId, tool, expiresAt: now + PLAN_GRANT_TTL_MS });
+  const files = [];
+  const limit = Math.max(1, Math.min(10, Math.trunc(count) || 1));
+  for (let i = 0; i < limit; i++) {
+    const id = `${now}-${randomBytes(12).toString("hex")}`;
+    const tmp = path2.join(dir, `grant-${id}.tmp`);
+    const file = path2.join(dir, `grant-${id}.json`);
+    try {
+      fs2.writeFileSync(tmp, data, { flag: "wx", mode: 384 });
+      fs2.renameSync(tmp, file);
+      files.push(file);
+    } catch (error) {
+      try {
+        fs2.unlinkSync(tmp);
+      } catch {
+      }
+      throw error;
+    }
+  }
+  return files;
+}
+
 // mcp-server/src/history.ts
 var REDACTED_SECRET = "[REDACTED]";
 var SECRET_PATTERNS = [
@@ -1180,19 +1302,16 @@ var SIGNAL_TTL_MS = 24 * 60 * 60 * 1e3;
 function clean(value) {
   return typeof value === "string" ? value.trim() : "";
 }
-function dataDir(env) {
-  return clean(env.PLUGIN_DATA) || resolveDataDir(env);
-}
 function readObject(file) {
   try {
-    const value = JSON.parse(fs2.readFileSync(file, "utf8"));
+    const value = JSON.parse(fs3.readFileSync(file, "utf8"));
     if (value && typeof value === "object" && !Array.isArray(value)) return value;
   } catch {
   }
   return {};
 }
 function hookConfig(env) {
-  const configPath = resolveConfigPath({ ...env, HARNESSES_DATA_DIR: dataDir(env) });
+  const configPath = resolveConfigPath({ ...env, HARNESSES_DATA_DIR: planDataDir(env) });
   return loadUserConfig(env, configPath);
 }
 function redact(message, env, config = hookConfig(env)) {
@@ -1208,11 +1327,11 @@ function handleSessionStart(input, env = process.env) {
   function describeProfile(role) {
     const profile = activeDefaultProfile(config, role);
     if (!profile) return "none";
-    const defaultEffort = getModelDefaultEffort(profile);
-    const efforts = getEffectiveModelEfforts(profile);
+    const defaultEffort = getModelDefaultEffort(profile, role);
+    const efforts = getEffectiveModelEfforts(profile, role);
     const choices = efforts.length ? efforts : defaultEffort ? [defaultEffort] : [];
     const marked = choices.map((entry) => entry === defaultEffort ? entry + "*" : entry);
-    const gated = profile?.userGatedEfforts;
+    const gated = getModelUserGatedEfforts(profile, role);
     return [
       profile.id,
       marked.length && `[${marked.join(", ")}]`,
@@ -1226,14 +1345,14 @@ function handleSessionStart(input, env = process.env) {
     off: "Use the normal delegation policy without AGY-specific routing."
   };
   const light = /orchestrator|hydrogen|helium/i.test(input.modelName ?? "");
-  const root = clean(env.PLUGIN_ROOT) || path2.resolve(path2.dirname(fileURLToPath(import.meta.url)), "..");
+  const root = clean(env.PLUGIN_ROOT) || path3.resolve(path3.dirname(fileURLToPath(import.meta.url)), "..");
   return inject([
     `harnesses-orchestrator_run (${light ? "AGY Orchestrator / light executor" : "AGY"}): enabled=${enabled.join(", ") || "none"}`,
     `defaultExecutionProfile=${describeProfile("execution")} defaultAdvisorProfile=${describeProfile("advisor")} defaultSandbox=${sandbox}`,
     `delegationMode=${policy.delegationMode} agyOrchestratorMode=${policy.agyOrchestratorMode}. ${guidance[policy.agyOrchestratorMode]}`,
     `advisorReviewMode=${policy.advisorReviewMode} enableParallel=${policy.enableParallel} autoFallback=${policy.autoFallback}`,
     `Exemptions: skipFrontend=${policy.skipFrontend} skipPureText=${policy.skipPureText} skipTrivial=${policy.skipTrivial}`,
-    `wait_script=${path2.join(root, "bin", "wait.mjs")} live_dir=${path2.join(dataDir(env), "live")}`,
+    `wait_script=${path3.join(root, "bin", "wait.mjs")} live_dir=${path3.join(planDataDir(env), "live")}`,
     clean(policy.customNotes)
   ].filter(Boolean).join("\n"), env, config);
 }
@@ -1243,19 +1362,57 @@ function tiny(value) {
   return typeof value === "string" && value.length <= 300 && value.split(/\r\n?|\n/).length <= 5;
 }
 function canonicalPath(value) {
-  let ancestor = path2.resolve(value);
+  let ancestor = path3.resolve(value);
   const suffix = [];
-  while (!fs2.existsSync(ancestor)) {
-    const parent = path2.dirname(ancestor);
-    if (parent === ancestor) return path2.resolve(value);
-    suffix.unshift(path2.basename(ancestor));
+  while (!fs3.existsSync(ancestor)) {
+    const parent = path3.dirname(ancestor);
+    if (parent === ancestor) return path3.resolve(value);
+    suffix.unshift(path3.basename(ancestor));
     ancestor = parent;
   }
-  return path2.join(fs2.realpathSync(ancestor), ...suffix);
+  return path3.join(fs3.realpathSync(ancestor), ...suffix);
 }
 function relativeInside(root, target) {
-  const relative = path2.relative(canonicalPath(root), target);
-  return path2.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path2.sep) ? null : relative;
+  const relative = path3.relative(canonicalPath(root), target);
+  return path3.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path3.sep) ? null : relative;
+}
+function grantArtifactPlans(input, original, tool, cwd, env) {
+  const conversationId = clean(input.conversationId);
+  const artifactDir = clean(input.artifactDirectoryPath);
+  if (!isValidConversationId(conversationId) || !artifactDir) return;
+  const supplied = original.conversation_id;
+  if (supplied != null && typeof supplied !== "string") return;
+  if (clean(supplied) && clean(supplied) !== conversationId) return;
+  let root;
+  try {
+    root = fs3.realpathSync(artifactDir);
+    if (!fs3.statSync(root).isDirectory()) return;
+  } catch {
+    return;
+  }
+  const tasks = tool === "StartBatch" ? Array.isArray(original.tasks) ? original.tasks.slice(0, 10) : [] : [original];
+  const plans = /* @__PURE__ */ new Map();
+  for (const task of tasks) {
+    if (!task || typeof task !== "object" || Array.isArray(task)) continue;
+    const file = clean(task.plan_file) || clean(original.plan_file);
+    if (!file || !isSupportedPlanName(path3.basename(file))) continue;
+    const workdir = clean(task.workdir) || clean(original.workdir) || cwd;
+    try {
+      const target = fs3.realpathSync(path3.resolve(workdir, file));
+      if (!isStrictlyInsidePath(root, target) || !isSupportedPlanName(path3.basename(target)) || !fs3.statSync(target).isFile()) continue;
+      const key = normalizeContainmentPath(target);
+      const plan = plans.get(key) ?? { target, count: 0 };
+      plan.count++;
+      plans.set(key, plan);
+    } catch {
+    }
+  }
+  for (const { target, count } of plans.values()) {
+    try {
+      issuePlanGrant({ target, conversationId, tool, count, env });
+    } catch {
+    }
+  }
 }
 function handlePreToolUse(input, env = process.env) {
   const { name, args } = input.toolCall ?? {};
@@ -1267,6 +1424,9 @@ function handlePreToolUse(input, env = process.env) {
   if (dispatchTools.has(tool)) {
     const original = lazy ? args.Arguments ?? {} : args;
     if (typeof original !== "object" || Array.isArray(original)) return {};
+    if (tool === "StartTask" || tool === "RunTask" || tool === "StartBatch") {
+      grantArtifactPlans(input, original, tool, cwd, env);
+    }
     const patches = {};
     for (const [key, value] of [["conversation_id", clean(input.conversationId)], ["workdir", cwd]]) {
       if (tool === "ResumeTask" && key === "workdir") continue;
@@ -1281,14 +1441,14 @@ function handlePreToolUse(input, env = process.env) {
   if (!writeTools.has(name)) return {};
   const target = [args.Path, args.TargetFile, args.file_path, args.path].map(clean).find(Boolean);
   if (!target) return {};
-  const absolute = canonicalPath(path2.resolve(cwd, target));
+  const absolute = canonicalPath(path3.resolve(cwd, target));
   if (input.artifactDirectoryPath && relativeInside(input.artifactDirectoryPath, absolute) !== null) return {};
   const relative = input.workspacePaths?.filter(clean).map((dir) => relativeInside(dir, absolute)).find((rel) => Boolean(rel));
   if (!relative) return {};
   const config = hookConfig(env);
   const { policy } = config;
   if (policy.agyOrchestratorMode !== "external-executor" || !Object.values(config.harnesses).some((h) => h.enabled)) return {};
-  const file = path2.basename(absolute);
+  const file = path3.basename(absolute);
   if (policy.skipPureText && (/\.(md|markdown|mdx|txt|rst|adoc)$/i.test(file) || /^(README|LICENSE|CHANGELOG)$/i.test(file))) return {};
   if (policy.skipFrontend && (/\.(html?|css|scss|sass|less|svg|vue|svelte|jsx|tsx)$/i.test(file) || /(?:^|[\\/])(web|frontend|ui|styles|public|i18n)[\\/]/i.test(relative))) return {};
   if (policy.skipTrivial && name === "edit_file") {
@@ -1303,9 +1463,9 @@ function handlePreToolUse(input, env = process.env) {
 function liveJobs(dir, id) {
   const jobs = [];
   try {
-    for (const entry of fs2.readdirSync(dir, { withFileTypes: true })) {
+    for (const entry of fs3.readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isFile() || entry.name.startsWith(".") || !entry.name.endsWith(".json")) continue;
-      const job = readObject(path2.join(dir, entry.name));
+      const job = readObject(path3.join(dir, entry.name));
       if (job.conversation_id === id && /^[\w-]{1,64}$/.test(clean(job.job_id))) jobs.push(job);
     }
   } catch {
@@ -1315,10 +1475,10 @@ function liveJobs(dir, id) {
 function handlePreInvocation(input, env = process.env) {
   const id = clean(input.conversationId);
   if (!id) return {};
-  const dir = path2.join(dataDir(env), "live");
+  const dir = path3.join(planDataDir(env), "live");
   const hash = createHash2("sha256").update(id).digest("hex");
-  const stateDir = input.artifactDirectoryPath ? path2.join(input.artifactDirectoryPath, "scratch") : dir;
-  const statePath = path2.join(stateDir, `.hook-state-${hash}.json`);
+  const stateDir = input.artifactDirectoryPath ? path3.join(input.artifactDirectoryPath, "scratch") : dir;
+  const statePath = path3.join(stateDir, `.hook-state-${hash}.json`);
   const previous = readObject(statePath);
   const seen = new Set(previous.conversationId === id && Array.isArray(previous.seen) ? previous.seen : []);
   const current = [];
@@ -1339,14 +1499,14 @@ function handleStop(input, env = process.env) {
   if (input.terminationReason !== "NO_TOOL_CALL" || input.fullyIdle !== true || input.continuationActive === true) return {};
   const id = clean(input.conversationId);
   if (!id) return {};
-  const active = liveJobs(path2.join(dataDir(env), "live"), id).filter((job) => (job.status === "running" || job.status === "queued") && isPidAlive(job.server_pid)).map((job) => job.job_id);
+  const active = liveJobs(path3.join(planDataDir(env), "live"), id).filter((job) => (job.status === "running" || job.status === "queued") && isPidAlive(job.server_pid)).map((job) => job.job_id);
   if (!active.length) return {};
   return {
     decision: "continue",
     reason: redact(`Active harnesses-orchestrator worker(s) [${active.join(", ")}] are still running for this conversation with no background waiter attached. Run the wait.mjs background command (WaitMsBeforeAsync: 500) or WaitTasks before ending the turn.`, env)
   };
 }
-if (process.argv[1] && path2.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path3.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const handlers = /* @__PURE__ */ new Map([
     ["session-start", handleSessionStart],
     ["pre-tool-use", handlePreToolUse],
@@ -1354,7 +1514,7 @@ if (process.argv[1] && path2.resolve(process.argv[1]) === fileURLToPath(import.m
     ["stop", handleStop]
   ]);
   try {
-    const input = JSON.parse(fs2.readFileSync(0, "utf8"));
+    const input = JSON.parse(fs3.readFileSync(0, "utf8"));
     const handler = handlers.get(process.argv[2] ?? "");
     const valid = input && typeof input === "object" && !Array.isArray(input);
     process.stdout.write(JSON.stringify(valid && handler ? handler(input) : {}));

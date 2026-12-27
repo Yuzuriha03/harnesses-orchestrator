@@ -8,11 +8,14 @@ import { removeTempWorktree } from "../src/worktree.ts";
 import { execFileSync } from "node:child_process";
 import { OrchestratorServer } from "../src/server.ts";
 import { cloneUserConfig, defaultUserConfig, validateUserConfig } from "../src/user-config.ts";
-import { MAX_PLAN_FILE_BYTES, prepareExec, resolvePlanFile } from "../src/exec.ts";
+import { MAX_PLAN_FILE_BYTES, prepareExec, prepareResume, resolvePlanFile } from "../src/exec.ts";
 import { handleSessionStart, handlePreToolUse, handlePreInvocation, handleStop } from "../src/hook-cli.ts";
 import { getToolDefinition, WORKER_CARD_META } from "../src/tool-definitions.ts";
 import { validateToolArguments } from "../src/validation.ts";
 import { LiveSignalStore } from "../src/live-signals.ts";
+import {
+  consumePlanGrant, issuePlanGrant, normalizeContainmentPath, PLAN_GRANT_TTL_MS, resolvePlanGrantsDir,
+} from "../src/plan-grants.ts";
 import type { PreparedRun } from "../src/types.ts";
 
 function fixture(t: TestContext) {
@@ -31,6 +34,38 @@ function fixture(t: TestContext) {
   const save = () => fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify(config));
   return { dir, env, workdir, config, save };
 }
+
+test("ListHarnesses and session guidance resolve roleEfforts for shared default slots", async (t) => {
+  const { config, env, server, call } = serverFixture(t);
+  const profile = config.models.find((entry) => entry.id === "codex-default")!;
+  config.defaultAdvisorProfile = profile.id;
+  profile.roleEfforts = {
+    execution: { allowedEfforts: ["low"] },
+    advisor: { allowedEfforts: ["high", "ultra"], defaultEffort: "high", userGatedEfforts: ["ultra"] },
+  };
+  server.configStore.save(config);
+  const list = async () => (await call("ListHarnesses")).models as typeof config.models;
+  const models = await list();
+  const shared = models.find((entry) => entry.id === profile.id)!;
+  assert.equal(shared.defaultEffort, "medium");
+  assert.deepEqual(shared.allowedEfforts, profile.supportedEfforts);
+  assert.deepEqual(shared.userGatedEfforts, profile.userGatedEfforts);
+  assert.deepEqual(shared.roleEfforts, {
+    execution: { allowedEfforts: ["low"], defaultEffort: "low", userGatedEfforts: [] },
+    advisor: profile.roleEfforts.advisor,
+  });
+  assert.ok(models.filter((item) => item.id !== profile.id).every((item) => !("roleEfforts" in item)));
+  const guidance = JSON.stringify(handleSessionStart({}, env));
+  assert.ok(guidance.includes("defaultExecutionProfile=codex-default [low*] defaultAdvisorProfile=codex-default [high*, ultra] (gated: ultra)"));
+  profile.roleEfforts = { advisor: {} };
+  server.configStore.save(config);
+  assert.deepEqual((await list()).find((entry) => entry.id === profile.id)?.roleEfforts, {
+    advisor: { allowedEfforts: profile.supportedEfforts, defaultEffort: null, userGatedEfforts: [] },
+  });
+  for (const name of ["StartTask", "ResumeTask", "SteerTask", "ListHarnesses"]) {
+    assert.match(getToolDefinition(name)!.description, /roleEfforts/);
+  }
+});
 
 function serverFixture(t: TestContext, options: { history?: boolean; specialPaths?: boolean } = {}) {
   const data = fixture(t);
@@ -528,4 +563,430 @@ test("packaging and install require hook and skill assets, reinstall removes sta
   run("install");
   assert.deepEqual(fs.readdirSync(path.join(installed, "skills")), ["new"]);
   assert.ok(fs.existsSync(path.join(plugin, "skills", "new", "SKILL.md")));
+});
+
+function artifactFixture(t: TestContext) {
+  const data = serverFixture(t);
+  const { env, workdir } = data;
+  const conversationId = "host-123";
+  const artifactDirectoryPath = path.join(env.AGY_BRAIN_DIR, conversationId);
+  fs.mkdirSync(artifactDirectoryPath, { recursive: true });
+  const plan_file = path.join(artifactDirectoryPath, "plan.md");
+  fs.writeFileSync(plan_file, "host-approved specification");
+  const hook = (name: string, args: Record<string, unknown>) => handlePreToolUse({
+    cwd: workdir, conversationId, artifactDirectoryPath,
+    toolCall: { name: "mcp_harnesses-orchestrator_run_" + name, args },
+  }, { PLUGIN_DATA: env.HARNESSES_DATA_DIR });
+  const dir = resolvePlanGrantsDir(env);
+  const tickets = () => fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+  return { ...data, hook, tickets, conversationId, artifactDirectoryPath, plan_file };
+}
+
+test("PreToolUse grants one canonical plan to one tool and conversation", async (t) => {
+  const { hook, tickets, request, starts, workdir, plan_file, conversationId } = artifactFixture(t);
+  const original = { prompt: "implement", plan_file: path.relative(workdir, plan_file) };
+  const patch = hook("StartTask", original);
+  assert.deepEqual(patch.overwrite, { workdir, conversation_id: conversationId });
+  const args = { ...original, ...patch.overwrite };
+  assert.equal(tickets().length, 1);
+  for (const tool of ["RunTask", "StartBatch"]) {
+    const result = await request(tool, tool === "RunTask" ? args : { ...args, tasks: [{ prompt: "other" }] });
+    assert.match(result.content[0].text, /Refusing plan_file/);
+  }
+  assert.equal((await request("StartTask", { ...args, conversation_id: "wrong" })).isError, true);
+  assert.equal((await request("StartTask", args, { conversationId: "wrong" })).isError, true);
+  assert.equal(tickets().length, 1);
+  assert.notEqual((await request("StartTask", args)).isError, true);
+  assert.ok(starts[0]!.prompt.includes("host-approved specification"));
+  assert.equal(starts[0]!.planFilePath, fs.realpathSync(plan_file));
+  assert.deepEqual(tickets(), []);
+  assert.match((await request("StartTask", args)).content[0].text, /Refusing plan_file/);
+  assert.equal(starts.length, 1);
+});
+
+test("PreToolUse refuses mismatched owners, escaping junctions and sensitive names", (t) => {
+  const { hook, tickets, env, artifactDirectoryPath, plan_file, conversationId } = artifactFixture(t);
+  const other = path.join(env.AGY_BRAIN_DIR, "other");
+  fs.mkdirSync(other);
+  fs.writeFileSync(path.join(other, "outside.md"), "other");
+  fs.symlinkSync(other, path.join(artifactDirectoryPath, "link"), "junction");
+  for (const name of [".env", "auth.json", "api-key.yaml", "invalid.exe"]) {
+    const file = path.join(artifactDirectoryPath, name);
+    fs.writeFileSync(file, "sensitive");
+    hook("StartTask", { plan_file: file });
+  }
+  hook("RunTask", { plan_file: path.join(other, "outside.md") });
+  hook("StartTask", { plan_file: path.join(artifactDirectoryPath, "link", "outside.md") });
+  hook("StartTask", { plan_file, conversation_id: "other" });
+  assert.deepEqual(tickets(), []);
+  const args = { plan_file, conversation_id: conversationId };
+  handlePreToolUse({
+    conversationId, artifactDirectoryPath,
+    toolCall: { name: "call_mcp_tool", args: {
+      ServerName: "harnesses-orchestrator_run", ToolName: "RunTask", Arguments: args,
+    } },
+  }, env);
+  assert.equal(tickets().length, 1);
+  assert.equal(consumePlanGrant({ target: plan_file, conversationId, tool: "RunTask", env }), true);
+});
+
+test("plan grants expire, prune corrupt files, clamp multiplicity and reject linked storage", (t) => {
+  const { env, plan_file, conversationId, tickets, dir } = artifactFixture(t);
+  const params = { target: plan_file, conversationId, tool: "StartTask" as const, env, now: 10 };
+  assert.deepEqual(issuePlanGrant({ ...params, conversationId: ".." }), []);
+  assert.equal(issuePlanGrant({ ...params, count: 0 }).length, 1);
+  const grants = resolvePlanGrantsDir(env);
+  fs.writeFileSync(path.join(grants, "broken.json"), "{");
+  assert.equal(consumePlanGrant({ ...params, now: 10 + PLAN_GRANT_TTL_MS + 1 }), false);
+  assert.deepEqual(tickets(), []);
+  assert.equal(issuePlanGrant({ ...params, count: 20 }).length, 10);
+  assert.equal(consumePlanGrant({ ...params, now: 10 + PLAN_GRANT_TTL_MS }), true);
+  assert.equal(tickets().length, 9);
+  const storage = path.join(dir, "real-grants");
+  fs.renameSync(grants, storage);
+  fs.symlinkSync(storage, grants, "junction");
+  assert.equal(consumePlanGrant(params), false);
+  assert.deepEqual(issuePlanGrant(params), []);
+  assert.equal(fs.readdirSync(storage).length, 9);
+});
+
+test("StartBatch consumes one ticket per writer and reuses authorization for auto_worktree", async (t) => {
+  const { hook, call, starts, tickets, workdir, plan_file, conversationId } = artifactFixture(t);
+  execFileSync("git", ["init", "-q", workdir]);
+  const args = {
+    workdir, plan_file, conversation_id: conversationId,
+    tasks: [{ prompt: "one" }, { prompt: "two", plan_file: path.relative(workdir, plan_file) }],
+  };
+  hook("StartBatch", args);
+  assert.equal(tickets().length, 2);
+  const result = await call("StartBatch", args);
+  assert.equal(result.started_count, 2);
+  assert.deepEqual(result.auto_worktree_applied_ids, result.job_ids);
+  assert.ok(starts.every((prep) => prep.prepareWorkspace && prep.prompt.includes("host-approved specification")));
+  assert.deepEqual(tickets(), []);
+});
+
+test("ResumeTask validates role and uses the new role's default when switching", (t) => {
+  const { config, env } = fixture(t);
+  const args = { prompt: "resume", role: "typo" };
+  assert.throws(() => validateToolArguments("ResumeTask", args), /Invalid role 'typo'/);
+  assert.throws(() => prepareResume(args, env, undefined, config), /Invalid role 'typo'/);
+  const profile = config.models.find((item) => item.id === "codex-default")!;
+  profile.roleEfforts = {
+    execution: { allowedEfforts: ["medium"] },
+    advisor: { allowedEfforts: ["high"] },
+  };
+  for (const role of ["execution", "advisor"] as const) {
+    const prep = prepareResume({ prompt: "resume", role }, env, undefined, config, process.platform, {
+      recorded: {
+        backend: "codex", model: profile.model, role: role === "execution" ? "advisor" : "execution",
+        reasoning_effort: role === "execution" ? "high" : "medium",
+      },
+    });
+    assert.equal(prep.reasoning_effort, role === "execution" ? "medium" : "high");
+  }
+});
+
+test("implicit execution fallback uses execution efforts on an advisor-tagged profile", (t) => {
+  const { config, env } = fixture(t);
+  const profile = config.models.find((item) => item.id === "claude-opus")!;
+  config.harnesses.claude!.enabled = true;
+  config.harnesses.claude!.command = process.execPath;
+  profile.roleEfforts = { execution: { allowedEfforts: ["low"] }, advisor: { allowedEfforts: ["high"] } };
+  config.fallbackExecutionProfile = profile.id;
+  config.policy.executionMaxRetries = 1;
+  config.policy.autoFallback = true;
+  for (const args of [{ prompt: "work" }, { prompt: "work", model: "codex-default" }]) {
+    const fallback = prepareExec(args, env, config).fallbackPrep?.();
+    assert.equal(fallback?.role, "execution");
+    assert.equal(fallback?.reasoning_effort, "low");
+  }
+});
+
+test("ResumeTask --last matches harness and directory, preserving advisor metadata and native flags", async (t) => {
+  const { server, config, starts, call, workdir, dir, request } = serverFixture(t);
+  const profile = config.models.find((item) => item.id === "codex-default")!;
+  profile.roleEfforts = {
+    execution: { allowedEfforts: ["medium"] },
+    advisor: { allowedEfforts: ["high", "xhigh"], defaultEffort: "high" },
+  };
+  server.configStore.save(config);
+  const started = await call("StartTask", {
+    prompt: "audit", role: "advisor", model: profile.id, workdir, reasoning_effort: "xhigh", agent_name: "Audit",
+  });
+  const job = server.manager.get(started.job_id)!;
+  job.session_id = "audit-session";
+  const resume = { prompt: "continue", workdir };
+  assert.match((await request("ResumeTask", resume)).content[0].text, /active job/);
+  job.status = "done";
+  const unrelated = await call("StartTask", { prompt: "elsewhere", workdir: dir });
+  server.manager.get(unrelated.job_id)!.status = "done";
+  const assertLast = () => {
+    const prep = starts.at(-1)!;
+    assert.equal(prep.resumeSessionId, null);
+    assert.ok(prep.createCommand(path.join(dir, "result.txt")).includes("--last"));
+    assert.equal(prep.role, "advisor");
+    assert.equal(prep.reasoning_effort, "xhigh");
+    assert.equal(prep.sandbox, "read-only");
+    assert.equal(prep.agent_name, "Audit");
+  };
+  await call("ResumeTask", resume);
+  assertLast();
+  const duplicate = await request("ResumeTask", { ...resume, session_id: "audit-session" });
+  assert.match(duplicate.content[0].text, /active job/);
+  server.manager.jobs.clear();
+  const record = { backend: "codex" as const, model: profile.model, workdir };
+  server.manager.sessions.set("newer", {
+    ...record, role: "advisor", reasoning_effort: "xhigh", agent_name: "Audit", updated_at_ms: 20,
+  });
+  server.manager.sessions.set("older", { ...record, role: "execution", created_at_ms: 10 });
+  server.manager.sessions.set("other-dir", { ...record, workdir: dir, updated_at_ms: 30 });
+  server.manager.sessions.set("other-cli", { ...record, harness_id: "pi", updated_at_ms: 40 });
+  await call("ResumeTask", { ...resume, harness: "codex" });
+  assertLast();
+  server.manager.jobs.clear();
+  server.manager.sessions.set("removed", { ...record, workdir: process.cwd(), origin_worktree: true });
+  assert.match((await request("ResumeTask", { prompt: "continue" })).content[0].text, /worktree was removed/);
+});
+
+test("steering an older execution job keeps its CLI default after an advisor resume", async (t) => {
+  const { server, config, starts, call, workdir } = serverFixture(t);
+  const profile = config.models.find((item) => item.id === "codex-default")!;
+  profile.roleEfforts = {
+    execution: { allowedEfforts: ["low", "medium"] },
+    advisor: { allowedEfforts: ["high"] },
+  };
+  server.configStore.save(config);
+  const initial = await call("StartTask", { prompt: "work", workdir });
+  const job = server.manager.get(initial.job_id)!;
+  assert.equal(job.reasoning_effort, null);
+  job.session_id = "same";
+  job.status = "done";
+  const advisor = await call("ResumeTask", { prompt: "audit", session_id: "same", role: "advisor" });
+  const resumed = server.manager.get(advisor.job_id)!;
+  assert.equal(resumed.reasoning_effort, "high");
+  assert.equal(resumed.originSandbox, "read-only");
+  resumed.session_id = "same";
+  resumed.status = "done";
+  server.manager.sessions.set("same", {
+    backend: "codex", model: profile.model, role: "advisor", reasoning_effort: "high",
+  });
+  await call("SteerTask", { job_id: job.job_id, mode: "followup", prompt: "finish" });
+  assert.equal(starts.at(-1)!.role, "execution");
+  assert.equal(starts.at(-1)!.reasoning_effort, null);
+});
+
+test("steering keeps execution effort but protects a Pi profile changed to advisor", async (t) => {
+  const { server, config, workdir, call, starts } = serverFixture(t);
+  const profile = config.models.find((entry) => entry.id === "pi-default")!;
+  profile.roleEfforts = {
+    execution: { allowedEfforts: ["low"] }, advisor: { allowedEfforts: ["high"] },
+  };
+  config.harnesses.pi!.mapWorkspaceWriteToFullAccess = true;
+  server.env.PI_CLI_JS = process.execPath;
+  server.configStore.save(config);
+  const makeJob = (sessionId?: string) => server.manager.createJob({
+    backend: "pi", harness_id: "pi", profile_id: profile.id, model: profile.model,
+    reasoning_effort: "low", role: "execution", originSandbox: "workspace-write",
+    prompt: "work", label: null, workdir, worktree: null, intendedResumeSessionId: sessionId,
+  });
+  const parent = makeJob();
+  parent.setSessionId("pi-session");
+  parent.status = "done";
+  profile.role = "advisor";
+  server.configStore.save(config);
+  const win = prepareResume({
+    prompt: "continue", session_id: parent.session_id, workdir,
+  }, server.env, server.manager.sessions, config, "win32", { inheritedRole: "execution" });
+  assert.equal(win.sandbox, "read-only");
+  assert.equal(win.reasoning_effort, "low");
+  for (const job of [parent, makeJob(), makeJob("pi-queued")]) {
+    await call("SteerTask", {
+      job_id: job.job_id, prompt: "continue", mode: job === parent ? "followup" : "interrupt",
+    });
+    const prep = starts.at(-1)!;
+    assert.equal(prep.role, "execution");
+    assert.equal(prep.reasoning_effort, "low");
+    assert.equal(prep.originSandbox, "read-only");
+    assert.equal(prep.sandbox, "read-only");
+  }
+  profile.role = "execution";
+  server.configStore.save(config);
+  const normal = makeJob();
+  normal.originSandbox = "danger-full-access";
+  normal.setSessionId("normal");
+  normal.status = "done";
+  await call("SteerTask", { job_id: normal.job_id, prompt: "continue" });
+  assert.equal(starts.at(-1)!.originSandbox, "danger-full-access");
+});
+
+test("--last ignores cancelled and failed jobs that never established sessions", async (t) => {
+  const { server, workdir, call, starts } = serverFixture(t);
+  const args = { workdir, model: "codex-default", prompt: "work" };
+  const first = await call("StartTask", { ...args, role: "advisor", reasoning_effort: "high" });
+  const advisor = server.manager.get(first.job_id)!;
+  advisor.setSessionId("established");
+  advisor.status = "done";
+  advisor.finished_at_ms = Date.now() - 100;
+  for (const status of ["cancelled", "error"] as const) {
+    const next = await call("StartTask", { ...args, role: "execution", reasoning_effort: "low" });
+    const job = server.manager.get(next.job_id)!;
+    if (status === "cancelled") server.manager.cancelJob(job, "before start");
+    else {
+      job.intendedResumeSessionId = "never-established";
+      job.status = "error";
+      job.finished_at_ms = Date.now();
+    }
+    assert.equal(job.session_id, null);
+  }
+  await call("ResumeTask", { prompt: "continue", workdir });
+  const last = starts.at(-1)!;
+  assert.equal(last.resumeSessionId, null);
+  assert.equal(last.intendedResumeSessionId, "established");
+  assert.equal(last.role, "advisor");
+  assert.equal(last.reasoning_effort, "high");
+  assert.equal(last.sandbox, "read-only");
+});
+
+test("direct workdir and trusted brain access retire matching hook tickets", async (t) => {
+  const { env, hook, request, tickets, workdir, plan_file, conversationId } = artifactFixture(t);
+  const local = path.join(workdir, "local.md");
+  fs.writeFileSync(local, "local");
+  const args = { prompt: "read", workdir, conversation_id: conversationId, plan_file: local };
+  handlePreToolUse({
+    conversationId, artifactDirectoryPath: workdir, toolCall: { name: "StartTask", args },
+  }, env);
+  assert.equal(tickets().length, 1);
+  assert.notEqual((await request("StartTask", args)).isError, true);
+  assert.deepEqual(tickets(), []);
+  const brain = { ...args, plan_file };
+  hook("StartTask", brain);
+  assert.equal(tickets().length, 1);
+  assert.notEqual((await request("StartTask", brain, { conversationId })).isError, true);
+  assert.deepEqual(tickets(), []);
+  assert.match((await request("StartTask", brain)).content[0].text, /Refusing plan_file/);
+});
+
+test("StartBatch pass two rejects a replacement plan inside the workdir", (t) => {
+  const { env, workdir } = fixture(t);
+  const original = path.join(workdir, "original.md");
+  const replacement = path.join(workdir, "replacement.md");
+  fs.writeFileSync(original, "original");
+  fs.writeFileSync(replacement, "replacement");
+  const authorizedPlanPaths = new Set([normalizeContainmentPath(fs.realpathSync(original))]);
+  assert.throws(() => resolvePlanFile(workdir, replacement, { env, authorizedPlanPaths }), {
+    message: "'plan_file' changed during batch preparation.",
+  });
+});
+
+test("StartBatch pass two rejects a replacement without consuming its matching ticket", (t) => {
+  const { env, workdir, plan_file, artifactDirectoryPath, conversationId, hook, tickets } = artifactFixture(t);
+  const authorizedPlanPaths = new Set([normalizeContainmentPath(fs.realpathSync(plan_file))]);
+  const replacement = path.join(artifactDirectoryPath, "replacement.md");
+  fs.writeFileSync(replacement, "replacement");
+  hook("StartBatch", { tasks: [{ prompt: "work", plan_file: replacement }] });
+  const options = { env, grantConversationId: conversationId, grantTool: "StartBatch" as const };
+  assert.equal(tickets().length, 1);
+  assert.throws(() => resolvePlanFile(workdir, replacement, { ...options, authorizedPlanPaths }), {
+    message: "'plan_file' changed during batch preparation.",
+  });
+  assert.equal(tickets().length, 1);
+  assert.equal(resolvePlanFile(workdir, replacement, options).path, fs.realpathSync(replacement));
+  assert.deepEqual(tickets(), []);
+});
+
+test("StartBatch pass two cannot reuse another worker's authorization after a junction swap", async (t) => {
+  const { hook, call, tickets, starts, workdir, artifactDirectoryPath, conversationId } = artifactFixture(t);
+  execFileSync("git", ["init", "-q", workdir]);
+  const first = path.join(artifactDirectoryPath, "one");
+  const second = path.join(artifactDirectoryPath, "two");
+  for (const folder of [first, second]) {
+    fs.mkdirSync(folder);
+    fs.writeFileSync(path.join(folder, "plan.md"), path.basename(folder));
+  }
+  const link = path.join(workdir, "link");
+  fs.symlinkSync(first, link, "junction");
+  const other = fs.realpathSync(path.join(second, "plan.md"));
+  const args = { workdir, conversation_id: conversationId, tasks: [
+    { prompt: "first", plan_file: path.join(link, "plan.md") },
+    { prompt: "second", plan_file: other },
+  ] };
+  hook("StartBatch", args);
+  assert.equal(tickets().length, 2);
+  const open = fs.openSync;
+  let swapped = false;
+  const mock = t.mock.method(fs, "openSync", (...params: Parameters<typeof open>) => {
+    const fd = open(...params);
+    if (!swapped && params[0] === other) {
+      swapped = true;
+      fs.unlinkSync(link);
+      fs.symlinkSync(second, link, "junction");
+    }
+    return fd;
+  });
+  try {
+    const result = await call("StartBatch", args);
+    assert.ok(swapped);
+    assert.equal(result.failed_count, 1);
+    assert.equal(result.started_count, 1);
+    assert.equal(starts[0]!.planFilePath, other);
+    assert.ok(starts[0]!.prompt.endsWith("second"));
+    assert.deepEqual(tickets(), []);
+  } finally {
+    mock.mock.restore();
+  }
+});
+
+test("PreToolUse resolves relative plans from the patched workspace path without cwd", async (t) => {
+  const { env, request, tickets, workdir, conversationId, artifactDirectoryPath, plan_file } = artifactFixture(t);
+  const args = { prompt: "use plan", plan_file: path.relative(workdir, plan_file) };
+  const patch = handlePreToolUse({
+    conversationId, artifactDirectoryPath, workspacePaths: [workdir], toolCall: { name: "StartTask", args },
+  }, env);
+  assert.deepEqual(patch.overwrite, { conversation_id: conversationId, workdir });
+  assert.equal(tickets().length, 1);
+  assert.notEqual((await request("StartTask", { ...args, ...patch.overwrite })).isError, true);
+  assert.deepEqual(tickets(), []);
+});
+
+test("PreToolUse patches blank conversation IDs but rejects non-strings and mismatches", (t) => {
+  const { hook, tickets, plan_file, conversationId } = artifactFixture(t);
+  for (const conversation_id of [false, 0, {}, "different"]) {
+    hook("StartTask", { plan_file, conversation_id });
+  }
+  assert.deepEqual(tickets(), []);
+  const patch = hook("StartTask", { plan_file, conversation_id: "   " });
+  assert.equal(patch.overwrite?.conversation_id, conversationId);
+  assert.equal(tickets().length, 1);
+});
+
+test("grant consumption requires a valid tool including for direct resolvePlanFile callers", (t) => {
+  const { env, workdir, plan_file, conversationId, hook, tickets } = artifactFixture(t);
+  hook("StartTask", { plan_file });
+  const params = { target: plan_file, conversationId, env };
+  // @ts-expect-error Runtime callers can omit this required binding.
+  assert.equal(consumePlanGrant(params), false);
+  // @ts-expect-error Runtime callers can also pass an unknown tool.
+  assert.equal(consumePlanGrant({ ...params, tool: "ResumeTask" }), false);
+  assert.throws(() => resolvePlanFile(workdir, plan_file, {
+    env, grantConversationId: conversationId,
+  }), /Refusing plan_file/);
+  assert.equal(tickets().length, 1);
+  assert.equal(consumePlanGrant({ ...params, tool: "StartTask" }), true);
+});
+
+test("grant pruning removes stale grant temporary files only", (t) => {
+  const { env, plan_file, conversationId, tickets } = artifactFixture(t);
+  const dir = resolvePlanGrantsDir(env);
+  fs.mkdirSync(dir);
+  const now = Date.now();
+  for (const name of ["grant-stale.tmp", "grant-fresh.tmp", "unrelated.tmp"]) {
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, "partial");
+    const time = new Date(name === "grant-fresh.tmp" ? now : now - PLAN_GRANT_TTL_MS - 1000);
+    fs.utimesSync(file, time, time);
+  }
+  fs.mkdirSync(path.join(dir, "grant-dir.tmp"));
+  assert.equal(consumePlanGrant({ env, now, target: plan_file, conversationId, tool: "StartTask" }), false);
+  assert.deepEqual(tickets().sort(), ["grant-dir.tmp", "grant-fresh.tmp", "unrelated.tmp"]);
 });

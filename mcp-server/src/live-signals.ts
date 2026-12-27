@@ -107,7 +107,7 @@ export class LiveSignalStore {
         240,
       );
       const safeError = job.error
-        ? clipText(redactTextSecrets(job.error, secrets), 400)
+        ? redactTextSecrets(job.error, secrets)
         : null;
       const payload: LiveJobSignal = {
         job_id: job.job_id,

@@ -10,6 +10,9 @@ export interface SessionRecord {
   sandbox?: SandboxMode;
   role?: "execution" | "advisor" | null;
   worktree?: string | null;
+  workdir?: string | null;
+  created_at_ms?: number;
+  updated_at_ms?: number;
   agent_name?: string | null;
   origin_worktree?: boolean;
   conversation_id?: string | null;
@@ -48,6 +51,9 @@ export class SessionStore {
     if (record.role === "execution" || record.role === "advisor") {
       stored.role = record.role;
     }
+    if (record.workdir) stored.workdir = record.workdir;
+    if (record.created_at_ms !== undefined) stored.created_at_ms = record.created_at_ms;
+    if (record.updated_at_ms !== undefined) stored.updated_at_ms = record.updated_at_ms;
     if (record.worktree) {
       stored.worktree = record.worktree;
     }
@@ -82,6 +88,19 @@ export class SessionStore {
     this.records.delete(sessionId);
     this.records.set(sessionId, existing);
     return { ...existing };
+  }
+
+  latestMatchingId(matches: (record: SessionRecord) => boolean) {
+    let latest: string | undefined;
+    let latestTime = -Infinity;
+    for (const [id, record] of this.records) {
+      const time = record.updated_at_ms ?? record.created_at_ms ?? 0;
+      if (time >= latestTime && matches(record)) {
+        latest = id;
+        latestTime = time;
+      }
+    }
+    return latest;
   }
 
   get size(): number {

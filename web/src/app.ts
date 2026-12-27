@@ -171,6 +171,14 @@ interface HarnessConfig {
   transport?: 'auto' | 'bidirectional' | 'oneshot';
 }
 
+type EffortRole = 'execution' | 'advisor';
+
+interface RoleEffortConfig {
+  allowedEfforts?: string[];
+  defaultEffort?: string | null;
+  userGatedEfforts?: string[];
+}
+
 interface ModelProfile {
   id: string;
   label: string;
@@ -183,6 +191,7 @@ interface ModelProfile {
   allowedEfforts?: string[];
   defaultEffort?: string | null;
   userGatedEfforts?: string[];
+  roleEfforts?: Partial<Record<EffortRole, RoleEffortConfig>>;
   defaultSandbox?: 'read-only' | 'workspace-write' | 'danger-full-access';
 }
 
@@ -341,7 +350,7 @@ const ACTIVE_POLL_MS = 850;
 const IDLE_POLL_MS = 3000;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
-const app = new App({ name: 'Workers Monitor', version: '1.0.1' }, {});
+const app = new App({ name: 'Workers Monitor', version: '1.0.2' }, {});
 
 let activeTab: MainTab = 'workers';
 let railViewMode: RailViewMode = 'tree';
@@ -356,7 +365,15 @@ let earliestLoadedSeq: number | null = null;
 let totalJobEvents = 0;
 let hasMoreEarlierEvents = false;
 let loadingEarlierEvents = false;
-const chainTurnCache = new Map<string, { detail: JobDetail; events: StreamEvent[] }>();
+const chainTurnCache = new Map<
+  string,
+  {
+    detail: JobDetail;
+    events: StreamEvent[];
+    transcriptSource?: 'cli' | 'plugin';
+    hasMoreBefore?: boolean;
+  }
+>();
 const expandedTurnPrompts = new Set<string>();
 let lastRailRenderKey = '';
 let searchQuery = '';
@@ -1475,6 +1492,14 @@ type ThreadBlock =
   | { kind: 'message'; seq: number; rawLine?: number; tsMs: number; text: string }
   | { kind: 'error'; seq: number; rawLine?: number; text: string };
 
+function isUserPromptEvent(ev: StreamEvent): boolean {
+  return (
+    ev.kind === 'status' &&
+    ev.title === 'User prompt' &&
+    Boolean(stripContextHeader(ev.text || '').trim())
+  );
+}
+
 function buildThreadBlocks(events: StreamEvent[], job: JobDetail): ThreadBlock[] {
   const blocks: ThreadBlock[] = [];
   let currentSteps: AgyStep[] = [];
@@ -1627,7 +1652,7 @@ function buildThreadBlocks(events: StreamEvent[], job: JobDetail): ThreadBlock[]
     }
 
     if (ev.kind === 'status') {
-      if (ev.title === 'User prompt') {
+      if (isUserPromptEvent(ev)) {
         const promptTxt = stripContextHeader(ev.text || '');
         if (promptTxt) {
           flushWork();
@@ -2800,6 +2825,163 @@ function appendTurnAssistantNodes(
   return { blocks, hasMessage, hasError, hasUserBubble };
 }
 
+function stripAttachedPlanRef(prompt: string): string {
+  return prompt.replace(/^\[Attached Plan:[^\n]*\]\s*\n+/i, '').trim();
+}
+
+function promptMatchesActiveTurn(eventText: string, activeClean: string, activeTail: string): boolean {
+  const evClean = stripContextHeader(eventText || '').trim();
+  if (!evClean) return false;
+  if (activeClean && evClean === activeClean) return true;
+  if (
+    activeTail &&
+    activeTail !== activeClean &&
+    /^\[Attached Plan\b/i.test(evClean) &&
+    (evClean === activeTail || evClean.endsWith(`\n\n${activeTail}`) || evClean.endsWith(`\n${activeTail}`))
+  ) {
+    return true;
+  }
+  if (activeTail.length >= 24 && (evClean === activeTail || evClean.endsWith(activeTail))) return true;
+  return false;
+}
+
+/**
+ * When a later turn shares a `session_id` with an earlier terminal CLI-backed turn,
+ * reading the earlier turn's native CLI transcript file can include the later turn's
+ * prompt, early tool events, and any subsequent live steers. Anchor past the prior
+ * turn's completed final_output (when present), guard against file-mtime fallback
+ * timestamps, and scan forward to cut at the earliest reliable next-turn boundary.
+ */
+function trimLeakedActiveTurnEvents(
+  priorDetail: JobDetail,
+  priorEvents: StreamEvent[],
+  nextDetail: JobDetail,
+  priorSameSessionCount: number,
+  hasMoreBefore = false,
+): StreamEvent[] {
+  if (!priorEvents.length) return priorEvents;
+  if (!priorDetail.session_id || priorDetail.session_id !== nextDetail.session_id) {
+    return priorEvents;
+  }
+  const nextClean = stripContextHeader(nextDetail.prompt || nextDetail.prompt_preview || '').trim();
+  const nextTail = stripAttachedPlanRef(nextClean);
+  const priorFinishedMs =
+    typeof priorDetail.finished_at_ms === 'number' && priorDetail.finished_at_ms > 0
+      ? priorDetail.finished_at_ms
+      : 0;
+  const nextStartedMs =
+    typeof nextDetail.started_at_ms === 'number' && nextDetail.started_at_ms > 0
+      ? nextDetail.started_at_ms
+      : 0;
+
+  const userIndices: number[] = [];
+  for (let i = 0; i < priorEvents.length; i += 1) {
+    if (isUserPromptEvent(priorEvents[i])) userIndices.push(i);
+  }
+  if (userIndices.length === 0) return priorEvents;
+
+  // Locate the completed prior turn's own final assistant message (if present in this page).
+  // Nothing at or before this index can belong to the subsequent turn.
+  // First assess whether per-event timestamps are reliable (native transcripts without
+  // per-event timestamps fall back to file mtime, one shared ts_ms across the whole file).
+  const nonZeroTs: number[] = [];
+  for (const ev of priorEvents) {
+    if (typeof ev.ts_ms === 'number' && ev.ts_ms > 0) nonZeroTs.push(ev.ts_ms);
+  }
+  const allIdenticalTs = nonZeroTs.length >= 2 && nonZeroTs.every((t) => t === nonZeroTs[0]);
+  const firstUserTs = priorEvents[userIndices[0]].ts_ms ?? 0;
+  const timestampsReliable =
+    priorFinishedMs > 0 &&
+    !allIdenticalTs &&
+    (hasMoreBefore || firstUserTs === 0 || firstUserTs <= priorFinishedMs + 2000);
+
+  let priorFinalIdx = -1;
+  const priorFinal = (priorDetail.final_output || '').trim();
+  const nextFinal = (nextDetail.final_output || '').trim();
+  if (priorFinal && (!nextFinal || priorFinal !== nextFinal)) {
+    const finalMsgIndices: number[] = [];
+    for (let i = 0; i < priorEvents.length; i += 1) {
+      const ev = priorEvents[i];
+      if (ev.kind !== 'message') continue;
+      const evTs = typeof ev.ts_ms === 'number' && ev.ts_ms > 0 ? ev.ts_ms : 0;
+      if (timestampsReliable && evTs > priorFinishedMs) continue;
+      const txt = (ev.text || '').trim();
+      if (!txt) continue;
+      if (txt === priorFinal || (priorFinal.length >= 24 && txt.startsWith(priorFinal.slice(0, 120)))) {
+        finalMsgIndices.push(i);
+      }
+    }
+    if (finalMsgIndices.length === 1) {
+      priorFinalIdx = finalMsgIndices[0];
+    } else if (finalMsgIndices.length > 1) {
+      // If Turn 2 leaked an identical assistant message after its own User prompt, do not
+      // advance priorFinalIdx past a matching next-turn prompt that follows an earlier match.
+      const firstMatch = finalMsgIndices[0];
+      const nextPromptAfterFirst = userIndices.find(
+        (uIdx) => uIdx > firstMatch && promptMatchesActiveTurn(priorEvents[uIdx].text || '', nextClean, nextTail),
+      );
+      const bounded =
+        nextPromptAfterFirst !== undefined
+          ? finalMsgIndices.filter((idx) => idx < nextPromptAfterFirst)
+          : finalMsgIndices;
+      priorFinalIdx = bounded.length > 0 ? bounded[bounded.length - 1] : finalMsgIndices[0];
+    }
+  }
+
+  const minEventIdx = priorFinalIdx >= 0 ? priorFinalIdx + 1 : 0;
+  const minPromptBoundaryIndex =
+    priorFinalIdx >= 0 ? 0 : hasMoreBefore ? 0 : Math.max(1, priorSameSessionCount);
+
+  // Tier 1: Earliest reliable per-event timestamp strictly after priorFinishedMs.
+  let tsBoundaryIdx = -1;
+  if (timestampsReliable) {
+    for (let k = 0; k < userIndices.length; k += 1) {
+      const idx = userIndices[k];
+      if (idx < minEventIdx) continue;
+      const ev = priorEvents[idx];
+      const tsMs = typeof ev.ts_ms === 'number' && ev.ts_ms > 0 ? ev.ts_ms : 0;
+      if (tsMs > priorFinishedMs && (!nextStartedMs || tsMs >= nextStartedMs - 5000)) {
+        tsBoundaryIdx = idx;
+        break;
+      }
+    }
+  }
+
+  // Tier 2: Plausible matching prompt boundary (handles equal-ms boundaries before later
+  // live steers as well as missing/fallback timestamps).
+  const matchingIndices: number[] = [];
+  for (let k = 0; k < userIndices.length; k += 1) {
+    const idx = userIndices[k];
+    if (idx < minEventIdx || k < minPromptBoundaryIndex) continue;
+    const ev = priorEvents[idx];
+    const tsMs = typeof ev.ts_ms === 'number' && ev.ts_ms > 0 ? ev.ts_ms : 0;
+    const plausibleTime =
+      !timestampsReliable ||
+      tsMs === 0 ||
+      tsMs >= priorFinishedMs;
+    if (plausibleTime && promptMatchesActiveTurn(ev.text || '', nextClean, nextTail)) {
+      matchingIndices.push(idx);
+    }
+  }
+  let promptBoundaryIdx = -1;
+  if (matchingIndices.length === 1) {
+    if (!(hasMoreBefore && priorFinalIdx < 0 && !timestampsReliable && userIndices.length === 1)) {
+      promptBoundaryIdx = matchingIndices[0];
+    }
+  } else if (matchingIndices.length > 1) {
+    promptBoundaryIdx =
+      priorFinalIdx >= 0 ? matchingIndices[0] : matchingIndices[matchingIndices.length - 1];
+  }
+
+  if (promptBoundaryIdx >= 0 && (tsBoundaryIdx < 0 || promptBoundaryIdx < tsBoundaryIdx)) {
+    return priorEvents.slice(0, promptBoundaryIdx);
+  }
+  if (tsBoundaryIdx >= 0) {
+    return priorEvents.slice(0, tsBoundaryIdx);
+  }
+  return priorEvents;
+}
+
 function renderThread(job: JobDetail, force = false): void {
   if (!force && [...armedInlineConfirms.keys()].some((btn) => el.eventStream.contains(btn))) {
     updateLiveTimers(job);
@@ -2816,11 +2998,23 @@ function renderThread(job: JobDetail, force = false): void {
     ? chain
         .filter((entry) => entry.job_id !== job.job_id)
         .map((entry) => chainTurnCache.get(entry.job_id))
-        .filter((cached): cached is { detail: JobDetail; events: StreamEvent[] } => Boolean(cached))
+        .filter(
+          (
+            cached,
+          ): cached is {
+            detail: JobDetail;
+            events: StreamEvent[];
+            transcriptSource?: 'cli' | 'plugin';
+            hasMoreBefore?: boolean;
+          } => Boolean(cached),
+        )
     : [];
 
   const priorSig = priorTurns
-    .map((t) => `${t.detail.job_id}:${t.detail.status}:${t.events.length}:${t.detail.final_output?.length ?? 0}`)
+    .map(
+      (t) =>
+        `${t.detail.job_id}:${t.detail.status}:${t.events.length}:${t.detail.final_output?.length ?? 0}:${t.transcriptSource ?? ''}:${t.hasMoreBefore ? 'm' : ''}`,
+    )
     .join('|');
   const transcriptSig = `${selectedTranscript?.version ?? ''}:${selectedTranscript?.capabilities.rewind ? 'r' : ''}${selectedTranscript?.capabilities.fork ? 'f' : ''}:${selectedTranscript?.has_trailing_error ? 'e' : ''}:${hasMoreEarlierEvents ? 'm' : ''}`;
   const sig = `${priorSig}||${job.job_id}:${job.status}:${loadedEvents.length}:${job.final_output?.length ?? 0}:${job.error ?? ''}|${transcriptSig}`;
@@ -2842,22 +3036,83 @@ function renderThread(job: JobDetail, force = false): void {
   if (isMultiTurn) {
     // Render all turns of this session vertically inside one continuous conversation thread.
     el.promptBubble.hidden = true;
-    const orderedTurns: Array<{ detail: JobDetail; events: StreamEvent[]; isCurrent: boolean }> = [];
+    const rawTurns: Array<{
+      detail: JobDetail;
+      events: StreamEvent[];
+      isCurrent: boolean;
+      transcriptSource?: 'cli' | 'plugin';
+      hasMoreBefore?: boolean;
+      sameSessionOrdinal: number;
+    }> = [];
+    const seenSessionOrdinals = new Map<string, number>();
     for (const entry of chain) {
+      const sid = entry.session_id || '';
+      const ordinal = sid ? (seenSessionOrdinals.get(sid) ?? 0) + 1 : 0;
+      if (sid) seenSessionOrdinals.set(sid, ordinal);
       if (entry.job_id === job.job_id) {
-        orderedTurns.push({ detail: job, events: loadedEvents, isCurrent: true });
+        rawTurns.push({
+          detail: job,
+          events: loadedEvents,
+          isCurrent: true,
+          transcriptSource: selectedTranscript?.source,
+          hasMoreBefore: hasMoreEarlierEvents,
+          sameSessionOrdinal: ordinal,
+        });
       } else {
         const cached = chainTurnCache.get(entry.job_id);
         if (cached) {
-          orderedTurns.push({ detail: cached.detail, events: cached.events, isCurrent: false });
+          rawTurns.push({
+            detail: cached.detail,
+            events: cached.events,
+            isCurrent: false,
+            transcriptSource: cached.transcriptSource,
+            hasMoreBefore: cached.hasMoreBefore,
+            sameSessionOrdinal: ordinal,
+          });
         }
       }
     }
+    // Only collapse an earlier prior turn into a strictly later CLI-backed prior turn
+    // of the same session_id (never drop a newer plugin-backed turn that follows it).
+    const latestCliPriorIndexBySession = new Map<string, number>();
+    rawTurns.forEach((turn, index) => {
+      if (!turn.isCurrent && turn.transcriptSource === 'cli' && turn.detail.session_id) {
+        latestCliPriorIndexBySession.set(turn.detail.session_id, index);
+      }
+    });
+    const keptTurns = rawTurns.filter((turn, index) => {
+      if (turn.isCurrent || !turn.detail.session_id) return true;
+      const latestCliIdx = latestCliPriorIndexBySession.get(turn.detail.session_id);
+      return latestCliIdx === undefined || index >= latestCliIdx;
+    });
+    const orderedTurns = keptTurns.map((turn, index) => {
+      if (!turn.isCurrent && turn.transcriptSource === 'cli' && turn.detail.session_id) {
+        const nextSameSession = keptTurns
+          .slice(index + 1)
+          .find((candidate) => candidate.detail.session_id === turn.detail.session_id);
+        if (nextSameSession) {
+          return {
+            ...turn,
+            events: trimLeakedActiveTurnEvents(
+              turn.detail,
+              turn.events,
+              nextSameSession.detail,
+              turn.sameSessionOrdinal || 1,
+              Boolean(turn.hasMoreBefore),
+            ),
+          };
+        }
+      }
+      return turn;
+    });
     for (const turn of orderedTurns) {
       const turnEl = document.createElement('div');
       turnEl.className = 'thread-turn';
-      const bubble = buildUserBubbleElement(turn.detail);
-      if (bubble) turnEl.append(bubble);
+      const turnHasUserEvents = turn.events.some(isUserPromptEvent);
+      if (!turnHasUserEvents) {
+        const bubble = buildUserBubbleElement(turn.detail);
+        if (bubble) turnEl.append(bubble);
+      }
       const outcome = appendTurnAssistantNodes(
         turnEl,
         turn.detail,
@@ -3928,7 +4183,8 @@ async function loadEarlierEvents(): Promise<void> {
     if (selectedTranscriptVersion) {
       args.known_version = selectedTranscriptVersion;
     }
-    const data = await callAppTool<{
+    const prevTranscriptSource = selectedTranscript?.source ?? null;
+    let data = await callAppTool<{
       job?: JobDetail;
       events?: StreamEvent[];
       next_seq?: number;
@@ -3939,6 +4195,20 @@ async function loadEarlierEvents(): Promise<void> {
       reset_events?: boolean;
     }>('app_get_job', args);
     if (selectedJobId !== requestedId || !data?.job) return;
+    const nextTranscriptSource = data.transcript?.source ?? null;
+    const sourceTransitioned =
+      prevTranscriptSource !== null &&
+      nextTranscriptSource !== null &&
+      prevTranscriptSource !== nextTranscriptSource;
+    if (sourceTransitioned && !data.reset_events) {
+      const freshData = await callAppTool<typeof data>('app_get_job', {
+        job_id: requestedId,
+        since_seq: 0,
+        limit: 120,
+      });
+      if (selectedJobId !== requestedId || !freshData?.job) return;
+      data = { ...freshData, reset_events: true };
+    }
     selectedDetail = data.job;
     if (data.transcript) {
       selectedTranscript = data.transcript;
@@ -3947,14 +4217,19 @@ async function loadEarlierEvents(): Promise<void> {
     if (typeof data.total_events === 'number') {
       totalJobEvents = data.total_events;
     }
-    if (data.reset_events) {
+    if (data.reset_events || sourceTransitioned) {
       loadedEvents = Array.isArray(data.events) ? [...data.events] : [];
       nextSeq = typeof data.next_seq === 'number' ? data.next_seq : loadedEvents.length;
       earliestLoadedSeq = data.earliest_seq ?? (loadedEvents[0]?.seq ?? null);
       hasMoreEarlierEvents = Boolean(data.has_more_before);
       lastRenderedSignature = '';
       renderDetailChrome(data.job);
-      chainTurnCache.set(data.job.job_id, { detail: data.job, events: [...loadedEvents] });
+      chainTurnCache.set(data.job.job_id, {
+        detail: data.job,
+        events: [...loadedEvents],
+        transcriptSource: data.transcript?.source ?? selectedTranscript?.source,
+        hasMoreBefore: hasMoreEarlierEvents,
+      });
       renderThread(data.job);
       return;
     }
@@ -3977,7 +4252,12 @@ async function loadEarlierEvents(): Promise<void> {
       earliestLoadedSeq = loadedEvents[0]?.seq ?? earliestLoadedSeq;
       autoFollow = false;
       lastRenderedSignature = '';
-      chainTurnCache.set(data.job.job_id, { detail: data.job, events: [...loadedEvents] });
+      chainTurnCache.set(data.job.job_id, {
+        detail: data.job,
+        events: [...loadedEvents],
+        transcriptSource: data.transcript?.source ?? selectedTranscript?.source,
+        hasMoreBefore: hasMoreEarlierEvents,
+      });
       renderThread(data.job);
       const heightDelta = el.timelinePane.scrollHeight - prevHeight;
       if (heightDelta > 0) {
@@ -4005,7 +4285,8 @@ async function refreshSelectedJob(): Promise<void> {
   if (selectedTranscriptVersion) {
     getJobArgs.known_version = selectedTranscriptVersion;
   }
-  const data = await callAppTool<{
+  const prevTranscriptSource = selectedTranscript?.source ?? null;
+  let data = await callAppTool<{
     job?: JobDetail;
     events?: StreamEvent[];
     next_seq?: number;
@@ -4016,6 +4297,20 @@ async function refreshSelectedJob(): Promise<void> {
     reset_events?: boolean;
   }>('app_get_job', getJobArgs);
   if (selectedJobId !== requestedId || !data?.job) return;
+  const nextTranscriptSource = data.transcript?.source ?? null;
+  const sourceTransitioned =
+    prevTranscriptSource !== null &&
+    nextTranscriptSource !== null &&
+    prevTranscriptSource !== nextTranscriptSource;
+  if (sourceTransitioned && !data.reset_events && !isInitialFetch) {
+    const freshData = await callAppTool<typeof data>('app_get_job', {
+      job_id: requestedId,
+      since_seq: 0,
+      limit: 120,
+    });
+    if (selectedJobId !== requestedId || !freshData?.job) return;
+    data = { ...freshData, reset_events: true };
+  }
   selectedDetail = data.job;
   selectedTranscript = data.transcript ?? null;
   selectedTranscriptVersion = data.transcript?.version ?? null;
@@ -4023,12 +4318,12 @@ async function refreshSelectedJob(): Promise<void> {
     totalJobEvents = data.total_events;
   }
   renderDetailChrome(data.job);
-  if (data.reset_events || isInitialFetch) {
+  if (data.reset_events || isInitialFetch || sourceTransitioned) {
     loadedEvents = Array.isArray(data.events) ? [...data.events] : [];
     nextSeq = typeof data.next_seq === 'number' ? data.next_seq : loadedEvents.length;
     earliestLoadedSeq = data.earliest_seq ?? (loadedEvents[0]?.seq ?? null);
     hasMoreEarlierEvents = Boolean(data.has_more_before);
-    if (data.reset_events) lastRenderedSignature = '';
+    if (data.reset_events || sourceTransitioned) lastRenderedSignature = '';
   } else {
     if (Array.isArray(data.events) && data.events.length > 0) {
       const existingSeqs = new Set(loadedEvents.map((e) => e.seq));
@@ -4047,7 +4342,12 @@ async function refreshSelectedJob(): Promise<void> {
     }
   }
   renderEarlierEventsPill();
-  chainTurnCache.set(data.job.job_id, { detail: data.job, events: [...loadedEvents] });
+  chainTurnCache.set(data.job.job_id, {
+    detail: data.job,
+    events: [...loadedEvents],
+    transcriptSource: data.transcript?.source ?? selectedTranscript?.source,
+    hasMoreBefore: hasMoreEarlierEvents,
+  });
 
   // Only load prior chain turns that do NOT share the same CLI-backed session_id
   // (a live CLI transcript already contains all turns for that session_id).
@@ -4063,7 +4363,12 @@ async function refreshSelectedJob(): Promise<void> {
       const cachedTerminal =
         cached && cached.detail.status !== 'running' && cached.detail.status !== 'queued';
       if (cachedTerminal) continue;
-      const priorData = await callAppTool<{ job?: JobDetail; events?: StreamEvent[] }>('app_get_job', {
+      const priorData = await callAppTool<{
+        job?: JobDetail;
+        events?: StreamEvent[];
+        transcript?: TranscriptInfo;
+        has_more_before?: boolean;
+      }>('app_get_job', {
         job_id: entry.job_id,
         since_seq: 0,
       });
@@ -4072,6 +4377,8 @@ async function refreshSelectedJob(): Promise<void> {
         chainTurnCache.set(entry.job_id, {
           detail: priorData.job,
           events: Array.isArray(priorData.events) ? priorData.events : [],
+          transcriptSource: priorData.transcript?.source,
+          hasMoreBefore: Boolean(priorData.has_more_before),
         });
       }
     }
@@ -4115,6 +4422,7 @@ function applyJobList(nextJobs: JobSummary[]): void {
             chainTurnCache.set(selectedDetail.job_id, {
               detail: selectedDetail,
               events: [...loadedEvents],
+              transcriptSource: selectedTranscript?.source,
             });
           }
           selectedJobId = rep.job_id;
@@ -4409,22 +4717,104 @@ const EFFORT_UNSUPPORTED_HARNESS_TYPES = new Set<HarnessType>([
 
 const clearedEffortPickingModels = new Set<string>();
 
-function getEffectiveModelEfforts(m: ModelProfile): string[] {
+type EffortEditorScope = 'base' | EffortRole;
+
+function effortPickingKey(modelId: string, scope: EffortEditorScope): string {
+  return `${modelId}\0${scope}`;
+}
+
+function clearModelPickingKeys(modelId: string): void {
+  const prefix = `${modelId}\0`;
+  for (const key of [...clearedEffortPickingModels]) {
+    if (key.startsWith(prefix)) clearedEffortPickingModels.delete(key);
+  }
+}
+
+function renameModelPickingKeys(prevId: string, nextId: string): void {
+  if (!prevId || !nextId || prevId === nextId) return;
+  const prefix = `${prevId}\0`;
+  for (const key of [...clearedEffortPickingModels]) {
+    if (key.startsWith(prefix)) {
+      clearedEffortPickingModels.delete(key);
+      clearedEffortPickingModels.add(`${nextId}\0${key.slice(prefix.length)}`);
+    }
+  }
+}
+
+function hasRoleEfforts(m: ModelProfile): boolean {
+  return Boolean(
+    m.roleEfforts &&
+      (m.roleEfforts.execution !== undefined || m.roleEfforts.advisor !== undefined),
+  );
+}
+
+function cloneEffortFields(src: RoleEffortConfig): RoleEffortConfig {
+  const copy: RoleEffortConfig = {};
+  if (src.allowedEfforts && src.allowedEfforts.length > 0) {
+    copy.allowedEfforts = [...new Set(src.allowedEfforts)];
+  }
+  if (src.defaultEffort) copy.defaultEffort = src.defaultEffort;
+  if (src.userGatedEfforts && src.userGatedEfforts.length > 0) {
+    copy.userGatedEfforts = [...new Set(src.userGatedEfforts)];
+  }
+  return copy;
+}
+
+function getEffectiveModelEfforts(m: ModelProfile, role?: EffortRole): string[] {
+  const override = role ? m.roleEfforts?.[role] : undefined;
+  if (override) {
+    if (override.allowedEfforts && override.allowedEfforts.length > 0) {
+      return [...new Set(override.allowedEfforts)];
+    }
+    if (m.supportedEfforts && m.supportedEfforts.length > 0) {
+      return [...new Set(m.supportedEfforts)];
+    }
+    return [];
+  }
   if (m.allowedEfforts && m.allowedEfforts.length > 0) return [...new Set(m.allowedEfforts)];
   if (m.supportedEfforts && m.supportedEfforts.length > 0) return [...new Set(m.supportedEfforts)];
   return [];
 }
 
-function formatEffortSummaryBadge(m: ModelProfile): string {
-  const eff = getEffectiveModelEfforts(m);
-  if (eff.length === 0) return m.defaultEffort ? `${m.defaultEffort}*` : '';
-  const def = eff.length === 1 ? eff[0] : (m.defaultEffort || '');
+function getModelDefaultEffort(m: ModelProfile, role?: EffortRole): string | undefined {
+  const override = role ? m.roleEfforts?.[role] : undefined;
+  if (override) {
+    if (override.allowedEfforts && override.allowedEfforts.length === 1) {
+      return override.allowedEfforts[0];
+    }
+    return override.defaultEffort || undefined;
+  }
+  if (m.allowedEfforts && m.allowedEfforts.length === 1) return m.allowedEfforts[0];
+  return m.defaultEffort || undefined;
+}
+
+function formatSingleEffortBadge(eff: string[], def: string): string {
+  if (eff.length === 0) return def ? `${def}*` : '';
   if (eff.length === 1) return eff[0];
   if (eff.length <= 3) {
     return eff.map((e) => (e === def ? `${e}*` : e)).join(' · ');
   }
   const lead = def && eff.includes(def) ? `${def}*` : eff[0];
   return `${lead} · +${eff.length - 1}`;
+}
+
+function formatEffortSummaryBadge(m: ModelProfile, role?: EffortRole): string {
+  if (role) {
+    const eff = getEffectiveModelEfforts(m, role);
+    const def = getModelDefaultEffort(m, role) || '';
+    return formatSingleEffortBadge(eff, def);
+  }
+  if (hasRoleEfforts(m)) {
+    const execPart = formatEffortSummaryBadge(m, 'execution');
+    const advPart = formatEffortSummaryBadge(m, 'advisor');
+    const parts: string[] = [];
+    if (execPart) parts.push(`${t('settings.effort_role_exec_short')}: ${execPart}`);
+    if (advPart) parts.push(`${t('settings.effort_role_advisor_short')}: ${advPart}`);
+    return parts.join(' | ');
+  }
+  const eff = getEffectiveModelEfforts(m);
+  const def = getModelDefaultEffort(m) || '';
+  return formatSingleEffortBadge(eff, def);
 }
 
 function renderProfileSelects(cfg: UserConfig): void {
@@ -4436,7 +4826,12 @@ function renderProfileSelects(cfg: UserConfig): void {
       !isModelMissingFromLocalCatalog(m)
     );
   });
-  const fill = (select: HTMLSelectElement, current: string, allowEmpty = false) => {
+  const fill = (
+    select: HTMLSelectElement,
+    current: string,
+    role: EffortRole,
+    allowEmpty = false,
+  ) => {
     select.replaceChildren();
     if (allowEmpty) {
       const noneOpt = document.createElement('option');
@@ -4453,7 +4848,7 @@ function renderProfileSelects(cfg: UserConfig): void {
       const opt = document.createElement('option');
       opt.value = m.id;
       const baseLabel = m.label || `${m.harness} · ${m.model}`;
-      const effortTag = formatEffortSummaryBadge(m);
+      const effortTag = formatEffortSummaryBadge(m, role);
       const withEffort = effortTag ? `${baseLabel} [${effortTag}]` : baseLabel;
       const tags: string[] = [];
       if (!cfg.harnesses[m.harness]?.enabled) tags.push('disabled');
@@ -4463,10 +4858,10 @@ function renderProfileSelects(cfg: UserConfig): void {
     }
     select.value = current || '';
   };
-  fill(el.cfgDefaultExec, cfg.defaultExecutionProfile);
-  fill(el.cfgDefaultAdvisor, cfg.defaultAdvisorProfile);
-  fill(el.cfgFallbackExec, cfg.fallbackExecutionProfile || '', true);
-  fill(el.cfgFallbackAdvisor, cfg.fallbackAdvisorProfile || '', true);
+  fill(el.cfgDefaultExec, cfg.defaultExecutionProfile, 'execution');
+  fill(el.cfgDefaultAdvisor, cfg.defaultAdvisorProfile, 'advisor');
+  fill(el.cfgFallbackExec, cfg.fallbackExecutionProfile || '', 'execution', true);
+  fill(el.cfgFallbackAdvisor, cfg.fallbackAdvisorProfile || '', 'advisor', true);
 }
 
 interface HarnessPreset {
@@ -5163,6 +5558,7 @@ function renderModelsEditor(cfg: UserConfig): void {
     const syncEffortSummaryBadge = () => {
       const txt = formatEffortSummaryBadge(m);
       effortBadge.textContent = txt;
+      effortBadge.title = txt;
       effortBadge.hidden = !txt;
     };
     syncEffortSummaryBadge();
@@ -5276,7 +5672,7 @@ function renderModelsEditor(cfg: UserConfig): void {
 
     let committedId = m.id;
 
-    // Interactive per-model thinking effort selector (1+ allowed efforts, default, user-gated)
+    // Interactive per-model thinking effort selector (unified or split by Execution / Advisor role)
     const effortBlock = document.createElement('div');
     effortBlock.className = 'field field-wide effort-editor-block';
 
@@ -5285,56 +5681,27 @@ function renderModelsEditor(cfg: UserConfig): void {
     const effortTitle = document.createElement('span');
     effortTitle.className = 'effort-editor-label';
     effortTitle.textContent = t('settings.allowed_efforts');
-    const effortActions = document.createElement('div');
-    effortActions.className = 'effort-editor-actions';
-    const allEffortsBtn = document.createElement('button');
-    allEffortsBtn.type = 'button';
-    allEffortsBtn.className = 'effort-mini-btn';
-    allEffortsBtn.textContent = t('settings.efforts_all');
-    const clearEffortsBtn = document.createElement('button');
-    clearEffortsBtn.type = 'button';
-    clearEffortsBtn.className = 'effort-mini-btn';
-    clearEffortsBtn.textContent = t('settings.efforts_clear');
-    effortActions.append(allEffortsBtn, clearEffortsBtn);
-    effortHead.append(effortTitle, effortActions);
+
+    const splitLabel = document.createElement('label');
+    splitLabel.className = 'effort-split-toggle';
+    const splitCheckbox = document.createElement('input');
+    splitCheckbox.type = 'checkbox';
+    splitCheckbox.id = `m-effort-split-${idx}`;
+    splitCheckbox.checked = hasRoleEfforts(m);
+    const splitText = document.createElement('span');
+    splitText.textContent = t('settings.effort_split_by_role');
+    splitLabel.append(splitCheckbox, splitText);
+
+    effortHead.append(effortTitle, splitLabel);
 
     const effortHint = document.createElement('p');
     effortHint.className = 'effort-editor-hint';
     effortHint.textContent = t('settings.allowed_efforts_hint');
 
-    const allowedPillsRow = document.createElement('div');
-    allowedPillsRow.className = 'effort-pills-row';
-    allowedPillsRow.setAttribute('role', 'group');
-    allowedPillsRow.setAttribute('aria-label', t('settings.allowed_efforts'));
+    const effortContent = document.createElement('div');
+    effortContent.className = 'effort-editor-content';
 
-    const subgrid = document.createElement('div');
-    subgrid.className = 'effort-subgrid';
-
-    const defEffWrap = document.createElement('div');
-    defEffWrap.className = 'field';
-    const defEffLabel = document.createElement('label');
-    defEffLabel.htmlFor = `m-defeff-${idx}`;
-    defEffLabel.textContent = t('settings.default_effort');
-    const defEffSelect = document.createElement('select');
-    defEffSelect.id = `m-defeff-${idx}`;
-    defEffWrap.append(defEffLabel, defEffSelect);
-
-    const gatedWrap = document.createElement('div');
-    gatedWrap.className = 'field';
-    const gatedLabel = document.createElement('span');
-    gatedLabel.className = 'effort-editor-label';
-    gatedLabel.textContent = t('settings.user_gated_efforts');
-    const gatedPillsRow = document.createElement('div');
-    gatedPillsRow.className = 'effort-pills-row';
-    gatedPillsRow.setAttribute('role', 'group');
-    gatedPillsRow.setAttribute('aria-label', t('settings.user_gated_efforts'));
-    const gatedHint = document.createElement('p');
-    gatedHint.className = 'effort-editor-hint';
-    gatedHint.textContent = t('settings.user_gated_efforts_hint');
-    gatedWrap.append(gatedLabel, gatedPillsRow, gatedHint);
-
-    subgrid.append(defEffWrap, gatedWrap);
-    effortBlock.append(effortHead, effortHint, allowedPillsRow, subgrid);
+    effortBlock.append(effortHead, effortHint, effortContent);
 
     const availableChoices = (): string[] => {
       const raw =
@@ -5351,103 +5718,224 @@ function renderModelsEditor(cfg: UserConfig): void {
           EFFORT_UNSUPPORTED_HARNESS_TYPES.has(hType) &&
           !(m.supportedEfforts && m.supportedEfforts.length > 0) &&
           !(m.allowedEfforts && m.allowedEfforts.length > 0) &&
-          !m.defaultEffort,
+          !m.defaultEffort &&
+          !hasRoleEfforts(m),
       );
     };
 
-    const reconcileEfforts = (): void => {
+    const reconcileScopeEfforts = (target: RoleEffortConfig, choices: string[]): void => {
+      if (target.allowedEfforts) {
+        const filtered = choices.filter((e) => target.allowedEfforts!.includes(e));
+        // Preserve explicit allowedEfforts locks even when supportedEfforts narrows to match them
+        // (avoids silently broadening if supportedEfforts is later expanded again).
+        target.allowedEfforts = filtered.length > 0 ? filtered : undefined;
+      }
+      // null means unconstrained (neither allowedEfforts nor supportedEfforts is set):
+      // backend permits free-form defaultEffort and userGatedEfforts in this mode.
+      const effective: string[] | null =
+        target.allowedEfforts && target.allowedEfforts.length > 0
+          ? [...new Set(target.allowedEfforts)]
+          : m.supportedEfforts && m.supportedEfforts.length > 0
+            ? [...new Set(m.supportedEfforts)]
+            : null;
+      if (effective !== null) {
+        if (target.userGatedEfforts) {
+          const gated = effective.filter((e) => target.userGatedEfforts!.includes(e));
+          target.userGatedEfforts = gated.length > 0 ? gated : undefined;
+        }
+        const explicitlyLockedSingle =
+          target.allowedEfforts?.length === 1 && effective.length === 1;
+        if (explicitlyLockedSingle) {
+          target.defaultEffort = effective[0];
+        } else if (target.defaultEffort && !effective.includes(target.defaultEffort)) {
+          target.defaultEffort =
+            effective.find((e) => !(target.userGatedEfforts ?? []).includes(e)) ?? undefined;
+        }
+      }
+      // Never allow defaultEffort to remain user-gated (prevents deadlocking default calls).
+      if (target.defaultEffort && target.userGatedEfforts?.includes(target.defaultEffort)) {
+        const nextGated = target.userGatedEfforts.filter((e) => e !== target.defaultEffort);
+        target.userGatedEfforts = nextGated.length > 0 ? nextGated : undefined;
+      }
+    };
+
+    const reconcileEfforts = (onlyScope?: EffortEditorScope): void => {
       const choices = availableChoices();
       if (m.supportedEfforts) {
         const deduped = [...new Set(m.supportedEfforts)];
         m.supportedEfforts = deduped.length > 0 ? deduped : undefined;
       }
-      if (m.allowedEfforts) {
-        const filtered = choices.filter((e) => m.allowedEfforts!.includes(e));
-        if (filtered.length === 0) {
-          m.allowedEfforts = undefined;
-        } else if (m.supportedEfforts?.length && filtered.length === choices.length) {
-          m.allowedEfforts = undefined;
-        } else {
-          m.allowedEfforts = filtered;
-        }
+      if (!onlyScope || onlyScope === 'base') reconcileScopeEfforts(m, choices);
+      if ((!onlyScope || onlyScope === 'execution') && m.roleEfforts?.execution) {
+        reconcileScopeEfforts(m.roleEfforts.execution, choices);
       }
-      const effective = getEffectiveModelEfforts(m);
-      if (m.userGatedEfforts) {
-        const gated = effective.filter((e) => m.userGatedEfforts!.includes(e));
-        m.userGatedEfforts = gated.length > 0 ? gated : undefined;
-      }
-      if (effective.length === 1) {
-        m.defaultEffort = effective[0];
-      } else if (effective.length > 1) {
-        if (m.defaultEffort && !effective.includes(m.defaultEffort)) {
-          m.defaultEffort =
-            effective.find((e) => !(m.userGatedEfforts ?? []).includes(e)) ?? effective[0];
-        }
-      }
-      // Never allow defaultEffort to remain user-gated (prevents deadlocking default calls).
-      if (m.defaultEffort && m.userGatedEfforts?.includes(m.defaultEffort)) {
-        const nextGated = m.userGatedEfforts.filter((e) => e !== m.defaultEffort);
-        m.userGatedEfforts = nextGated.length > 0 ? nextGated : undefined;
+      if ((!onlyScope || onlyScope === 'advisor') && m.roleEfforts?.advisor) {
+        reconcileScopeEfforts(m.roleEfforts.advisor, choices);
       }
     };
 
-    const renderEffortControls = (): void => {
-      effortBlock.hidden = isEffortControlHiddenForHarness();
-      if (effortBlock.hidden) return;
+    const ensureScopeTarget = (scope: EffortEditorScope): RoleEffortConfig => {
+      if (scope === 'base') return m;
+      if (!m.roleEfforts) m.roleEfforts = {};
+      if (!m.roleEfforts[scope]) {
+        m.roleEfforts[scope] = cloneEffortFields(m);
+      }
+      return m.roleEfforts[scope]!;
+    };
 
+    const stablePickingId = () => m.id || committedId;
+
+    const buildEffortScopePanel = (scope: EffortEditorScope): HTMLElement => {
       const choices = availableChoices();
-      const isPickingEmpty = clearedEffortPickingModels.has(m.id);
-      const effective = isPickingEmpty ? [] : getEffectiveModelEfforts(m);
+      const getPickingKey = () => effortPickingKey(stablePickingId(), scope);
+      const isPickingEmpty = clearedEffortPickingModels.has(getPickingKey());
+      const role = scope === 'base' ? undefined : scope;
+      const inherited = Boolean(role && !m.roleEfforts?.[role]);
+      const sourceObj: RoleEffortConfig = role ? (m.roleEfforts?.[role] ?? m) : m;
+      const effective = isPickingEmpty ? [] : getEffectiveModelEfforts(m, role);
       const activeSet = new Set(
         isPickingEmpty
           ? []
-          : m.allowedEfforts && m.allowedEfforts.length > 0
-            ? m.allowedEfforts
+          : sourceObj.allowedEfforts && sourceObj.allowedEfforts.length > 0
+            ? sourceObj.allowedEfforts
             : m.supportedEfforts && m.supportedEfforts.length > 0
               ? m.supportedEfforts
               : [],
       );
 
-      allowedPillsRow.replaceChildren();
+      const container = document.createElement(role ? 'fieldset' : 'div');
+      container.className = role ? 'effort-role-card' : 'effort-scope-panel';
+
+      const scopeHead = document.createElement('div');
+      scopeHead.className = 'effort-role-head';
+
+      if (role) {
+        const legend = document.createElement('legend');
+        legend.className = 'sr-only';
+        legend.textContent =
+          role === 'execution'
+            ? t('settings.effort_role_exec')
+            : t('settings.effort_role_advisor');
+        container.append(legend);
+
+        const titleWrap = document.createElement('div');
+        titleWrap.className = 'effort-role-title-wrap';
+        const roleTag = document.createElement('span');
+        roleTag.className = `effort-role-tag effort-role-tag-${role}`;
+        roleTag.textContent =
+          role === 'execution'
+            ? t('settings.effort_role_exec')
+            : t('settings.effort_role_advisor');
+        titleWrap.append(roleTag);
+        if (inherited) {
+          const inh = document.createElement('span');
+          inh.className = 'effort-role-inherited';
+          inh.textContent = t('settings.effort_role_inherited');
+          titleWrap.append(inh);
+        }
+        scopeHead.append(titleWrap);
+      } else {
+        const spacer = document.createElement('span');
+        scopeHead.append(spacer);
+      }
+
+      const actions = document.createElement('div');
+      actions.className = 'effort-editor-actions';
+      const allBtn = document.createElement('button');
+      allBtn.type = 'button';
+      allBtn.className = 'effort-mini-btn';
+      allBtn.dataset.effortFocus = `all:${scope}`;
+      allBtn.textContent = t('settings.efforts_all');
+      allBtn.addEventListener('click', () => {
+        clearedEffortPickingModels.delete(getPickingKey());
+        const target = ensureScopeTarget(scope);
+        target.allowedEfforts = m.supportedEfforts?.length ? undefined : [...ALL_REASONING_EFFORTS];
+        reconcileEfforts(scope);
+        syncEffortSummaryBadge();
+        renderEffortControls();
+        renderProfileSelects(cfg);
+        syncRawJson();
+      });
+      const clearBtn = document.createElement('button');
+      clearBtn.type = 'button';
+      clearBtn.className = 'effort-mini-btn';
+      clearBtn.dataset.effortFocus = `clear:${scope}`;
+      clearBtn.textContent = t('settings.efforts_clear');
+      clearBtn.addEventListener('click', () => {
+        // Visual-only picking state: preserves existing config until 1+ pills or All is chosen.
+        clearedEffortPickingModels.add(getPickingKey());
+        renderEffortControls();
+      });
+      actions.append(allBtn, clearBtn);
+      scopeHead.append(actions);
+
+      const pillsRow = document.createElement('div');
+      pillsRow.className = 'effort-pills-row';
+      pillsRow.setAttribute('role', 'group');
+      pillsRow.setAttribute(
+        'aria-label',
+        role
+          ? `${t('settings.allowed_efforts')} (${role === 'execution' ? t('settings.effort_role_exec') : t('settings.effort_role_advisor')})`
+          : t('settings.allowed_efforts'),
+      );
+
       for (const eff of choices) {
         const pill = document.createElement('button');
         pill.type = 'button';
         pill.className = 'effort-pill';
+        pill.dataset.effortFocus = `pill:${scope}:${eff}`;
         const isOn = activeSet.has(eff);
         pill.setAttribute('aria-pressed', String(isOn));
         pill.textContent = eff;
         pill.addEventListener('click', () => {
-          const wasPickingEmpty = clearedEffortPickingModels.delete(m.id);
+          const currentKey = getPickingKey();
+          const wasPickingEmpty = clearedEffortPickingModels.delete(currentKey);
           const next = new Set(wasPickingEmpty ? [] : activeSet);
           if (next.has(eff)) next.delete(eff);
           else next.add(eff);
           const ordered = choices.filter((item) => next.has(item));
           if (ordered.length === 0) {
-            // Enter visual picking state without destroying saved restrictions until a pill or All is chosen.
-            clearedEffortPickingModels.add(m.id);
-          } else if (m.supportedEfforts?.length && ordered.length === choices.length) {
-            m.allowedEfforts = undefined;
+            clearedEffortPickingModels.add(currentKey);
           } else {
-            m.allowedEfforts = ordered;
+            const target = ensureScopeTarget(scope);
+            if (m.supportedEfforts?.length && ordered.length === choices.length) {
+              target.allowedEfforts = undefined;
+            } else {
+              target.allowedEfforts = ordered;
+            }
           }
-          if (!clearedEffortPickingModels.has(m.id)) {
-            reconcileEfforts();
+          if (!clearedEffortPickingModels.has(currentKey)) {
+            reconcileEfforts(scope);
           }
           syncEffortSummaryBadge();
           renderEffortControls();
           renderProfileSelects(cfg);
           syncRawJson();
         });
-        allowedPillsRow.append(pill);
+        pillsRow.append(pill);
       }
 
-      defEffSelect.replaceChildren();
+      const subgrid = document.createElement('div');
+      subgrid.className = 'effort-subgrid';
+
+      const defEffWrap = document.createElement('div');
+      defEffWrap.className = 'field';
+      const defEffLabel = document.createElement('label');
+      defEffLabel.htmlFor = `m-defeff-${idx}-${scope}`;
+      defEffLabel.textContent = t('settings.default_effort');
+      const defEffSelect = document.createElement('select');
+      defEffSelect.id = `m-defeff-${idx}-${scope}`;
+      defEffSelect.dataset.effortFocus = `default:${scope}`;
+
       const defOptions =
         effective.length > 0
           ? effective
-          : !isPickingEmpty && m.defaultEffort
-            ? [m.defaultEffort]
+          : !isPickingEmpty && sourceObj.defaultEffort
+            ? [sourceObj.defaultEffort]
             : [];
+      const singleLocked = Boolean(
+        !isPickingEmpty && sourceObj.allowedEfforts?.length === 1 && effective.length === 1,
+      );
       if (defOptions.length === 0) {
         const opt = document.createElement('option');
         opt.value = '';
@@ -5456,7 +5944,6 @@ function renderModelsEditor(cfg: UserConfig): void {
         defEffSelect.value = '';
         defEffSelect.disabled = true;
       } else {
-        const singleLocked = effective.length === 1;
         if (!singleLocked) {
           const autoOpt = document.createElement('option');
           autoOpt.value = '';
@@ -5472,55 +5959,153 @@ function renderModelsEditor(cfg: UserConfig): void {
         defEffSelect.value =
           singleLocked
             ? defOptions[0]
-            : (m.defaultEffort && defOptions.includes(m.defaultEffort) ? m.defaultEffort : '');
+            : (sourceObj.defaultEffort && defOptions.includes(sourceObj.defaultEffort)
+                ? sourceObj.defaultEffort
+                : '');
         defEffSelect.disabled = singleLocked;
       }
+      defEffSelect.addEventListener('change', () => {
+        const target = ensureScopeTarget(scope);
+        target.defaultEffort = defEffSelect.value || undefined;
+        reconcileEfforts(scope);
+        syncEffortSummaryBadge();
+        renderEffortControls();
+        renderProfileSelects(cfg);
+        syncRawJson();
+      });
+      defEffWrap.append(defEffLabel, defEffSelect);
 
-      const gatedSet = new Set(m.userGatedEfforts ?? []);
-      gatedPillsRow.replaceChildren();
-      gatedWrap.hidden = effective.length <= 1;
+      const gatedWrap = document.createElement('div');
+      gatedWrap.className = 'field';
+      const gatedLabel = document.createElement('span');
+      gatedLabel.className = 'effort-editor-label';
+      gatedLabel.textContent = t('settings.user_gated_efforts');
+      const gatedPillsRow = document.createElement('div');
+      gatedPillsRow.className = 'effort-pills-row';
+      gatedPillsRow.setAttribute('role', 'group');
+      gatedPillsRow.setAttribute('aria-label', t('settings.user_gated_efforts'));
+      const gatedHint = document.createElement('p');
+      gatedHint.className = 'effort-editor-hint';
+      gatedHint.textContent = t('settings.user_gated_efforts_hint');
+
+      const gatedSet = new Set(sourceObj.userGatedEfforts ?? []);
+      const gatedChoices =
+        effective.length > 0
+          ? effective
+          : !isPickingEmpty && gatedSet.size > 0
+            ? [...new Set([...choices, ...gatedSet])]
+            : [];
+      gatedWrap.hidden = gatedChoices.length === 0 || singleLocked;
       if (!gatedWrap.hidden) {
-        const curDefault = m.defaultEffort || '';
-        for (const eff of effective) {
+        const curDefault = sourceObj.defaultEffort || '';
+        for (const eff of gatedChoices) {
           const pill = document.createElement('button');
           pill.type = 'button';
           pill.className = 'effort-pill effort-pill-gated';
+          pill.dataset.effortFocus = `gated:${scope}:${eff}`;
           const isGated = gatedSet.has(eff);
           pill.setAttribute('aria-pressed', String(isGated));
           pill.disabled = eff === curDefault;
           pill.textContent = eff;
           pill.addEventListener('click', () => {
-            const next = new Set(m.userGatedEfforts ?? []);
+            const target = ensureScopeTarget(scope);
+            const next = new Set(target.userGatedEfforts ?? []);
             if (next.has(eff)) next.delete(eff);
             else next.add(eff);
-            const ordered = effective.filter((item) => next.has(item) && item !== (m.defaultEffort || ''));
-            m.userGatedEfforts = ordered.length > 0 ? ordered : undefined;
+            const ordered = gatedChoices.filter(
+              (item) => next.has(item) && item !== (target.defaultEffort || ''),
+            );
+            target.userGatedEfforts = ordered.length > 0 ? ordered : undefined;
             renderEffortControls();
             syncRawJson();
           });
           gatedPillsRow.append(pill);
         }
       }
+      gatedWrap.append(gatedLabel, gatedPillsRow, gatedHint);
+
+      subgrid.append(defEffWrap, gatedWrap);
+      container.append(scopeHead, pillsRow, subgrid);
+      return container;
     };
 
-    allEffortsBtn.addEventListener('click', () => {
-      clearedEffortPickingModels.delete(m.id);
-      m.allowedEfforts = m.supportedEfforts?.length ? undefined : [...ALL_REASONING_EFFORTS];
-      reconcileEfforts();
-      syncEffortSummaryBadge();
-      renderEffortControls();
-      renderProfileSelects(cfg);
-      syncRawJson();
-    });
+    const renderEffortControls = (): void => {
+      effortBlock.hidden = isEffortControlHiddenForHarness();
+      if (effortBlock.hidden) return;
+      const activeEl =
+        typeof document !== 'undefined' &&
+        document.activeElement &&
+        typeof effortContent.contains === 'function' &&
+        effortContent.contains(document.activeElement)
+          ? (document.activeElement as HTMLElement)
+          : null;
+      const focusKey = activeEl?.dataset?.effortFocus ?? null;
+      const splitActive = hasRoleEfforts(m);
+      splitCheckbox.checked = splitActive;
+      effortContent.replaceChildren();
+      if (splitActive) {
+        effortContent.className = 'effort-editor-content effort-role-grid';
+        effortContent.append(
+          buildEffortScopePanel('execution'),
+          buildEffortScopePanel('advisor'),
+        );
+      } else {
+        effortContent.className = 'effort-editor-content';
+        effortContent.append(buildEffortScopePanel('base'));
+      }
+      if (focusKey && typeof effortContent.querySelectorAll === 'function') {
+        const focusables = Array.from(
+          effortContent.querySelectorAll<HTMLElement>('[data-effort-focus]'),
+        );
+        const isEnabled = (node: HTMLElement) =>
+          !(node as HTMLButtonElement | HTMLSelectElement).disabled;
+        const exact = focusables.find(
+          (node) => node.dataset.effortFocus === focusKey && isEnabled(node),
+        );
+        const target =
+          exact ??
+          (() => {
+            const scope = focusKey.split(':')[1] || 'base';
+            return (
+              focusables.find(
+                (node) =>
+                  (node.dataset.effortFocus === `default:${scope}` ||
+                    node.dataset.effortFocus?.startsWith(`pill:${scope}:`)) &&
+                  isEnabled(node),
+              ) ?? focusables.find(isEnabled)
+            );
+          })();
+        if (target && typeof target.focus === 'function') {
+          target.focus({ preventScroll: true });
+        }
+      }
+    };
 
-    clearEffortsBtn.addEventListener('click', () => {
-      // Visual-only picking state: preserves existing config until the user picks 1+ pills (or clicks All).
-      clearedEffortPickingModels.add(m.id);
-      renderEffortControls();
-    });
-
-    defEffSelect.addEventListener('change', () => {
-      m.defaultEffort = defEffSelect.value || undefined;
+    splitCheckbox.addEventListener('change', () => {
+      if (splitCheckbox.checked) {
+        m.roleEfforts = {
+          execution: cloneEffortFields(m),
+          advisor: cloneEffortFields(m),
+        };
+        clearedEffortPickingModels.delete(effortPickingKey(stablePickingId(), 'base'));
+      } else {
+        const hasBase =
+          Boolean(m.allowedEfforts?.length) ||
+          Boolean(m.defaultEffort) ||
+          Boolean(m.userGatedEfforts?.length);
+        if (!hasBase) {
+          const fallbackSrc = m.roleEfforts?.execution ?? m.roleEfforts?.advisor;
+          if (fallbackSrc) {
+            const copied = cloneEffortFields(fallbackSrc);
+            m.allowedEfforts = copied.allowedEfforts;
+            m.defaultEffort = copied.defaultEffort;
+            m.userGatedEfforts = copied.userGatedEfforts;
+          }
+        }
+        m.roleEfforts = undefined;
+        clearedEffortPickingModels.delete(effortPickingKey(stablePickingId(), 'execution'));
+        clearedEffortPickingModels.delete(effortPickingKey(stablePickingId(), 'advisor'));
+      }
       reconcileEfforts();
       syncEffortSummaryBadge();
       renderEffortControls();
@@ -5559,9 +6144,30 @@ function renderModelsEditor(cfg: UserConfig): void {
         return;
       }
       const deduped = [...new Set(tokens)];
+      if (deduped.length > 0) {
+        const conflicts: string[] = [];
+        const checkLocked = (label: string, target?: RoleEffortConfig) => {
+          if (target?.allowedEfforts && target.allowedEfforts.length > 0) {
+            if (!target.allowedEfforts.some((e) => deduped.includes(e))) {
+              conflicts.push(label);
+            }
+          }
+        };
+        checkLocked('base', m);
+        checkLocked('execution', m.roleEfforts?.execution);
+        checkLocked('advisor', m.roleEfforts?.advisor);
+        if (conflicts.length > 0) {
+          showBanner(
+            `Cannot remove all allowed efforts for ${conflicts.join(', ')}. Update those allowed efforts first.`,
+            'error',
+          );
+          supEffInput.value = (m.supportedEfforts || []).join(', ');
+          return;
+        }
+      }
       m.supportedEfforts = deduped.length > 0 ? deduped : undefined;
       supEffInput.value = deduped.join(', ');
-      clearedEffortPickingModels.delete(m.id);
+      clearModelPickingKeys(stablePickingId());
       reconcileEfforts();
       syncEffortSummaryBadge();
       renderEffortControls();
@@ -5576,8 +6182,8 @@ function renderModelsEditor(cfg: UserConfig): void {
         const next = v.trim();
         m.id = next;
         if (openModelIds.delete(prev) && next) openModelIds.add(next);
-        if (clearedEffortPickingModels.delete(prev) && next) clearedEffortPickingModels.add(next);
         if (next && committedId && next !== committedId) {
+          renameModelPickingKeys(committedId, next);
           repairModelReferences(cfg, new Set(), { from: committedId, to: next });
           committedId = next;
         }
@@ -5620,6 +6226,7 @@ function renderModelsEditor(cfg: UserConfig): void {
         return;
       }
       openModelIds.delete(m.id);
+      clearModelPickingKeys(m.id);
       const realIdx = cfg.models.indexOf(m);
       if (realIdx !== -1) cfg.models.splice(realIdx, 1);
       repairModelReferences(cfg, new Set([m.id]));
@@ -7549,7 +8156,7 @@ async function sendCurrentToChat(triggerBtn: HTMLElement, closeMenuOnConfirm: bo
     return;
   }
   if (closeMenuOnConfirm) el.moreActionsMenu.open = false;
-  const summary = `Worker ${selectedDetail.label || selectedDetail.job_id} (${selectedDetail.model}, status=${selectedDetail.status}${selectedDetail.session_id ? `, session_id=${selectedDetail.session_id}` : ''}):\n\n${(selectedDetail.final_output || selectedDetail.error || '').slice(0, 3000)}`;
+  const summary = `Worker ${selectedDetail.label || selectedDetail.job_id} (${selectedDetail.model}, status=${selectedDetail.status}${selectedDetail.session_id ? `, session_id=${selectedDetail.session_id}` : ''}):\n\n${selectedDetail.final_output || selectedDetail.error || ''}`;
   try {
     await app.sendMessage({ role: 'user', content: [{ type: 'text', text: summary }] });
     announce(t('status.sent_to_chat'));

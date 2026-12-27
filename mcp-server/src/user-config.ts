@@ -90,7 +90,15 @@ export interface HarnessConfig {
   transport?: "auto" | "bidirectional" | "oneshot";
 }
 
-export interface ModelProfile {
+export type EffortRole = "execution" | "advisor";
+
+export interface RoleEffortConfig {
+  allowedEfforts?: string[];
+  defaultEffort?: string;
+  userGatedEfforts?: string[];
+}
+
+export interface ModelProfile extends RoleEffortConfig {
   id: string;
   label: string;
   harness: string;
@@ -98,25 +106,29 @@ export interface ModelProfile {
   aliases?: string[];
   role: ModelRole;
   supportedEfforts?: string[];
-  allowedEfforts?: string[];
-  defaultEffort?: string;
-  userGatedEfforts?: string[];
+  roleEfforts?: Partial<Record<EffortRole, RoleEffortConfig>>;
   defaultSandbox?: SandboxMode;
   userAdded?: boolean;
 }
 
-export function getEffectiveModelEfforts(
-  profile?: Pick<ModelProfile, "allowedEfforts" | "supportedEfforts">,
-): string[] {
-  return profile?.allowedEfforts?.length
-    ? profile.allowedEfforts
-    : profile?.supportedEfforts ?? [];
+type EffortProfile = RoleEffortConfig & Pick<ModelProfile, "supportedEfforts" | "roleEfforts">;
+
+function effortPolicy(profile?: EffortProfile, role?: EffortRole) {
+  return (role && profile?.roleEfforts?.[role]) ?? profile;
 }
 
-export function getModelDefaultEffort(profile?: ModelProfile): string | undefined {
-  return profile?.allowedEfforts?.length === 1
-    ? profile.allowedEfforts[0]
-    : profile?.defaultEffort;
+export function getEffectiveModelEfforts(profile?: EffortProfile, role?: EffortRole): string[] {
+  const allowed = effortPolicy(profile, role)?.allowedEfforts;
+  return allowed?.length ? allowed : profile?.supportedEfforts ?? [];
+}
+
+export function getModelDefaultEffort(profile?: EffortProfile, role?: EffortRole): string | undefined {
+  const policy = effortPolicy(profile, role);
+  return policy?.allowedEfforts?.length === 1 ? policy.allowedEfforts[0] : policy?.defaultEffort;
+}
+
+export function getModelUserGatedEfforts(profile?: EffortProfile, role?: EffortRole): string[] {
+  return effortPolicy(profile, role)?.userGatedEfforts ?? [];
 }
 
 export interface UserConfig {
@@ -439,6 +451,7 @@ function cloneModel(model: ModelProfile): ModelProfile {
   if (model.userGatedEfforts !== undefined) {
     copy.userGatedEfforts = [...model.userGatedEfforts];
   }
+  if (model.roleEfforts) copy.roleEfforts = structuredClone(model.roleEfforts);
   if (model.defaultSandbox !== undefined) {
     copy.defaultSandbox = model.defaultSandbox;
   }
@@ -964,6 +977,55 @@ const diskLoadOptions: ValidationOptions = {
   migrateLegacyEffortOverlap: true,
 };
 
+function effortList(value: unknown, label: string) {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) schemaError(label, "expected an array of strings.");
+  return value.map((entry, i) => validateEffortString(entry, `${label}[${i}]`));
+}
+
+function validateEffortPolicy(
+  record: Record<string, unknown>,
+  pathLabel: string,
+  supported: string[] | undefined,
+  options: ValidationOptions,
+  role?: EffortRole,
+): RoleEffortConfig {
+  const validated: RoleEffortConfig = {};
+  const allowed = effortList(record.allowedEfforts, `${pathLabel}.allowedEfforts`);
+  if (allowed?.length) {
+    if (supported?.length && allowed.some((entry) => !supported.includes(entry))) {
+      schemaError(`${pathLabel}.allowedEfforts`, "must be included in supportedEfforts.");
+    }
+    validated.allowedEfforts = [...new Set(allowed)];
+  }
+
+  const effectiveEfforts = getEffectiveModelEfforts({ ...validated, supportedEfforts: supported });
+  const source = validated.allowedEfforts ? "allowedEfforts" : "supportedEfforts";
+  if (record.defaultEffort !== undefined) {
+    validated.defaultEffort = validateEffortString(record.defaultEffort, `${pathLabel}.defaultEffort`);
+    if (effectiveEfforts.length && !effectiveEfforts.includes(validated.defaultEffort)) {
+      schemaError(`${pathLabel}.defaultEffort`, `must be included in ${source}.`);
+    }
+  }
+  const gated = effortList(record.userGatedEfforts, `${pathLabel}.userGatedEfforts`);
+  if (gated) {
+    if (effectiveEfforts.length && gated.some((entry) => !effectiveEfforts.includes(entry))) {
+      schemaError(`${pathLabel}.userGatedEfforts`, `must be included in ${source}.`);
+    }
+    const defaultEffort = getModelDefaultEffort(validated);
+    const uniqueGates = new Set(gated);
+    if (defaultEffort && uniqueGates.has(defaultEffort)) {
+      const lockedRole = role && validated.allowedEfforts?.length === 1;
+      if (!options.migrateLegacyEffortOverlap || !validated.defaultEffort || lockedRole) {
+        schemaError(`${pathLabel}.defaultEffort`, "defaultEffort cannot be in userGatedEfforts.");
+      }
+      uniqueGates.delete(defaultEffort);
+    }
+    validated.userGatedEfforts = [...uniqueGates];
+  }
+  return validated;
+}
+
 function validateModelProfile(
   raw: unknown,
   index: number,
@@ -985,6 +1047,7 @@ function validateModelProfile(
       "allowedEfforts",
       "defaultEffort",
       "userGatedEfforts",
+      "roleEfforts",
       "defaultSandbox",
       "userAdded",
     ],
@@ -1015,46 +1078,21 @@ function validateModelProfile(
   const aliases = optionalStringArray(record, "aliases", pathLabel);
   if (aliases !== undefined) profile.aliases = aliases;
 
-  function effortList(key: "supportedEfforts" | "allowedEfforts" | "userGatedEfforts") {
-    const value = record[key];
-    if (value === undefined) return undefined;
-    const label = `${pathLabel}.${key}`;
-    if (!Array.isArray(value)) schemaError(label, "expected an array of strings.");
-    return value.map((entry, i) => validateEffortString(entry, `${label}[${i}]`));
-  }
-
-  const supported = effortList("supportedEfforts");
+  const supported = effortList(record.supportedEfforts, `${pathLabel}.supportedEfforts`);
   if (supported) profile.supportedEfforts = [...new Set(supported)];
-  const allowed = effortList("allowedEfforts");
-  if (allowed?.length) {
-    if (supported?.length && allowed.some((entry) => !supported.includes(entry))) {
-      schemaError(`${pathLabel}.allowedEfforts`, "must be included in supportedEfforts.");
+  Object.assign(profile, validateEffortPolicy(record, pathLabel, supported, options));
+  if (record.roleEfforts !== undefined) {
+    const label = `${pathLabel}.roleEfforts`;
+    const roles = assertObject(record.roleEfforts, label);
+    rejectUnknownKeys(roles, ["execution", "advisor"], label);
+    for (const roleKey of ["execution", "advisor"] as const) {
+      if (!Object.hasOwn(roles, roleKey)) continue;
+      const roleLabel = `${label}.${roleKey}`;
+      const entry = assertObject(roles[roleKey], roleLabel);
+      rejectUnknownKeys(entry, ["allowedEfforts", "defaultEffort", "userGatedEfforts"], roleLabel);
+      profile.roleEfforts ??= {};
+      profile.roleEfforts[roleKey] = validateEffortPolicy(entry, roleLabel, supported, options, roleKey);
     }
-    profile.allowedEfforts = [...new Set(allowed)];
-  }
-
-  const effectiveEfforts = getEffectiveModelEfforts(profile);
-  const source = profile.allowedEfforts ? "allowedEfforts" : "supportedEfforts";
-  if (record.defaultEffort !== undefined) {
-    profile.defaultEffort = validateEffortString(record.defaultEffort, `${pathLabel}.defaultEffort`);
-    if (effectiveEfforts.length && !effectiveEfforts.includes(profile.defaultEffort)) {
-      schemaError(`${pathLabel}.defaultEffort`, `must be included in ${source}.`);
-    }
-  }
-  const gated = effortList("userGatedEfforts");
-  if (gated) {
-    if (effectiveEfforts.length && gated.some((entry) => !effectiveEfforts.includes(entry))) {
-      schemaError(`${pathLabel}.userGatedEfforts`, `must be included in ${source}.`);
-    }
-    const defaultEffort = getModelDefaultEffort(profile);
-    const uniqueGates = new Set(gated);
-    if (defaultEffort && uniqueGates.has(defaultEffort)) {
-      if (!options.migrateLegacyEffortOverlap || !profile.defaultEffort) {
-        schemaError(`${pathLabel}.defaultEffort`, "defaultEffort cannot be in userGatedEfforts.");
-      }
-      uniqueGates.delete(defaultEffort);
-    }
-    profile.userGatedEfforts = [...uniqueGates];
   }
   if (record.defaultSandbox !== undefined) {
     const sandbox = requireString(record, "defaultSandbox", pathLabel);

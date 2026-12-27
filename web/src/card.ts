@@ -67,7 +67,7 @@ const PASSTHROUGH_SCHEMA = {
   safeParseAsync: async (data: unknown) => ({ success: true as const, data }),
 } as never;
 
-const app = new App({ name: 'Worker Card', version: '1.0.1' }, {}, { autoResize: true });
+const app = new App({ name: 'Worker Card', version: '1.0.2' }, {}, { autoResize: true });
 
 const cardRoot = document.getElementById('card-root') as HTMLDivElement;
 const cardEl = document.getElementById('worker-card') as HTMLDivElement;
@@ -469,7 +469,7 @@ function renderDrawer(): void {
   const output = (currentJob.final_output || currentJob.error || '').trim();
   if (output) {
     drawerOutputEl.hidden = false;
-    drawerOutputEl.textContent = output.length > 1600 ? `${output.slice(0, 1600)}…` : output;
+    drawerOutputEl.textContent = output;
   } else {
     drawerOutputEl.hidden = true;
     drawerOutputEl.textContent = '';

@@ -9,15 +9,10 @@ import type {
   TransportMode,
 } from "./types.ts";
 import { atomicWriteFileSync } from "./user-config.ts";
-import { clipText } from "./util.ts";
 
 export const HISTORY_FILENAME = "history.json";
 export const MAX_HISTORY_JOBS = 50;
-export const MAX_HISTORY_PROMPT_CHARS = 4000;
-export const MAX_HISTORY_OUTPUT_CHARS = 8000;
-export const MAX_HISTORY_ERROR_CHARS = 4000;
 export const MAX_HISTORY_EVENTS = 50;
-export const MAX_HISTORY_EVENT_TEXT_CHARS = 1000;
 
 export interface AttemptUsageRecord {
   backend: Backend;
@@ -74,29 +69,16 @@ export interface JobSnapshot {
   transcript_source?: "cli" | "plugin";
 }
 
-export function truncateHistoryText(
-  text: string | null | undefined,
-  maxChars: number,
-): string | null {
-  if (text === null || text === undefined) return null;
-  if (text.length <= maxChars) return text;
-  const suffix = "\n…[truncated]";
-  return `${text.slice(0, Math.max(0, maxChars - suffix.length))}${suffix}`;
-}
-
 export function truncateSnapshot(snapshot: JobSnapshot): JobSnapshot {
   return {
     ...snapshot,
-    prompt: clipText(snapshot.prompt ?? "", MAX_HISTORY_PROMPT_CHARS),
-    final_output: truncateHistoryText(
-      snapshot.final_output,
-      MAX_HISTORY_OUTPUT_CHARS,
-    ),
-    error: truncateHistoryText(snapshot.error, MAX_HISTORY_ERROR_CHARS),
+    prompt: snapshot.prompt ?? "",
+    final_output: snapshot.final_output ?? null,
+    error: snapshot.error ?? null,
     events: snapshot.events
       ? snapshot.events.slice(-MAX_HISTORY_EVENTS).map((event) => ({
           ...event,
-          text: clipText(event.text ?? "", MAX_HISTORY_EVENT_TEXT_CHARS),
+          text: event.text ?? "",
         }))
       : undefined,
   };

@@ -71,7 +71,7 @@ test("LiveSignalStore writes redacted job states and rejects unsafe job IDs", ()
       started_at_ms: 1000,
       finished_at_ms: null,
       last_activity: `Using token ${secret}`,
-      error: `Failed with ${secret}`,
+      error: `Failed with ${secret}: ${"x".repeat(2000)}`,
       summary: () => ({ elapsed_seconds: 12.5 }),
     });
 
@@ -83,6 +83,7 @@ test("LiveSignalStore writes redacted job states and rejects unsafe job IDs", ()
     assert.equal(parsed.status, "running");
     assert.equal(parsed.terminal, false);
     assert.equal(parsed.agent_name, "Bug Pattern Auditor");
+    assert.equal(parsed.error, `Failed with [REDACTED]: ${"x".repeat(2000)}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

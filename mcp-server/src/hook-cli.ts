@@ -8,11 +8,20 @@ import {
   collectHarnessEnvSecrets,
   getEffectiveModelEfforts,
   getModelDefaultEffort,
+  getModelUserGatedEfforts,
   loadUserConfig,
   resolveConfigPath,
-  resolveDataDir,
   type UserConfig,
 } from "./user-config.ts";
+import {
+  isStrictlyInsidePath,
+  isSupportedPlanName,
+  isValidConversationId,
+  issuePlanGrant,
+  normalizeContainmentPath,
+  planDataDir as dataDir,
+  type PlanGrantTool,
+} from "./plan-grants.ts";
 import { redactTextSecrets } from "./history.ts";
 import { isLostSignal, isPidAlive } from "./live-signals.ts";
 
@@ -31,10 +40,6 @@ interface HookInput {
 
 function clean(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
-}
-
-function dataDir(env: NodeJS.ProcessEnv) {
-  return clean(env.PLUGIN_DATA) || resolveDataDir(env);
 }
 
 function readObject(file: string): Fields {
@@ -67,11 +72,11 @@ export function handleSessionStart(input: HookInput, env = process.env) {
   function describeProfile(role: "execution" | "advisor") {
     const profile = activeDefaultProfile(config, role);
     if (!profile) return "none";
-    const defaultEffort = getModelDefaultEffort(profile);
-    const efforts = getEffectiveModelEfforts(profile);
+    const defaultEffort = getModelDefaultEffort(profile, role);
+    const efforts = getEffectiveModelEfforts(profile, role);
     const choices = efforts.length ? efforts : defaultEffort ? [defaultEffort] : [];
     const marked = choices.map((entry) => entry === defaultEffort ? entry + "*" : entry);
-    const gated = profile?.userGatedEfforts;
+    const gated = getModelUserGatedEfforts(profile, role);
     return [
       profile.id,
       marked.length && `[${marked.join(", ")}]`,
@@ -124,6 +129,51 @@ function relativeInside(root: string, target: string) {
     : relative;
 }
 
+function grantArtifactPlans(input: HookInput, original: Fields, tool: PlanGrantTool, cwd: string, env: NodeJS.ProcessEnv) {
+  const conversationId = clean(input.conversationId);
+  const artifactDir = clean(input.artifactDirectoryPath);
+  if (!isValidConversationId(conversationId) || !artifactDir) return;
+  const supplied = original.conversation_id;
+  if (supplied != null && typeof supplied !== "string") return;
+  if (clean(supplied) && clean(supplied) !== conversationId) return;
+  let root: string;
+  try {
+    root = fs.realpathSync(artifactDir);
+    if (!fs.statSync(root).isDirectory()) return;
+  } catch {
+    return;
+  }
+
+  const tasks = tool === "StartBatch"
+    ? (Array.isArray(original.tasks) ? original.tasks.slice(0, 10) : [])
+    : [original];
+  const plans = new Map<string, { target: string; count: number }>();
+  for (const task of tasks) {
+    if (!task || typeof task !== "object" || Array.isArray(task)) continue;
+    const file = clean(task.plan_file) || clean(original.plan_file);
+    if (!file || !isSupportedPlanName(path.basename(file))) continue;
+    const workdir = clean(task.workdir) || clean(original.workdir) || cwd;
+    try {
+      const target = fs.realpathSync(path.resolve(workdir, file));
+      if (!isStrictlyInsidePath(root, target) || !isSupportedPlanName(path.basename(target)) ||
+          !fs.statSync(target).isFile()) continue;
+      const key = normalizeContainmentPath(target);
+      const plan = plans.get(key) ?? { target, count: 0 };
+      plan.count++;
+      plans.set(key, plan);
+    } catch {
+      // A missing plan must not prevent other batch items from being authorized.
+    }
+  }
+  for (const { target, count } of plans.values()) {
+    try {
+      issuePlanGrant({ target, conversationId, tool, count, env });
+    } catch {
+      // The server will reject unauthorized plans if grant storage is unavailable.
+    }
+  }
+}
+
 export function handlePreToolUse(input: HookInput, env = process.env) {
   const { name, args } = input.toolCall ?? {};
   if (!name || !args || typeof args !== "object" || Array.isArray(args)) return {};
@@ -134,6 +184,9 @@ export function handlePreToolUse(input: HookInput, env = process.env) {
   if (dispatchTools.has(tool)) {
     const original = lazy ? args.Arguments ?? {} : args;
     if (typeof original !== "object" || Array.isArray(original)) return {};
+    if (tool === "StartTask" || tool === "RunTask" || tool === "StartBatch") {
+      grantArtifactPlans(input, original as Fields, tool, cwd, env);
+    }
     const patches: Fields = {};
     for (const [key, value] of [["conversation_id", clean(input.conversationId)], ["workdir", cwd]] as const) {
       if (tool === "ResumeTask" && key === "workdir") continue;

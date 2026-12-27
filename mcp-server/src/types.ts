@@ -235,6 +235,7 @@ export interface PreparedRun {
   reasoning_effort: string | null;
   /** Body-free representation for job summaries and persisted history. */
   displayPrompt?: string;
+  planFilePath?: string | null;
   prompt: string;
   label: string | null;
   agent_name?: string | null;
@@ -245,6 +246,8 @@ export interface PreparedRun {
   sandbox: SandboxMode;
   originSandbox?: SandboxMode;
   resumeSessionId: string | null;
+  /** Matched session for concurrency checks while the CLI uses --last or --continue. */
+  intendedResumeSessionId?: string;
   promptMode?: PromptMode;
   outputMode?: OutputMode;
   envOverrides?: Record<string, string>;

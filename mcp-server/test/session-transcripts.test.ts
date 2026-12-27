@@ -20,7 +20,7 @@ import {
 import { OrchestratorServer, normalizeWorkdirForMatch } from "../src/server.ts";
 import { createTempWorktree, isWorktreeDirty, removeTempWorktree } from "../src/worktree.ts";
 import { JobManager } from "../src/jobs.ts";
-import { HistoryStore } from "../src/history.ts";
+import { HistoryStore, MAX_HISTORY_EVENTS, truncateSnapshot } from "../src/history.ts";
 import { ConfigStore, defaultUserConfig, saveUserConfig } from "../src/user-config.ts";
 import { getToolDefinition } from "../src/tool-definitions.ts";
 import type { Job } from "../src/jobs.ts";
@@ -584,7 +584,97 @@ test("OrchestratorServer: live terminal CLI transcript, secret redaction, known_
   }
 });
 
-test("app_get_job streams 400-event CLI transcripts in cursor pages with clipped text and exact metadata", async () => {
+test("CheckTasks and plugin monitor events preserve full text through redaction and history reload", async () => {
+  const home = tmpDir("st-full-text-");
+  const server = new OrchestratorServer({
+    env: baseEnv(home, { HARNESSES_DATA_DIR: home }), disableHistory: true, disableLiveSignals: true,
+  });
+  try {
+    const body = "abcdefghij".repeat(2500) + "\ncomplete";
+    const job = server.manager.createJob({
+      prompt: "prompt " + body, label: null, backend: "codex", model: "codex-default",
+      workdir: home, worktree: null, reasoning_effort: null,
+    });
+    job.status = "done";
+    job.finished_at_ms = Date.now();
+    job.final_output = "final " + body;
+    job.error = "error " + body;
+    job.resolveDone();
+    for (let i = 0; i < MAX_HISTORY_EVENTS; i++) job.addEvent("status", "Progress", String(i));
+    const secret = "sk-ant-" + "a".repeat(24);
+    const kinds = ["status", "thinking", "tool_call", "tool_result", "stderr", "error", "message"] as const;
+    for (const kind of kinds) job.addEvent(kind, kind, `${kind} ${body} ${secret} end`);
+
+    const checked = await rpcCall(server, 1, "CheckTasks", { job_ids: [job.job_id], tail_events: kinds.length });
+    const recent = checked.structuredContent!.jobs[0].recent_events;
+    const monitor = await rpcCall(server, 2, "app_get_job", { job_id: job.job_id, limit: kinds.length });
+    assert.equal(monitor.structuredContent!.transcript.source, "plugin");
+    for (const [i, kind] of kinds.entries()) {
+      assert.equal(recent[i].text, `${kind} ${body} [REDACTED] end`);
+      assert.equal(monitor.structuredContent!.events[i].text, recent[i].text);
+    }
+
+    const snapshot = job.historySnapshot({ persistThinking: true });
+    const bounded = truncateSnapshot(snapshot);
+    assert.equal(bounded.events?.length, MAX_HISTORY_EVENTS);
+    assert.deepEqual(bounded.events, job.events.slice(-MAX_HISTORY_EVENTS));
+    const options = { path: path.join(home, "history.json"), persistThinking: () => true };
+    const history = new HistoryStore(options);
+    history.schedule([snapshot]);
+    history.flush();
+    const restored = new HistoryStore(options).load()[0]!;
+    for (const record of [bounded, restored]) {
+      assert.equal(record.prompt, "prompt " + body);
+      assert.equal(record.final_output, "final " + body);
+      assert.equal(record.error, "error " + body);
+      assert.equal(record.events?.length, MAX_HISTORY_EVENTS);
+    }
+    for (const [i, kind] of kinds.entries()) {
+      assert.equal(restored.events?.at(i - kinds.length)?.text, `${kind} ${body} [REDACTED] end`);
+    }
+  } finally {
+    await server.shutdownAndWait(2500);
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("app_get_job keeps a completed turn's final output while a later turn streams in the same session", async () => {
+  const home = tmpDir("st-later-turn-");
+  const sid = "claude-shared-turns";
+  const fixture = claudeFixture(home, sid, false);
+  const server = new OrchestratorServer({
+    env: baseEnv(home, { CLAUDE_CONFIG_DIR: path.join(home, ".claude"), HARNESSES_DATA_DIR: home }),
+    disableHistory: true, disableLiveSignals: true,
+  });
+  try {
+    const first = makeTerminalJob(server, "claude", sid, fixture.cwd);
+    first.final_output = "A1";
+    const second = server.manager.createJob({
+      prompt: "Q2", label: null, backend: "claude", harness_id: "claude", model: first.model,
+      workdir: fixture.cwd, worktree: null, reasoning_effort: null,
+    });
+    second.started_at_ms = first.started_at_ms + 1;
+    second.setSessionId(sid);
+    second.status = "running";
+    writeJsonl(fixture.file, [
+      { type: "user", sessionId: sid, message: { role: "user", content: "Q1" } },
+      { type: "assistant", sessionId: sid, message: { role: "assistant", content: "A1" } },
+      { type: "user", sessionId: sid, message: { role: "user", content: "Q2" } },
+      { type: "assistant", sessionId: sid, message: { role: "assistant", content: "partial" } },
+    ]);
+    invalidateTranscriptCache(fixture.file);
+    const result = await rpcCall(server, 1, "app_get_job", { job_id: first.job_id });
+    const detail = result.structuredContent!;
+    assert.equal(detail.transcript.source, "cli");
+    assert.equal(detail.events.at(-1).text, "partial");
+    assert.equal(detail.job.final_output, "A1");
+  } finally {
+    await server.shutdownAndWait(2500);
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("app_get_job streams 400-event CLI transcripts in cursor pages with complete text and exact metadata", async () => {
   const home = tmpDir("st-server-bounded-");
   let server: OrchestratorServer | undefined;
   try {
@@ -603,13 +693,15 @@ test("app_get_job streams 400-event CLI transcripts in cursor pages with clipped
 
     const sid = "claude-large-session-1";
     const fixture = claudeFixture(home, sid, false);
+    const toolText = "x".repeat(10_000) + " end of tool result";
+    const messageText = "answer ".repeat(2000) + "end of message";
     const records: unknown[] = [{ type: "summary", sessionId: sid }];
     for (let i = 1; i <= 100; i++) {
       records.push(
         { type: "user", sessionId: sid, timestamp: "2025-01-01T00:00:00.000Z", message: { role: "user", content: `Prompt ${i}` } },
         { type: "assistant", sessionId: sid, message: { role: "assistant", content: [{ type: "tool_use", name: "Bash", input: { command: "ls" } }] } },
-        { type: "user", sessionId: sid, message: { role: "user", content: [{ type: "tool_result", tool_use_id: `t${i}`, content: "x".repeat(10_000) }] } },
-        { type: "assistant", sessionId: sid, message: { role: "assistant", content: [{ type: "text", text: "answer ".repeat(2000) }] } },
+        { type: "user", sessionId: sid, message: { role: "user", content: [{ type: "tool_result", tool_use_id: `t${i}`, content: toolText }] } },
+        { type: "assistant", sessionId: sid, message: { role: "assistant", content: [{ type: "text", text: messageText }] } },
       );
     }
     writeJsonl(fixture.file, records);
@@ -632,15 +724,18 @@ test("app_get_job streams 400-event CLI transcripts in cursor pages with clipped
     assert.equal(events[0]!.seq, 281);
     assert.equal(events[events.length - 1]!.seq, 400);
 
-    for (const event of events) {
-      assert.equal(typeof event.ts_ms, "number");
-      assert.equal(typeof event.title, "string");
-      assert.equal(typeof event.raw_line, "number");
-      if (event.kind === "tool_result") assert.ok(event.text.length <= 1500, `tool_result length ${event.text.length}`);
-      if (event.kind === "message") {
-        assert.ok(event.text.length <= 8000 && event.text.length > 1500, `message length ${event.text.length}`);
+    function checkPage(page: typeof events) {
+      for (const event of page) {
+        assert.equal(typeof event.ts_ms, "number");
+        assert.equal(typeof event.title, "string");
+        assert.equal(typeof event.raw_line, "number");
+        if (event.kind === "tool_result") assert.equal(event.text, toolText);
+        if (event.kind === "message") assert.equal(event.text, messageText);
       }
+      assert.equal(page.filter((event) => event.kind === "message").length, page.length / 4);
+      assert.equal(page.filter((event) => event.kind === "tool_result").length, page.length / 4);
     }
+    checkPage(events);
 
     // Full transcript metadata is untouched by event pagination.
     assert.equal(sc.transcript.raw_line_count, records.length);
@@ -661,7 +756,8 @@ test("app_get_job streams 400-event CLI transcripts in cursor pages with clipped
         before_seq: chunk.before,
       });
       const pageSc = pageRes.structuredContent!;
-      const pageEvents = pageSc.events as Array<{ seq: number }>;
+      const pageEvents = pageSc.events as typeof events;
+      checkPage(pageEvents);
       assert.deepEqual(pageEvents.map((e) => e.seq), Array.from({ length: chunk.last - chunk.first + 1 }, (_, i) => chunk.first + i));
       assert.equal(pageSc.earliest_seq, chunk.first);
       assert.equal(pageSc.latest_seq, chunk.last);
@@ -687,7 +783,9 @@ test("app_get_job streams 400-event CLI transcripts in cursor pages with clipped
     assert.equal(limitMax.structuredContent!.earliest_seq, 101);
     assert.equal(limitMax.structuredContent!.latest_seq, 400);
 
-    const limitBack = await rpcCall(server, 22, "app_get_job", { job_id: job.job_id, before_seq: 200, limit: 50 });
+    const limitBack = await rpcCall(server, 22, "app_get_job", {
+      job_id: job.job_id, before_seq: 200, limit: 50, known_version: sc.transcript.version,
+    });
     const limitBackEvents = limitBack.structuredContent!.events as Array<{ seq: number }>;
     assert.deepEqual(limitBackEvents.map((e) => e.seq), Array.from({ length: 50 }, (_, i) => 150 + i));
     assert.equal(limitBack.structuredContent!.has_more_before, true);
@@ -2588,6 +2686,71 @@ test("Advisor #10 & #12: JSONL/JSON rewriters guard concurrent edits with retrie
     assert.deepEqual(JSON.parse(fs.readFileSync(gemLogs, "utf8")), [{ sessionId: "keep-gem" }]);
   } finally {
     fs.statSync = origStatSync;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("app_get_job resets an unversioned before_seq to the full CLI page", async () => {
+  const home = tmpDir("st-before-transition-");
+  const sid = "claude-before-transition";
+  const fixture = claudeFixture(home, sid, false);
+  const server = new OrchestratorServer({
+    env: baseEnv(home, { CLAUDE_CONFIG_DIR: path.join(home, ".claude"), HARNESSES_DATA_DIR: home }),
+    disableHistory: true, disableLiveSignals: true,
+  });
+  try {
+    const job = makeTerminalJob(server, "claude", sid, fixture.cwd);
+    const args = { job_id: job.job_id };
+    const page = (await rpcCall(server, 1, "app_get_job", { ...args, before_seq: 4 })).structuredContent!;
+    const full = (await rpcCall(server, 2, "app_get_job", args)).structuredContent!;
+    assert.equal(page.transcript.source, "cli");
+    assert.equal(page.reset_events, true);
+    assert.ok(full.total_events >= 4);
+    assert.equal(page.events.length, full.total_events);
+    assert.deepEqual(page.events, full.events);
+  } finally {
+    await server.shutdownAndWait(2500);
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("app_get_job resets the plugin sequence cursor when CLI history becomes available", async () => {
+  const home = tmpDir("st-seq-transition-");
+  const sid = "claude-sequence-transition";
+  const fixture = claudeFixture(home, sid, false);
+  const server = new OrchestratorServer({
+    env: baseEnv(home, { CLAUDE_CONFIG_DIR: path.join(home, ".claude"), HARNESSES_DATA_DIR: home }),
+    disableHistory: true, disableLiveSignals: true,
+  });
+  try {
+    const job = server.manager.createJob({
+      prompt: "work", label: null, backend: "claude", harness_id: "claude", model: "claude-model",
+      workdir: fixture.cwd, worktree: null, reasoning_effort: null,
+    });
+    job.setSessionId(sid);
+    job.status = "running";
+    while (job.lastSeq < 4) job.addEvent("status", "Progress", "running");
+    const read = async (args = {}) => (await rpcCall(server, 1, "app_get_job", {
+      job_id: job.job_id, ...args,
+    })).structuredContent!;
+    const plugin = await read();
+    assert.equal(plugin.transcript.source, "plugin");
+    assert.equal(plugin.transcript.version, null);
+    assert.equal(plugin.next_seq, 4);
+    job.status = "done";
+    job.finished_at_ms = Date.now();
+    job.resolveDone();
+    const transitioned = await read({ since_seq: plugin.next_seq });
+    assert.equal(transitioned.transcript.source, "cli");
+    assert.equal(transitioned.reset_events, true);
+    assert.equal(transitioned.events.length, transitioned.total_events);
+    assert.deepEqual(transitioned.events, (await read()).events);
+    assert.match(JSON.stringify(transitioned.events), /First question/);
+    const next = await read({ since_seq: 4, known_version: transitioned.transcript.version });
+    assert.equal(next.reset_events, false);
+    assert.ok(next.events.length < transitioned.events.length);
+  } finally {
+    await server.shutdownAndWait(2500);
     fs.rmSync(home, { recursive: true, force: true });
   }
 });

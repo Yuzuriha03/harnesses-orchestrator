@@ -20,7 +20,6 @@ import type {
 import {
   getMaxWorkers,
   MAX_ACTIVITY_CHARS,
-  MAX_EVENT_TEXT_CHARS,
   MAX_EVENTS_PER_JOB,
   MAX_STORED_JOBS,
   PROMPT_PREVIEW_CHARS,
@@ -31,7 +30,7 @@ import { terminateChild, waitForChildExit } from "./process-utils.ts";
 import { runPreparedJob } from "./runner.ts";
 import { LiveSessionPool } from "./bidirectional/index.ts";
 import { isWorktreeDirty, normalizeWorktreePath, removeTempWorktree } from "./worktree.ts";
-import { clipText, errorMessage, singleLine } from "./util.ts";
+import { errorMessage, singleLine } from "./util.ts";
 import {
   MAX_HISTORY_JOBS,
   redactSnapshotSecrets,
@@ -328,7 +327,7 @@ export class Job implements StreamSink {
 
   addEvent(kind: EventKind, title: string, text: string): void {
     const safeTitle = title || kind;
-    const clipped = clipText(text ?? "", MAX_EVENT_TEXT_CHARS);
+    const fullText = text ?? "";
     this.lastSeq += 1;
     const now = this.now();
     const event: StreamEvent = {
@@ -336,7 +335,7 @@ export class Job implements StreamSink {
       ts_ms: now,
       kind,
       title: safeTitle,
-      text: clipped,
+      text: fullText,
     };
     this.events.push(event);
     if (this.events.length > MAX_EVENTS_PER_JOB) {
@@ -349,7 +348,7 @@ export class Job implements StreamSink {
     ) {
       this.first_token_at_ms = now;
     }
-    this.last_activity = makeActivity(safeTitle, clipped);
+    this.last_activity = makeActivity(safeTitle, fullText);
     this.last_event_at_ms = now;
     this.notifyActivity();
   }
@@ -371,6 +370,16 @@ export class Job implements StreamSink {
     } catch {
       // Activity observers must never disrupt job execution.
     }
+  }
+
+  sessionLocation() {
+    if (!this.workdir && !this.worktree && !this.originWorktreeFlag) return {};
+    return {
+      workdir: this.workdir,
+      created_at_ms: this.started_at_ms,
+      updated_at_ms: this.finished_at_ms ?? this.last_event_at_ms,
+      origin_worktree: this.originWorktreeFlag,
+    };
   }
 
   setSessionId(sessionId: string): void {
@@ -484,11 +493,10 @@ export class Job implements StreamSink {
     }
     ensureFollowupId(followup);
     this.pendingFollowups.push(followup);
-    const preview = singleLine(followup.prompt).slice(0, PROMPT_PREVIEW_CHARS);
     this.addEvent(
       "status",
       "Follow-up queued",
-      `Queued follow-up: ${preview}`,
+      `Queued follow-up: ${followup.prompt}`,
     );
   }
 
@@ -916,11 +924,10 @@ export class JobManager {
     } else {
       job.pendingFollowups.push(item);
     }
-    const preview = singleLine(item.prompt).slice(0, PROMPT_PREVIEW_CHARS);
     job.addEvent(
       "status",
       position === "front" ? "Steer queued next" : "Follow-up queued",
-      `Queued follow-up: ${preview}`,
+      `Queued follow-up: ${item.prompt}`,
     );
     this.emitJobStateChange(job);
     this.persistHistorySoon();
@@ -1012,11 +1019,10 @@ export class JobManager {
       job.pendingFollowups.splice(patch.new_index, 0, item);
       finalIndex = patch.new_index;
     }
-    const preview = singleLine(item.prompt).slice(0, PROMPT_PREVIEW_CHARS);
     job.addEvent(
       "status",
       "Follow-up updated",
-      `Updated queued follow-up ${item.followup_id}: ${preview}`,
+      `Updated queued follow-up ${item.followup_id}: ${item.prompt}`,
     );
     this.emitJobStateChange(job);
     this.persistHistorySoon();
@@ -1031,11 +1037,10 @@ export class JobManager {
     const item = job.pendingFollowups[idx]!;
     const view = makeFollowupView(item, idx);
     job.pendingFollowups.splice(idx, 1);
-    const preview = singleLine(item.prompt).slice(0, PROMPT_PREVIEW_CHARS);
     job.addEvent(
       "status",
       "Follow-up removed",
-      `Removed queued follow-up ${item.followup_id}: ${preview}`,
+      `Removed queued follow-up ${item.followup_id}: ${item.prompt}`,
     );
     this.emitJobStateChange(job);
     this.persistHistorySoon();
@@ -1174,6 +1179,7 @@ export class JobManager {
           reasoning_effort: job.reasoning_effort,
           sandbox: job.originSandbox,
           role: job.role,
+          ...job.sessionLocation(),
           worktree: job.worktree,
           agent_name: job.agent_name,
         });
@@ -1285,8 +1291,8 @@ export class JobManager {
           reasoning_effort: job.reasoning_effort,
           sandbox: job.originSandbox,
           role: job.role,
+          ...job.sessionLocation(),
           worktree: job.worktree,
-          origin_worktree: job.originWorktreeFlag,
           agent_name: job.agent_name,
           conversation_id: job.conversation_id,
           conversation_title: job.conversation_title,
@@ -1472,6 +1478,7 @@ export class JobManager {
               job.model = nextPrep.model;
               job.profile_id = nextPrep.profile_id;
               job.reasoning_effort = nextPrep.reasoning_effort;
+              if (nextPrep.role) job.role = nextPrep.role;
               job.originSandbox = nextPrep.originSandbox ?? nextPrep.sandbox;
               job.effectiveSandbox = nextPrep.sandbox;
               activePrep = nextPrep;
@@ -1540,6 +1547,7 @@ export class JobManager {
             reasoning_effort: job.reasoning_effort,
             sandbox: job.originSandbox,
             role: job.role,
+            ...job.sessionLocation(),
             worktree: job.worktree,
             agent_name: job.agent_name,
           });
