@@ -34,6 +34,7 @@ type HarnessType =
   | 'custom';
 type ModelRole = 'execution' | 'advisor' | 'both';
 type AdvisorReviewMode = 'off' | 'selective' | 'always';
+type CollabMode = 'off' | 'on-demand' | 'auto-batch';
 type DelegationMode = 'on-demand' | 'prefer-workers' | 'strict-workers';
 type AgyOrchestratorMode = 'hybrid' | 'external-executor' | 'off';
 
@@ -41,6 +42,8 @@ interface DispatchPolicy {
   delegationMode?: DelegationMode;
   agyOrchestratorMode?: AgyOrchestratorMode;
   advisorReviewMode: AdvisorReviewMode;
+  collabMode?: CollabMode;
+  auditOnly?: boolean;
   executionMaxRetries: number;
   advisorMaxRetries: number;
   autoFallback?: boolean;
@@ -87,6 +90,8 @@ interface JobSummary {
   fallback_from?: string | null;
   conversation_id?: string | null;
   conversation_title?: string | null;
+  collab_group_id?: string | null;
+  collab_peer_handle?: string | null;
   role?: 'execution' | 'advisor' | null;
   agent_name?: string | null;
   sandbox?: 'read-only' | 'workspace-write' | 'danger-full-access' | null;
@@ -251,9 +256,77 @@ interface ModelDiscoveryResult {
   harnesses: HarnessDiscoverySummary[];
 }
 
-type MainTab = 'workers' | 'usage' | 'settings';
+type MainTab = 'workers' | 'collab' | 'usage' | 'settings';
 type UsageRange = 'all' | '24h' | '7d' | '30d';
 type RailViewMode = 'tree' | 'list';
+
+interface CollabPeerView {
+  handle: string;
+  status: string;
+  summary?: string | null;
+  role: string;
+  backend: string;
+  model: string;
+  harness_id: string;
+  sandbox: string;
+  owned_paths: string[];
+  worktree_status: string;
+  workspace_isolation?: 'worktree' | 'shared';
+  base_commit?: string | null;
+  changed_files_count?: number | null;
+  changed_files?: Array<{ path: string; status: string }> | null;
+  standby?: boolean;
+  wake_on?: string[];
+  wake_count?: number;
+  max_wake_rounds?: number;
+  current_job_id?: string | null;
+  session_id?: string | null;
+  waiting?: boolean;
+  worktree_path?: string | null;
+  workdir?: string | null;
+  last_wake_error?: string | null;
+  job_history?: string[];
+  unacked_count?: number;
+}
+
+interface CollabGroupView {
+  group_id: string;
+  conversation_id: string;
+  conversation_title?: string | null;
+  status: 'active' | 'closed';
+  archived?: boolean;
+  settled?: boolean;
+  relay_enabled?: boolean;
+  created_at_ms: number;
+  updated_at_ms: number;
+  closed_at_ms: number | null;
+  latest_seq: number;
+  message_count: number;
+  state_revision?: number;
+  journal_truncated?: boolean;
+  peers: CollabPeerView[];
+}
+
+interface CollabRecipientState {
+  routing: string;
+  delivery: string;
+  observation: string;
+  deliveredAtMs?: number;
+  ackedAtMs?: number;
+}
+
+interface CollabMessageView {
+  msgId: string;
+  groupId: string;
+  seq: number;
+  createdAtMs: number;
+  from: string;
+  to: string;
+  kind: string;
+  subject: string;
+  body: string;
+  recipients: Record<string, CollabRecipientState>;
+}
 
 interface UsageAnalyticsTotals {
   job_count: number;
@@ -395,6 +468,7 @@ let currentConfigPath = '';
 let currentConfigRevision = '';
 let lastSyncedRawJson = '';
 let savedConfigSnapshotJson = '';
+let pendingRawAuditOnlyMerge: boolean | null = null;
 let resetConfirmTimer: number | null = null;
 let resetConfirmArmed = false;
 let refreshConfirmTimer: number | null = null;
@@ -404,6 +478,7 @@ let probesById = new Map<string, ProbeResult>();
 let probesLoaded = false;
 let discoveryLoaded = false;
 let settingsRendered = false;
+let persistedAuditOnly = false;
 let settingsMetaLoaded = false;
 let settingsLoadSeq = 0;
 let usageRange: UsageRange = 'all';
@@ -435,11 +510,38 @@ let lastSteerCompositionEndAt: number | null = null;
 
 const el = {
   tabWorkers: document.getElementById('tab-workers') as HTMLButtonElement,
+  tabCollab: document.getElementById('tab-collab') as HTMLButtonElement,
+  collabTabBadge: document.getElementById('collab-tab-badge') as HTMLSpanElement,
   tabUsage: document.getElementById('tab-usage') as HTMLButtonElement,
   tabSettings: document.getElementById('tab-settings') as HTMLButtonElement,
   panelWorkers: document.getElementById('panel-workers') as HTMLDivElement,
+  panelCollab: document.getElementById('panel-collab') as HTMLDivElement,
   panelUsage: document.getElementById('panel-usage') as HTMLDivElement,
   panelSettings: document.getElementById('panel-settings') as HTMLDivElement,
+  collabGroupsCount: document.getElementById('collab-groups-count') as HTMLSpanElement,
+  collabGroupList: document.getElementById('collab-group-list') as HTMLUListElement,
+  collabEmptyList: document.getElementById('collab-empty-list') as HTMLDivElement,
+  collabDetailEmpty: document.getElementById('collab-detail-empty') as HTMLDivElement,
+  collabDetailBody: document.getElementById('collab-detail-body') as HTMLDivElement,
+  collabGroupTitle: document.getElementById('collab-group-title') as HTMLHeadingElement,
+  collabGroupIdBtn: document.getElementById('collab-group-id-btn') as HTMLButtonElement,
+  collabGroupStatus: document.getElementById('collab-group-status') as HTMLSpanElement,
+  collabGroupRelayPill: document.getElementById('collab-group-relay-pill') as HTMLSpanElement,
+  collabCloseGroupBtn: document.getElementById('collab-close-group-btn') as HTMLButtonElement,
+  collabPeersMeta: document.getElementById('collab-peers-meta') as HTMLSpanElement,
+  collabPeersGrid: document.getElementById('collab-peers-grid') as HTMLDivElement,
+  collabMessagesMeta: document.getElementById('collab-messages-meta') as HTMLSpanElement,
+  collabMessagesEmpty: document.getElementById('collab-messages-empty') as HTMLDivElement,
+  collabMessageList: document.getElementById('collab-message-list') as HTMLOListElement,
+  collabComposerDock: document.getElementById('collab-composer-dock') as HTMLDivElement,
+  collabFeedbackRow: document.getElementById('collab-feedback-row') as HTMLDivElement,
+  collabFeedback: document.getElementById('collab-feedback') as HTMLSpanElement,
+  collabComposerForm: document.getElementById('collab-composer-form') as HTMLFormElement,
+  collabToSelect: document.getElementById('collab-to-select') as HTMLSelectElement,
+  collabKindSelect: document.getElementById('collab-kind-select') as HTMLSelectElement,
+  collabSubjectInput: document.getElementById('collab-subject-input') as HTMLInputElement,
+  collabBodyInput: document.getElementById('collab-body-input') as HTMLTextAreaElement,
+  collabSendBtn: document.getElementById('collab-send-btn') as HTMLButtonElement,
   usageRangeBtns: Array.from(document.querySelectorAll<HTMLButtonElement>('.usage-range-btn')),
   usageKpiTokens: document.getElementById('usage-kpi-tokens') as HTMLSpanElement,
   usageKpiTokensSub: document.getElementById('usage-kpi-tokens-sub') as HTMLSpanElement,
@@ -459,6 +561,7 @@ const el = {
   usageRunsList: document.getElementById('usage-runs-list') as HTMLDivElement,
   topbarDivider: document.getElementById('topbar-divider') as HTMLSpanElement,
   topbarJobTitle: document.getElementById('topbar-job-title') as HTMLSpanElement,
+  auditOnlyToggleBtn: document.getElementById('audit-only-toggle-btn') as HTMLButtonElement,
   refreshBtn: document.getElementById('refresh-btn') as HTMLButtonElement,
   clearBtn: document.getElementById('clear-btn') as HTMLButtonElement,
   bulkCleanupDialog: document.getElementById('bulk-cleanup-dialog') as HTMLDialogElement,
@@ -576,7 +679,9 @@ const el = {
   cfgPersistHistory: document.getElementById('cfg-persist-history') as HTMLInputElement,
   polDelegationMode: document.getElementById('pol-delegation-mode') as HTMLSelectElement,
   polAgyMode: document.getElementById('pol-agy-mode') as HTMLSelectElement,
+  polAuditOnly: document.getElementById('pol-audit-only') as HTMLInputElement,
   polReviewMode: document.getElementById('pol-review-mode') as HTMLSelectElement,
+  polCollabMode: document.getElementById('pol-collab-mode') as HTMLSelectElement,
   polExecRetries: document.getElementById('pol-exec-retries') as HTMLInputElement,
   polAdvisorRetries: document.getElementById('pol-advisor-retries') as HTMLInputElement,
   polAutoFallback: document.getElementById('pol-auto-fallback') as HTMLInputElement,
@@ -3309,18 +3414,538 @@ async function callAppTool<T>(name: string, args: Record<string, unknown> = {}):
   }
 }
 
+let collabGroups: CollabGroupView[] = [];
+let collabActiveCount = 0;
+let collabUnsettledCount = 0;
+let collabBgPollTick = 0;
+let selectedCollabGroupId: string | null = null;
+let selectedCollabGroup: CollabGroupView | null = null;
+let collabLoadedGroupId: string | null = null;
+let selectedCollabMessages: CollabMessageView[] = [];
+let collabLastSeq = 0;
+let collabLastStateRevision = -1;
+let collabLoadingGroupId: string | null = null;
+let collabLastGroupListSig = '';
+let collabLastDetailSig = '';
+const collabExpandedPeerFiles = new Set<string>();
+interface CollabDraft {
+  to: string;
+  kind: string;
+  subject: string;
+  body: string;
+  version: number;
+}
+const collabDraftsByGroup = new Map<string, CollabDraft>();
+const collabSubmittingGroups = new Set<string>();
+let collabDraftSeq = 0;
+let collabFeedbackTimer: number | null = null;
+
+function saveCurrentCollabDraft(groupId: string | null): void {
+  if (!groupId || groupId !== collabLoadedGroupId) return;
+  const existing = collabDraftsByGroup.get(groupId);
+  const to = el.collabToSelect.value || 'all';
+  const kind = el.collabKindSelect.value || 'note';
+  const subject = el.collabSubjectInput.value;
+  const body = el.collabBodyInput.value;
+  if (
+    existing &&
+    existing.to === to &&
+    existing.kind === kind &&
+    existing.subject === subject &&
+    existing.body === body
+  ) {
+    return;
+  }
+  collabDraftsByGroup.set(groupId, { to, kind, subject, body, version: ++collabDraftSeq });
+}
+
+function restoreCollabDraft(groupId: string, group: CollabGroupView): void {
+  const draft = collabDraftsByGroup.get(groupId);
+  const validTo =
+    draft?.to && (draft.to === 'all' || group.peers.some((p) => p.handle === draft.to))
+      ? draft.to
+      : 'all';
+  el.collabToSelect.value = validTo;
+  el.collabKindSelect.value = draft?.kind || 'note';
+  el.collabSubjectInput.value = draft?.subject || '';
+  el.collabBodyInput.value = draft?.body || '';
+}
+
+function setCollabComposerEnabled(enabled: boolean): void {
+  el.collabToSelect.disabled = !enabled;
+  el.collabKindSelect.disabled = !enabled;
+  el.collabSubjectInput.disabled = !enabled;
+  el.collabBodyInput.disabled = !enabled;
+  el.collabSendBtn.disabled = !enabled;
+}
+
+function showCollabFeedback(msg: string, tone: 'info' | 'success' | 'error' = 'info'): void {
+  if (collabFeedbackTimer !== null) {
+    window.clearTimeout(collabFeedbackTimer);
+    collabFeedbackTimer = null;
+  }
+  el.collabFeedback.textContent = msg;
+  el.collabFeedback.dataset.tone = tone;
+  el.collabFeedbackRow.hidden = false;
+  announce(msg);
+  if (tone !== 'error') {
+    collabFeedbackTimer = window.setTimeout(() => {
+      el.collabFeedbackRow.hidden = true;
+    }, 4000);
+  }
+}
+
+function collabKindLabel(kind: string): string {
+  switch (kind) {
+    case 'question': return t('collab.kind_question');
+    case 'answer': return t('collab.kind_answer');
+    case 'handoff': return t('collab.kind_handoff');
+    case 'review_finding': return t('collab.kind_review_finding');
+    case 'blocker': return t('collab.kind_blocker');
+    case 'decision': return t('collab.kind_decision');
+    default: return t('collab.kind_note');
+  }
+}
+
+function collabStatusLabel(status: string): string {
+  switch (status) {
+    case 'active': return t('collab.status_active');
+    case 'closed': return t('collab.status_closed');
+    case 'standby': return t('collab.status_standby');
+    case 'transitioning': return t('collab.status_transitioning');
+    default: return status;
+  }
+}
+
+function updateCollabBadge(): void {
+  el.collabTabBadge.textContent = String(collabActiveCount);
+  el.collabTabBadge.hidden = collabActiveCount === 0;
+}
+
+function renderCollabGroupList(): void {
+  el.collabGroupsCount.textContent = String(collabGroups.length);
+  el.collabEmptyList.hidden = collabGroups.length > 0;
+  const sig = JSON.stringify([
+    effectiveLocaleSource(),
+    selectedCollabGroupId,
+    collabGroups.map((g) => [
+      g.group_id,
+      g.conversation_title ?? '',
+      g.status,
+      Boolean(g.archived),
+      g.peers.length,
+      g.message_count,
+      Boolean(g.relay_enabled),
+      Boolean(g.settled),
+    ]),
+  ]);
+  if (sig === collabLastGroupListSig) return;
+  collabLastGroupListSig = sig;
+  const focusedGroupId = (document.activeElement as HTMLElement | null)?.dataset?.groupId ?? null;
+  el.collabGroupList.replaceChildren();
+  for (const group of collabGroups) {
+    const li = document.createElement('li');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'collab-group-item';
+    btn.dataset.groupId = group.group_id;
+    btn.setAttribute('aria-current', String(group.group_id === selectedCollabGroupId));
+
+    const top = document.createElement('span');
+    top.className = 'collab-group-item-top';
+    const title = document.createElement('span');
+    title.className = 'collab-group-item-title';
+    title.textContent = group.conversation_title?.trim() || group.group_id;
+    const status = document.createElement('span');
+    status.className = 'collab-status-pill';
+    status.dataset.status = group.status;
+    status.textContent = group.archived ? t('collab.status_archived') : collabStatusLabel(group.status);
+    top.append(title, status);
+
+    const meta = document.createElement('span');
+    meta.className = 'collab-group-item-meta mono';
+    const peersPart = document.createElement('span');
+    peersPart.textContent = t('collab.group_peers_count', { count: group.peers.length });
+    const msgsPart = document.createElement('span');
+    msgsPart.textContent = t('collab.group_messages_count', { count: group.message_count });
+    meta.append(peersPart, msgsPart);
+    if (group.relay_enabled) {
+      const relay = document.createElement('span');
+      relay.textContent = t('collab.relay_badge');
+      meta.append(relay);
+    }
+
+    btn.append(top, meta);
+    btn.addEventListener('click', () => {
+      void selectCollabGroup(group.group_id);
+    });
+    li.append(btn);
+    el.collabGroupList.append(li);
+    if (focusedGroupId && focusedGroupId === group.group_id) btn.focus();
+  }
+}
+
+function renderCollabDetail(): void {
+  const group = selectedCollabGroup;
+  if (!group) {
+    collabLastDetailSig = '';
+    el.collabDetailEmpty.hidden = false;
+    el.collabDetailBody.hidden = true;
+    setCollabComposerEnabled(false);
+    return;
+  }
+  el.collabDetailEmpty.hidden = true;
+  el.collabDetailBody.hidden = false;
+
+  const isLoadedGroup = collabLoadedGroupId === group.group_id;
+  const isSubmitting = collabSubmittingGroups.has(group.group_id);
+  const canPost = isLoadedGroup && group.status === 'active' && !group.archived && !isSubmitting;
+  el.collabComposerDock.hidden = group.status !== 'active' || Boolean(group.archived);
+  setCollabComposerEnabled(canPost);
+
+  const detailSig = JSON.stringify([
+    effectiveLocaleSource(),
+    group.group_id,
+    group.status,
+    Boolean(group.archived),
+    Boolean(group.settled),
+    Boolean(group.relay_enabled),
+    group.state_revision ?? -1,
+    armedInlineConfirms.has(el.collabCloseGroupBtn),
+    isLoadedGroup,
+    group.peers.map((p) => [
+      p.handle, p.status, p.role, p.backend, p.model, p.workspace_isolation,
+      Boolean(p.waiting), p.wake_count ?? 0, p.max_wake_rounds ?? 0,
+      p.unacked_count ?? 0, p.last_wake_error ?? '', p.current_job_id ?? '',
+      p.changed_files_count ?? -1, p.changed_files ?? [],
+    ]),
+    selectedCollabMessages.map((m) => [
+      m.seq, m.from, m.to, m.kind, m.subject, m.body, m.createdAtMs, m.recipients,
+    ]),
+  ]);
+  if (detailSig === collabLastDetailSig) return;
+  collabLastDetailSig = detailSig;
+
+  el.collabGroupTitle.textContent = group.conversation_title?.trim() || t('collab.group_default_title');
+  el.collabGroupIdBtn.textContent = group.group_id;
+  el.collabGroupStatus.dataset.status = group.status;
+  el.collabGroupStatus.textContent = group.archived ? t('collab.status_archived') : collabStatusLabel(group.status);
+
+  if (group.relay_enabled) {
+    el.collabGroupRelayPill.textContent = group.settled ? t('collab.relay_settled') : t('collab.relay_active');
+    el.collabGroupRelayPill.hidden = false;
+  } else {
+    el.collabGroupRelayPill.hidden = true;
+  }
+
+  const closeArmed = armedInlineConfirms.has(el.collabCloseGroupBtn);
+  if (!closeArmed) {
+    el.collabCloseGroupBtn.hidden = group.status !== 'active' || Boolean(group.archived);
+  }
+
+  el.collabPeersMeta.textContent = t('collab.group_peers_count', { count: group.peers.length });
+  el.collabPeersGrid.replaceChildren();
+  for (const peer of group.peers) {
+    const card = document.createElement('div');
+    card.className = 'collab-peer-card';
+
+    const top = document.createElement('div');
+    top.className = 'collab-peer-top';
+    const handle = document.createElement('span');
+    handle.className = 'collab-peer-handle mono';
+    handle.textContent = `@${peer.handle}`;
+    const status = document.createElement('span');
+    status.className = 'collab-status-pill';
+    status.dataset.status = peer.status;
+    status.textContent = collabStatusLabel(peer.status);
+    top.append(handle, status);
+    card.append(top);
+
+    const meta = document.createElement('div');
+    meta.className = 'collab-peer-meta';
+    const roleTag = document.createElement('span');
+    roleTag.className = 'collab-peer-tag';
+    roleTag.textContent = peer.role === 'advisor' ? t('rail.role_advisor') : t('rail.role_exec');
+    const modelTag = document.createElement('span');
+    modelTag.className = 'collab-peer-tag mono';
+    modelTag.textContent = `${backendLabel(peer.backend)}${peer.model ? ` · ${peer.model}` : ''}`;
+    const wsTag = document.createElement('span');
+    wsTag.className = 'collab-peer-tag';
+    wsTag.textContent = peer.workspace_isolation === 'worktree' ? t('collab.workspace_worktree') : t('collab.workspace_shared');
+    meta.append(roleTag, modelTag, wsTag);
+
+    if (peer.waiting) {
+      const waitTag = document.createElement('span');
+      waitTag.className = 'collab-peer-tag';
+      waitTag.textContent = t('collab.waiting_tag');
+      meta.append(waitTag);
+    }
+    if ((peer.max_wake_rounds ?? 0) > 0 || peer.standby) {
+      const wakeTag = document.createElement('span');
+      wakeTag.className = 'collab-peer-tag mono';
+      wakeTag.textContent = t('collab.wake_rounds', {
+        used: peer.wake_count ?? 0,
+        max: peer.max_wake_rounds ?? 0,
+      });
+      if (peer.wake_on?.length) {
+        wakeTag.title = `wake_on: ${peer.wake_on.join(', ')}`;
+      }
+      meta.append(wakeTag);
+    }
+    card.append(meta);
+
+    if (peer.changed_files && peer.changed_files.length > 0) {
+      const detailsKey = `${group.group_id}:${peer.handle}`;
+      const details = document.createElement('details');
+      details.className = 'collab-peer-files';
+      details.open = collabExpandedPeerFiles.has(detailsKey);
+      details.addEventListener('toggle', () => {
+        if (details.open) collabExpandedPeerFiles.add(detailsKey);
+        else collabExpandedPeerFiles.delete(detailsKey);
+      });
+      const summary = document.createElement('summary');
+      summary.textContent = t('collab.changed_files_count', { count: peer.changed_files_count ?? peer.changed_files.length });
+      const ul = document.createElement('ul');
+      ul.className = 'collab-peer-files-list mono';
+      for (const file of peer.changed_files.slice(0, 20)) {
+        const li = document.createElement('li');
+        li.textContent = `[${file.status}] ${file.path}`;
+        ul.append(li);
+      }
+      details.append(summary, ul);
+      card.append(details);
+    }
+
+    if (peer.last_wake_error) {
+      const err = document.createElement('div');
+      err.className = 'collab-peer-error';
+      err.textContent = peer.last_wake_error;
+      card.append(err);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'collab-peer-actions';
+    const unacked = document.createElement('span');
+    unacked.className = 'muted';
+    unacked.style.fontSize = '11px';
+    unacked.textContent = (peer.unacked_count ?? 0) > 0
+      ? t('collab.unacked_count', { count: peer.unacked_count ?? 0 })
+      : '';
+    actions.append(unacked);
+    if (peer.current_job_id) {
+      const viewBtn = document.createElement('button');
+      viewBtn.type = 'button';
+      viewBtn.className = 'ghost-btn compact-btn';
+      viewBtn.textContent = t('collab.view_worker');
+      const targetJobId = peer.current_job_id;
+      viewBtn.addEventListener('click', () => {
+        switchTab('workers');
+        void selectJob(targetJobId);
+      });
+      actions.append(viewBtn);
+    }
+    card.append(actions);
+    el.collabPeersGrid.append(card);
+  }
+
+  el.collabMessagesMeta.textContent = t('collab.group_messages_count', { count: selectedCollabMessages.length });
+  el.collabMessagesEmpty.hidden = selectedCollabMessages.length > 0;
+  el.collabMessageList.replaceChildren();
+  for (const msg of selectedCollabMessages) {
+    const li = document.createElement('li');
+    li.className = 'collab-message-card';
+
+    const head = document.createElement('div');
+    head.className = 'collab-message-head';
+    const seq = document.createElement('span');
+    seq.className = 'mono muted';
+    seq.textContent = `#${msg.seq}`;
+    const route = document.createElement('span');
+    route.className = 'collab-message-route mono';
+    route.textContent = `@${msg.from} → @${msg.to}`;
+    const kind = document.createElement('span');
+    kind.className = 'collab-kind-pill';
+    kind.dataset.kind = msg.kind;
+    kind.textContent = collabKindLabel(msg.kind);
+    const time = document.createElement('span');
+    time.className = 'collab-message-time';
+    time.textContent = formatRelativeTimeLocalized(msg.createdAtMs);
+    head.append(seq, route, kind, time);
+    li.append(head);
+
+    if (msg.subject) {
+      const subj = document.createElement('div');
+      subj.className = 'collab-message-subject';
+      subj.textContent = msg.subject;
+      li.append(subj);
+    }
+
+    const body = document.createElement('pre');
+    body.className = 'collab-message-body';
+    body.textContent = msg.body;
+    li.append(body);
+
+    const recipients = Object.entries(msg.recipients || {});
+    if (recipients.length > 0) {
+      const row = document.createElement('div');
+      row.className = 'collab-recipient-pills mono';
+      for (const [handle, state] of recipients) {
+        const pill = document.createElement('span');
+        pill.className = 'collab-recipient-pill';
+        pill.textContent = `@${handle}: ${state.routing}/${state.observation}`;
+        row.append(pill);
+      }
+      li.append(row);
+    }
+    el.collabMessageList.append(li);
+  }
+
+  if (canPost) {
+    const prevTo = el.collabToSelect.value;
+    el.collabToSelect.replaceChildren();
+    const allOpt = document.createElement('option');
+    allOpt.value = 'all';
+    allOpt.textContent = t('collab.recipient_all');
+    el.collabToSelect.append(allOpt);
+    for (const peer of group.peers) {
+      const opt = document.createElement('option');
+      opt.value = peer.handle;
+      opt.textContent = `@${peer.handle}`;
+      el.collabToSelect.append(opt);
+    }
+    const desiredTo = prevTo && (prevTo === 'all' || group.peers.some((p) => p.handle === prevTo))
+      ? prevTo
+      : (collabDraftsByGroup.get(group.group_id)?.to ?? 'all');
+    el.collabToSelect.value =
+      desiredTo === 'all' || group.peers.some((p) => p.handle === desiredTo) ? desiredTo : 'all';
+  }
+}
+
+async function loadCollabGroups(refreshSelected = false): Promise<void> {
+  const data = await callAppTool<{
+    groups?: CollabGroupView[];
+    active_count?: number;
+  }>('app_list_collab_groups', {});
+  if (!data?.groups) return;
+  collabGroups = data.groups;
+  collabActiveCount = typeof data.active_count === 'number'
+    ? data.active_count
+    : collabGroups.filter((g) => g.status === 'active').length;
+  collabUnsettledCount = collabGroups.filter((g) => g.status === 'active' && g.settled !== true).length;
+  updateCollabBadge();
+  if (activeTab === 'collab') {
+    if (!selectedCollabGroupId && collabGroups.length > 0) {
+      selectedCollabGroupId = collabGroups[0].group_id;
+      collabLoadedGroupId = null;
+      collabLastSeq = 0;
+      collabLastStateRevision = -1;
+      selectedCollabMessages = [];
+      setCollabComposerEnabled(false);
+    } else if (selectedCollabGroupId && !collabGroups.some((g) => g.group_id === selectedCollabGroupId)) {
+      saveCurrentCollabDraft(selectedCollabGroupId);
+      selectedCollabGroupId = collabGroups[0]?.group_id ?? null;
+      collabLoadedGroupId = null;
+      selectedCollabGroup = null;
+      selectedCollabMessages = [];
+      collabLastSeq = 0;
+      collabLastStateRevision = -1;
+      setCollabComposerEnabled(false);
+    }
+    renderCollabGroupList();
+    if (refreshSelected && selectedCollabGroupId) {
+      await loadSelectedCollabGroup();
+    } else if (!selectedCollabGroupId) {
+      renderCollabDetail();
+    }
+  }
+}
+
+async function selectCollabGroup(groupId: string): Promise<void> {
+  if (selectedCollabGroupId !== groupId) {
+    saveCurrentCollabDraft(selectedCollabGroupId);
+    selectedCollabGroupId = groupId;
+    collabLoadedGroupId = null;
+    selectedCollabGroup = collabGroups.find((g) => g.group_id === groupId) ?? null;
+    selectedCollabMessages = [];
+    collabLastSeq = 0;
+    collabLastStateRevision = -1;
+    collabLastDetailSig = '';
+    setCollabComposerEnabled(false);
+    disarmInlineConfirm(el.collabCloseGroupBtn);
+  }
+  renderCollabGroupList();
+  renderCollabDetail();
+  await loadSelectedCollabGroup(true);
+}
+
+async function loadSelectedCollabGroup(forceReset = false): Promise<void> {
+  const groupId = selectedCollabGroupId;
+  if (!groupId || collabLoadingGroupId === groupId) return;
+  collabLoadingGroupId = groupId;
+  try {
+    const listEntry = collabGroups.find((g) => g.group_id === groupId);
+    const stateRevChanged =
+      !forceReset &&
+      listEntry?.state_revision !== undefined &&
+      listEntry.state_revision !== collabLastStateRevision;
+    const afterSeq = forceReset || stateRevChanged ? 0 : collabLastSeq;
+    const data = await callAppTool<{
+      group?: CollabGroupView;
+      messages?: CollabMessageView[];
+    }>('app_get_collab_group', { group_id: groupId, after_seq: afterSeq });
+    if (selectedCollabGroupId !== groupId || !data?.group) return;
+    const wasLoaded = collabLoadedGroupId === groupId;
+    selectedCollabGroup = data.group;
+    collabLoadedGroupId = groupId;
+    const incoming = Array.isArray(data.messages) ? data.messages : [];
+    const serverRev = data.group.state_revision;
+    if (
+      afterSeq > 0 &&
+      serverRev !== undefined &&
+      collabLastStateRevision >= 0 &&
+      serverRev !== collabLastStateRevision
+    ) {
+      collabLoadingGroupId = null;
+      await loadSelectedCollabGroup(true);
+      return;
+    }
+    if (forceReset || afterSeq === 0) {
+      selectedCollabMessages = incoming;
+    } else if (incoming.length > 0) {
+      const bySeq = new Map(selectedCollabMessages.map((m) => [m.seq, m]));
+      for (const msg of incoming) bySeq.set(msg.seq, msg);
+      selectedCollabMessages = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+    }
+    collabLastSeq = selectedCollabMessages.at(-1)?.seq ?? data.group.latest_seq ?? collabLastSeq;
+    collabLastStateRevision = serverRev ?? collabLastStateRevision;
+    const idx = collabGroups.findIndex((g) => g.group_id === groupId);
+    if (idx >= 0) collabGroups[idx] = data.group;
+    renderCollabGroupList();
+    renderCollabDetail();
+    if (!wasLoaded) {
+      restoreCollabDraft(groupId, data.group);
+    }
+  } finally {
+    if (collabLoadingGroupId === groupId) collabLoadingGroupId = null;
+  }
+}
+
 function switchTab(next: MainTab): void {
   activeTab = next;
   const isWorkers = next === 'workers';
+  const isCollab = next === 'collab';
   const isUsage = next === 'usage';
   const isSettings = next === 'settings';
   el.tabWorkers.setAttribute('aria-selected', String(isWorkers));
   el.tabWorkers.tabIndex = isWorkers ? 0 : -1;
+  el.tabCollab.setAttribute('aria-selected', String(isCollab));
+  el.tabCollab.tabIndex = isCollab ? 0 : -1;
   el.tabUsage.setAttribute('aria-selected', String(isUsage));
   el.tabUsage.tabIndex = isUsage ? 0 : -1;
   el.tabSettings.setAttribute('aria-selected', String(isSettings));
   el.tabSettings.tabIndex = isSettings ? 0 : -1;
   el.panelWorkers.hidden = !isWorkers;
+  el.panelCollab.hidden = !isCollab;
   el.panelUsage.hidden = !isUsage;
   el.panelSettings.hidden = !isSettings;
   el.topbarDivider.hidden = !isWorkers || !selectedDetail;
@@ -3337,7 +3962,9 @@ function switchTab(next: MainTab): void {
     renderSteerBar(selectedDetail);
   }
 
-  if (isUsage) {
+  if (isCollab) {
+    void loadCollabGroups(true);
+  } else if (isUsage) {
     void loadUsageAnalytics();
   } else if (isSettings) {
     if (currentConfig && !settingsRendered) {
@@ -3875,6 +4502,21 @@ function renderDetailLineage(job: JobSummary): void {
       cliPill.title = selectedTranscript.path ? `${liveTitle}: ${selectedTranscript.path}` : liveTitle;
       el.detailLineage.append(cliPill);
     }
+  }
+
+  if (job.collab_group_id) {
+    const collabBtn = document.createElement('button');
+    collabBtn.type = 'button';
+    collabBtn.className = 'collab-lineage-link mono';
+    collabBtn.textContent = job.collab_peer_handle
+      ? t('collab.lineage_peer_link', { handle: job.collab_peer_handle })
+      : t('collab.lineage_link');
+    const targetGroupId = job.collab_group_id;
+    collabBtn.addEventListener('click', () => {
+      switchTab('collab');
+      void selectCollabGroup(targetGroupId);
+    });
+    el.detailLineage.append(collabBtn);
   }
 
   el.detailLineage.hidden = false;
@@ -4490,8 +5132,16 @@ async function refreshAll(): Promise<void> {
     }
     if (!switchedViaFocus && selectedJobId && activeTab === 'workers') {
       await refreshSelectedJob();
+    } else if (activeTab === 'collab') {
+      await loadCollabGroups(true);
     } else if (activeTab === 'usage') {
       void loadUsageAnalytics();
+    }
+    if (activeTab !== 'collab') {
+      collabBgPollTick += 1;
+      if (collabUnsettledCount > 0 || collabBgPollTick % 3 === 1) {
+        void loadCollabGroups(false);
+      }
     }
   } finally {
     pollingInFlight = false;
@@ -4505,7 +5155,7 @@ function scheduleNextPoll(): void {
     pollTimer = null;
   }
   if (document.hidden) return;
-  const hasActive = jobs.some((j) => j.status === 'running' || j.status === 'queued');
+  const hasActive = jobs.some((j) => j.status === 'running' || j.status === 'queued') || collabUnsettledCount > 0;
   pollTimer = window.setTimeout(() => {
     void refreshAll();
   }, hasActive ? ACTIVE_POLL_MS : IDLE_POLL_MS);
@@ -6408,6 +7058,7 @@ function syncRawJson(): void {
   const serialized = JSON.stringify(currentConfig, null, 2);
   lastSyncedRawJson = serialized;
   el.rawJsonTextarea.value = serialized;
+  pendingRawAuditOnlyMerge = null;
 }
 
 function syncFormScalarsToConfig(): void {
@@ -6426,6 +7077,8 @@ function syncFormScalarsToConfig(): void {
     delegationMode: (el.polDelegationMode.value as DelegationMode) || 'on-demand',
     agyOrchestratorMode: (el.polAgyMode.value as AgyOrchestratorMode) || 'hybrid',
     advisorReviewMode: (el.polReviewMode.value as AdvisorReviewMode) || 'selective',
+    collabMode: (el.polCollabMode.value as CollabMode) || 'on-demand',
+    auditOnly: el.polAuditOnly.checked,
     executionMaxRetries: Math.max(0, Math.min(3, Number(el.polExecRetries.value) || 0)),
     advisorMaxRetries: Math.max(0, Math.min(3, Number(el.polAdvisorRetries.value) || 0)),
     autoFallback: el.polAutoFallback.checked,
@@ -6466,6 +7119,8 @@ function renderSettings(cfg: UserConfig): void {
     delegationMode: 'on-demand',
     agyOrchestratorMode: 'hybrid',
     advisorReviewMode: 'selective',
+    collabMode: 'on-demand',
+    auditOnly: false,
     executionMaxRetries: 1,
     advisorMaxRetries: 1,
     autoFallback: false,
@@ -6478,7 +7133,9 @@ function renderSettings(cfg: UserConfig): void {
   cfg.policy = pol;
   el.polDelegationMode.value = pol.delegationMode || 'on-demand';
   el.polAgyMode.value = pol.agyOrchestratorMode || 'hybrid';
+  el.polAuditOnly.checked = Boolean(pol.auditOnly);
   el.polReviewMode.value = pol.advisorReviewMode;
+  el.polCollabMode.value = pol.collabMode || 'on-demand';
   el.polExecRetries.value = String(pol.executionMaxRetries ?? 1);
   el.polAdvisorRetries.value = String(pol.advisorMaxRetries ?? 1);
   el.polAutoFallback.checked = Boolean(pol.autoFallback);
@@ -6492,6 +7149,114 @@ function renderSettings(cfg: UserConfig): void {
   renderHarnessesEditor(cfg);
   renderModelsEditor(cfg);
   syncRawJson();
+  renderAuditOnlyToggle();
+}
+
+function renderAuditOnlyToggle(): void {
+  const active = persistedAuditOnly;
+  el.auditOnlyToggleBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  const titleKey = active ? 'topbar.audit_only_on_title' : 'topbar.audit_only_off_title';
+  el.auditOnlyToggleBtn.title = t(titleKey);
+  el.auditOnlyToggleBtn.setAttribute('data-i18n-title', titleKey);
+}
+
+function isSettingsFormDirty(): boolean {
+  if (!settingsRendered || !currentConfig || !savedConfigSnapshotJson) return false;
+  if (canonicalConfigJson(currentConfig) !== savedConfigSnapshotJson) return true;
+  return Boolean(lastSyncedRawJson && el.rawJsonTextarea.value.trim() !== lastSyncedRawJson.trim());
+}
+
+async function toggleAuditOnlyQuick(): Promise<void> {
+  if (el.auditOnlyToggleBtn.disabled) return;
+  el.auditOnlyToggleBtn.disabled = true;
+  try {
+    const fresh = await callAppTool<{ config?: UserConfig; config_path?: string; revision?: string }>('app_get_config', {});
+    if (!fresh?.config) return;
+    const nextCfg = structuredClone(fresh.config);
+    const nextValue = !(nextCfg.policy?.auditOnly === true);
+    nextCfg.policy = {
+      ...(nextCfg.policy ?? {
+        delegationMode: 'on-demand',
+        agyOrchestratorMode: 'hybrid',
+        advisorReviewMode: 'selective',
+        collabMode: 'on-demand',
+        executionMaxRetries: 1,
+        advisorMaxRetries: 1,
+        autoFallback: false,
+        skipFrontend: true,
+        skipPureText: true,
+        skipTrivial: true,
+        enableParallel: true,
+      }),
+      auditOnly: nextValue,
+    };
+    const payload: Record<string, unknown> = { config: nextCfg };
+    if (fresh.revision) payload.expected_revision = fresh.revision;
+    const saved = await callAppTool<{ ok?: boolean; config?: UserConfig; config_path?: string; revision?: string }>('app_save_config', payload);
+    if (saved?.ok && saved.config) {
+      const confirmedAuditOnly = saved.config.policy?.auditOnly === true;
+      persistedAuditOnly = confirmedAuditOnly;
+      if (saved.config_path) currentConfigPath = saved.config_path;
+      const dirty = isSettingsFormDirty();
+      if (!dirty) {
+        currentConfig = structuredClone(saved.config);
+        if (saved.revision) currentConfigRevision = saved.revision;
+        savedConfigSnapshotJson = canonicalConfigJson(saved.config);
+        pendingRawAuditOnlyMerge = null;
+        if (settingsRendered) renderSettings(currentConfig);
+        else el.polAuditOnly.checked = confirmedAuditOnly;
+      } else if (fresh.revision && fresh.revision === currentConfigRevision && saved.revision) {
+        // Three-way merge: only our own auditOnly toggle changed on disk, so advance the
+        // revision/snapshot without discarding the user's other unsaved Settings edits.
+        currentConfigRevision = saved.revision;
+        if (currentConfig) {
+          currentConfig.policy = { ...(currentConfig.policy ?? saved.config.policy), auditOnly: confirmedAuditOnly };
+        }
+        el.polAuditOnly.checked = confirmedAuditOnly;
+        try {
+          const parsedSnap = JSON.parse(savedConfigSnapshotJson) as UserConfig;
+          parsedSnap.policy = { ...(parsedSnap.policy ?? saved.config.policy), auditOnly: confirmedAuditOnly };
+          savedConfigSnapshotJson = canonicalConfigJson(parsedSnap);
+        } catch {
+          savedConfigSnapshotJson = canonicalConfigJson(saved.config);
+        }
+        if (lastSyncedRawJson) {
+          const rawDirty = el.rawJsonTextarea.value.trim() !== lastSyncedRawJson.trim();
+          try {
+            const parsedSynced = JSON.parse(lastSyncedRawJson) as UserConfig;
+            parsedSynced.policy = { ...(parsedSynced.policy ?? saved.config.policy), auditOnly: confirmedAuditOnly };
+            lastSyncedRawJson = JSON.stringify(parsedSynced, null, 2);
+          } catch { /* keep lastSyncedRawJson as-is */ }
+          if (!rawDirty) {
+            el.rawJsonTextarea.value = lastSyncedRawJson;
+            pendingRawAuditOnlyMerge = null;
+          } else {
+            try {
+              const parsedUserRaw = JSON.parse(el.rawJsonTextarea.value) as UserConfig;
+              if (parsedUserRaw && typeof parsedUserRaw === 'object' && !Array.isArray(parsedUserRaw)) {
+                parsedUserRaw.policy = { ...(parsedUserRaw.policy ?? saved.config.policy), auditOnly: confirmedAuditOnly };
+                el.rawJsonTextarea.value = JSON.stringify(parsedUserRaw, null, 2);
+                pendingRawAuditOnlyMerge = null;
+              } else {
+                pendingRawAuditOnlyMerge = confirmedAuditOnly;
+              }
+            } catch {
+              // Defer merging until raw JSON is fixed or Settings is saved.
+              pendingRawAuditOnlyMerge = confirmedAuditOnly;
+            }
+          }
+        } else {
+          pendingRawAuditOnlyMerge = null;
+        }
+      }
+      renderAuditOnlyToggle();
+      const msg = t(nextValue ? 'status.audit_only_enabled' : 'status.audit_only_disabled');
+      announce(msg);
+      if (activeTab === 'settings') showBanner(msg, 'info');
+    }
+  } finally {
+    el.auditOnlyToggleBtn.disabled = false;
+  }
 }
 
 function refreshSettingsDetectionViews(cfg: UserConfig): void {
@@ -6537,12 +7302,14 @@ async function loadSettings(options: { force?: boolean } = {}): Promise<void> {
   const cfgDone = cfgP.then((cfg) => {
     if (seq !== settingsLoadSeq || !cfg?.config) return;
     currentConfig = structuredClone(cfg.config);
+    persistedAuditOnly = currentConfig.policy?.auditOnly === true;
     currentConfigPath = cfg.config_path || '';
     if (cfg.revision) currentConfigRevision = cfg.revision;
     clearedEffortPickingModels.clear();
     renderSettings(currentConfig);
     applyEffectiveLocale();
     savedConfigSnapshotJson = canonicalConfigJson(currentConfig);
+    pendingRawAuditOnlyMerge = null;
     disarmRefreshConfirm();
     if (cfg.config_error) {
       showBanner(
@@ -6966,15 +7733,21 @@ async function saveConfig(cfg: UserConfig, options: { force?: boolean } = {}): P
     const saved = await callAppTool<{ ok?: boolean; config?: UserConfig; config_path?: string; revision?: string }>('app_save_config', payload);
     if (saved?.ok && saved.config) {
       currentConfig = structuredClone(saved.config);
+      persistedAuditOnly = currentConfig.policy?.auditOnly === true;
       currentConfigPath = saved.config_path || currentConfigPath;
       if (saved.revision) currentConfigRevision = saved.revision;
       clearedEffortPickingModels.clear();
       renderSettings(currentConfig);
       applyEffectiveLocale();
       savedConfigSnapshotJson = canonicalConfigJson(currentConfig);
+      pendingRawAuditOnlyMerge = null;
       disarmRefreshConfirm();
       if (!el.discoverPanel.hidden) renderDiscoverPanel();
       showBanner(t('settings.saved'), 'success');
+    } else {
+      el.polAuditOnly.checked = persistedAuditOnly;
+      if (currentConfig?.policy) currentConfig.policy.auditOnly = persistedAuditOnly;
+      renderAuditOnlyToggle();
     }
   } finally {
     el.saveConfigBtn.disabled = false;
@@ -7331,29 +8104,105 @@ document.addEventListener('keydown', (e) => {
 });
 
 el.tabWorkers.addEventListener('click', () => switchTab('workers'));
+el.tabCollab.addEventListener('click', () => switchTab('collab'));
 el.tabUsage.addEventListener('click', () => switchTab('usage'));
 el.tabSettings.addEventListener('click', () => switchTab('settings'));
 
-const tabOrder: MainTab[] = ['workers', 'usage', 'settings'];
+const tabOrder: MainTab[] = ['workers', 'collab', 'usage', 'settings'];
 const tabButtons: Record<MainTab, HTMLButtonElement> = {
   workers: el.tabWorkers,
+  collab: el.tabCollab,
   usage: el.tabUsage,
   settings: el.tabSettings,
 };
 
-for (const tab of [el.tabWorkers, el.tabUsage, el.tabSettings]) {
+for (const tab of [el.tabWorkers, el.tabCollab, el.tabUsage, el.tabSettings]) {
   tab.addEventListener('keydown', (e) => {
-    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+    const idx = tabOrder.indexOf(activeTab);
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabOrder.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabOrder.length) % tabOrder.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = tabOrder.length - 1;
+    if (nextIdx >= 0) {
       e.preventDefault();
-      const idx = tabOrder.indexOf(activeTab);
-      const nextIdx =
-        e.key === 'ArrowRight'
-          ? (idx + 1) % tabOrder.length
-          : (idx - 1 + tabOrder.length) % tabOrder.length;
       const next = tabOrder[nextIdx];
       switchTab(next);
       tabButtons[next].focus();
     }
+  });
+}
+
+el.collabGroupIdBtn.addEventListener('click', () => {
+  if (selectedCollabGroupId) {
+    void copyText(selectedCollabGroupId, el.collabGroupIdBtn, t('collab.copy_group_id'));
+  }
+});
+
+el.collabCloseGroupBtn.addEventListener('click', async () => {
+  const groupId = selectedCollabGroupId;
+  if (!groupId || !selectedCollabGroup || selectedCollabGroup.status !== 'active') return;
+  const confirmed = confirmInlineAction(el.collabCloseGroupBtn, {
+    confirmLabel: t('collab.confirm_close_group'),
+    hint: t('collab.confirm_close_hint'),
+  });
+  if (!confirmed) return;
+  const res = await callAppTool<{ ok?: boolean; group?: CollabGroupView }>('app_close_collab_group', {
+    group_id: groupId,
+  });
+  if (res?.ok) {
+    showCollabFeedback(t('collab.group_closed_toast'), 'success');
+    await loadCollabGroups(true);
+  }
+});
+
+el.collabComposerForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const groupId = selectedCollabGroupId;
+  if (!groupId || collabLoadedGroupId !== groupId || !selectedCollabGroup || selectedCollabGroup.status !== 'active') return;
+  const body = el.collabBodyInput.value.trim();
+  if (!body) {
+    showCollabFeedback(t('composer.enter_message'), 'error');
+    return;
+  }
+  const to = el.collabToSelect.value || 'all';
+  const kind = el.collabKindSelect.value || 'note';
+  const subject = el.collabSubjectInput.value.trim() || undefined;
+  saveCurrentCollabDraft(groupId);
+  const submittedVersion = collabDraftsByGroup.get(groupId)?.version ?? -1;
+  collabSubmittingGroups.add(groupId);
+  setCollabComposerEnabled(false);
+  try {
+    const res = await callAppTool<{ ok?: boolean }>('app_collab_post', {
+      group_id: groupId,
+      to,
+      kind,
+      subject,
+      body,
+    });
+    if (res?.ok) {
+      const currentDraft = collabDraftsByGroup.get(groupId);
+      if (!currentDraft || currentDraft.version === submittedVersion) {
+        collabDraftsByGroup.delete(groupId);
+        if (selectedCollabGroupId === groupId && collabLoadedGroupId === groupId) {
+          el.collabBodyInput.value = '';
+          el.collabSubjectInput.value = '';
+        }
+      }
+      showCollabFeedback(t('collab.message_sent'), 'success');
+      if (selectedCollabGroupId === groupId) await loadSelectedCollabGroup();
+    }
+  } finally {
+    collabSubmittingGroups.delete(groupId);
+    if (selectedCollabGroupId === groupId) {
+      renderCollabDetail();
+    }
+  }
+});
+
+for (const draftEl of [el.collabToSelect, el.collabKindSelect, el.collabSubjectInput, el.collabBodyInput]) {
+  draftEl.addEventListener(draftEl.tagName === 'SELECT' ? 'change' : 'input', () => {
+    saveCurrentCollabDraft(selectedCollabGroupId);
   });
 }
 
@@ -9194,6 +10043,7 @@ el.resetConfigBtn.addEventListener('click', async () => {
   const res = await callAppTool<{ ok?: boolean; config?: UserConfig; config_path?: string; revision?: string; backup_path?: string }>('app_reset_config', {});
   if (res?.config) {
     currentConfig = structuredClone(res.config);
+    persistedAuditOnly = res.config.policy?.auditOnly === true;
     currentConfigPath = res.config_path || currentConfigPath;
     if (res.revision) currentConfigRevision = res.revision;
     openHarnessIds.clear();
@@ -9204,6 +10054,7 @@ el.resetConfigBtn.addEventListener('click', async () => {
     renderSettings(currentConfig);
     applyEffectiveLocale();
     savedConfigSnapshotJson = canonicalConfigJson(currentConfig);
+    pendingRawAuditOnlyMerge = null;
     disarmRefreshConfirm();
     if (!el.discoverPanel.hidden) renderDiscoverPanel();
     const bakNote = res.backup_path ? ` (${res.backup_path})` : '';
@@ -9310,7 +10161,9 @@ for (const scalarEl of [
   el.cfgPersistHistory,
   el.polDelegationMode,
   el.polAgyMode,
+  el.polAuditOnly,
   el.polReviewMode,
+  el.polCollabMode,
   el.polExecRetries,
   el.polAdvisorRetries,
   el.polAutoFallback,
@@ -9328,26 +10181,59 @@ for (const scalarEl of [
   });
 }
 
+el.auditOnlyToggleBtn.addEventListener('click', () => {
+  void toggleAuditOnlyQuick();
+});
+
+function applyPendingRawAuditOnlyMerge(cfg: UserConfig): UserConfig {
+  if (pendingRawAuditOnlyMerge === null) return cfg;
+  const fallbackPolicy = currentConfig?.policy;
+  const merged = structuredClone(cfg);
+  merged.policy = {
+    ...(merged.policy ?? fallbackPolicy),
+    auditOnly: pendingRawAuditOnlyMerge,
+  } as UserConfig['policy'];
+  return merged;
+}
+
+function reconcilePendingAuditOnlyIntoRawJson(): void {
+  if (pendingRawAuditOnlyMerge === null) return;
+  try {
+    const parsed = JSON.parse(el.rawJsonTextarea.value) as UserConfig;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    el.rawJsonTextarea.value = JSON.stringify(applyPendingRawAuditOnlyMerge(parsed), null, 2);
+    pendingRawAuditOnlyMerge = null;
+  } catch {
+    // Keep pendingRawAuditOnlyMerge until raw JSON becomes valid.
+  }
+}
+
+el.rawJsonTextarea.addEventListener('change', () => {
+  reconcilePendingAuditOnlyIntoRawJson();
+});
+
 el.settingsForm.addEventListener('submit', (e) => {
   e.preventDefault();
   if (!currentConfig) return;
   if (lastSyncedRawJson && el.rawJsonTextarea.value.trim() !== lastSyncedRawJson.trim()) {
     try {
       const parsed = JSON.parse(el.rawJsonTextarea.value) as UserConfig;
-      void saveConfig(parsed);
+      const merged = applyPendingRawAuditOnlyMerge(parsed);
+      void saveConfig(merged);
     } catch (err) {
       showBanner(t('settings.invalid_json', { err: String(err) }), 'error');
     }
     return;
   }
   syncFormScalarsToConfig();
-  void saveConfig(currentConfig);
+  void saveConfig(applyPendingRawAuditOnlyMerge(currentConfig));
 });
 
 el.applyRawJsonBtn.addEventListener('click', () => {
   try {
     const parsed = JSON.parse(el.rawJsonTextarea.value) as UserConfig;
-    void saveConfig(parsed);
+    const merged = applyPendingRawAuditOnlyMerge(parsed);
+    void saveConfig(merged);
   } catch (err) {
     showBanner(t('settings.invalid_json', { err: String(err) }), 'error');
   }
@@ -9405,9 +10291,15 @@ function applyEffectiveLocale(force = false): void {
   if (lastUsageAnalytics) {
     renderUsageAnalytics(lastUsageAnalytics);
   }
+  if (activeTab === 'collab') {
+    renderCollabGroupList();
+    renderCollabDetail();
+  }
   if (currentConfig && settingsRendered) {
     renderSettings(currentConfig);
     if (!el.discoverPanel.hidden) renderDiscoverPanel();
+  } else {
+    renderAuditOnlyToggle();
   }
 }
 
@@ -9443,14 +10335,19 @@ async function bootstrapLightConfig(): Promise<void> {
   const data = await callAppTool<{ config?: UserConfig; config_path?: string; config_error?: string | null; revision?: string }>('app_get_config', {});
   if (data?.config && !currentConfig) {
     currentConfig = structuredClone(data.config);
+    persistedAuditOnly = currentConfig.policy?.auditOnly === true;
     currentConfigPath = data.config_path || '';
     if (data.revision) currentConfigRevision = data.revision;
     if (currentConfig.policy) {
       currentConfig.policy.delegationMode = currentConfig.policy.delegationMode || 'on-demand';
       currentConfig.policy.agyOrchestratorMode = currentConfig.policy.agyOrchestratorMode || 'hybrid';
+      currentConfig.policy.collabMode = currentConfig.policy.collabMode || 'on-demand';
+      currentConfig.policy.auditOnly = currentConfig.policy.auditOnly === true;
     }
     savedConfigSnapshotJson = canonicalConfigJson(currentConfig);
+    pendingRawAuditOnlyMerge = null;
     applyEffectiveLocale();
+    renderAuditOnlyToggle();
     renderJobList();
     if (activeTab === 'settings' && !settingsRendered) {
       renderSettings(currentConfig);

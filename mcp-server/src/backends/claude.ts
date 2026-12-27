@@ -87,7 +87,28 @@ export interface ClaudeArgsOptions {
   sandbox?: string;
   resume?: boolean;
   sessionId?: string | null;
+  collabMcpConfigPath?: string | null;
+  collabAllowedTools?: readonly string[];
   extraArgs?: string[];
+}
+
+export function appendClaudePermissions(
+  args: string[],
+  options: Pick<ClaudeArgsOptions, "sandbox" | "collabMcpConfigPath" | "collabAllowedTools">,
+): void {
+  const { sandbox, collabMcpConfigPath, collabAllowedTools } = options;
+  if (collabMcpConfigPath) args.push("--mcp-config", collabMcpConfigPath);
+  if (sandbox === "read-only") {
+    const allowed = collabAllowedTools?.length
+      ? [...CLAUDE_READ_ONLY_ALLOWED_TOOLS, ...collabAllowedTools]
+      : CLAUDE_READ_ONLY_ALLOWED_TOOLS;
+    args.push("--permission-mode", "plan", "--allowedTools", allowed.join(","));
+  } else if (sandbox === "danger-full-access") {
+    args.push("--dangerously-skip-permissions");
+  } else if (sandbox === "workspace-write") {
+    args.push("--permission-mode", "acceptEdits");
+    if (collabAllowedTools?.length) args.push("--allowedTools", collabAllowedTools.join(","));
+  }
 }
 
 export function buildClaudeArgs(options: ClaudeArgsOptions): string[] {
@@ -105,18 +126,7 @@ export function buildClaudeArgs(options: ClaudeArgsOptions): string[] {
   if (options.effort && !options.resume) {
     args.push("--effort", options.effort);
   }
-  if (options.sandbox === "read-only") {
-    args.push(
-      "--permission-mode",
-      "plan",
-      "--allowedTools",
-      CLAUDE_READ_ONLY_ALLOWED_TOOLS.join(","),
-    );
-  } else if (options.sandbox === "danger-full-access") {
-    args.push("--dangerously-skip-permissions");
-  } else if (options.sandbox === "workspace-write") {
-    args.push("--permission-mode", "acceptEdits");
-  }
+  appendClaudePermissions(args, options);
   if (options.resume) {
     if (options.sessionId) {
       args.push("--resume", options.sessionId);

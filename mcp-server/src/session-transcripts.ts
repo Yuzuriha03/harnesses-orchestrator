@@ -6,6 +6,7 @@ import { StringDecoder } from "node:string_decoder";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { atomicWriteFileSync } from "./user-config.ts";
+import { normalizeSessionKey } from "./sessions.ts";
 import type {
   EventKind,
   RewindPoint,
@@ -129,7 +130,7 @@ function zstdApi(): ZlibZstd {
 }
 
 function isZstdFile(filePath: string): boolean {
-  return filePath.endsWith(".zst") || filePath.endsWith(".zstd");
+  return /\.zstd?$/i.test(filePath);
 }
 
 function zstdWriteAvailable(): boolean {
@@ -374,6 +375,45 @@ function gooseDataDirs(env: NodeJS.ProcessEnv, home: string): string[] {
   return [...new Set(dirs)];
 }
 
+function piSessionsRoot(options: TranscriptLocateOptions) {
+  const home = resolveHome(options);
+  const override = (options.env ?? process.env).PI_CODING_AGENT_DIR;
+  return path.join(override ? expandHomeDir(override, home) : path.join(home, ".pi", "agent"), "sessions");
+}
+
+function piSessionIdFromFilename(name: string): string | undefined {
+  if (!normalizeSessionKey(name).endsWith(".jsonl")) return;
+  return name.slice(0, -6).replace(/^\d[\dTtZz.:+-]*_/, "");
+}
+
+export function listNativePiSessionIds(options: TranscriptLocateOptions = {}): string[] {
+  const ids = new Set<string>();
+  let remaining = MAX_SCAN_ENTRIES;
+  function scan(dir: string, root: boolean) {
+    let handle: fs.Dir | undefined;
+    try {
+      handle = fs.opendirSync(dir);
+      while (remaining > 0) {
+        const entry = handle.readSync();
+        if (!entry) break;
+        remaining--;
+        if (root && entry.isDirectory()) {
+          scan(path.join(dir, entry.name), false);
+        } else if (entry.isFile() || entry.isSymbolicLink()) {
+          const id = piSessionIdFromFilename(entry.name);
+          if (isValidTranscriptSessionId(id)) ids.add(id);
+        }
+      }
+    } catch {
+      // A session directory may be missing or removed during enumeration.
+    } finally {
+      handle?.closeSync();
+    }
+  }
+  scan(piSessionsRoot(options), true);
+  return [...ids];
+}
+
 export function locateCliTranscript(
   backend: string,
   sessionId: string,
@@ -423,12 +463,9 @@ export function locateCliTranscript(
     }
 
     case "pi": {
-      const base = env.PI_CODING_AGENT_DIR
-        ? expandHomeDir(env.PI_CODING_AGENT_DIR, home)
-        : path.join(home, ".pi", "agent");
-      const sessionsRoot = path.join(base, "sessions");
-      const matchesName = (name: string) =>
-        name === `${sessionId}.jsonl` || name.endsWith(`_${sessionId}.jsonl`);
+      const sessionsRoot = piSessionsRoot(options);
+      const id = normalizeSessionKey(sessionId);
+      const matchesName = (name: string) => normalizeSessionKey(piSessionIdFromFilename(name) ?? "") === id;
       for (const dir of orderedCwdDirs(sessionsRoot, options)) {
         const matches = safeReaddir(dir)
           .filter((entry) => (entry.isFile() || entry.isSymbolicLink()) && matchesName(entry.name))
@@ -444,13 +481,13 @@ export function locateCliTranscript(
       const base = env.DSH_HOME
         ? expandHomeDir(env.DSH_HOME, home)
         : path.join(home, ".dsh");
-      const bareSid = sessionId.startsWith("session-") ? sessionId.slice("session-".length) : sessionId;
+      const bareSid = normalizeSessionKey(sessionId).startsWith("session-") ? sessionId.slice("session-".length) : sessionId;
       if (!isValidTranscriptSessionId(bareSid)) return null;
       const sessionsRoot = path.join(base, "sessions");
       const groupDirs = [sessionsRoot, ...orderedCwdDirs(sessionsRoot, options)];
       const candidates: Array<{ file: string; version: number; mtime: number }> = [];
       const considerFile = (file: string) => {
-        const name = path.basename(file);
+        const name = normalizeSessionKey(path.basename(file));
         if (!/\.jsonl(?:\.zstd|\.zst)?$/.test(name)) return;
         if (!isExistingFile(file)) return;
         const versionMatch = /^session\.v(\d+)\.jsonl/.exec(name);
@@ -474,7 +511,7 @@ export function locateCliTranscript(
           }
         }
         for (const entry of safeReaddir(groupDir)) {
-          if (entry.name.includes(bareSid)) considerFile(path.join(groupDir, entry.name));
+          if (normalizeSessionKey(entry.name).includes(normalizeSessionKey(bareSid))) considerFile(path.join(groupDir, entry.name));
         }
       }
       candidates.sort((a, b) => b.version - a.version || b.mtime - a.mtime || b.file.localeCompare(a.file));
@@ -504,10 +541,10 @@ export function locateCliTranscript(
           root,
           4,
           (filePath, name) => {
-            if (!name.includes(sessionId)) return false;
-            if (!name.endsWith(".jsonl") && !name.endsWith(".json")) return false;
-            if (backend === "qwen" && root.endsWith("projects") && !(name.startsWith(`${sessionId}.`) || name.includes(sessionId))) return false;
-            return path.basename(path.dirname(filePath)) === "chats" || root.endsWith("projects");
+            const file = normalizeSessionKey(name);
+            if (!file.includes(normalizeSessionKey(sessionId))) return false;
+            if (!file.endsWith(".jsonl") && !file.endsWith(".json")) return false;
+            return normalizeSessionKey(path.basename(path.dirname(filePath))) === "chats" || root.endsWith("projects");
           },
         )) {
           matches.push(file);
@@ -515,7 +552,7 @@ export function locateCliTranscript(
       }
       const best = sortNewestFirst(matches)[0];
       if (!best) return null;
-      return makeLocation(backend, sessionId, best, best.endsWith(".json") ? "json" : "jsonl");
+      return makeLocation(backend, sessionId, best, normalizeSessionKey(best).endsWith(".json") ? "json" : "jsonl");
     }
 
     case "kimi": {
@@ -573,9 +610,9 @@ export function locateCliTranscript(
         const nestedDir = path.join(transcriptsDir, sessionId);
         if (isExistingDir(nestedDir)) {
           const nested = safeReaddir(nestedDir)
-            .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl") && entry.name !== "subagents")
+            .filter((entry) => entry.isFile() && normalizeSessionKey(entry.name).endsWith(".jsonl") && entry.name !== "subagents")
             .map((entry) => path.join(nestedDir, entry.name))
-            .filter((file) => !file.split(path.sep).includes("subagents"));
+            .filter((file) => !normalizeSessionKey(file).split(path.sep).includes("subagents"));
           const best = sortNewestFirst(nested)[0];
           if (best) return makeLocation(backend, sessionId, best, "jsonl");
         }
@@ -1348,9 +1385,11 @@ function tableColumnsStrict(
 
 /** Exact Codex rollout filename matcher: <sid>.jsonl[.zst] or rollout-<ts>-<sid>.jsonl[.zst]. */
 function isCodexRolloutFileForSession(name: string, sessionId: string): boolean {
-  if (name === `${sessionId}.jsonl` || name === `${sessionId}.jsonl.zst`) return true;
-  const match = /^rollout-\d{4}-\d{2}-\d{2}T(?:\d{2}-\d{2}-\d{2}|\d{2}:\d{2}:\d{2})(?:[.-]\d+Z?)?Z?-(.+?)\.jsonl(?:\.zst)?$/.exec(name);
-  return Boolean(match && match[1] === sessionId);
+  const filename = normalizeSessionKey(name);
+  const id = normalizeSessionKey(sessionId);
+  const match = /^rollout-\d{4}-\d{2}-\d{2}T(?:\d{2}-\d{2}-\d{2}|\d{2}:\d{2}:\d{2})(?:\.\d+Z?|-\d{3}Z|Z)?-(.+?)\.jsonl(?:\.zst)?$/i.exec(filename);
+  if (match) return match[1] === id;
+  return filename === `${id}.jsonl` || filename === `${id}.jsonl.zst`;
 }
 
 function findColumn(columns: string[], candidates: string[]): string | null {
@@ -2055,7 +2094,7 @@ export function rewindCliSession(
     sessionId = options.session_id ?? options.sessionId ?? location.sessionId;
   } else if (typeof backendOrOptions === "object") {
     options = backendOrOptions;
-    backend = options.backend;
+    backend = backendOrOptions.backend;
     sessionId = options.sessionId ?? options.session_id ?? (typeof sessionIdInput === "string" ? sessionIdInput : "") ?? "";
   } else {
     backend = backendOrOptions;
@@ -2321,7 +2360,7 @@ export function forkCliSession(
     sessionId = options.session_id ?? options.sessionId ?? location.sessionId;
   } else if (typeof backendOrOptions === "object") {
     options = backendOrOptions;
-    backend = options.backend;
+    backend = backendOrOptions.backend;
     sessionId = options.sessionId ?? options.session_id ?? (typeof sessionIdInput === "string" ? sessionIdInput : "") ?? "";
   } else {
     backend = backendOrOptions;
@@ -2810,7 +2849,7 @@ function filterJsonlFileAtomic(
         while (end < raw.length && raw[end] !== "\n" && raw[end] !== "\r") end += 1;
         let eol = "";
         if (end < raw.length) {
-          eol = raw[end] === "\r" && raw[end + 1] === "\n" ? "\r\n" : raw[end];
+          eol = raw[end] === "\r" && raw[end + 1] === "\n" ? "\r\n" : raw.charAt(end);
         }
         segments.push({ line: raw.slice(offset, end), eol });
         offset = end + eol.length;

@@ -1,4 +1,5 @@
 import { VALID_REASONING_EFFORTS } from "./effort.ts";
+import { COLLAB_MESSAGE_KINDS, MAX_WAKE_ROUNDS } from "./collab.ts";
 import { MAX_TIMEOUT_SECONDS, MONITOR_URI, WORKER_CARD_URI } from "./config.ts";
 
 export interface ToolDefinition {
@@ -50,9 +51,20 @@ const SANDBOX_ENUM = [
 const EFFORT_POLICY = "Use roleEfforts[role] when configured, otherwise the model's top-level allowedEfforts, defaultEffort and userGatedEfforts.";
 const GATED_EFFORT = "Set true only for a user-requested gated effort. allowedEfforts still applies. " + EFFORT_POLICY;
 
+const COLLAB_PROPERTIES = {
+  collab: { type: "boolean", default: false, description: "Opt-in inter-worker collaboration for Codex, Claude Code, Pi, DeepSeek Harness, Gemini, OpenCode, Copilot, Goose, Kimi, Qwen, Amp, and ACP. Cursor and Droid require ACP. 'custom' is unsupported. Defaults to false." },
+  group_id: { type: "string", description: "Optional active collaboration group id (cg_<16hex>) to join." },
+  peer_handle: { type: "string", description: "Optional stable peer handle (a-z0-9_-, max 32 chars; reserved: 'all', 'coordinator')." },
+  owned_paths: { type: "array", items: { type: "string" }, maxItems: 64, description: "Optional relative file/directory paths owned by this peer." },
+  standby: { type: "boolean", default: false, description: "Requires collab: true (StartTask/StartBatch). Register peer in standby without consuming a worker slot; wakes automatically when a matching wake_on message arrives." },
+  wake_on: { type: "array", items: { type: "string", enum: [...COLLAB_MESSAGE_KINDS] }, maxItems: COLLAB_MESSAGE_KINDS.length, description: "Requires collab: true. Message kinds that automatically wake this peer from standby or warm-resume it after completion (defaults to ['handoff','question','review_finding','decision'] when standby=true)." },
+  max_wake_rounds: { type: "integer", minimum: 0, maximum: MAX_WAKE_ROUNDS, description: "Requires collab: true. Maximum automatic wake/resume rounds for this peer (0-10; defaults to 3 when standby or wake_on is set)." },
+};
+
 const WORKER_EXEC_SCHEMA = {
   type: "object",
   properties: {
+    ...COLLAB_PROPERTIES,
     prompt: {
       type: "string",
       description: "Clear, self-contained task instruction for the worker.",
@@ -144,6 +156,7 @@ const { conversation_id, conversation_title, ...batchTaskProperties } = WORKER_E
 const WORKER_STEER_SCHEMA: Record<string, unknown> = {
   type: "object",
   properties: {
+    conversation_id,
     job_id: {
       type: "string",
       description: "Tracked job id to steer.",
@@ -228,6 +241,7 @@ const WORKER_STEER_SCHEMA: Record<string, unknown> = {
 const REWIND_SESSION_SCHEMA: Record<string, unknown> = {
   type: "object",
   properties: {
+    conversation_id,
     job_id: {
       type: "string",
       description: "Tracked job id whose native CLI session should be rewound (alternative to session_id).",
@@ -274,6 +288,7 @@ const REWIND_SESSION_SCHEMA: Record<string, unknown> = {
 const DELETE_SESSION_SCHEMA: Record<string, unknown> = {
   type: "object",
   properties: {
+    conversation_id,
     job_id: {
       type: "string",
       description: "Tracked job id to delete (alternative to session_id). Also removes the job from plugin history and Monitor live state.",
@@ -304,6 +319,7 @@ const DELETE_SESSION_SCHEMA: Record<string, unknown> = {
 const FORK_SESSION_SCHEMA: Record<string, unknown> = {
   type: "object",
   properties: {
+    conversation_id,
     job_id: {
       type: "string",
       description: "Tracked job id whose native CLI session should be forked (alternative to session_id).",
@@ -406,6 +422,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
           maxItems: 10,
           items: { type: "object", properties: batchTaskProperties, required: ["prompt"] },
         },
+        collab: COLLAB_PROPERTIES.collab,
+        group_id: COLLAB_PROPERTIES.group_id,
         workdir: batchTaskProperties.workdir,
         plan_file: batchTaskProperties.plan_file,
         conversation_id,
@@ -431,6 +449,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
+        conversation_id,
         job_ids: {
           type: "array",
           items: { type: "string" },
@@ -462,6 +481,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
+        conversation_id,
         job_ids: {
           type: "array",
           items: { type: "string" },
@@ -501,6 +521,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
+        conversation_id,
         job_id: {
           type: "string",
           description: "Single job id to cancel (alternative to job_ids).",
@@ -534,6 +555,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {
+        ...COLLAB_PROPERTIES,
         prompt: {
           type: "string",
           description: "Follow-up instruction for the resumed worker session.",
@@ -669,6 +691,26 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     _meta: WORKER_CARD_META,
   },
   {
+    name: "CollabBus",
+    description: "Inspect a collaboration group, post to a peer or all peers, list messages, or close the group.",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      required: ["action", "group_id"],
+      properties: {
+        action: { type: "string", enum: ["status", "post", "list_messages", "close"] },
+        group_id: { type: "string" },
+        to: { type: "string", description: "Peer handle or all for post." },
+        kind: { type: "string", enum: ["note", "question", "answer", "handoff", "review_finding", "blocker", "decision"] },
+        subject: { type: "string" },
+        body: { type: "string" },
+        client_msg_id: { type: "string" },
+        after_seq: { type: "integer", minimum: 0 },
+        conversation_id,
+      },
+    },
+  },
+  {
     name: "ListHarnesses",
     title: "List harnesses & policy",
     annotations: {
@@ -679,7 +721,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       openWorldHint: false,
     },
     description:
-      "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supportedEfforts, allowedEfforts, defaultEffort, userGatedEfforts, optional roleEfforts overrides for execution and advisor), active default/fallback profiles, maxWorkers, and dispatch policy (delegationMode 'on-demand' | 'prefer-workers' | 'strict-workers', runtime-enforced enableParallel, autoFallback (default false; when false failed primary workers return fallback_candidate metadata to the Orchestrator instead of silently switching models), plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
+      "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supportedEfforts, allowedEfforts, defaultEffort, userGatedEfforts, optional roleEfforts overrides for execution and advisor), active default/fallback profiles, maxWorkers, and dispatch policy (delegationMode 'on-demand' | 'prefer-workers' | 'strict-workers', collabMode 'off' | 'on-demand' | 'auto-batch', auditOnly (when true only read-only Advisor audits are allowed and execution/write worker dispatches are blocked), runtime-enforced enableParallel, autoFallback (default false; when false failed primary workers return fallback_candidate metadata to the Orchestrator instead of silently switching models), plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -1111,6 +1153,110 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         },
       },
       required: ["job_id"],
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_list_collab_groups",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    description:
+      "App-only tool: list active, closed, and archived collaboration groups for the Workers Monitor Collab tab.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_get_collab_group",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    description:
+      "App-only tool: fetch collaboration group status, peer cards, changed-file summaries, and messages after after_seq.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        group_id: {
+          type: "string",
+          description: "Collaboration group id (cg_<16hex>).",
+        },
+        after_seq: {
+          type: "integer",
+          minimum: 0,
+          description: "Return messages with seq greater than this cursor. Defaults to 0.",
+        },
+      },
+      required: ["group_id"],
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_collab_post",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    description:
+      "App-only tool: post a coordinator message into an active collaboration group (delivering live, to waiters, or waking standby/done peers).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        group_id: {
+          type: "string",
+          description: "Active collaboration group id (cg_<16hex>).",
+        },
+        to: {
+          type: "string",
+          description: "Recipient peer handle or 'all'.",
+        },
+        kind: {
+          type: "string",
+          enum: [...COLLAB_MESSAGE_KINDS],
+          description: "Message kind (defaults to 'note').",
+        },
+        subject: {
+          type: "string",
+          description: "Optional short subject.",
+        },
+        body: {
+          type: "string",
+          description: "Message body.",
+        },
+      },
+      required: ["group_id", "to", "body"],
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_close_collab_group",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    description:
+      "App-only tool: close an active collaboration group, cancelling standby peers and in-flight bindings.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        group_id: {
+          type: "string",
+          description: "Collaboration group id (cg_<16hex>).",
+        },
+      },
+      required: ["group_id"],
     },
     _meta: APP_ONLY_META,
   },

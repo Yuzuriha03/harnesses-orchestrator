@@ -115,6 +115,18 @@ export function findCodexCommand(
   return resolved ?? [exe];
 }
 
+export function tomlString(value: string): string {
+  return JSON.stringify(value);
+}
+
+export function buildCodexCollabArgs(nodeExe: string, collabMcpScript: string, bootstrapPath: string): string[] {
+  return [
+    "-c", `mcp_servers.harnesses_collab.command=${tomlString(nodeExe)}`,
+    "-c", `mcp_servers.harnesses_collab.args=[${tomlString(collabMcpScript)}, ${tomlString(bootstrapPath)}]`,
+    "-c", "mcp_servers.harnesses_collab.tool_timeout_sec=300",
+  ];
+}
+
 export interface CodexExecArgsOptions {
   model: string;
   sandbox: string;
@@ -123,6 +135,7 @@ export interface CodexExecArgsOptions {
   worktree?: boolean;
   skipGitRepoCheck?: boolean;
   outFile: string;
+  collabArgs?: string[];
   extraArgs?: string[];
 }
 
@@ -152,6 +165,7 @@ export function buildCodexExecArgs(options: CodexExecArgsOptions): string[] {
   if (options.extraArgs && options.extraArgs.length > 0) {
     args.splice(args.length - 1, 0, ...options.extraArgs);
   }
+  if (options.collabArgs) args.splice(-1, 0, ...options.collabArgs);
   return args;
 }
 
@@ -162,6 +176,7 @@ export interface CodexResumeArgsOptions {
   sessionId?: string | null;
   skipGitRepoCheck?: boolean;
   outFile: string;
+  collabArgs?: string[];
   extraArgs?: string[];
 }
 
@@ -187,6 +202,7 @@ export function buildCodexResumeArgs(
   if (options.extraArgs && options.extraArgs.length > 0) {
     args.splice(args.length - 1, 0, ...options.extraArgs);
   }
+  if (options.collabArgs) args.splice(-1, 0, ...options.collabArgs);
   return args;
 }
 

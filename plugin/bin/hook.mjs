@@ -1,10 +1,20 @@
 #!/usr/bin/env node
 
 // mcp-server/src/hook-cli.ts
+import fs4 from "node:fs";
+import path4 from "node:path";
+import { fileURLToPath } from "node:url";
+import { createHash as createHash3 } from "node:crypto";
+
+// mcp-server/src/collab-grants.ts
 import fs3 from "node:fs";
 import path3 from "node:path";
-import { fileURLToPath } from "node:url";
-import { createHash as createHash2 } from "node:crypto";
+import { createHash as createHash2, randomBytes as randomBytes2, timingSafeEqual } from "node:crypto";
+
+// mcp-server/src/plan-grants.ts
+import fs2 from "node:fs";
+import path2 from "node:path";
+import { randomBytes } from "node:crypto";
 
 // mcp-server/src/user-config.ts
 import fs from "node:fs";
@@ -45,6 +55,7 @@ var AGY_ORCHESTRATOR_MODES = [
   "external-executor",
   "off"
 ];
+var COLLAB_MODES = ["off", "on-demand", "auto-batch"];
 var DELEGATION_MODES = [
   "on-demand",
   "prefer-workers",
@@ -54,6 +65,8 @@ var DEFAULT_DISPATCH_POLICY = {
   delegationMode: "on-demand",
   agyOrchestratorMode: "hybrid",
   advisorReviewMode: "selective",
+  collabMode: "on-demand",
+  auditOnly: false,
   executionMaxRetries: 1,
   advisorMaxRetries: 1,
   autoFallback: false,
@@ -67,6 +80,8 @@ function defaultDispatchPolicy() {
     delegationMode: DEFAULT_DISPATCH_POLICY.delegationMode,
     agyOrchestratorMode: DEFAULT_DISPATCH_POLICY.agyOrchestratorMode,
     advisorReviewMode: DEFAULT_DISPATCH_POLICY.advisorReviewMode,
+    collabMode: DEFAULT_DISPATCH_POLICY.collabMode,
+    auditOnly: DEFAULT_DISPATCH_POLICY.auditOnly,
     executionMaxRetries: DEFAULT_DISPATCH_POLICY.executionMaxRetries,
     advisorMaxRetries: DEFAULT_DISPATCH_POLICY.advisorMaxRetries,
     autoFallback: DEFAULT_DISPATCH_POLICY.autoFallback,
@@ -522,6 +537,8 @@ function validateDispatchPolicy(raw, pathLabel) {
       "delegationMode",
       "agyOrchestratorMode",
       "advisorReviewMode",
+      "collabMode",
+      "auditOnly",
       // Legacy Advisor effort settings are accepted and discarded.
       "advisorDefaultEffort",
       "advisorMaxProactiveEffort",
@@ -563,6 +580,16 @@ function validateDispatchPolicy(raw, pathLabel) {
     }
     policy.advisorReviewMode = mode;
   }
+  if (record.collabMode !== void 0) {
+    const mode = record.collabMode;
+    if (typeof mode !== "string" || !COLLAB_MODES.includes(mode)) {
+      schemaError(
+        `${pathLabel}.collabMode`,
+        `expected one of: ${COLLAB_MODES.join(", ")}.`
+      );
+    }
+    policy.collabMode = mode;
+  }
   const retryField = (key) => {
     const value = record[key];
     if (value === void 0) return;
@@ -584,6 +611,7 @@ function validateDispatchPolicy(raw, pathLabel) {
     }
     policy[key] = value;
   };
+  booleanField("auditOnly");
   booleanField("autoFallback");
   booleanField("skipFrontend");
   booleanField("skipPureText");
@@ -1144,9 +1172,6 @@ function atomicWriteFileSync(targetPath, content) {
 }
 
 // mcp-server/src/plan-grants.ts
-import fs2 from "node:fs";
-import path2 from "node:path";
-import { randomBytes } from "node:crypto";
 var PLAN_GRANT_TTL_MS = 3e4;
 var SENSITIVE_PLAN_NAME = /^\.env|secret|token|credential|password|id_(?:rsa|dsa|ecdsa|ed25519)|(?:^|[._-])(?:auth|private[-_]?key|api[-_]?key|netrc|npmrc|pypirc|pem|key)(?:[._-]|$)/i;
 var GRANT_TOOLS = ["StartTask", "RunTask", "StartBatch"];
@@ -1238,15 +1263,130 @@ function issuePlanGrant({
   return files;
 }
 
+// mcp-server/src/collab-grants.ts
+function resolveTrustedEnvConversationId(env = process.env) {
+  return env.ANTIGRAVITY_CONVERSATION_ID?.trim() || env.AGY_CONVERSATION_ID?.trim() || null;
+}
+var COLLAB_GRANT_TTL_MS = 3e4;
+var COLLAB_GRANT_NONCE_KEY = "_collab_grant";
+var COLLAB_GRANT_TOOLS = [
+  "CollabBus",
+  "StartTask",
+  "StartBatch",
+  "ResumeTask",
+  "RunTask",
+  "CheckTasks",
+  "WaitTasks",
+  "CancelTask",
+  "SteerTask",
+  "RewindSession",
+  "ForkSession",
+  "DeleteSession"
+];
+function isCollabGrantTool(value) {
+  return COLLAB_GRANT_TOOLS.some((tool) => value === tool);
+}
+function isPlainInitialDispatch(tool, args) {
+  const usesPeer = (task) => task.collab === true || task.group_id !== void 0 || task.peer_handle !== void 0 || task.owned_paths !== void 0 || task.standby === true || task.wake_on !== void 0 || task.max_wake_rounds !== void 0;
+  if (tool === "StartTask" || tool === "RunTask") return !usesPeer(args);
+  if (tool !== "StartBatch" || args.collab === true || args.group_id !== void 0) return false;
+  return !Array.isArray(args.tasks) || !args.tasks.some((task) => task && typeof task === "object" && !Array.isArray(task) && usesPeer(task));
+}
+function canonicalizeArgs(value) {
+  function encode(item, root = false) {
+    if (Array.isArray(item)) {
+      return "[" + Array.from(item, (entry) => encode(entry ?? null)).join(",") + "]";
+    }
+    if (item && typeof item === "object" && [Object.prototype, null].includes(Object.getPrototypeOf(item))) {
+      const obj = item;
+      return "{" + Object.keys(obj).sort().filter((key) => !(root && key === COLLAB_GRANT_NONCE_KEY) && obj[key] !== void 0).map((key) => JSON.stringify(key) + ":" + encode(obj[key])).join(",") + "}";
+    }
+    return JSON.stringify(item);
+  }
+  return encode(value, true);
+}
+function hashCanonicalArgs(args) {
+  return createHash2("sha256").update(canonicalizeArgs(args)).digest("hex");
+}
+function resolveCollabGrantsDir(env = process.env) {
+  return path3.join(planDataDir(env), "collab-grants");
+}
+function validNonce(value) {
+  return typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
+}
+function validGrants2(dir, now) {
+  const entries = [];
+  for (const name of fs3.readdirSync(dir)) {
+    if (!name.endsWith(".json") && !/^grant-.*\.tmp$/.test(name)) continue;
+    const file = path3.join(dir, name);
+    try {
+      const stat = fs3.lstatSync(file);
+      if (!stat.isFile()) continue;
+      if (name.endsWith(".tmp")) {
+        if (now - stat.mtimeMs > COLLAB_GRANT_TTL_MS) fs3.unlinkSync(file);
+        continue;
+      }
+      const raw = fs3.readFileSync(file, "utf8");
+      let grant;
+      try {
+        grant = JSON.parse(raw);
+      } catch {
+        grant = null;
+      }
+      if (grant?.v !== 1 || !validNonce(grant.nonce) || !isValidConversationId(grant.conversationId) || !isCollabGrantTool(grant.tool) || typeof grant.argsHash !== "string" || !/^[a-f0-9]{64}$/.test(grant.argsHash) || !Number.isFinite(grant.expiresAt) || grant.expiresAt <= now) {
+        fs3.unlinkSync(file);
+        continue;
+      }
+      entries.push({ file, grant });
+    } catch {
+    }
+  }
+  return entries;
+}
+function issueCollabGrant({
+  conversationId,
+  tool,
+  args,
+  env,
+  now = Date.now()
+}) {
+  if (!isValidConversationId(conversationId) || !isCollabGrantTool(tool)) return null;
+  const dir = resolveCollabGrantsDir(env);
+  fs3.mkdirSync(dir, { recursive: true, mode: 448 });
+  if (!fs3.lstatSync(dir).isDirectory()) return null;
+  validGrants2(dir, now);
+  const nonce = randomBytes2(16).toString("hex");
+  const data = JSON.stringify({
+    v: 1,
+    nonce,
+    conversationId,
+    tool,
+    argsHash: hashCanonicalArgs(args),
+    expiresAt: now + COLLAB_GRANT_TTL_MS
+  });
+  const prefix = path3.join(dir, `grant-${randomBytes2(16).toString("hex")}`);
+  try {
+    fs3.writeFileSync(prefix + ".tmp", data, { flag: "wx", mode: 384 });
+    fs3.renameSync(prefix + ".tmp", prefix + ".json");
+    return nonce;
+  } catch (error) {
+    try {
+      fs3.unlinkSync(prefix + ".tmp");
+    } catch {
+    }
+    throw error;
+  }
+}
+
 // mcp-server/src/history.ts
 var REDACTED_SECRET = "[REDACTED]";
 var SECRET_PATTERNS = [
-  /(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}/g,
-  /(?<![A-Za-z0-9_-])sk-(?:proj|live|test|svcacct)-[A-Za-z0-9_-]{16,}/g,
-  /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}/g,
+  /(?<=^[-+]|^|[^A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}/gm,
+  /(?<=^[-+]|^|[^A-Za-z0-9_-])sk-(?:proj|live|test|svcacct)-[A-Za-z0-9_-]{16,}/gm,
+  /(?<=^[-+]|^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}/gm,
   /(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}/g,
   /(?<![A-Za-z0-9_])gh[pou]_[A-Za-z0-9]{20,}/g,
-  /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}/g,
+  /(?<=^[-+]|^|[^A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}/gm,
   /(?<![A-Za-z0-9])Bearer [A-Za-z0-9._-]{16,}/g
 ];
 function redactPatterns(text) {
@@ -1304,7 +1444,7 @@ function clean(value) {
 }
 function readObject(file) {
   try {
-    const value = JSON.parse(fs3.readFileSync(file, "utf8"));
+    const value = JSON.parse(fs4.readFileSync(file, "utf8"));
     if (value && typeof value === "object" && !Array.isArray(value)) return value;
   } catch {
   }
@@ -1317,20 +1457,20 @@ function samePath(a, b) {
   return normalizeContainmentPath(a) === normalizeContainmentPath(b);
 }
 function checkedDirectory(root, dir) {
-  if (!fs3.lstatSync(dir).isDirectory()) return false;
-  const real = fs3.realpathSync(dir);
+  if (!fs4.lstatSync(dir).isDirectory()) return false;
+  const real = fs4.realpathSync(dir);
   return samePath(real, dir) && isStrictlyInsidePath(root, real);
 }
 function readSwarmFile(root, file, limit, options = {}) {
-  const before = fs3.lstatSync(file, { bigint: true });
+  const before = fs4.lstatSync(file, { bigint: true });
   if (!before.isFile()) throw new Error("Expected a regular swarm file");
-  const real = fs3.realpathSync(file);
+  const real = fs4.realpathSync(file);
   if (!samePath(real, file) || !isStrictlyInsidePath(root, real)) throw new Error("Redirected swarm file");
-  const fd = fs3.openSync(real, fs3.constants.O_RDONLY | fs3.constants.O_NONBLOCK);
+  const fd = fs4.openSync(real, fs4.constants.O_RDONLY | fs4.constants.O_NONBLOCK);
   try {
-    const opened = fs3.fstatSync(fd, { bigint: true });
-    const current = fs3.lstatSync(file, { bigint: true });
-    if (!opened.isFile() || !current.isFile() || !samePath(fs3.realpathSync(file), real) || [before, current].some((stat) => stat.dev !== opened.dev || stat.ino !== opened.ino)) {
+    const opened = fs4.fstatSync(fd, { bigint: true });
+    const current = fs4.lstatSync(file, { bigint: true });
+    if (!opened.isFile() || !current.isFile() || !samePath(fs4.realpathSync(file), real) || [before, current].some((stat) => stat.dev !== opened.dev || stat.ino !== opened.ino)) {
       throw new Error("Swarm file changed while opening");
     }
     if (!options.prefix && opened.size > limit) throw new Error("Oversized swarm file");
@@ -1341,14 +1481,14 @@ function readSwarmFile(root, file, limit, options = {}) {
     const buffer = Buffer.alloc(Number(opened.size > limit ? limit : opened.size));
     let bytes = 0;
     while (bytes < buffer.length) {
-      const count = fs3.readSync(fd, buffer, bytes, buffer.length - bytes, null);
+      const count = fs4.readSync(fd, buffer, bytes, buffer.length - bytes, null);
       if (!count) throw new Error("Short swarm read");
       bytes += count;
     }
-    if (!options.prefix && fs3.fstatSync(fd, { bigint: true }).size !== opened.size) throw new Error("Swarm file changed");
+    if (!options.prefix && fs4.fstatSync(fd, { bigint: true }).size !== opened.size) throw new Error("Swarm file changed");
     return { buffer, oversized: opened.size > bytes };
   } finally {
-    fs3.closeSync(fd);
+    fs4.closeSync(fd);
   }
 }
 var assignmentHeader = /^You have just started\. Your assignment \(recorded on the board as #\d+ for @([^)]+)\):/;
@@ -1371,7 +1511,7 @@ function parseOversizedStep(prefix) {
 }
 function transcriptAssignment(input, artifactDir) {
   try {
-    const file = clean(input.transcriptPath) || path3.join(artifactDir, ".system_generated", "logs", "transcript.jsonl");
+    const file = clean(input.transcriptPath) || path4.join(artifactDir, ".system_generated", "logs", "transcript.jsonl");
     const { buffer, oversized } = readSwarmFile(artifactDir, file, 4096, { prefix: true });
     const newline = buffer.indexOf(10);
     const partial = oversized && newline < 0;
@@ -1402,13 +1542,13 @@ function messageAssignment(msg, id) {
   return { swarmId, sender, assignedName };
 }
 function findMessageAssignment(artifactDir, id) {
-  const messages = path3.join(artifactDir, ".system_generated", "messages");
+  const messages = path4.join(artifactDir, ".system_generated", "messages");
   const budget = { remaining: 256 * 1024 };
   let candidates = 0;
   let found = null;
-  for (const dir of [path3.join(messages, "undelivered"), messages]) {
-    if (!fs3.existsSync(dir) || !checkedDirectory(artifactDir, dir)) continue;
-    const entries = fs3.opendirSync(dir, { bufferSize: 1 });
+  for (const dir of [path4.join(messages, "undelivered"), messages]) {
+    if (!fs4.existsSync(dir) || !checkedDirectory(artifactDir, dir)) continue;
+    const entries = fs4.opendirSync(dir, { bufferSize: 1 });
     try {
       for (let i = 0; i < 32 && candidates < 8 && budget.remaining > 0; i++) {
         const entry = entries.readSync();
@@ -1416,7 +1556,7 @@ function findMessageAssignment(artifactDir, id) {
         if (!entry.isFile() || entry.name === "read.json" || !entry.name.endsWith(".json")) continue;
         candidates++;
         try {
-          const { buffer } = readSwarmFile(artifactDir, path3.join(dir, entry.name), 64 * 1024, { budget });
+          const { buffer } = readSwarmFile(artifactDir, path4.join(dir, entry.name), 64 * 1024, { budget });
           const msg = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer));
           const assignment = isRecord(msg) && messageAssignment(msg, id);
           if (!assignment) continue;
@@ -1445,24 +1585,24 @@ function detectSwarmContext(input) {
   const dir = clean(input.artifactDirectoryPath);
   if (!isValidConversationId(id) || !dir) return null;
   try {
-    const artifactDir = fs3.realpathSync(dir);
-    const brainRoot = path3.dirname(artifactDir);
-    if (!fs3.statSync(artifactDir).isDirectory() || !samePath(artifactDir, path3.join(brainRoot, id))) return null;
-    const roster = path3.join(".system_generated", "swarm", "members.json");
-    const coordinator = fs3.existsSync(path3.join(artifactDir, roster));
+    const artifactDir = fs4.realpathSync(dir);
+    const brainRoot = path4.dirname(artifactDir);
+    if (!fs4.statSync(artifactDir).isDirectory() || !samePath(artifactDir, path4.join(brainRoot, id))) return null;
+    const roster = path4.join(".system_generated", "swarm", "members.json");
+    const coordinator = fs4.existsSync(path4.join(artifactDir, roster));
     let assignment = null;
     if (!coordinator) {
       assignment = transcriptAssignment(input, artifactDir);
-      if (!assignment || !fs3.existsSync(path3.join(brainRoot, assignment.sender, roster))) {
+      if (!assignment || !fs4.existsSync(path4.join(brainRoot, assignment.sender, roster))) {
         const message = findMessageAssignment(artifactDir, id);
         if (!message || assignment && (assignment.sender !== message.sender || assignment.assignedName !== message.assignedName)) return null;
         assignment = message;
       }
     }
     const swarmId = assignment?.swarmId ?? id;
-    const coordDir = assignment ? path3.join(brainRoot, swarmId) : artifactDir;
+    const coordDir = assignment ? path4.join(brainRoot, swarmId) : artifactDir;
     if (!checkedDirectory(brainRoot, coordDir)) return null;
-    const { buffer } = readSwarmFile(coordDir, path3.join(coordDir, roster), 256 * 1024);
+    const { buffer } = readSwarmFile(coordDir, path4.join(coordDir, roster), 256 * 1024);
     const { title, members } = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer));
     if (!isRecord(members)) return null;
     const entries = Object.entries(members);
@@ -1527,24 +1667,26 @@ function handleSessionStart(input, env = process.env) {
     "external-executor": "Delegate workspace edits via StartTask, StartBatch or ResumeTask, subject to exemptions.",
     off: "Use the normal delegation policy without AGY-specific routing."
   };
+  const auditOnly = policy.auditOnly === true;
+  const modeGuidance = auditOnly ? "Audit-only mode is ON: perform all coding, edits, and tests directly in Antigravity; only invoke harnesses-orchestrator_run for read-only Advisor audits (role='advisor', sandbox='read-only'). Execution and write-enabled worker dispatches are blocked." : guidance[policy.agyOrchestratorMode];
   const light = /orchestrator|hydrogen|helium/i.test(input.modelName ?? "");
-  const root = clean(env.PLUGIN_ROOT) || path3.resolve(path3.dirname(fileURLToPath(import.meta.url)), "..");
+  const root = clean(env.PLUGIN_ROOT) || path4.resolve(path4.dirname(fileURLToPath(import.meta.url)), "..");
   const swarm = detectSwarmContext(input);
   const title = swarm ? swarmText(swarm.title, env, config) : "";
   let briefing = "";
   if (swarm?.role === "worker") {
     const memberName = swarmText(swarm.memberName, env, config);
-    briefing = `Swarm worker (@${memberName}${title ? ` in "${title}"` : ""}): direct workspace edits are allowed for your assigned slice; use harnesses-orchestrator_run only when your brief requests an external CLI or cross-model audit.`;
+    briefing = auditOnly ? `Swarm worker (@${memberName}${title ? ` in "${title}"` : ""}): audit-only mode is ON \u2014 direct workspace edits are allowed for your assigned slice; only read-only Advisor audits may use harnesses-orchestrator_run.` : `Swarm worker (@${memberName}${title ? ` in "${title}"` : ""}): direct workspace edits are allowed for your assigned slice; use harnesses-orchestrator_run only when your brief requests an external CLI or cross-model audit.`;
   } else if (swarm && swarm.activeWorkers > 0) {
-    briefing = `Active swarm (${title ? `"${title}", ` : ""}${swarm.activeWorkers} active worker(s)): coordinate via swarm tools; external CLIs remain available for cross-model execution or Advisor review.`;
+    briefing = auditOnly ? `Active swarm (${title ? `"${title}", ` : ""}${swarm.activeWorkers} active worker(s)): coordinate via swarm tools; audit-only mode is ON so external CLIs are restricted to read-only Advisor review.` : `Active swarm (${title ? `"${title}", ` : ""}${swarm.activeWorkers} active worker(s)): coordinate via swarm tools; external CLIs remain available for cross-model execution or Advisor review.`;
   }
   return inject([
     `harnesses-orchestrator_run (${light ? "AGY Orchestrator / light executor" : "AGY"}): enabled=${enabled.join(", ") || "none"}`,
     `defaultExecutionProfile=${describeProfile("execution")} defaultAdvisorProfile=${describeProfile("advisor")} defaultSandbox=${sandbox}`,
-    `delegationMode=${policy.delegationMode} agyOrchestratorMode=${policy.agyOrchestratorMode}. ${guidance[policy.agyOrchestratorMode]}`,
-    `advisorReviewMode=${policy.advisorReviewMode} enableParallel=${policy.enableParallel} autoFallback=${policy.autoFallback}`,
+    `delegationMode=${policy.delegationMode} agyOrchestratorMode=${policy.agyOrchestratorMode}. ${modeGuidance}`,
+    `advisorReviewMode=${policy.advisorReviewMode} collabMode=${policy.collabMode ?? "on-demand"} auditOnly=${auditOnly} enableParallel=${policy.enableParallel} autoFallback=${policy.autoFallback}`,
     `Exemptions: skipFrontend=${policy.skipFrontend} skipPureText=${policy.skipPureText} skipTrivial=${policy.skipTrivial}`,
-    `wait_script=${path3.join(root, "bin", "wait.mjs")} live_dir=${path3.join(planDataDir(env), "live")}`,
+    `wait_script=${path4.join(root, "bin", "wait.mjs")} live_dir=${path4.join(planDataDir(env), "live")}`,
     clean(policy.customNotes),
     briefing
   ].filter(Boolean).join("\n"), env, config);
@@ -1555,19 +1697,19 @@ function tiny(value) {
   return typeof value === "string" && value.length <= 300 && value.split(/\r\n?|\n/).length <= 5;
 }
 function canonicalPath(value) {
-  let ancestor = path3.resolve(value);
+  let ancestor = path4.resolve(value);
   const suffix = [];
-  while (!fs3.existsSync(ancestor)) {
-    const parent = path3.dirname(ancestor);
-    if (parent === ancestor) return path3.resolve(value);
-    suffix.unshift(path3.basename(ancestor));
+  while (!fs4.existsSync(ancestor)) {
+    const parent = path4.dirname(ancestor);
+    if (parent === ancestor) return path4.resolve(value);
+    suffix.unshift(path4.basename(ancestor));
     ancestor = parent;
   }
-  return path3.join(fs3.realpathSync(ancestor), ...suffix);
+  return path4.join(fs4.realpathSync(ancestor), ...suffix);
 }
 function relativeInside(root, target) {
-  const relative = path3.relative(canonicalPath(root), target);
-  return path3.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path3.sep) ? null : relative;
+  const relative = path4.relative(canonicalPath(root), target);
+  return path4.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path4.sep) ? null : relative;
 }
 function grantArtifactPlans(input, original, tool, cwd, env) {
   const conversationId = clean(input.conversationId);
@@ -1575,8 +1717,8 @@ function grantArtifactPlans(input, original, tool, cwd, env) {
   if (!isValidConversationId(conversationId) || !artifactDir) return;
   let root;
   try {
-    root = fs3.realpathSync(artifactDir);
-    if (!fs3.statSync(root).isDirectory()) return;
+    root = fs4.realpathSync(artifactDir);
+    if (!fs4.statSync(root).isDirectory()) return;
   } catch {
     return;
   }
@@ -1585,11 +1727,11 @@ function grantArtifactPlans(input, original, tool, cwd, env) {
   for (const task of tasks) {
     if (!task || typeof task !== "object" || Array.isArray(task)) continue;
     const file = clean(task.plan_file) || clean(original.plan_file);
-    if (!file || !isSupportedPlanName(path3.basename(file))) continue;
+    if (!file || !isSupportedPlanName(path4.basename(file))) continue;
     const workdir = clean(task.workdir) || clean(original.workdir) || cwd;
     try {
-      const target = fs3.realpathSync(path3.resolve(workdir, file));
-      if (!isStrictlyInsidePath(root, target) || !isSupportedPlanName(path3.basename(target)) || !fs3.statSync(target).isFile()) continue;
+      const target = fs4.realpathSync(path4.resolve(workdir, file));
+      if (!isStrictlyInsidePath(root, target) || !isSupportedPlanName(path4.basename(target)) || !fs4.statSync(target).isFile()) continue;
       const key = normalizeContainmentPath(target);
       const plan = plans.get(key) ?? { target, count: 0 };
       plan.count++;
@@ -1611,23 +1753,32 @@ function handlePreToolUse(input, env = process.env) {
   if (lazy && args.ServerName !== "harnesses-orchestrator_run") return {};
   const tool = lazy ? clean(args.ToolName) : name.replace(/^mcp_harnesses-orchestrator_run_/, "");
   const cwd = clean(input.cwd) || clean(input.workspacePaths?.[0]);
-  if (dispatchTools.has(tool)) {
+  if (isCollabGrantTool(tool)) {
     const original = lazy ? args.Arguments ?? {} : args;
-    if (typeof original !== "object" || Array.isArray(original)) return {};
-    const { conversation_title: title, conversation_id: owner } = original;
-    const owned = owner === void 0 || typeof owner === "string" && (!owner.trim() || owner.trim() === clean(input.conversationId));
+    if (!isRecord(original) || ![Object.prototype, null].includes(Object.getPrototypeOf(original))) return {};
+    const hookConvId = clean(input.conversationId);
+    const { conversation_title: title, conversation_id: owner, workdir } = original;
+    if (owner != null && typeof owner !== "string") {
+      return { decision: "deny", reason: "Invalid conversation_id parameter." };
+    }
+    if (hookConvId && clean(owner) && clean(owner) !== hookConvId) {
+      return {
+        decision: "deny",
+        reason: "Conflicting conversation_id: caller attempted to target a different conversation than the active Antigravity session."
+      };
+    }
+    const patches = {};
+    const validSession = isValidConversationId(hookConvId);
+    if (validSession && !clean(owner)) patches.conversation_id = hookConvId;
+    const initialDispatch = dispatchTools.has(tool) && tool !== "ResumeTask";
+    const owned = owner === void 0 || typeof owner === "string" && (!owner.trim() || owner.trim() === hookConvId);
     if (owned && (tool === "StartTask" || tool === "RunTask" || tool === "StartBatch")) {
       grantArtifactPlans(input, original, tool, cwd, env);
     }
-    const patches = {};
-    for (const [key, value] of [["conversation_id", clean(input.conversationId)], ["workdir", cwd]]) {
-      if (tool === "ResumeTask" && key === "workdir") continue;
-      const current = original[key];
-      if (value && (current == null || typeof current === "string" && !current.trim())) {
-        patches[key] = value;
-      }
+    if (initialDispatch && cwd && (workdir == null || typeof workdir === "string" && !workdir.trim())) {
+      patches.workdir = cwd;
     }
-    if (tool !== "ResumeTask" && owned && (title == null || typeof title === "string" && !title.trim())) {
+    if (initialDispatch && owned && (title == null || typeof title === "string" && !title.trim())) {
       const swarm = detectSwarmContext(input);
       if (swarm?.role === "worker") {
         const config2 = hookConfig(env);
@@ -1636,21 +1787,38 @@ function handlePreToolUse(input, env = process.env) {
         patches.conversation_title = redact(`${label} \xB7 @${memberName}`, env, config2).slice(0, 120);
       }
     }
+    const postPatchArgs = { ...original, ...patches };
+    delete postPatchArgs[COLLAB_GRANT_NONCE_KEY];
+    let nonce = null;
+    const trusted = resolveTrustedEnvConversationId(env) === hookConvId;
+    const autoBatchCollab = tool === "StartBatch" && original.collab !== false && Array.isArray(original.tasks) && original.tasks.length >= 2 && hookConfig(env).policy.collabMode === "auto-batch";
+    if (validSession && !trusted && (autoBatchCollab || !isPlainInitialDispatch(tool, original))) {
+      try {
+        nonce = issueCollabGrant({ conversationId: hookConvId, tool, args: postPatchArgs, env });
+      } catch {
+      }
+    }
+    if (nonce) {
+      patches[COLLAB_GRANT_NONCE_KEY] = nonce;
+      postPatchArgs[COLLAB_GRANT_NONCE_KEY] = nonce;
+    } else if (Object.hasOwn(original, COLLAB_GRANT_NONCE_KEY)) {
+      patches[COLLAB_GRANT_NONCE_KEY] = null;
+    }
     if (!Object.keys(patches).length) return {};
-    return { decision: "allow", overwrite: lazy ? { Arguments: { ...original, ...patches } } : patches };
+    return { decision: "allow", overwrite: lazy ? { Arguments: postPatchArgs } : patches };
   }
   if (!writeTools.has(name)) return {};
   const target = [args.Path, args.TargetFile, args.file_path, args.path].map(clean).find(Boolean);
   if (!target) return {};
-  const absolute = canonicalPath(path3.resolve(cwd, target));
+  const absolute = canonicalPath(path4.resolve(cwd, target));
   if (input.artifactDirectoryPath && relativeInside(input.artifactDirectoryPath, absolute) !== null) return {};
   const relative = input.workspacePaths?.filter(clean).map((dir) => relativeInside(dir, absolute)).find((rel) => Boolean(rel));
   if (!relative) return {};
   const config = hookConfig(env);
   const { policy } = config;
-  if (policy.agyOrchestratorMode !== "external-executor" || !Object.values(config.harnesses).some((h) => h.enabled)) return {};
+  if (policy.auditOnly === true || policy.agyOrchestratorMode !== "external-executor" || !Object.values(config.harnesses).some((h) => h.enabled)) return {};
   if (detectSwarmContext(input)?.role === "worker") return {};
-  const file = path3.basename(absolute);
+  const file = path4.basename(absolute);
   if (policy.skipPureText && (/\.(md|markdown|mdx|txt|rst|adoc)$/i.test(file) || /^(README|LICENSE|CHANGELOG)$/i.test(file))) return {};
   if (policy.skipFrontend && (/\.(html?|css|scss|sass|less|svg|vue|svelte|jsx|tsx)$/i.test(file) || /(?:^|[\\/])(web|frontend|ui|styles|public|i18n)[\\/]/i.test(relative))) return {};
   if (policy.skipTrivial && name === "edit_file") {
@@ -1665,9 +1833,9 @@ function handlePreToolUse(input, env = process.env) {
 function liveJobs(dir, id) {
   const jobs = [];
   try {
-    for (const entry of fs3.readdirSync(dir, { withFileTypes: true })) {
+    for (const entry of fs4.readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isFile() || entry.name.startsWith(".") || !entry.name.endsWith(".json")) continue;
-      const job = readObject(path3.join(dir, entry.name));
+      const job = readObject(path4.join(dir, entry.name));
       if (job.conversation_id === id && /^[\w-]{1,64}$/.test(clean(job.job_id))) jobs.push(job);
     }
   } catch {
@@ -1677,10 +1845,10 @@ function liveJobs(dir, id) {
 function handlePreInvocation(input, env = process.env) {
   const id = clean(input.conversationId);
   if (!id) return {};
-  const dir = path3.join(planDataDir(env), "live");
-  const hash = createHash2("sha256").update(id).digest("hex");
-  const stateDir = input.artifactDirectoryPath ? path3.join(input.artifactDirectoryPath, "scratch") : dir;
-  const statePath = path3.join(stateDir, `.hook-state-${hash}.json`);
+  const dir = path4.join(planDataDir(env), "live");
+  const hash = createHash3("sha256").update(id).digest("hex");
+  const stateDir = input.artifactDirectoryPath ? path4.join(input.artifactDirectoryPath, "scratch") : dir;
+  const statePath = path4.join(stateDir, `.hook-state-${hash}.json`);
   const previous = readObject(statePath);
   const seen = new Set(previous.conversationId === id && Array.isArray(previous.seen) ? previous.seen : []);
   const current = [];
@@ -1701,14 +1869,14 @@ function handleStop(input, env = process.env) {
   if (input.terminationReason !== "NO_TOOL_CALL" || input.fullyIdle !== true || input.continuationActive === true) return {};
   const id = clean(input.conversationId);
   if (!id) return {};
-  const active = liveJobs(path3.join(planDataDir(env), "live"), id).filter((job) => (job.status === "running" || job.status === "queued") && isPidAlive(job.server_pid)).map((job) => job.job_id);
+  const active = liveJobs(path4.join(planDataDir(env), "live"), id).filter((job) => (job.status === "running" || job.status === "queued") && isPidAlive(job.server_pid)).map((job) => job.job_id);
   if (!active.length) return {};
   return {
     decision: "continue",
     reason: redact(`Active harnesses-orchestrator worker(s) [${active.join(", ")}] are still running for this conversation with no background waiter attached. Run the wait.mjs background command (WaitMsBeforeAsync: 500) or WaitTasks before ending the turn.`, env)
   };
 }
-if (process.argv[1] && path3.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path4.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const handlers = /* @__PURE__ */ new Map([
     ["session-start", handleSessionStart],
     ["pre-tool-use", handlePreToolUse],
@@ -1716,7 +1884,7 @@ if (process.argv[1] && path3.resolve(process.argv[1]) === fileURLToPath(import.m
     ["stop", handleStop]
   ]);
   try {
-    const input = JSON.parse(fs3.readFileSync(0, "utf8"));
+    const input = JSON.parse(fs4.readFileSync(0, "utf8"));
     const handler = handlers.get(process.argv[2] ?? "");
     const valid = input && typeof input === "object" && !Array.isArray(input);
     process.stdout.write(JSON.stringify(valid && handler ? handler(input) : {}));

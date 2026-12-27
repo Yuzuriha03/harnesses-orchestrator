@@ -52,7 +52,18 @@ export function assertCopilotSandbox(sandbox?: string): void {
   );
 }
 
+export function buildCopilotCollabMcpConfig(
+  command: string, scriptPath: string, bootstrapPath: string,
+) {
+  return {
+    mcpServers: {
+      harnesses_collab: { type: "local", command, args: [scriptPath, bootstrapPath], tools: ["*"] },
+    },
+  };
+}
+
 export interface CopilotArgsOptions {
+  collabMcpConfigPath?: string;
   model: string;
   effort?: string | null;
   sandbox?: string;
@@ -92,6 +103,9 @@ export function buildCopilotArgs(options: CopilotArgsOptions): string[] {
   }
   if (options.extraArgs && options.extraArgs.length > 0) {
     args.push(...options.extraArgs);
+  }
+  if (options.collabMcpConfigPath) {
+    args.push("--additional-mcp-config", "@" + options.collabMcpConfigPath);
   }
   return args;
 }

@@ -53,6 +53,9 @@ export interface JobSnapshot {
   fallback_used?: boolean;
   fallback_from?: string | null;
   context_files?: string[];
+  protected_collab_group_id?: string | null;
+  collab_group_id?: string | null;
+  collab_peer_handle?: string | null;
   conversation_id?: string | null;
   conversation_title?: string | null;
   role?: "execution" | "advisor" | null;
@@ -99,12 +102,12 @@ function isSnapshotLike(value: unknown): value is JobSnapshot {
 const REDACTED_SECRET = "[REDACTED]";
 
 const SECRET_PATTERNS: readonly RegExp[] = [
-  /(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}/g,
-  /(?<![A-Za-z0-9_-])sk-(?:proj|live|test|svcacct)-[A-Za-z0-9_-]{16,}/g,
-  /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}/g,
+  /(?<=^[-+]|^|[^A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}/gm,
+  /(?<=^[-+]|^|[^A-Za-z0-9_-])sk-(?:proj|live|test|svcacct)-[A-Za-z0-9_-]{16,}/gm,
+  /(?<=^[-+]|^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}/gm,
   /(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{20,}/g,
   /(?<![A-Za-z0-9_])gh[pou]_[A-Za-z0-9]{20,}/g,
-  /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}/g,
+  /(?<=^[-+]|^|[^A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}/gm,
   /(?<![A-Za-z0-9])Bearer [A-Za-z0-9._-]{16,}/g,
 ];
 
@@ -118,6 +121,13 @@ const UNREDACTED_ID_KEYS = new Set<string>([
   "interrupted_job_id",
   "steered_to_job_id",
   "steered_from_job_id",
+  "protected_collab_group_id",
+  "collab_group_id",
+  "collab_peer_handle",
+  "group_id",
+  "peer_handle",
+  "msg_id",
+  "binding_id",
   "conversation_id",
 ]);
 

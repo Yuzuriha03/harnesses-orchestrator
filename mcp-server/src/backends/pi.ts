@@ -1,6 +1,6 @@
 import path from "node:path";
 import os from "node:os";
-import type { EventKind, SandboxMode, StreamSink } from "../types.ts";
+import { COLLAB_TOOL_NAMES, type EventKind, type SandboxMode, type StreamSink } from "../types.ts";
 import { isFile } from "../discovery.ts";
 import { resolveExecutable } from "./command.ts";
 import type { TokenUsage } from "../types.ts";
@@ -137,12 +137,95 @@ export function findPiCommand(
   );
 }
 
+export const PI_READ_ONLY_BUILTIN_TOOLS = ["read", "grep", "find", "ls"] as const;
+
+function matchingTool(pattern: string, tools: readonly string[]) {
+  const parts = pattern.split(/\*+/).map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const glob = new RegExp("^" + parts.join(".*") + "$");
+  return tools.find(name => glob.test(name));
+}
+
+export function buildCanonicalPiToolsArgs(
+  sandbox: SandboxMode,
+  extraArgs: string[] = [],
+  collabTools: readonly string[] = [],
+): { toolsArgs: string[]; cleanedExtraArgs: string[] } {
+  const cleanedExtraArgs: string[] = [];
+  const selected: string[] = [];
+  let explicit = false;
+  let noBuiltins = false;
+  for (let i = 0; i < extraArgs.length; i++) {
+    const arg = extraArgs[i]!;
+    if (arg === "--") {
+      cleanedExtraArgs.push(...extraArgs.slice(i));
+      break;
+    }
+    if (collabTools.length && (arg === "--no-tools" || arg === "-nt")) {
+      throw new Error("Pi --no-tools / -nt disables collaboration tools and cannot be used with collab: true.");
+    }
+    if (arg === "--no-builtin-tools" || arg === "-nbt") noBuiltins = true;
+    const flag = arg.split("=", 1)[0];
+    const include = flag === "--tools" || flag === "-t";
+    if (!include && flag !== "--exclude-tools" && flag !== "-xt") {
+      cleanedExtraArgs.push(arg);
+      continue;
+    }
+    const inline = arg.includes("=");
+    const value = inline ? arg.slice(arg.indexOf("=") + 1) : extraArgs[i + 1];
+    const negativeModifier = include && value && /^-[\w*][\w.*-]*(?:,|$)/.test(value) &&
+      !["-nt", "-nbt", "-xt", "-t", "-e"].includes(value);
+    if (value === undefined || (!inline && (!value || (value.startsWith("-") && !negativeModifier)))) {
+      throw new Error(`Pi ${flag} requires a tool list.`);
+    }
+    if (!inline) i++;
+    const items = value.split(",").map(item => item.trim()).filter(Boolean);
+    if (include) {
+      explicit = true;
+      selected.push(...items);
+      continue;
+    }
+    for (const pattern of items) {
+      const blocked = matchingTool(pattern, collabTools);
+      if (blocked) throw new Error(`Pi --exclude-tools disables required collaboration tool ${blocked}.`);
+    }
+    cleanedExtraArgs.push(flag, value);
+  }
+
+  const modifiers = selected.filter(name => /^[+-]/.test(name));
+  if (modifiers.length && modifiers.length !== selected.length) {
+    throw new Error("Pi --tools cannot mix bare names with + or - modifiers.");
+  }
+  for (const modifier of modifiers) {
+    if (!modifier.startsWith("-")) continue;
+    const blocked = matchingTool(modifier.slice(1), collabTools);
+    if (blocked) throw new Error(`Pi --tools disables required collaboration tool ${blocked}.`);
+  }
+  let tools = selected;
+  let required = collabTools;
+  if (sandbox === "read-only") {
+    const requested = new Set(selected.map(name => name.replace(/^\+/, "")));
+    const defaults = !explicit || (modifiers.length > 0 && modifiers.every(name => name.startsWith("-")));
+    tools = noBuiltins ? [] : PI_READ_ONLY_BUILTIN_TOOLS.filter(name =>
+      (defaults || requested.has(name)) &&
+      !modifiers.some(item => item.startsWith("-") && matchingTool(item.slice(1), [name])));
+  } else if (!explicit) {
+    return { toolsArgs: [], cleanedExtraArgs };
+  } else if (modifiers.length) {
+    required = collabTools.map(name => "+" + name);
+  }
+  const list = [...new Set([...tools, ...required])];
+  return { toolsArgs: ["--tools", list.join(",")], cleanedExtraArgs };
+}
+
 export interface PiArgsOptions {
   model: string;
   effort: string | null;
   sandbox?: SandboxMode;
   resume?: boolean;
   sessionId?: string | null;
+  collabExtensionPath?: string | null;
+  collabTools?: readonly string[];
+  rpc?: boolean;
   extraArgs?: string[];
 }
 
@@ -175,11 +258,25 @@ export function buildPiArgs(
     options.sandbox ?? "danger-full-access",
     runtime,
   );
-  const args = ["--print", "--mode", "json", "--model", options.model];
+  const args = options.rpc ? ["--mode", "rpc"] : ["--print", "--mode", "json"];
+  if (!options.rpc || (options.model && options.model.toLowerCase() !== "default")) {
+    args.push("--model", options.model);
+  }
   if (options.effort) {
     args.push("--thinking", options.effort);
   }
-  if (sandbox === "read-only") {
+  let extraArgs = options.extraArgs;
+  if (options.collabExtensionPath || options.collabTools?.length) {
+    const { toolsArgs, cleanedExtraArgs } = buildCanonicalPiToolsArgs(
+      sandbox, extraArgs, options.collabTools ?? COLLAB_TOOL_NAMES,
+    );
+    args.push(...toolsArgs);
+    extraArgs = cleanedExtraArgs;
+    if (options.collabExtensionPath) {
+      const separator = extraArgs.indexOf("--");
+      extraArgs.splice(separator < 0 ? extraArgs.length : separator, 0, "-e", options.collabExtensionPath);
+    }
+  } else if (sandbox === "read-only") {
     args.push("--tools", "read,grep,find,ls");
   }
   if (options.resume) {
@@ -189,9 +286,7 @@ export function buildPiArgs(
       args.push("--continue");
     }
   }
-  if (options.extraArgs && options.extraArgs.length > 0) {
-    args.push(...options.extraArgs);
-  }
+  if (extraArgs?.length) args.push(...extraArgs);
   return args;
 }
 

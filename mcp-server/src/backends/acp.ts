@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
+import { canonicalCollabToolName } from "../collab.ts";
 import { SERVER_INFO } from "../config.ts";
 import type { HarnessConfig } from "../user-config.ts";
-import type { SandboxMode, StreamSink, TokenUsage } from "../types.ts";
+import type { AcpMcpServerStdio, SandboxMode, StreamSink, TokenUsage } from "../types.ts";
 import { contentToText, extractErrorDetail, formatToolArgs } from "../util.ts";
 import { mergeUsage, normalizeUsage } from "../usage.ts";
 import { resolveExecutableOrThrow } from "./command.ts";
@@ -109,7 +110,7 @@ function extractOptions(params: Record<string, unknown>): AcpPermissionOption[] 
     if (!id) continue;
     options.push({
       optionId: id,
-      kind: typeof entry.kind === "string" ? entry.kind : undefined,
+      kind: typeof entry.kind === "string" ? entry.kind : entry.kind === undefined ? undefined : "",
       name: typeof entry.name === "string" ? entry.name : undefined,
     });
   }
@@ -153,7 +154,7 @@ function pickReject(
   });
   if (exact) return exact;
   return (
-    options.find((option) => /reject|deny/i.test(option.optionId)) ?? null
+    options.find(option => !option.kind?.toLowerCase().startsWith("allow") && /reject|deny/i.test(option.optionId)) ?? null
   );
 }
 
@@ -174,6 +175,10 @@ function rejectDecision(
   return option
     ? { outcome: "selected", optionId: option.optionId }
     : { outcome: "cancelled" };
+}
+
+export function rejectAcpPermissionRequest(params: Record<string, unknown>): AcpPermissionDecision {
+  return rejectDecision(extractOptions(params));
 }
 
 function realpathOrResolve(target: string): string {
@@ -296,13 +301,132 @@ function extractLocationPaths(
   return { paths, hasUnvalidatedPathKey };
 }
 
+type AcpCall = Record<string, unknown>;
+
+function identifiers(call: AcpCall): string[] {
+  const meta = isPlainObject(call._meta) ? call._meta : {};
+  const claude = isPlainObject(meta.claudeCode) ? meta.claudeCode : {};
+  return [call.toolName, call.name, claude.toolName, meta.toolName]
+    .filter((name): name is string => typeof name === "string" && !!name.trim())
+    .map(name => name.trim());
+}
+
+function toolIdentities(call: AcpCall): string[] {
+  const names = identifiers(call);
+  if (typeof call.title === "string" && call.title.trim()) names.push(call.title.trim());
+  return names;
+}
+
+function claimsCollabIdentity(call: AcpCall, tools: ReadonlySet<string>): boolean {
+  return toolIdentities(call).some(name => tools.has(name) || name.includes("harnesses_collab"));
+}
+
+function sameCollabTool(names: string[], tools: ReadonlySet<string>): boolean {
+  const canonical = canonicalCollabToolName(names[0] ?? "", tools);
+  return canonical !== null && names.every(name => canonicalCollabToolName(name, tools) === canonical);
+}
+
+function unsafeInput(input: unknown): boolean {
+  if (input == null) return false;
+  return !isPlainObject(input) || ![Object.prototype, null].includes(Object.getPrototypeOf(input)) ||
+    ["command", "cmd", "script", "file_path", "filepath", "patch", "diff", "content"].some(key => key in input);
+}
+
+function unsafeKind(kind: unknown): boolean {
+  return kind !== undefined && (typeof kind !== "string" || !["", "other", "read", "mcp"].includes(kind.toLowerCase()));
+}
+
+function hasLocations(value: unknown): boolean {
+  return value != null && (!Array.isArray(value) || value.length > 0);
+}
+
+function isAllowedCollabAcpToolCall(call: AcpCall, tools: ReadonlySet<string>): boolean {
+  if (unsafeKind(call.kind) || hasLocations(call.locations) || unsafeInput(call.rawInput)) return false;
+  return sameCollabTool(toolIdentities(call), tools);
+}
+
+export function isMismatchedAcpSession(id: unknown, expected?: string | null): boolean {
+  if (id === undefined) return false;
+  if (typeof id !== "string" || !id.trim()) return true;
+  return !!expected && id.trim() !== expected;
+}
+
+// Keep restrictive evidence even when a later delta replaces the same field.
+function mergeMetadata(previous: AcpCall, delta: AcpCall): AcpCall {
+  const merged = { ...previous };
+  for (const key of ["title", "name", "toolName", "kind", "rawInput", "locations", "_meta"]) {
+    const value = delta[key];
+    if (value == null || (typeof value === "string" && !value.trim())) continue;
+    if (Array.isArray(value) && !value.length && delta.sessionUpdate === "tool_call_update") continue;
+    if (isPlainObject(value) && !Object.keys(value).length) continue;
+    if (key === "kind" && (unsafeKind(previous.kind) ||
+        (String(previous.kind).toLowerCase() === "read" && !unsafeKind(value)))) continue;
+    if (key === "locations" && hasLocations(previous.locations)) continue;
+    if (key === "rawInput" && unsafeInput(previous.rawInput)) continue;
+    merged[key] = value;
+  }
+  return merged;
+}
+
+export class AcpToolCallMetadata {
+  private readonly calls = new Map<string, { fields: AcpCall; names: Set<string>; titles: Set<string> }>();
+
+  remember(update: AcpCall, expectedSessionId?: string | null): void {
+    if (isMismatchedAcpSession(update.sessionId, expectedSessionId)) return;
+    if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return;
+    const id = update.toolCallId;
+    if (typeof id !== "string" || !id.trim()) return;
+    const previous = update.sessionUpdate === "tool_call_update" ? this.calls.get(id) : undefined;
+    const entry = previous ?? { fields: {}, names: new Set<string>(), titles: new Set<string>() };
+    entry.fields = mergeMetadata(entry.fields, update);
+    for (const name of identifiers(update)) entry.names.add(name);
+    if (typeof update.title === "string" && update.title.trim()) entry.titles.add(update.title.trim());
+    this.calls.delete(id);
+    this.calls.set(id, entry);
+    if (this.calls.size > 512) this.calls.delete(this.calls.keys().next().value!);
+  }
+
+  resolveForCollab(params: AcpCall, tools?: ReadonlySet<string>, expectedSessionId?: string | null): AcpCall {
+    const call = params.toolCall;
+    if (!tools || isMismatchedAcpSession(params.sessionId, expectedSessionId) ||
+        !isPlainObject(call) || typeof call.toolCallId !== "string") return params;
+    const cached = this.calls.get(call.toolCallId);
+    if (!cached) return params;
+    const observed = [...cached.names, ...cached.titles, ...toolIdentities(call)];
+    const claim = observed.find(name => tools.has(name) || name.includes("harnesses_collab"));
+    if (!claim) return params;
+    const merged = mergeMetadata(cached.fields, call);
+    if (!sameCollabTool(observed, tools)) {
+      // Preserve the claim even when the latest delta replaced its only identifier.
+      merged.title = claim;
+      merged.kind = "invalid";
+    }
+    if (unsafeKind(call.kind)) merged.kind = call.kind;
+    if (unsafeInput(call.rawInput)) merged.rawInput = call.rawInput;
+    if (hasLocations(call.locations)) merged.locations = call.locations;
+    return { ...params, toolCall: { toolCallId: call.toolCallId, ...merged } };
+  }
+
+  clear(): void {
+    this.calls.clear();
+  }
+}
+
 export function chooseAcpPermissionOption(
   params: Record<string, unknown>,
   sandbox: SandboxMode,
-  cwd: string,
+  cwdOrTools: string | ReadonlySet<string> = process.cwd(),
+  allowedCollabTools?: ReadonlySet<string>,
 ): AcpPermissionDecision {
+  const cwd = typeof cwdOrTools === "string" ? cwdOrTools : process.cwd();
+  if (typeof cwdOrTools !== "string") allowedCollabTools = cwdOrTools;
   const options = extractOptions(params);
   const rawToolCall = isPlainObject(params.toolCall) ? params.toolCall : {};
+  if (allowedCollabTools && claimsCollabIdentity(rawToolCall, allowedCollabTools)) {
+    if (!isAllowedCollabAcpToolCall(rawToolCall, allowedCollabTools)) return rejectDecision(options);
+    const once = options.find(option => (option.kind ?? option.optionId).toLowerCase() === "allow_once");
+    return once ? { outcome: "selected", optionId: once.optionId } : rejectDecision(options);
+  }
   const toolCall: AcpToolCallInfo = {
     kind:
       typeof rawToolCall.kind === "string" ? rawToolCall.kind : undefined,
@@ -378,7 +502,15 @@ export interface AcpDriverResult {
   stopReason?: string;
 }
 
+export function acpSetupTimeoutMs(value: unknown = process.env.HARNESSES_ACP_SETUP_TIMEOUT_MS): number {
+  const ms = Number(value);
+  return Number.isInteger(ms) && ms > 0 && ms <= 2_147_483_647 ? ms : 30_000;
+}
+
 export interface AcpSessionDriverOptions {
+  setupTimeoutMs?: number;
+  mcpServers?: AcpMcpServerStdio[];
+  allowedCollabTools?: ReadonlySet<string>;
   sink: StreamSink;
   prompt: string;
   cwd: string;
@@ -444,7 +576,18 @@ export class AcpSessionDriver {
   private readonly toolNames = new Map<string, string>();
   private readonly seenToolResults = new Set<string>();
 
+  private readonly mcpServers: AcpMcpServerStdio[];
+  private readonly allowedCollabTools?: ReadonlySet<string>;
+  private readonly toolCallMetadata?: AcpToolCallMetadata;
+
+  private setupTimer?: NodeJS.Timeout;
+  private readonly setupTimeoutMs: number;
+
   constructor(options: AcpSessionDriverOptions) {
+    this.setupTimeoutMs = acpSetupTimeoutMs(options.setupTimeoutMs);
+    this.mcpServers = options.mcpServers ?? [];
+    this.allowedCollabTools = options.allowedCollabTools;
+    if (this.allowedCollabTools) this.toolCallMetadata = new AcpToolCallMetadata();
     this.sink = options.sink;
     this.prompt = options.prompt;
     this.cwd = options.cwd;
@@ -459,7 +602,14 @@ export class AcpSessionDriver {
     this.onDone = options.onDone;
   }
 
+  clearSetupTimer(): void {
+    clearTimeout(this.setupTimer);
+  }
+
   start(): void {
+    this.toolCallMetadata?.clear();
+    this.setupTimer = setTimeout(() => this.fail("ACP setup timed out."), this.setupTimeoutMs);
+    this.setupTimer.unref();
     this.sendMessage({
       jsonrpc: "2.0",
       id: this.initId,
@@ -565,7 +715,7 @@ export class AcpSessionDriver {
         params: {
           sessionId: this.resumeSessionId,
           cwd: this.cwd,
-          mcpServers: [],
+          mcpServers: this.mcpServers,
         },
       });
       return;
@@ -577,7 +727,7 @@ export class AcpSessionDriver {
       method: "session/new",
       params: {
         cwd: this.cwd,
-        mcpServers: [],
+        mcpServers: this.mcpServers,
       },
     });
   }
@@ -643,6 +793,7 @@ export class AcpSessionDriver {
 
   private sendPrompt(): void {
     if (!this.sessionId || this.done) return;
+    this.clearSetupTimer();
     this.promptSent = true;
     this.sendMessage({
       jsonrpc: "2.0",
@@ -701,11 +852,12 @@ export class AcpSessionDriver {
   ): void {
     if (method === "session/request_permission") {
       const params = isPlainObject(msg.params) ? msg.params : {};
-      const decision = chooseAcpPermissionOption(
-        params,
-        this.sandbox,
-        this.cwd,
-      );
+      const decision = isMismatchedAcpSession(params.sessionId, this.sessionId)
+        ? rejectAcpPermissionRequest(params)
+        : chooseAcpPermissionOption(
+            this.toolCallMetadata?.resolveForCollab(params, this.allowedCollabTools, this.sessionId) ?? params,
+            this.sandbox, this.cwd, this.allowedCollabTools,
+          );
       this.sendMessage({
         jsonrpc: "2.0",
         id: msg.id,
@@ -730,6 +882,7 @@ export class AcpSessionDriver {
     const update = isPlainObject(params.update) ? params.update : params;
     const kindRaw = update.sessionUpdate ?? update.type ?? "";
     const kind = typeof kindRaw === "string" ? kindRaw : "";
+    if (!isMismatchedAcpSession(params.sessionId, this.sessionId)) this.toolCallMetadata?.remember(update, this.sessionId);
 
     if (isPlainObject(update.usage)) {
       this.ingestUsage(update.usage);
@@ -956,7 +1109,9 @@ export class AcpSessionDriver {
 
   private finish(stopReason?: string): void {
     if (this.done) return;
+    this.clearSetupTimer();
     this.done = true;
+    this.toolCallMetadata?.clear();
     this.flushThought();
     this.flushMessage();
     const text = this.fullText.trim();

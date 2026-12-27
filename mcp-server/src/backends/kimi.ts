@@ -52,7 +52,14 @@ export function assertKimiSandbox(sandbox?: string): void {
   );
 }
 
+export function buildKimiCollabMcpConfig(
+  command: string, scriptPath: string, bootstrapPath: string,
+) {
+  return { mcpServers: { harnesses_collab: { command, args: [scriptPath, bootstrapPath] } } };
+}
+
 export interface KimiArgsOptions {
+  collabMcpConfigPath?: string;
   model: string;
   effort?: string | null;
   sandbox?: string;
@@ -87,6 +94,9 @@ export function buildKimiArgs(options: KimiArgsOptions): string[] {
   }
   if (options.extraArgs && options.extraArgs.length > 0) {
     args.push(...options.extraArgs);
+  }
+  if (options.collabMcpConfigPath) {
+    args.push("--mcp-config-file", options.collabMcpConfigPath);
   }
   return args;
 }

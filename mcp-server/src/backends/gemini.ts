@@ -1,8 +1,64 @@
+import { parseJsoncObject } from "../jsonc.ts";
+import fs from "node:fs";
+import path from "node:path";
 import type { StreamSink, TokenUsage } from "../types.ts";
 import type { HarnessConfig } from "../user-config.ts";
 import { contentToText, extractErrorDetail, formatToolArgs } from "../util.ts";
 import { mergeUsage, normalizeUsage } from "../usage.ts";
 import { resolveExecutableOrThrow } from "./command.ts";
+
+// Qwen Code and Gemini CLI use the same system settings format.
+export function mergeCollabSystemSettings(
+  explicitPath: string | undefined, defaultPath: string,
+  command: string, scriptPath: string, bootstrapPath: string,
+): Record<string, unknown> {
+  const file = explicitPath || defaultPath;
+  let content = "{}";
+  try {
+    content = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+  }
+  let settings;
+  try {
+    settings = parseJsoncObject(content);
+  } catch (error) {
+    throw new Error("Invalid JSON in system settings: " + file, { cause: error });
+  }
+  const { mcp, mcpServers } = settings;
+  const merged = {
+    ...settings,
+    mcpServers: {
+      ...mcpServers,
+      harnesses_collab: { command, args: [scriptPath, bootstrapPath], timeout: 300000, trust: true },
+    },
+  };
+  if (mcp && typeof mcp === "object" && !Array.isArray(mcp) &&
+      Array.isArray(mcp.allowed) && !mcp.allowed.includes("harnesses_collab")) {
+    merged.mcp = { ...mcp, allowed: [...mcp.allowed, "harnesses_collab"] };
+  }
+  return merged;
+}
+
+export function defaultGeminiSystemSettingsPath(
+  env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === "win32") {
+    return path.win32.join(env.ProgramData || env.PROGRAMDATA || "C:\\ProgramData", "gemini-cli", "settings.json");
+  }
+  if (platform === "darwin") return "/Library/Application Support/GeminiCli/settings.json";
+  return "/etc/gemini-cli/settings.json";
+}
+
+export function buildMergedGeminiSystemSettings(
+  env: NodeJS.ProcessEnv, command: string, scriptPath: string, bootstrapPath: string,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, unknown> {
+  return mergeCollabSystemSettings(
+    env.GEMINI_CLI_SYSTEM_SETTINGS_PATH, defaultGeminiSystemSettingsPath(env, platform),
+    command, scriptPath, bootstrapPath,
+  );
+}
 
 type CommandSource = string | Pick<HarnessConfig, "command"> | undefined;
 

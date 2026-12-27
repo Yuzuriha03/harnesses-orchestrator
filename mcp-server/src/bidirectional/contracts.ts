@@ -46,9 +46,11 @@ export interface RunBidirectionalTurnOptions {
   env: NodeJS.ProcessEnv;
   sessionPool?: LiveSessionPoolLike | null;
   preserveSessionOnAbort?: () => boolean;
+  authorizeAttempt?: (prep: PreparedRun) => string | null;
 }
 
 export interface DetectedBidirectionalCapability {
+  alternateAcpArgs?: string[];
   protocol: BidirectionalProtocol;
   /** Extra CLI flags/subcommands to start the bidirectional server mode. */
   modeArgs: string[];

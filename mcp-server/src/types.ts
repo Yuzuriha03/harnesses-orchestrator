@@ -66,10 +66,54 @@ export interface LiveTurnHandle {
   interruptTurn(options?: { preserveSession?: boolean }): Promise<boolean>;
 }
 
+export const COLLAB_TOOL_NAMES = [
+  "collab_list_peers", "collab_inspect_peer", "collab_send_message",
+  "collab_read_mailbox", "collab_wait_message",
+] as const;
+
+export type CollabHarness = Exclude<Backend, "custom">;
+export type CollabAttemptTransport = BidirectionalProtocol | "one-shot";
+
+export interface AcpMcpServerStdio {
+  name: string;
+  command: string;
+  args: string[];
+  env: Array<{ name: string; value: string }>;
+}
+
+export interface CollabAttemptBinding {
+  bindingId: string;
+  groupId: string;
+  peerHandle: string;
+  harness: CollabHarness;
+  transport?: CollabAttemptTransport;
+  acpMcpServers?: AcpMcpServerStdio[];
+  envOverrides?: Record<string, string>;
+  bootstrapPath: string;
+  mcpConfigPath?: string;
+  allowedCollabTools?: ReadonlySet<string>;
+  isMcpAuthenticated?: () => boolean;
+  isReadyVerified?: () => boolean;
+  wasReadyFailed?: () => boolean;
+  cleanup(): void;
+}
+
+export interface CollabRunConfig {
+  groupId: string;
+  peerHandle: string;
+  acquireAttemptBinding: (
+    harness: CollabHarness,
+    jobId: string,
+    options?: { transport?: CollabAttemptTransport; env?: NodeJS.ProcessEnv; workdir?: string },
+  ) => Promise<CollabAttemptBinding>;
+  registerLiveSteer?: (fn: ((notice: string) => Promise<boolean>) | null) => void;
+}
+
 export interface BidirectionalSpec {
   protocol: BidirectionalProtocol;
   /** Spawnable argv for the persistent bidirectional subprocess. */
-  createCommand: () => string[];
+  createCommand: (collabBinding?: CollabAttemptBinding | null) => string[];
+  skipCapabilityCacheOnFailure?: boolean;
   /** Resolved executable/script path used for capability caching. */
   resolvedPath?: string;
   /** Allow automatic downgrade to one-shot PreparedRun.createCommand on pre-turn handshake failure. */
@@ -139,6 +183,9 @@ export interface FallbackCandidate {
 }
 
 export interface JobSummary {
+  protected_collab_group_id?: string | null;
+  collab_group_id?: string | null;
+  collab_peer_handle?: string | null;
   job_id: string;
   label: string | null;
   backend: Backend;
@@ -259,12 +306,19 @@ export interface PreparedRun {
   fallbackCandidate?: FallbackCandidate | null;
   contextFiles?: string[];
   bidirectional?: BidirectionalSpec | null;
-  createCommand: (outFile: string | null) => string[];
+  createCommand: (outFile: string | null, collabBinding?: CollabAttemptBinding | null) => string[];
+  disableSessionPool?: boolean;
+  collabPreambleApplied?: boolean;
+  collab?: CollabRunConfig | null;
+  collab_group_id?: string | null;
+  collab_peer_handle?: string | null;
   /** Optional deferred workspace setup (e.g. git worktree) run after admission. */
   prepareWorkspace?: () => { worktree: string | null; cwd: string };
 }
 
 export interface RunOutcome {
+  /** The worker already completed this turn. Replaying it could repeat side effects. */
+  noRetryOrFallback?: boolean;
   finalOutput: string | null;
   error: string | null;
   isError: boolean;

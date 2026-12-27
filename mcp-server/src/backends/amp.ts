@@ -45,7 +45,14 @@ export function assertAmpSandbox(sandbox?: string): void {
   );
 }
 
+export function buildAmpCollabMcpConfigJson(
+  command: string, scriptPath: string, bootstrapPath: string,
+): string {
+  return JSON.stringify({ harnesses_collab: { command, args: [scriptPath, bootstrapPath] } });
+}
+
 export interface AmpArgsOptions {
+  collabMcpConfigJson?: string;
   model: string;
   effort?: string | null;
   sandbox?: string;
@@ -65,6 +72,9 @@ export function buildAmpArgs(options: AmpArgsOptions): string[] {
     );
   }
   const args: string[] = [];
+  if (options.collabMcpConfigJson) {
+    args.push("--mcp-config", options.collabMcpConfigJson);
+  }
   if (options.resume) {
     args.push("threads", "continue");
     if (options.sessionId) args.push(options.sessionId);

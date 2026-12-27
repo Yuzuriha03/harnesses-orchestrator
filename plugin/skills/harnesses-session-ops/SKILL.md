@@ -47,3 +47,19 @@ Supported across file/DB-backed CLIs (Claude, Codex, Pi, DSH, Copilot, Gemini, Q
 ## 5. Workers Monitor (`OpenMonitor`)
 
 - Call `OpenMonitor` when the user wants to view live worker streams, inspect/apply isolated Git worktrees, bulk-clean finished sessions, view external CLI Usage analytics, or change Settings (including `AGY Orchestrator mode`).
+
+## 6. Inter-worker collaboration & Event-Driven Relay
+
+- **Policy (`collabMode`)**: Configured in Workers Monitor → Settings (`on-demand` default, `auto-batch` to auto-group 2+ qualifying `StartBatch` tasks, or `off` to reject collab dispatches).
+- **Supported CLIs**: Codex, Claude Code, Pi, DeepSeek Harness, Gemini, OpenCode, Copilot, Goose, Kimi, Qwen, Amp, and ACP. Cursor and Droid require ACP. `custom` is unsupported.
+- **Standby & write ↔ review relay loop (`StartBatch`)**:
+  - Launch the active `@writer` with `wake_on: ["review_finding"]` and `max_wake_rounds: 2`.
+  - Register `@reviewer` (`role: "advisor"`) with `standby: true` and `wake_on: ["handoff"]` — it consumes zero worker slots until `@writer` sends a `handoff` message.
+  - When `@reviewer` replies with `review_finding`, `@writer` warm-resumes its completed session with the feedback (preserving its worktree and never escalating gated efforts or sandbox).
+  - Run the single returned `wait_command` (which includes `--group <group_id>`) so `wait.mjs` waits across all relay rounds until the entire group settles.
+  - `standby: true` is supported on `StartTask` and `StartBatch` (rejected on `RunTask` / `ResumeTask`).
+- **Cross-worktree visibility**:
+  - Peers with `workspace=worktree` edit in isolated directories. Call `collab_list_peers(include_changes=true)` for safe changed-file summaries and `collab_inspect_peer(peer=..., mode="status"|"diff"|"read")` to inspect sibling diffs/files read-only.
+- **Monitoring & manual intervention**:
+  - Use `CollabBus` (`status`, `post`, `list_messages`, `close`) or open the **Collab** tab in Workers Monitor (`OpenMonitor`) to inspect active and archived groups, view changed files, post as `@coordinator` (triggering live steer or auto-wake), or close groups.
+- Use `ResumeTask` with `collab: true` to continue as the same peer in an active group. Omit it or set it to false to resume independently.

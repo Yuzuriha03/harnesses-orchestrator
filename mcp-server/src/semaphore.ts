@@ -8,8 +8,17 @@ export class SemaphoreAbortError extends Error {
 }
 
 interface Waiter {
+  ownerId: string | null;
   grant: () => void;
   reject: (error: unknown) => void;
+}
+
+export interface SemaphoreSnapshot {
+  max: number;
+  active: number;
+  pending: number;
+  activeOwners: string[];
+  queuedOwners: string[];
 }
 
 /**
@@ -18,8 +27,9 @@ interface Waiter {
  */
 export class Semaphore {
   private _max: number;
-  private activeCount = 0;
+  private readonly activeOwners = new Map<symbol, string | null>();
   private readonly waiters: Waiter[] = [];
+  private readonly listeners = new Set<() => void>();
 
   constructor(max: number) {
     if (!Number.isInteger(max) || max < 1) {
@@ -33,11 +43,22 @@ export class Semaphore {
   }
 
   get active(): number {
-    return this.activeCount;
+    return this.activeOwners.size;
   }
 
   get pending(): number {
     return this.waiters.length;
+  }
+
+  onChange(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private notifyChange(): void {
+    for (const listener of this.listeners) {
+      try { listener(); } catch { /* Observer failures must not disrupt slot admission. */ }
+    }
   }
 
   /**
@@ -50,15 +71,25 @@ export class Semaphore {
     }
     this._max = max;
     this.drainWaiters();
+    this.notifyChange();
   }
 
-  acquire(signal?: AbortSignal): Promise<ReleaseFn> {
+  snapshot(): SemaphoreSnapshot {
+    return {
+      max: this.max,
+      active: this.active,
+      pending: this.pending,
+      activeOwners: [...this.activeOwners.values()].filter(id => id !== null),
+      queuedOwners: this.waiters.map(waiter => waiter.ownerId).filter(id => id !== null),
+    };
+  }
+
+  acquire(signal?: AbortSignal, ownerId: string | null = null): Promise<ReleaseFn> {
     if (signal?.aborted) {
       return Promise.reject(new SemaphoreAbortError());
     }
-    if (this.activeCount < this._max) {
-      this.activeCount += 1;
-      return Promise.resolve(this.makeRelease());
+    if (this.active < this._max) {
+      return Promise.resolve(this.makeRelease(ownerId));
     }
     return new Promise<ReleaseFn>((resolve, reject) => {
       let cleaned = false;
@@ -68,10 +99,10 @@ export class Semaphore {
         signal?.removeEventListener("abort", onAbort);
       };
       const waiter: Waiter = {
+        ownerId,
         grant: () => {
           cleanup();
-          this.activeCount += 1;
-          resolve(this.makeRelease());
+          resolve(this.makeRelease(waiter.ownerId));
         },
         reject: (error: unknown) => {
           cleanup();
@@ -93,20 +124,20 @@ export class Semaphore {
   }
 
   private drainWaiters(): void {
-    while (this.activeCount < this._max && this.waiters.length > 0) {
+    while (this.active < this._max && this.waiters.length > 0) {
       const next = this.waiters.shift();
       if (!next) break;
       next.grant();
     }
   }
 
-  private makeRelease(): ReleaseFn {
-    let released = false;
+  private makeRelease(ownerId: string | null): ReleaseFn {
+    const slot = Symbol();
+    this.activeOwners.set(slot, ownerId);
     return () => {
-      if (released) return;
-      released = true;
-      this.activeCount -= 1;
+      if (!this.activeOwners.delete(slot)) return;
       this.drainWaiters();
+      this.notifyChange();
     };
   }
 }

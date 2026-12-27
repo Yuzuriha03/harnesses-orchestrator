@@ -20,6 +20,8 @@ export const AGY_ORCHESTRATOR_MODES: readonly AgyOrchestratorMode[] = [
   "off",
 ];
 export type AdvisorReviewMode = "off" | "selective" | "always";
+export type CollabMode = "off" | "on-demand" | "auto-batch";
+export const COLLAB_MODES: readonly CollabMode[] = ["off", "on-demand", "auto-batch"];
 export type DelegationMode = "on-demand" | "prefer-workers" | "strict-workers";
 
 export const DELEGATION_MODES: readonly DelegationMode[] = [
@@ -32,6 +34,8 @@ export interface DispatchPolicy {
   delegationMode: DelegationMode;
   agyOrchestratorMode: AgyOrchestratorMode;
   advisorReviewMode: AdvisorReviewMode;
+  collabMode: CollabMode;
+  auditOnly: boolean;
   executionMaxRetries: number;
   advisorMaxRetries: number;
   autoFallback: boolean;
@@ -46,6 +50,8 @@ export const DEFAULT_DISPATCH_POLICY: Readonly<DispatchPolicy> = {
   delegationMode: "on-demand",
   agyOrchestratorMode: "hybrid",
   advisorReviewMode: "selective",
+  collabMode: "on-demand",
+  auditOnly: false,
   executionMaxRetries: 1,
   advisorMaxRetries: 1,
   autoFallback: false,
@@ -60,6 +66,8 @@ export function defaultDispatchPolicy(): DispatchPolicy {
     delegationMode: DEFAULT_DISPATCH_POLICY.delegationMode,
     agyOrchestratorMode: DEFAULT_DISPATCH_POLICY.agyOrchestratorMode,
     advisorReviewMode: DEFAULT_DISPATCH_POLICY.advisorReviewMode,
+    collabMode: DEFAULT_DISPATCH_POLICY.collabMode,
+    auditOnly: DEFAULT_DISPATCH_POLICY.auditOnly,
     executionMaxRetries: DEFAULT_DISPATCH_POLICY.executionMaxRetries,
     advisorMaxRetries: DEFAULT_DISPATCH_POLICY.advisorMaxRetries,
     autoFallback: DEFAULT_DISPATCH_POLICY.autoFallback,
@@ -464,6 +472,8 @@ function cloneDispatchPolicy(policy: DispatchPolicy): DispatchPolicy {
     delegationMode: policy.delegationMode,
     agyOrchestratorMode: policy.agyOrchestratorMode ?? "hybrid",
     advisorReviewMode: policy.advisorReviewMode,
+    collabMode: policy.collabMode ?? "on-demand",
+    auditOnly: policy.auditOnly ?? false,
     executionMaxRetries: policy.executionMaxRetries,
     advisorMaxRetries: policy.advisorMaxRetries,
     autoFallback: policy.autoFallback,
@@ -704,6 +714,8 @@ function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy
       "delegationMode",
       "agyOrchestratorMode",
       "advisorReviewMode",
+      "collabMode",
+      "auditOnly",
       // Legacy Advisor effort settings are accepted and discarded.
       "advisorDefaultEffort",
       "advisorMaxProactiveEffort",
@@ -749,6 +761,16 @@ function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy
     }
     policy.advisorReviewMode = mode;
   }
+  if (record.collabMode !== undefined) {
+    const mode = record.collabMode;
+    if (typeof mode !== "string" || !COLLAB_MODES.includes(mode as CollabMode)) {
+      schemaError(
+        `${pathLabel}.collabMode`,
+        `expected one of: ${COLLAB_MODES.join(", ")}.`,
+      );
+    }
+    policy.collabMode = mode as CollabMode;
+  }
   const retryField = (
     key: "executionMaxRetries" | "advisorMaxRetries",
   ): void => {
@@ -772,6 +794,7 @@ function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy
   retryField("advisorMaxRetries");
   const booleanField = (
     key:
+      | "auditOnly"
       | "skipFrontend"
       | "skipPureText"
       | "skipTrivial"
@@ -785,6 +808,7 @@ function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy
     }
     policy[key] = value;
   };
+  booleanField("auditOnly");
   booleanField("autoFallback");
   booleanField("skipFrontend");
   booleanField("skipPureText");

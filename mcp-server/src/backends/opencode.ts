@@ -1,8 +1,29 @@
+import { parseJsoncObject } from "../jsonc.ts";
 import type { StreamSink, TokenUsage } from "../types.ts";
 import type { HarnessConfig } from "../user-config.ts";
 import { contentToText, extractErrorDetail, formatToolArgs } from "../util.ts";
 import { mergeUsage, normalizeUsage } from "../usage.ts";
 import { resolveExecutableOrThrow } from "./command.ts";
+
+export function buildMergedOpencodeConfigContent(
+  existingContent: string | undefined, command: string, scriptPath: string, bootstrapPath: string,
+): string {
+  let config;
+  try {
+    config = parseJsoncObject(existingContent?.trim() || "{}", { allowTrailingCommas: true });
+  } catch (error) {
+    throw new Error("Invalid JSON in OPENCODE_CONFIG_CONTENT", { cause: error });
+  }
+  return JSON.stringify({
+    ...config,
+    mcp: {
+      ...config.mcp,
+      harnesses_collab: {
+        type: "local", command: [command, scriptPath, bootstrapPath], enabled: true, timeout: 300000,
+      },
+    },
+  });
+}
 
 type CommandSource = string | Pick<HarnessConfig, "command"> | undefined;
 

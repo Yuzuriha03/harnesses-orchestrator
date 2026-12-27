@@ -1,8 +1,30 @@
+import { mergeCollabSystemSettings } from "./gemini.ts";
+import path from "node:path";
 import type { StreamSink, TokenUsage } from "../types.ts";
 import type { HarnessConfig } from "../user-config.ts";
 import { contentToText, extractErrorDetail, formatToolArgs } from "../util.ts";
 import { mergeUsage, normalizeUsage } from "../usage.ts";
 import { resolveExecutableOrThrow } from "./command.ts";
+
+export function defaultQwenSystemSettingsPath(
+  env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === "win32") {
+    return path.win32.join(env.ProgramData || env.PROGRAMDATA || "C:\\ProgramData", "qwen-code", "settings.json");
+  }
+  if (platform === "darwin") return "/Library/Application Support/QwenCode/settings.json";
+  return "/etc/qwen-code/settings.json";
+}
+
+export function buildMergedQwenSystemSettings(
+  env: NodeJS.ProcessEnv, command: string, scriptPath: string, bootstrapPath: string,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, unknown> {
+  return mergeCollabSystemSettings(
+    env.QWEN_CODE_SYSTEM_SETTINGS_PATH, defaultQwenSystemSettingsPath(env, platform),
+    command, scriptPath, bootstrapPath,
+  );
+}
 
 type CommandSource = string | Pick<HarnessConfig, "command"> | undefined;
 

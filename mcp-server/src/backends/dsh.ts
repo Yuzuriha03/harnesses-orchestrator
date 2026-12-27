@@ -348,6 +348,7 @@ function extractLlmPiAiBlock(text: string): string | null {
 }
 
 export interface DshOverlayOptions {
+  collabMcp?: { command: string; args: string[] } | null;
   model?: string;
   effort?: string | null;
   env?: NodeJS.ProcessEnv;
@@ -417,6 +418,24 @@ export function buildDshOverlayYaml(
       lines.push(`    reasoningEffort: ${JSON.stringify(effort)}`);
     }
     entries.push(lines.join("\n"));
+  }
+
+  if (options.collabMcp) {
+    const { command, args } = options.collabMcp;
+    entries.push([
+      "- insert:",
+      "    - id: harnesses-collab-mcp",
+      "      name: '@deepseek-ai/dsh-mcp-client'",
+      "      config:",
+      "        serverName: harnesses_collab",
+      "        transport: stdio",
+      "        command: " + JSON.stringify(command),
+      args.length ? "        args:" : "        args: []",
+      ...args.map(arg => "          - " + JSON.stringify(arg)),
+      "        failOnStartupError: true",
+      "        toolLoading: eager",
+      "        toolCallTimeoutMs: 300000",
+    ].join("\n"));
   }
 
   if (entries.length === 0) return "[]\n";

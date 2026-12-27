@@ -141,6 +141,19 @@ function resolveWrapperJsTarget(wrapperPath: string): string | null {
   return null;
 }
 
+function detectDroid(text: string): DetectedBidirectionalCapability | null {
+  const acp = text.includes("session/prompt") || /\bacp\b/.test(text);
+  const acpArgs = ["exec", "--output-format", "acp"];
+  if (text.includes("stream-jsonrpc") || text.includes("factoryApiVersion")) {
+    return {
+      protocol: "droid-jsonrpc",
+      modeArgs: ["exec", "--input-format", "stream-jsonrpc", "--output-format", "stream-jsonrpc"],
+      ...(acp ? { alternateAcpArgs: acpArgs } : {}),
+    };
+  }
+  return acp ? { protocol: "acp", modeArgs: acpArgs } : null;
+}
+
 function detectFromText(
   backend: Backend,
   text: string,
@@ -222,27 +235,8 @@ function detectFromText(
       }
       return null;
     }
-    case "droid": {
-      if (text.includes("stream-jsonrpc") || text.includes("factoryApiVersion")) {
-        return {
-          protocol: "droid-jsonrpc",
-          modeArgs: [
-            "exec",
-            "--input-format",
-            "stream-jsonrpc",
-            "--output-format",
-            "stream-jsonrpc",
-          ],
-        };
-      }
-      if (text.includes("session/prompt") || /--acp\b/.test(text)) {
-        return {
-          protocol: "acp",
-          modeArgs: ["exec", "--output-format", "acp"],
-        };
-      }
-      return null;
-    }
+    case "droid":
+      return detectDroid(text);
     case "gemini": {
       if (/--acp\b/.test(text) || text.includes("session/prompt")) {
         return { protocol: "acp", modeArgs: ["--acp"] };
@@ -411,27 +405,8 @@ function matchHelpOutput(
       }
       return null;
     }
-    case "droid": {
-      if (/stream-jsonrpc/.test(output)) {
-        return {
-          protocol: "droid-jsonrpc",
-          modeArgs: [
-            "exec",
-            "--input-format",
-            "stream-jsonrpc",
-            "--output-format",
-            "stream-jsonrpc",
-          ],
-        };
-      }
-      if (/\bacp\b/.test(output)) {
-        return {
-          protocol: "acp",
-          modeArgs: ["exec", "--output-format", "acp"],
-        };
-      }
-      return null;
-    }
+    case "droid":
+      return detectDroid(output);
     default:
       return null;
   }
@@ -477,7 +452,7 @@ function probeCompiledBinary(
   if (
     options.backend === "droid" &&
     /(?:^|\W)exec(?:\W|$)/.test(output) &&
-    !output.includes("stream-jsonrpc")
+    (!output.includes("stream-jsonrpc") || !/\bacp\b/.test(output))
   ) {
     const second = runHelp([...command.slice(1), "exec", "--help"]);
     output = `${output}\n${second}`;

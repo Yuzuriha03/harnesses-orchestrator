@@ -1,5 +1,7 @@
 import type {
+  AcpMcpServerStdio,
   BidirectionalProtocol,
+  CollabAttemptBinding,
   LiveTurnHandle,
 } from "../types.ts";
 import type {
@@ -19,6 +21,12 @@ import { CodexAppServerSession } from "./codex-app-server.ts";
 import { StreamJsonSession } from "./stream-json.ts";
 import { DroidJsonRpcSession } from "./droid-jsonrpc.ts";
 import { AcpPersistentSession } from "./acp-persistent.ts";
+
+declare module "./contracts.ts" {
+  interface RunBidirectionalTurnOptions {
+    collabBinding?: CollabAttemptBinding | null;
+  }
+}
 
 interface IdleEntry {
   key: string;
@@ -194,6 +202,8 @@ export function createLiveBidirectionalSession(
     command: string[];
     cwd: string;
     env: NodeJS.ProcessEnv;
+    mcpServers?: AcpMcpServerStdio[];
+    allowedCollabTools?: ReadonlySet<string>;
   },
 ): LiveBidirectionalSession {
   switch (protocol) {
@@ -262,7 +272,9 @@ function buildFallbackResult(
       },
     };
   }
-  markBidirectionalUnsupported(prep.backend, spec.resolvedPath);
+  if (spec.skipCapabilityCacheOnFailure !== true) {
+    markBidirectionalUnsupported(prep.backend, spec.resolvedPath);
+  }
   return {
     kind: "fallback_oneshot",
     reason: reason || "Bidirectional session failed before turn start.",
@@ -284,6 +296,24 @@ export async function runBidirectionalTurn(
 ): Promise<BidirectionalTurnResult> {
   const { job, prep, spec, env } = options;
   const cancelSignal = job.cancelSignal;
+  if (prep.disableSessionPool && prep.resumeSessionId && options.sessionPool) {
+    await options.sessionPool.evict(prep.harness_id, prep.resumeSessionId);
+  }
+  const postEvictAuthError = options.authorizeAttempt?.(prep);
+  if (postEvictAuthError) {
+    job.addEvent("error", "Attempt blocked", postEvictAuthError);
+    return {
+      kind: "completed",
+      outcome: {
+        finalOutput: job.final_output ?? null,
+        error: postEvictAuthError,
+        isError: true,
+        exitCode: null,
+        noRetryOrFallback: true,
+        transport: spec.protocol,
+      },
+    };
+  }
   if (job.cancelled || cancelSignal?.aborted) {
     const error = job.error ?? "Cancelled.";
     job.error = error;
@@ -300,7 +330,7 @@ export async function runBidirectionalTurn(
   }
 
   let session: LiveBidirectionalSession | null = null;
-  const pool = options.sessionPool ?? null;
+  const pool = prep.disableSessionPool || options.collabBinding ? null : options.sessionPool;
   const checkoutCapable =
     pool && typeof (pool as Partial<LiveSessionPoolCheckout>).checkout === "function"
       ? (pool as unknown as LiveSessionPoolCheckout)
@@ -319,17 +349,36 @@ export async function runBidirectionalTurn(
         }
       } else {
         await safeClose(candidate);
+        const postCloseAuthError = options.authorizeAttempt?.(prep);
+        if (postCloseAuthError) {
+          job.addEvent("error", "Attempt blocked", postCloseAuthError);
+          return {
+            kind: "completed",
+            outcome: {
+              finalOutput: job.final_output ?? null,
+              error: postCloseAuthError,
+              isError: true,
+              exitCode: null,
+              noRetryOrFallback: true,
+              transport: spec.protocol,
+            },
+          };
+        }
       }
     }
   }
 
   if (!session) {
     try {
-      const command = spec.createCommand();
+      const command = options.collabBinding ? spec.createCommand(options.collabBinding) : spec.createCommand();
       session = createLiveBidirectionalSession(spec.protocol, {
         command,
         cwd: prep.cwd,
         env,
+        ...(options.collabBinding && {
+          allowedCollabTools: options.collabBinding.allowedCollabTools,
+          mcpServers: spec.protocol === "acp" ? options.collabBinding.acpMcpServers : undefined,
+        }),
       });
     } catch (error) {
       return buildFallbackResult(options, errorText(error));
@@ -386,8 +435,11 @@ export async function runBidirectionalTurn(
   }
 
   const tracker = trackTurnActivity(job);
+  const liveCollab = spec.protocol === "codex-app-server" && turnHandle.supportsLiveSteer
+    ? prep.collab : null;
   let result: LiveTurnResult;
   try {
+    liveCollab?.registerLiveSteer?.(notice => turnHandle.steerLive(notice));
     result = await session.runTurn(tracker.sink, prep);
   } catch (error) {
     result = makeErrorTurnResult(errorText(error), {
@@ -399,6 +451,7 @@ export async function runBidirectionalTurn(
     }
     job.setLiveTurnHandle?.(null);
     job.setChild(null);
+    liveCollab?.registerLiveSteer?.(null);
   }
 
   const cancelledNow = Boolean(job.cancelled || cancelSignal?.aborted);

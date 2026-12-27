@@ -16,13 +16,17 @@
       <header class="topbar">
         <div class="topbar-left">
           <div class="main-tablist" role="tablist" aria-label="Monitor views" data-i18n-aria-label="nav.monitor_views">
-            <button type="button" id="tab-workers" class="main-tab" role="tab" aria-selected="true" tabindex="0" data-i18n="nav.workers">
+            <button type="button" id="tab-workers" class="main-tab" role="tab" aria-selected="true" aria-controls="panel-workers" tabindex="0" data-i18n="nav.workers">
               Workers
             </button>
-            <button type="button" id="tab-usage" class="main-tab" role="tab" aria-selected="false" tabindex="-1" data-i18n="nav.usage">
+            <button type="button" id="tab-collab" class="main-tab" role="tab" aria-selected="false" aria-controls="panel-collab" tabindex="-1">
+              <span data-i18n="nav.collab">Collab</span>
+              <span id="collab-tab-badge" class="tab-badge" hidden>0</span>
+            </button>
+            <button type="button" id="tab-usage" class="main-tab" role="tab" aria-selected="false" aria-controls="panel-usage" tabindex="-1" data-i18n="nav.usage">
               Usage
             </button>
-            <button type="button" id="tab-settings" class="main-tab" role="tab" aria-selected="false" tabindex="-1" data-i18n="nav.settings">
+            <button type="button" id="tab-settings" class="main-tab" role="tab" aria-selected="false" aria-controls="panel-settings" tabindex="-1" data-i18n="nav.settings">
               Settings
             </button>
           </div>
@@ -30,6 +34,10 @@
           <span id="topbar-job-title" class="topbar-job-title" hidden></span>
         </div>
         <div class="topbar-right">
+          <button type="button" id="audit-only-toggle-btn" class="ghost-btn compact-btn audit-only-pill" aria-pressed="false" title="Audit-only off — click to allow only read-only Advisor audits" data-i18n-title="topbar.audit_only_off_title">
+            <span class="audit-only-dot" aria-hidden="true"></span>
+            <span data-i18n="topbar.audit_only">Audit-only</span>
+          </button>
           <button type="button" id="cancel-btn" class="danger-btn compact-btn" hidden data-i18n="btn.stop">Stop</button>
           <button type="button" id="refresh-btn" class="ghost-btn compact-btn" title="Refresh" data-i18n="btn.refresh" data-i18n-title="btn.refresh">Refresh</button>
           <button type="button" id="clear-btn" class="ghost-btn compact-btn" title="Clean up finished worker sessions" hidden data-i18n="btn.clean_up" data-i18n-title="btn.clean_up_title">Clean up</button>
@@ -310,6 +318,111 @@
           </div>
         </div>
 
+        <!-- Collab Tab Panel -->
+        <div id="panel-collab" class="tabpanel" role="tabpanel" aria-labelledby="tab-collab" hidden>
+          <div class="workspace">
+            <aside class="sidebar" aria-label="Collaboration groups" data-i18n-aria-label="collab.aria_groups">
+              <div class="sidebar-controls">
+                <div class="rail-heading collab-rail-top">
+                  <span data-i18n="collab.groups_heading">Groups</span>
+                  <span id="collab-groups-count" class="rail-count">0</span>
+                </div>
+              </div>
+              <div id="collab-group-scroll" class="job-list-scroll">
+                <ul id="collab-group-list" class="rail-list collab-group-list" role="list"></ul>
+                <div id="collab-empty-list" class="empty-state">
+                  <p class="empty-title" data-i18n="collab.empty_title">No collaboration groups</p>
+                  <p class="empty-hint" data-i18n="collab.empty_hint">Start a batch or worker with collab enabled to see peer messages here.</p>
+                </div>
+              </div>
+            </aside>
+
+            <section class="detail" aria-label="Selected collaboration group" data-i18n-aria-label="collab.aria_selected">
+              <div id="collab-detail-empty" class="empty-state detail-empty">
+                <p class="empty-title" data-i18n="collab.select_title">Select a group</p>
+                <p class="empty-hint" data-i18n="collab.select_hint">Inspect peers, workspace changes, relay rounds, and message history.</p>
+              </div>
+
+              <div id="collab-detail-body" class="detail-body collab-detail-body" hidden>
+                <div class="collab-header">
+                  <div class="collab-header-left">
+                    <h2 id="collab-group-title" class="collab-group-title"></h2>
+                    <button type="button" id="collab-group-id-btn" class="inline-code-btn mono" data-i18n-title="collab.copy_group_id" title="Copy group ID"></button>
+                    <span id="collab-group-status" class="collab-status-pill"></span>
+                    <span id="collab-group-relay-pill" class="inline-pill info" hidden></span>
+                  </div>
+                  <div class="collab-header-right">
+                    <button type="button" id="collab-close-group-btn" class="danger-btn compact-btn" hidden data-i18n="collab.close_group">Close group</button>
+                  </div>
+                </div>
+
+                <div class="collab-main-scroll">
+                  <div class="collab-inner">
+                    <section class="collab-section" aria-label="Peers" data-i18n-aria-label="collab.peers_heading">
+                      <div class="pref-section-head">
+                        <h3 class="pref-heading" data-i18n="collab.peers_heading">Peers</h3>
+                        <span id="collab-peers-meta" class="usage-section-meta"></span>
+                      </div>
+                      <div id="collab-peers-grid" class="collab-peers-grid"></div>
+                    </section>
+
+                    <section class="collab-section" aria-label="Messages" data-i18n-aria-label="collab.messages_heading">
+                      <div class="pref-section-head">
+                        <h3 class="pref-heading" data-i18n="collab.messages_heading">Messages</h3>
+                        <span id="collab-messages-meta" class="usage-section-meta"></span>
+                      </div>
+                      <div id="collab-messages-empty" class="collab-messages-empty" hidden data-i18n="collab.messages_empty">No messages exchanged yet.</div>
+                      <ol id="collab-message-list" class="collab-message-list" role="list"></ol>
+                    </section>
+                  </div>
+                </div>
+
+                <div id="collab-composer-dock" class="bottom-dock" hidden>
+                  <div class="bottom-dock-inner">
+                    <div id="collab-feedback-row" class="steer-meta-row" hidden>
+                      <span id="collab-feedback" class="steer-feedback" role="status" aria-live="polite"></span>
+                    </div>
+                    <form id="collab-composer-form" class="composer-card collab-composer-card">
+                      <div class="collab-composer-row">
+                        <div class="collab-composer-field">
+                          <label for="collab-to-select" class="collab-field-label" data-i18n="collab.to_label">To</label>
+                          <select id="collab-to-select" class="compact-select"></select>
+                        </div>
+                        <div class="collab-composer-field">
+                          <label for="collab-kind-select" class="collab-field-label" data-i18n="collab.kind_label">Kind</label>
+                          <select id="collab-kind-select" class="compact-select">
+                            <option value="note" data-i18n="collab.kind_note">Note</option>
+                            <option value="question" data-i18n="collab.kind_question">Question</option>
+                            <option value="answer" data-i18n="collab.kind_answer">Answer</option>
+                            <option value="handoff" data-i18n="collab.kind_handoff">Handoff</option>
+                            <option value="review_finding" data-i18n="collab.kind_review_finding">Review finding</option>
+                            <option value="blocker" data-i18n="collab.kind_blocker">Blocker</option>
+                            <option value="decision" data-i18n="collab.kind_decision">Decision</option>
+                          </select>
+                        </div>
+                        <div class="collab-composer-field collab-composer-subject">
+                          <label for="collab-subject-input" class="collab-field-label" data-i18n="collab.subject_label">Subject</label>
+                          <input id="collab-subject-input" type="text" class="collab-text-input" maxlength="512" data-i18n-placeholder="collab.subject_placeholder" placeholder="Optional subject…" autocomplete="off" />
+                        </div>
+                      </div>
+                      <label for="collab-body-input" class="visually-hidden" data-i18n="collab.body_label">Message body</label>
+                      <textarea id="collab-body-input" rows="2" class="collab-body-input" maxlength="32000" data-i18n-placeholder="collab.body_placeholder" placeholder="Post a message to a peer or all peers…" required></textarea>
+                      <div class="composer-footer">
+                        <div class="composer-footer-left">
+                          <span class="muted collab-composer-hint" data-i18n="collab.composer_hint">Posts as @coordinator and triggers matching auto-wakes.</span>
+                        </div>
+                        <div class="composer-footer-right">
+                          <button type="submit" id="collab-send-btn" class="primary-btn compact-btn" data-i18n="collab.send">Send</button>
+                        </div>
+                      </div>
+                    </form>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+
         <!-- Usage Analytics Tab Panel (External CLI workers only) -->
         <div id="panel-usage" class="tabpanel" role="tabpanel" aria-labelledby="tab-usage" hidden>
           <div class="usage-scroll">
@@ -463,6 +576,16 @@
 
                   <div class="pref-row">
                     <div class="pref-info">
+                      <label for="pol-audit-only" class="pref-label" data-i18n="settings.audit_only">Audit-only mode</label>
+                      <span class="pref-desc" data-i18n="settings.audit_only_desc">Use external CLIs only for read-only Advisor audits; block execution and write-enabled workers</span>
+                    </div>
+                    <div class="pref-control">
+                      <input id="pol-audit-only" name="auditOnly" type="checkbox" class="toggle-switch" />
+                    </div>
+                  </div>
+
+                  <div class="pref-row">
+                    <div class="pref-info">
                       <label for="pol-review-mode" class="pref-label" data-i18n="settings.advisor_reviews">Advisor reviews</label>
                       <span class="pref-desc" data-i18n="settings.advisor_reviews_desc">When the orchestrator requests an independent audit</span>
                     </div>
@@ -471,6 +594,20 @@
                         <option value="selective" data-i18n="settings.rev_selective">Selective (High-risk &amp; milestones)</option>
                         <option value="always" data-i18n="settings.rev_always">Always</option>
                         <option value="off" data-i18n="settings.rev_off">Off (Manual only)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div class="pref-row">
+                    <div class="pref-info">
+                      <label for="pol-collab-mode" class="pref-label" data-i18n="settings.collab_mode">Inter-worker collaboration</label>
+                      <span class="pref-desc" data-i18n="settings.collab_mode_desc">Allow peers to share status, diffs, messages, and standby relay loops</span>
+                    </div>
+                    <div class="pref-control">
+                      <select id="pol-collab-mode" name="collabMode">
+                        <option value="on-demand" data-i18n="settings.collab_on_demand">On demand (Opt-in per task or batch)</option>
+                        <option value="auto-batch" data-i18n="settings.collab_auto_batch">Auto for multi-worker batches</option>
+                        <option value="off" data-i18n="settings.collab_off">Off (Disable worker collaboration)</option>
                       </select>
                     </div>
                   </div>

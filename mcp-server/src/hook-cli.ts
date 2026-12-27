@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
+import { COLLAB_GRANT_NONCE_KEY, isCollabGrantTool, isPlainInitialDispatch, issueCollabGrant, resolveTrustedEnvConversationId } from "./collab-grants.ts";
 import {
   activeDefaultProfile,
   atomicWriteFileSync,
@@ -310,6 +311,10 @@ export function handleSessionStart(input: HookInput, env = process.env) {
     "external-executor": "Delegate workspace edits via StartTask, StartBatch or ResumeTask, subject to exemptions.",
     off: "Use the normal delegation policy without AGY-specific routing.",
   };
+  const auditOnly = policy.auditOnly === true;
+  const modeGuidance = auditOnly
+    ? "Audit-only mode is ON: perform all coding, edits, and tests directly in Antigravity; only invoke harnesses-orchestrator_run for read-only Advisor audits (role='advisor', sandbox='read-only'). Execution and write-enabled worker dispatches are blocked."
+    : guidance[policy.agyOrchestratorMode];
   const light = /orchestrator|hydrogen|helium/i.test(input.modelName ?? "");
   const root = clean(env.PLUGIN_ROOT) || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const swarm = detectSwarmContext(input);
@@ -317,15 +322,19 @@ export function handleSessionStart(input: HookInput, env = process.env) {
   let briefing = "";
   if (swarm?.role === "worker") {
     const memberName = swarmText(swarm.memberName, env, config);
-    briefing = `Swarm worker (@${memberName}${title ? ` in "${title}"` : ""}): direct workspace edits are allowed for your assigned slice; use harnesses-orchestrator_run only when your brief requests an external CLI or cross-model audit.`;
+    briefing = auditOnly
+      ? `Swarm worker (@${memberName}${title ? ` in "${title}"` : ""}): audit-only mode is ON — direct workspace edits are allowed for your assigned slice; only read-only Advisor audits may use harnesses-orchestrator_run.`
+      : `Swarm worker (@${memberName}${title ? ` in "${title}"` : ""}): direct workspace edits are allowed for your assigned slice; use harnesses-orchestrator_run only when your brief requests an external CLI or cross-model audit.`;
   } else if (swarm && swarm.activeWorkers > 0) {
-    briefing = `Active swarm (${title ? `"${title}", ` : ""}${swarm.activeWorkers} active worker(s)): coordinate via swarm tools; external CLIs remain available for cross-model execution or Advisor review.`;
+    briefing = auditOnly
+      ? `Active swarm (${title ? `"${title}", ` : ""}${swarm.activeWorkers} active worker(s)): coordinate via swarm tools; audit-only mode is ON so external CLIs are restricted to read-only Advisor review.`
+      : `Active swarm (${title ? `"${title}", ` : ""}${swarm.activeWorkers} active worker(s)): coordinate via swarm tools; external CLIs remain available for cross-model execution or Advisor review.`;
   }
   return inject([
     `harnesses-orchestrator_run (${light ? "AGY Orchestrator / light executor" : "AGY"}): enabled=${enabled.join(", ") || "none"}`,
     `defaultExecutionProfile=${describeProfile("execution")} defaultAdvisorProfile=${describeProfile("advisor")} defaultSandbox=${sandbox}`,
-    `delegationMode=${policy.delegationMode} agyOrchestratorMode=${policy.agyOrchestratorMode}. ${guidance[policy.agyOrchestratorMode]}`,
-    `advisorReviewMode=${policy.advisorReviewMode} enableParallel=${policy.enableParallel} autoFallback=${policy.autoFallback}`,
+    `delegationMode=${policy.delegationMode} agyOrchestratorMode=${policy.agyOrchestratorMode}. ${modeGuidance}`,
+    `advisorReviewMode=${policy.advisorReviewMode} collabMode=${policy.collabMode ?? "on-demand"} auditOnly=${auditOnly} enableParallel=${policy.enableParallel} autoFallback=${policy.autoFallback}`,
     `Exemptions: skipFrontend=${policy.skipFrontend} skipPureText=${policy.skipPureText} skipTrivial=${policy.skipTrivial}`,
     `wait_script=${path.join(root, "bin", "wait.mjs")} live_dir=${path.join(dataDir(env), "live")}`,
     clean(policy.customNotes),
@@ -409,23 +418,32 @@ export function handlePreToolUse(input: HookInput, env = process.env) {
   if (lazy && args.ServerName !== "harnesses-orchestrator_run") return {};
   const tool = lazy ? clean(args.ToolName) : name.replace(/^mcp_harnesses-orchestrator_run_/, "");
   const cwd = clean(input.cwd) || clean(input.workspacePaths?.[0]);
-  if (dispatchTools.has(tool)) {
+  if (isCollabGrantTool(tool)) {
     const original = lazy ? args.Arguments ?? {} : args;
-    if (typeof original !== "object" || Array.isArray(original)) return {};
-    const { conversation_title: title, conversation_id: owner } = original as Fields;
-    const owned = owner === undefined || (typeof owner === "string" && (!owner.trim() || owner.trim() === clean(input.conversationId)));
-    if (owned && (tool === "StartTask" || tool === "RunTask" || tool === "StartBatch")) {
-      grantArtifactPlans(input, original as Fields, tool, cwd, env);
+    if (!isRecord(original) || ![Object.prototype, null].includes(Object.getPrototypeOf(original))) return {};
+    const hookConvId = clean(input.conversationId);
+    const { conversation_title: title, conversation_id: owner, workdir } = original;
+    if (owner != null && typeof owner !== "string") {
+      return { decision: "deny", reason: "Invalid conversation_id parameter." };
+    }
+    if (hookConvId && clean(owner) && clean(owner) !== hookConvId) {
+      return {
+        decision: "deny",
+        reason: "Conflicting conversation_id: caller attempted to target a different conversation than the active Antigravity session.",
+      };
     }
     const patches: Fields = {};
-    for (const [key, value] of [["conversation_id", clean(input.conversationId)], ["workdir", cwd]] as const) {
-      if (tool === "ResumeTask" && key === "workdir") continue;
-      const current = (original as Fields)[key];
-      if (value && (current == null || (typeof current === "string" && !current.trim()))) {
-        patches[key] = value;
-      }
+    const validSession = isValidConversationId(hookConvId);
+    if (validSession && !clean(owner)) patches.conversation_id = hookConvId;
+    const initialDispatch = dispatchTools.has(tool) && tool !== "ResumeTask";
+    const owned = owner === undefined || (typeof owner === "string" && (!owner.trim() || owner.trim() === hookConvId));
+    if (owned && (tool === "StartTask" || tool === "RunTask" || tool === "StartBatch")) {
+      grantArtifactPlans(input, original, tool, cwd, env);
     }
-    if (tool !== "ResumeTask" && owned && (title == null || (typeof title === "string" && !title.trim()))) {
+    if (initialDispatch && cwd && (workdir == null || (typeof workdir === "string" && !workdir.trim()))) {
+      patches.workdir = cwd;
+    }
+    if (initialDispatch && owned && (title == null || (typeof title === "string" && !title.trim()))) {
       const swarm = detectSwarmContext(input);
       if (swarm?.role === "worker") {
         const config = hookConfig(env);
@@ -434,8 +452,32 @@ export function handlePreToolUse(input: HookInput, env = process.env) {
         patches.conversation_title = redact(`${label} · @${memberName}`, env, config).slice(0, 120);
       }
     }
+    const postPatchArgs: Fields = { ...original, ...patches };
+    delete postPatchArgs[COLLAB_GRANT_NONCE_KEY];
+    let nonce: string | null = null;
+    const trusted = resolveTrustedEnvConversationId(env) === hookConvId;
+    const autoBatchCollab =
+      tool === "StartBatch" &&
+      original.collab !== false &&
+      Array.isArray(original.tasks) &&
+      original.tasks.length >= 2 &&
+      hookConfig(env).policy.collabMode === "auto-batch";
+    if (validSession && !trusted && (autoBatchCollab || !isPlainInitialDispatch(tool, original))) {
+      try {
+        nonce = issueCollabGrant({ conversationId: hookConvId, tool, args: postPatchArgs, env });
+      } catch {
+        // The server enforces authorization if storage is unavailable.
+      }
+    }
+    if (nonce) {
+      patches[COLLAB_GRANT_NONCE_KEY] = nonce;
+      postPatchArgs[COLLAB_GRANT_NONCE_KEY] = nonce;
+    } else if (Object.hasOwn(original, COLLAB_GRANT_NONCE_KEY)) {
+      // Direct overwrites merge shallowly, so explicitly invalidate the supplied nonce.
+      patches[COLLAB_GRANT_NONCE_KEY] = null;
+    }
     if (!Object.keys(patches).length) return {};
-    return { decision: "allow", overwrite: lazy ? { Arguments: { ...original, ...patches } } : patches };
+    return { decision: "allow", overwrite: lazy ? { Arguments: postPatchArgs } : patches };
   }
 
   if (!writeTools.has(name)) return {};
@@ -448,7 +490,7 @@ export function handlePreToolUse(input: HookInput, env = process.env) {
   if (!relative) return {};
   const config = hookConfig(env);
   const { policy } = config;
-  if (policy.agyOrchestratorMode !== "external-executor" || !Object.values(config.harnesses).some((h) => h.enabled)) return {};
+  if (policy.auditOnly === true || policy.agyOrchestratorMode !== "external-executor" || !Object.values(config.harnesses).some((h) => h.enabled)) return {};
   if (detectSwarmContext(input)?.role === "worker") return {};
   const file = path.basename(absolute);
   if (policy.skipPureText && (/\.(md|markdown|mdx|txt|rst|adoc)$/i.test(file) ||

@@ -17,7 +17,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "^(?:call_mcp_tool|CallMcpTool|mcp_harnesses-orchestrator_.*|StartTask|ResumeTask|RunTask|StartBatch|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content)$",
+        "matcher": "^(?:call_mcp_tool|CallMcpTool|mcp_harnesses-orchestrator_.*|CollabBus|StartTask|ResumeTask|RunTask|StartBatch|CheckTasks|WaitTasks|CancelTask|SteerTask|RewindSession|ForkSession|DeleteSession|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content)$",
         "hooks": [
           {
             "type": "command",

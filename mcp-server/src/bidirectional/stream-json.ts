@@ -1,6 +1,6 @@
 import os from "node:os";
 import path from "node:path";
-import type { PreparedRun, SandboxMode } from "../types.ts";
+import { COLLAB_TOOL_NAMES, type PreparedRun, type SandboxMode } from "../types.ts";
 import type { BidirectionalProtocol } from "../types.ts";
 import type { BidirectionalJobTarget } from "./contracts.ts";
 import { ClaudeStreamParser } from "../backends/claude.ts";
@@ -319,7 +319,15 @@ export function evaluateCanUseToolDecision(
   cwd: string,
   toolName: string,
   rawInput: unknown,
+  allowedCollabTools?: ReadonlySet<string>,
 ): ToolDecisionPayload {
+  if (allowedCollabTools?.has(toolName)) {
+    if (COLLAB_TOOL_NAMES.some(name => name === toolName) && isPlainObject(rawInput) &&
+        ["command", "cmd", "script"].some(key => key in rawInput)) {
+      return { behavior: "deny", message: "Shell input is invalid for a collaboration tool." };
+    }
+    return { behavior: "allow", updatedInput: rawInput ?? {} };
+  }
   const input = isPlainObject(rawInput) ? rawInput : {};
   if (sandbox === "danger-full-access") {
     return { behavior: "allow", updatedInput: rawInput ?? {} };
@@ -409,6 +417,7 @@ function userEventHasToolResult(event: Record<string, unknown>): boolean {
 }
 
 export interface StreamJsonSessionOptions {
+  allowedCollabTools?: ReadonlySet<string>;
   command: string[];
   cwd: string;
   env: NodeJS.ProcessEnv;
@@ -421,6 +430,7 @@ export class StreamJsonSession implements LiveBidirectionalSession {
 
   private readonly stdio: StdioChild;
   private readonly protocolKind: StreamJsonSessionOptions["protocol"];
+  private readonly allowedCollabTools?: ReadonlySet<string>;
   private cwd: string;
   private model = "";
   private sandbox: SandboxMode | null = null;
@@ -432,6 +442,7 @@ export class StreamJsonSession implements LiveBidirectionalSession {
   private activeTurn: ActiveTurn | null = null;
 
   constructor(options: StreamJsonSessionOptions) {
+    this.allowedCollabTools = options.allowedCollabTools;
     this.protocolKind = options.protocol;
     this.protocol = options.protocol;
     this.cwd = options.cwd;
@@ -524,6 +535,7 @@ export class StreamJsonSession implements LiveBidirectionalSession {
         cwd,
         toolName,
         input,
+        this.allowedCollabTools,
       );
       this.stdio.writeJson({
         type: "control_response",

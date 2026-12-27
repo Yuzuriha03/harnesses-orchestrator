@@ -1,6 +1,18 @@
 import type { Backend, SandboxMode } from "./types.ts";
 import { MAX_SESSIONS } from "./config.ts";
 
+export function normalizeSessionKey(sessionId: string, platform: NodeJS.Platform = process.platform): string {
+  return platform === "win32" ? sessionId.toLowerCase() : sessionId;
+}
+
+export function sessionScope(source: { harness_id?: string; backend: string }): string {
+  return (source.harness_id || source.backend).trim().toLowerCase();
+}
+
+export function scopedSessionKey(id: string, scope: string): string {
+  return scope.trim().toLowerCase() + "::" + normalizeSessionKey(id.trim());
+}
+
 export interface SessionRecord {
   backend: Backend;
   model: string;
@@ -15,6 +27,8 @@ export interface SessionRecord {
   updated_at_ms?: number;
   agent_name?: string | null;
   origin_worktree?: boolean;
+  collab_group_id?: string | null;
+  collab_peer_handle?: string | null;
   conversation_id?: string | null;
   conversation_title?: string | null;
 }
@@ -23,7 +37,7 @@ export interface SessionRecord {
  * Bounded map of returned CLI session ids to their backend/model routing.
  */
 export class SessionStore {
-  private readonly records = new Map<string, SessionRecord>();
+  private readonly records = new Map<string, { sessionId: string; record: SessionRecord }>();
   private readonly maxSessions: number;
 
   constructor(maxSessions: number = MAX_SESSIONS) {
@@ -33,7 +47,9 @@ export class SessionStore {
   set(sessionId: string, record: SessionRecord): void {
     const id = sessionId.trim();
     if (!id) return;
-    if (this.records.has(id)) this.records.delete(id);
+    const key = scopedSessionKey(id, sessionScope(record));
+    const originalId = this.records.get(key)?.sessionId ?? id;
+    this.records.delete(key);
     const stored: SessionRecord = {
       backend: record.backend,
       model: record.model,
@@ -69,7 +85,13 @@ export class SessionStore {
     if (record.conversation_title !== undefined) {
       stored.conversation_title = record.conversation_title?.trim() || null;
     }
-    this.records.set(id, stored);
+    if (record.collab_group_id !== undefined) {
+      stored.collab_group_id = record.collab_group_id?.trim() || null;
+    }
+    if (record.collab_peer_handle !== undefined) {
+      stored.collab_peer_handle = record.collab_peer_handle?.trim() || null;
+    }
+    this.records.set(key, { sessionId: originalId, record: stored });
     while (this.records.size > this.maxSessions) {
       const oldest = this.records.keys().next().value as string | undefined;
       if (oldest === undefined) break;
@@ -77,26 +99,57 @@ export class SessionStore {
     }
   }
 
-  delete(sessionId: string): boolean {
-    return this.records.delete(sessionId);
+  getAll(sessionId: string): SessionRecord[] {
+    const id = normalizeSessionKey(sessionId.trim());
+    return [...this.records.values()].filter(entry => normalizeSessionKey(entry.sessionId) === id)
+      .map(entry => ({ ...entry.record }));
   }
 
-  get(sessionId: string): SessionRecord | undefined {
-    const existing = this.records.get(sessionId);
+  private resolveKey(sessionId: string, scope?: string) {
+    if (scope?.trim()) return scopedSessionKey(sessionId, scope);
+    const matches = this.getAll(sessionId);
+    const latest = matches.at(-1);
+    if (!latest) return;
+    if (matches.length > 1 && matches.some(record =>
+      record.conversation_id !== latest.conversation_id || record.collab_group_id)) return;
+    return scopedSessionKey(sessionId, sessionScope(latest));
+  }
+
+  has(sessionId: string, scope?: string): boolean {
+    return scope?.trim() ? this.records.has(scopedSessionKey(sessionId, scope)) : this.getAll(sessionId).length > 0;
+  }
+
+  entries() {
+    return this.list().values();
+  }
+
+  delete(sessionId: string, scope?: string): boolean {
+    const key = this.resolveKey(sessionId, scope);
+    return !!key && this.records.delete(key);
+  }
+
+  get(sessionId: string, scope?: string): SessionRecord | undefined {
+    const key = this.resolveKey(sessionId, scope);
+    if (!key) return;
+    const existing = this.records.get(key);
     if (!existing) return undefined;
     // Refresh LRU ordering.
-    this.records.delete(sessionId);
-    this.records.set(sessionId, existing);
-    return { ...existing };
+    this.records.delete(key);
+    this.records.set(key, existing);
+    return { ...existing.record };
+  }
+
+  list(): Array<[string, SessionRecord]> {
+    return Array.from(this.records.values(), ({ sessionId, record }) => [sessionId, { ...record }]);
   }
 
   latestMatchingId(matches: (record: SessionRecord) => boolean) {
     let latest: string | undefined;
     let latestTime = -Infinity;
-    for (const [id, record] of this.records) {
+    for (const { sessionId, record } of this.records.values()) {
       const time = record.updated_at_ms ?? record.created_at_ms ?? 0;
       if (time >= latestTime && matches(record)) {
-        latest = id;
+        latest = sessionId;
         latestTime = time;
       }
     }

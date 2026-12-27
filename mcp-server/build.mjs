@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { localTypescriptResolution } from './build-options.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const srcEntry = path.join(__dirname, 'src', 'main.ts');
@@ -36,6 +37,7 @@ const esbuild = await loadEsbuild();
 fs.mkdirSync(outDir, { recursive: true });
 
 await esbuild.build({
+  ...localTypescriptResolution,
   entryPoints: [srcEntry],
   outfile: outFile,
   bundle: true,
@@ -62,8 +64,13 @@ fs.copyFileSync(outFile, path.join(repoPluginBinDir, 'server.mjs'));
 for (const [entry, output] of [
   [waitEntry, waitOutFile],
   [path.join(__dirname, 'src', 'hook-cli.ts'), path.join(outDir, 'hook.mjs')],
+  [path.join(__dirname, 'src', 'collab-mcp.ts'), path.join(outDir, 'collab-mcp.mjs')],
+  [path.join(__dirname, 'src', 'collab-pi-ext.ts'), path.join(outDir, 'collab-pi-ext.mjs')],
 ]) {
-  await esbuild.build({
+  const filename = path.basename(output);
+  const collaboration = filename === 'collab-mcp.mjs' || filename === 'collab-pi-ext.mjs';
+  const result = await esbuild.build({
+    ...localTypescriptResolution,
     entryPoints: [entry],
     outfile: output,
     bundle: true,
@@ -71,11 +78,21 @@ for (const [entry, output] of [
     format: 'esm',
     target: ['node20'],
     packages: 'external',
-    banner: { js: '#!/usr/bin/env node' },
+    banner: filename === 'collab-pi-ext.mjs' ? {} : { js: '#!/usr/bin/env node' },
+    metafile: collaboration,
     legalComments: 'none',
     logLevel: 'info',
   });
-  fs.copyFileSync(output, path.join(repoPluginBinDir, path.basename(output)));
+  if (collaboration) {
+    for (const artifact of Object.values(result.metafile.outputs)) {
+      for (const dependency of artifact.imports) {
+        if (dependency.external && !dependency.path.startsWith('node:')) {
+          throw new Error(`${filename} has an external dependency: ${dependency.path}`);
+        }
+      }
+    }
+  }
+  fs.copyFileSync(output, path.join(repoPluginBinDir, filename));
 }
 
 console.log(`Built ${outFile} (${Buffer.byteLength(bundle, 'utf8')} bytes)`);

@@ -72,7 +72,18 @@ export function assertGooseSandbox(sandbox?: string): void {
   );
 }
 
+export function formatGooseShlexToken(token: string): string {
+  return "'" + token.replaceAll("'", "'\\''") + "'";
+}
+
+export function buildGooseCollabExtensionArg(
+  command: string, scriptPath: string, bootstrapPath: string,
+): string {
+  return [command, scriptPath, bootstrapPath].map(formatGooseShlexToken).join(" ");
+}
+
 export interface GooseArgsOptions {
+  collabExtension?: string;
   model: string;
   effort?: string | null;
   sandbox?: string;
@@ -96,6 +107,9 @@ export function buildGooseArgs(options: GooseArgsOptions): string[] {
   }
   if (options.extraArgs && options.extraArgs.length > 0) {
     args.push(...options.extraArgs);
+  }
+  if (options.collabExtension) {
+    args.push("--with-extension", options.collabExtension);
   }
   return args;
 }

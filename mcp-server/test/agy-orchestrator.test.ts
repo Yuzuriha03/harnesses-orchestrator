@@ -240,22 +240,41 @@ test("SessionStart only emits the selected live policy fields", (t) => {
   assert.doesNotMatch(message, /API_KEY|private_value/);
 });
 
-test("PreToolUse shallow overwrite preserves all lazy arguments and patches only blank direct fields", () => {
+const hookNonces = new Set<string>();
+
+function checkedPatch(value: unknown): Record<string, unknown> {
+  assert.ok(value && typeof value === "object");
+  const patch = value as Record<string, unknown>;
+  if ("Arguments" in patch) return { ...patch, Arguments: checkedPatch(patch.Arguments) } as Record<string, unknown>;
+  const { _collab_grant, ...fields } = patch;
+  assert.equal(typeof _collab_grant, "string");
+  assert.match(String(_collab_grant), /^[0-9a-f]{32}$/);
+  assert.ok(!hookNonces.has(String(_collab_grant)));
+  hookNonces.add(String(_collab_grant));
+  return fields;
+}
+
+test("PreToolUse shallow overwrite preserves all lazy arguments and patches only blank direct fields", t => {
+  const { env } = fixture(t);
   const input = { conversationId: "abc", workspacePaths: ["repo"] };
   const original = { tasks: [{ prompt: "test" }], conversation_id: " " };
   for (const name of ["call_mcp_tool", "CallMcpTool"]) {
     const args = { ServerName: "harnesses-orchestrator_run", ToolName: "StartBatch", Arguments: original };
-    assert.deepEqual(handlePreToolUse({ ...input, toolCall: { name, args } }), {
+    assert.deepEqual(handlePreToolUse({ ...input, toolCall: { name, args } }, env), {
       decision: "allow", overwrite: { Arguments: { ...original, conversation_id: "abc", workdir: "repo" } },
     });
     assert.equal(original.conversation_id, " ");
   }
   for (const name of ["RunTask", "ResumeTask", "StartTask", "mcp_harnesses-orchestrator_run_StartBatch"]) {
     const args = { workdir: "other" };
-    assert.deepEqual(handlePreToolUse({ ...input, toolCall: { name, args } }), {
+    const result = handlePreToolUse({ ...input, toolCall: { name, args } }, env);
+    assert.deepEqual(name === "ResumeTask" ? { ...result, overwrite: checkedPatch(result.overwrite) } : result, {
       decision: "allow", overwrite: { conversation_id: "abc" },
     });
-    assert.deepEqual(handlePreToolUse({ ...input, toolCall: { name, args: { ...args, conversation_id: "own" } } }), {});
+    assert.deepEqual(handlePreToolUse({ ...input, toolCall: { name, args: { ...args, conversation_id: "own" } } }, env), {
+      decision: "deny",
+      reason: "Conflicting conversation_id: caller attempted to target a different conversation than the active Antigravity session.",
+    });
   }
 });
 
@@ -586,9 +605,9 @@ test("only owned initial worker dispatches get labels across direct, prefixed an
     }
   }
   const resume = { ...worker, cwd: workdir, toolCall: { name: "ResumeTask", args: { job_id: "job" } } };
-  assert.deepEqual(handlePreToolUse(resume, env).overwrite, { conversation_id: "worker-id" });
+  assert.deepEqual(checkedPatch(handlePreToolUse(resume, env).overwrite), { conversation_id: "worker-id" });
   const args = { ServerName: "harnesses-orchestrator_run", ToolName: "ResumeTask", Arguments: resume.toolCall.args };
-  assert.deepEqual(handlePreToolUse({ ...resume, toolCall: { name: "CallMcpTool", args } }, env).overwrite,
+  assert.deepEqual(checkedPatch(handlePreToolUse({ ...resume, toolCall: { name: "CallMcpTool", args } }, env).overwrite),
     { Arguments: { job_id: "job", conversation_id: "worker-id" } });
   saveRoster(" ");
   const toolCall = { name: "StartTask", args: {} };
@@ -740,11 +759,16 @@ test("brain ownership is authorized only by host metadata or the server environm
   }
   server.env.ANTIGRAVITY_CONVERSATION_ID = "owner";
   const denied = await request("StartBatch", { tasks: [args], conversation_id: "owner" }, { conversationId: "other" });
-  assert.equal(denied.structuredContent.failed_count, 1);
+  assert.equal(denied.isError, true);
+  assert.match(denied.content[0].text, /Conflicting conversation_id/);
   assert.equal(starts.length, 0);
-  await request("StartTask", { ...args, conversation_id: "other" });
+  assert.equal((await request("StartTask", { ...args, conversation_id: "other" })).isError, true);
+  assert.equal(starts.length, 0);
+  await request("StartTask", args);
   delete server.env.ANTIGRAVITY_CONVERSATION_ID;
-  await request("StartTask", { ...args, conversation_id: "other" }, { conversationId: "owner" });
+  assert.equal((await request("StartTask", { ...args, conversation_id: "other" }, { conversationId: "owner" })).isError, true);
+  assert.equal(starts.length, 1);
+  await request("StartTask", args, { conversationId: "owner" });
   assert.equal(starts.length, 2);
   assert.ok(starts.every((prep) => prep.prompt.includes("private specification")));
 });
@@ -796,7 +820,7 @@ test("plan contents reach only the worker, while previews, details, checks and h
 });
 
 test("mixed worktree opt-out counts as a writer and isolated subdirectory survives resume", async (t) => {
-  const { workdir, server, call, request, starts } = serverFixture(t);
+  const { workdir, env, server, call, request, starts } = serverFixture(t);
   const sub = path.join(workdir, "packages", "api");
   fs.mkdirSync(sub, { recursive: true });
   fs.writeFileSync(path.join(sub, "file.txt"), "tracked");
@@ -820,12 +844,12 @@ test("mixed worktree opt-out counts as a writer and isolated subdirectory surviv
   parent.status = "done";
   const args = { prompt: "follow up", session_id: parent.session_id, async: true };
   const input = { conversationId: "abc", cwd: workdir };
-  const direct = handlePreToolUse({ ...input, toolCall: { name: "ResumeTask", args } });
-  assert.deepEqual(direct.overwrite, { conversation_id: "abc" });
+  const direct = handlePreToolUse({ ...input, toolCall: { name: "ResumeTask", args } }, env);
+  assert.deepEqual(checkedPatch(direct.overwrite), { conversation_id: "abc" });
   const lazy = handlePreToolUse({ ...input, toolCall: { name: "CallMcpTool", args: {
     ServerName: "harnesses-orchestrator_run", ToolName: "ResumeTask", Arguments: args,
-  } } });
-  assert.deepEqual(lazy.overwrite, { Arguments: { ...args, conversation_id: "abc" } });
+  } } }, env);
+  assert.deepEqual(checkedPatch(lazy.overwrite), { Arguments: { ...args, conversation_id: "abc" } });
   const resume = { ...args, ...direct.overwrite };
   const resumed = await call("ResumeTask", resume);
   assert.equal(starts[2]!.cwd, cwd);
@@ -959,7 +983,7 @@ test("packaging and install require hook and skill assets, reinstall removes sta
   for (const name of ["install", "package"]) assert.throws(() => run(name), /hooks.json/);
   put("plugin/hooks.json", "{}");
   for (const name of ["install", "package"]) assert.throws(() => run(name), /skills/);
-  for (const name of ["server", "hook", "wait"]) put("mcp-server/dist/" + name + ".mjs");
+  for (const name of ["server", "hook", "wait", "collab-mcp", "collab-pi-ext"]) put("mcp-server/dist/" + name + ".mjs");
   for (const name of ["monitor", "worker-card"]) put("web/dist/" + name + ".html");
   for (const name of ["plugin.json", "mcp_config.json", "rules/AGENTS.md", "assets/logo.svg", "assets/logo-color.svg", "skills/new/SKILL.md"]) {
     put("plugin/" + name);

@@ -25,9 +25,9 @@ import {
   PROMPT_PREVIEW_CHARS,
 } from "./config.ts";
 import { Semaphore, type ReleaseFn } from "./semaphore.ts";
-import { SessionStore } from "./sessions.ts";
+import { normalizeSessionKey, sessionScope, SessionStore } from "./sessions.ts";
 import { terminateChild, waitForChildExit } from "./process-utils.ts";
-import { runPreparedJob } from "./runner.ts";
+import { retryTempCleanup, runPreparedJob } from "./runner.ts";
 import { LiveSessionPool } from "./bidirectional/index.ts";
 import { isWorktreeDirty, normalizeWorktreePath, removeTempWorktree } from "./worktree.ts";
 import { errorMessage, singleLine } from "./util.ts";
@@ -175,12 +175,15 @@ export interface JobParams {
   originWorktreeFlag?: boolean;
   intendedResumeSessionId?: string | null;
   context_files?: string[];
+  protected_collab_group_id?: string | null;
+  collab_group_id?: string | null;
+  collab_peer_handle?: string | null;
   conversation_id?: string | null;
   conversation_title?: string | null;
   role?: "execution" | "advisor" | null;
   agent_name?: string | null;
   fallbackCandidate?: FallbackCandidate | null;
-  onSession?: (sessionId: string) => void;
+  onSession?: (sessionId: string) => void | boolean;
   onActivity?: () => void;
 }
 
@@ -221,6 +224,10 @@ export class Job implements StreamSink {
   fallback_from: string | null = null;
   fallbackCandidate: FallbackCandidate | null = null;
   context_files?: string[];
+  protected_collab_group_id: string | null = null;
+  collab_group_id: string | null = null;
+  collab_peer_handle: string | null = null;
+  replacingForSteer = false;
   conversation_id: string | null = null;
   conversation_title: string | null = null;
   role: "execution" | "advisor" | null = null;
@@ -241,9 +248,9 @@ export class Job implements StreamSink {
   intendedResumeSessionId: string | null = null;
 
   readonly done: Promise<void>;
-  private resolveDoneFn: () => void;
+  private resolveDoneFn!: () => void;
   private readonly now: () => number;
-  private readonly onSession: ((sessionId: string) => void) | undefined;
+  private readonly onSession: ((sessionId: string) => void | boolean) | undefined;
   private readonly onActivity: (() => void) | undefined;
   private readonly cancelController = new AbortController();
 
@@ -267,6 +274,9 @@ export class Job implements StreamSink {
     if (params.context_files !== undefined) {
       this.context_files = [...params.context_files];
     }
+    this.collab_group_id = params.collab_group_id?.trim() || null;
+    this.protected_collab_group_id = this.collab_group_id ?? (params.protected_collab_group_id?.trim() || null);
+    this.collab_peer_handle = params.collab_peer_handle?.trim() || null;
     this.conversation_id = params.conversation_id?.trim() || null;
     this.conversation_title = params.conversation_title?.trim() || null;
     this.role = params.role ?? null;
@@ -285,6 +295,10 @@ export class Job implements StreamSink {
 
   get status(): JobStatus {
     return this._status;
+  }
+
+  get isCancelled(): boolean {
+    return this.status === "cancelled";
   }
 
   get pendingFollowups(): PendingFollowup[] {
@@ -385,8 +399,7 @@ export class Job implements StreamSink {
   setSessionId(sessionId: string): void {
     const id = sessionId.trim();
     if (!id || id === this.session_id) return;
-    this.session_id = id;
-    this.onSession?.(id);
+    if (this.onSession?.(id) !== false) this.session_id = id;
   }
 
   setUsage(usage: TokenUsage | null | undefined): void {
@@ -557,6 +570,9 @@ export class Job implements StreamSink {
       fallback_used: this.fallback_used,
       fallback_from: this.fallback_from,
       fallback_candidate: this.fallbackCandidate ?? null,
+      ...(this.protected_collab_group_id ? { protected_collab_group_id: this.protected_collab_group_id } : {}),
+      ...(this.collab_group_id ? { collab_group_id: this.collab_group_id } : {}),
+      ...(this.collab_peer_handle ? { collab_peer_handle: this.collab_peer_handle } : {}),
       conversation_id: this.conversation_id,
       conversation_title: this.conversation_title,
       role: this.role,
@@ -653,6 +669,9 @@ export class Job implements StreamSink {
       ...(this.context_files !== undefined
         ? { context_files: [...this.context_files] }
         : {}),
+      ...(this.protected_collab_group_id ? { protected_collab_group_id: this.protected_collab_group_id } : {}),
+      ...(this.collab_group_id ? { collab_group_id: this.collab_group_id } : {}),
+      ...(this.collab_peer_handle ? { collab_peer_handle: this.collab_peer_handle } : {}),
       ...(this.conversation_id !== null
         ? { conversation_id: this.conversation_id }
         : {}),
@@ -737,7 +756,19 @@ export function hydrateHistoryJob(
   }
 }
 
+export interface JobLifecycleHooks {
+  isWorktreePinned?: (worktreePath: string) => boolean;
+  authorizeAttempt?: (prep: PreparedRun) => string | null;
+  onWorkspacePrepared?: (job: Job, prep: PreparedRun) => void;
+  onJobStarted?: (job: Job) => void;
+  onJobUpdated?: (job: Job) => void;
+  onJobSession?: (job: Job, sessionId: string) => void | boolean;
+  onJobCancelled?: (job: Job, info: { preservingSession: boolean; replacing: boolean }) => void;
+  onJobSettled?: (job: Job, info: { hasPendingFollowup: boolean; replacing: boolean }) => void;
+}
+
 export interface JobManagerOptions {
+  lifecycleHooks?: JobLifecycleHooks;
   maxWorkers?: number;
   maxStoredJobs?: number;
   sessions?: SessionStore;
@@ -768,6 +799,9 @@ export interface CreateJobParams {
   originWorktreeFlag?: boolean;
   intendedResumeSessionId?: string | null;
   context_files?: string[];
+  protected_collab_group_id?: string | null;
+  collab_group_id?: string | null;
+  collab_peer_handle?: string | null;
   conversation_id?: string | null;
   conversation_title?: string | null;
   role?: "execution" | "advisor" | null;
@@ -839,6 +873,11 @@ function recordFailedAttemptSession(
 
 export class JobManager {
   readonly jobs = new Map<string, Job>();
+  private lifecycleHooks?: JobLifecycleHooks;
+
+  setLifecycleHooks(hooks?: JobLifecycleHooks): void {
+    this.lifecycleHooks = hooks;
+  }
   readonly semaphore: Semaphore;
   readonly sessions: SessionStore;
   readonly sessionPool = new LiveSessionPool();
@@ -863,6 +902,7 @@ export class JobManager {
   private static readonly ACTIVE_HISTORY_PERSIST_INTERVAL_MS = 15000;
 
   constructor(options: JobManagerOptions = {}) {
+    this.lifecycleHooks = options.lifecycleHooks;
     this.env = options.env ?? process.env;
     this.maxWorkers = options.maxWorkers ?? getMaxWorkers(this.env);
     this.semaphore = new Semaphore(this.maxWorkers);
@@ -1137,6 +1177,45 @@ export class JobManager {
       .map((job) => job.summary(now));
   }
 
+  getSemaphoreSnapshot() {
+    return this.semaphore.snapshot();
+  }
+
+  markReplacing(jobId: string): void {
+    const job = this.jobs.get(jobId);
+    if (job) job.replacingForSteer = true;
+  }
+
+  private recordJobSession(job: Job, sessionId: string): boolean {
+    const existing = this.sessions.get(sessionId, sessionScope(job));
+    const group = job.collab_group_id ?? job.protected_collab_group_id;
+    if ((existing?.conversation_id && existing.conversation_id !== job.conversation_id) ||
+        (existing?.collab_group_id && group && existing.collab_group_id !== group) ||
+        (existing?.collab_peer_handle && job.collab_peer_handle && existing.collab_peer_handle !== job.collab_peer_handle)) {
+      return false;
+    }
+    if (this.lifecycleHooks?.onJobSession?.(job, sessionId) === false) return false;
+    job.protected_collab_group_id ??= job.collab_group_id ?? existing?.collab_group_id ?? null;
+    this.sessions.set(sessionId, {
+      backend: job.backend,
+      model: job.model,
+      harness_id: job.harness_id,
+      profile_id: job.profile_id,
+      reasoning_effort: job.reasoning_effort,
+      sandbox: job.originSandbox,
+      role: job.role,
+      ...job.sessionLocation(),
+      worktree: job.worktree,
+      agent_name: job.agent_name,
+      conversation_id: existing?.conversation_id ?? job.conversation_id ?? undefined,
+      conversation_title: job.conversation_title ?? existing?.conversation_title,
+      collab_group_id: existing?.collab_group_id ?? job.protected_collab_group_id ?? undefined,
+      collab_peer_handle: existing?.collab_peer_handle ?? job.collab_peer_handle ?? undefined,
+    });
+    this.persistHistorySoon();
+    return true;
+  }
+
   createJob(
     params: CreateJobParams,
     options?: { protectJobIds?: Iterable<string> },
@@ -1165,26 +1244,15 @@ export class JobManager {
       originWorktreeFlag: params.originWorktreeFlag,
       intendedResumeSessionId: params.intendedResumeSessionId ?? null,
       context_files: params.context_files,
+      protected_collab_group_id: params.protected_collab_group_id,
+      collab_group_id: params.collab_group_id,
+      collab_peer_handle: params.collab_peer_handle,
       conversation_id: params.conversation_id ?? null,
       conversation_title: params.conversation_title ?? null,
       role: params.role ?? null,
       agent_name: params.agent_name ?? null,
       fallbackCandidate: params.fallbackCandidate ?? null,
-      onSession: (sessionId) => {
-        this.sessions.set(sessionId, {
-          backend: job.backend,
-          model: job.model,
-          harness_id: job.harness_id,
-          profile_id: job.profile_id,
-          reasoning_effort: job.reasoning_effort,
-          sandbox: job.originSandbox,
-          role: job.role,
-          ...job.sessionLocation(),
-          worktree: job.worktree,
-          agent_name: job.agent_name,
-        });
-        this.persistHistorySoon();
-      },
+      onSession: sessionId => this.recordJobSession(job, sessionId),
       onActivity: () => {
         this.maybePersistActiveHistory(job);
       },
@@ -1249,6 +1317,10 @@ export class JobManager {
               (entry): entry is string => typeof entry === "string",
             )
           : undefined,
+        protected_collab_group_id: typeof snapshot.protected_collab_group_id === "string"
+          ? snapshot.protected_collab_group_id : null,
+        collab_group_id: typeof snapshot.collab_group_id === "string" ? snapshot.collab_group_id : null,
+        collab_peer_handle: typeof snapshot.collab_peer_handle === "string" ? snapshot.collab_peer_handle : null,
         conversation_id:
           typeof snapshot.conversation_id === "string"
             ? snapshot.conversation_id
@@ -1283,6 +1355,7 @@ export class JobManager {
       job.resolveDone();
       this.jobs.set(job.job_id, job);
       if (job.session_id) {
+        const existing = this.sessions.get(job.session_id, sessionScope(job));
         this.sessions.set(job.session_id, {
           backend: job.backend,
           model: job.model,
@@ -1294,7 +1367,9 @@ export class JobManager {
           ...job.sessionLocation(),
           worktree: job.worktree,
           agent_name: job.agent_name,
-          conversation_id: job.conversation_id,
+          collab_group_id: job.protected_collab_group_id ?? existing?.collab_group_id ?? undefined,
+          collab_peer_handle: job.collab_peer_handle ?? existing?.collab_peer_handle ?? undefined,
+          conversation_id: job.conversation_id ?? existing?.conversation_id ?? null,
           conversation_title: job.conversation_title,
         });
       }
@@ -1358,6 +1433,9 @@ export class JobManager {
   }
 
   startJob(job: Job, prep: PreparedRun): Promise<void> {
+    job.collab_group_id ??= prep.collab_group_id ?? prep.collab?.groupId ?? null;
+    job.protected_collab_group_id ??= job.collab_group_id;
+    job.collab_peer_handle ??= prep.collab_peer_handle ?? prep.collab?.peerHandle ?? null;
     const shutdownReason = "Interrupted by server shutdown / reload.";
     if (this.shuttingDown) {
       this.cancelForShutdown(job, shutdownReason);
@@ -1366,26 +1444,34 @@ export class JobManager {
     const run = (async (): Promise<void> => {
       let release: ReleaseFn | null = null;
       try {
-        release = await this.semaphore.acquire(job.cancelSignal);
+        release = await this.semaphore.acquire(job.cancelSignal, job.job_id);
         if (this.shuttingDown) {
           this.cancelForShutdown(job, shutdownReason);
           return;
         }
         if (job.status !== "queued" || job.cancelled) return;
+        const initialAuthError = this.lifecycleHooks?.authorizeAttempt?.(prep);
+        if (initialAuthError) {
+          this.finishJob(job, { finalOutput: job.final_output, isError: true, error: initialAuthError, exitCode: null, noRetryOrFallback: true });
+          this.settleJob(job);
+          return;
+        }
         if (prep.prepareWorkspace) {
           const workspace = prep.prepareWorkspace();
           prep.worktree = workspace.worktree;
           prep.cwd = workspace.cwd;
           job.worktree = workspace.worktree;
-          if (job.cancelled || job.status === "cancelled" || this.shuttingDown) {
+          if (job.cancelled || job.isCancelled || this.shuttingDown) {
             if (workspace.worktree) {
               removeTempWorktree(workspace.worktree);
               job.worktree = null;
             }
             return;
           }
+          this.lifecycleHooks?.onWorkspacePrepared?.(job, prep);
         }
         job.status = "running";
+        this.lifecycleHooks?.onJobStarted?.(job);
         const effortNote = prep.reasoning_effort
           ? ` · effort ${prep.reasoning_effort}`
           : "";
@@ -1400,6 +1486,7 @@ export class JobManager {
         const runOptions = {
           sessionPool: this.sessionPool,
           preserveSessionOnAbort: () => job.interruptingPreserveSession,
+          authorizeAttempt: this.lifecycleHooks?.authorizeAttempt,
         };
         let attemptSeqStart = job.lastSeq;
         let outcome = await runPreparedJob(
@@ -1420,6 +1507,7 @@ export class JobManager {
         );
         for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
           if (
+            outcome.noRetryOrFallback === true ||
             outcome.isError !== true ||
             job.cancelled ||
             this.shuttingDown
@@ -1454,6 +1542,7 @@ export class JobManager {
               );
               nextPrep = null;
             }
+            if (!nextPrep && isNonRetryableWorkerError(outcome.error)) break;
             if (nextPrep) {
               if (job.worktree) {
                 nextPrep.worktree = job.worktree;
@@ -1461,6 +1550,11 @@ export class JobManager {
               }
               const fallbackFrom = `${job.harness_id} · ${job.model}`;
               await this.sessionPool.evict(job.harness_id, job.session_id);
+              const fbAuthError = this.lifecycleHooks?.authorizeAttempt?.(nextPrep);
+              if (fbAuthError) {
+                outcome = { finalOutput: job.final_output, isError: true, error: fbAuthError, exitCode: null, noRetryOrFallback: true };
+                break;
+              }
               job.fallback_used = true;
               job.fallback_from = fallbackFrom;
               bestFailedSameWorkerSession = null;
@@ -1481,6 +1575,7 @@ export class JobManager {
               if (nextPrep.role) job.role = nextPrep.role;
               job.originSandbox = nextPrep.originSandbox ?? nextPrep.sandbox;
               job.effectiveSandbox = nextPrep.sandbox;
+              this.lifecycleHooks?.onJobUpdated?.(job);
               activePrep = nextPrep;
               attemptSeqStart = job.lastSeq;
               outcome = await runPreparedJob(
@@ -1495,7 +1590,7 @@ export class JobManager {
                 attemptSeqStart,
                 bestFailedSameWorkerSession,
               );
-              if (job.status === "cancelled") return;
+              if (job.isCancelled) return;
               continue;
             }
           }
@@ -1507,6 +1602,11 @@ export class JobManager {
             break;
           }
           await this.sessionPool.evict(job.harness_id, job.session_id);
+          const retryAuthError = this.lifecycleHooks?.authorizeAttempt?.(activePrep);
+          if (retryAuthError) {
+            outcome = { finalOutput: job.final_output, isError: true, error: retryAuthError, exitCode: null, noRetryOrFallback: true };
+            break;
+          }
           job.session_id = null;
           job.addEvent(
             "status",
@@ -1527,9 +1627,9 @@ export class JobManager {
             attemptSeqStart,
             bestFailedSameWorkerSession,
           );
-          if (job.status === "cancelled") return;
+          if (job.isCancelled) return;
         }
-        if (job.status === "cancelled") return;
+        if (job.isCancelled) return;
         if (
           outcome.isError === true &&
           bestFailedSameWorkerSession !== null &&
@@ -1538,19 +1638,7 @@ export class JobManager {
           job.session_id !== bestFailedSameWorkerSession.sessionId
         ) {
           const preserved = bestFailedSameWorkerSession;
-          job.session_id = preserved.sessionId;
-          this.sessions.set(preserved.sessionId, {
-            backend: job.backend,
-            model: job.model,
-            harness_id: job.harness_id,
-            profile_id: job.profile_id,
-            reasoning_effort: job.reasoning_effort,
-            sandbox: job.originSandbox,
-            role: job.role,
-            ...job.sessionLocation(),
-            worktree: job.worktree,
-            agent_name: job.agent_name,
-          });
+          job.setSessionId(preserved.sessionId);
           job.addEvent(
             "status",
             "Session preserved",
@@ -1558,7 +1646,7 @@ export class JobManager {
           );
         }
         this.finishJob(job, outcome);
-        this.notifyJobTerminal(job);
+        this.settleJob(job);
       } catch (error) {
         if (job.status === "cancelled" || job.cancelled) return;
         const message = errorMessage(error);
@@ -1569,7 +1657,7 @@ export class JobManager {
           isError: true,
           exitCode: null,
         });
-        this.notifyJobTerminal(job);
+        this.settleJob(job);
       } finally {
         if (
           job.cancelled &&
@@ -1617,6 +1705,9 @@ export class JobManager {
     job.finished_at_ms = this.now();
     job.error = job.error ?? reason;
     job.addEvent("status", "Cancelled", reason);
+    this.lifecycleHooks?.onJobCancelled?.(job, {
+      preservingSession: true, replacing: job.replacingForSteer,
+    });
     this.emitJobStateChange(job);
     job.abort();
     if (!job.liveTurnHandle && job.child) {
@@ -1669,6 +1760,9 @@ export class JobManager {
     job.finished_at_ms = this.now();
     job.error = job.error ?? normalizedReason;
     job.addEvent("status", "Cancelled", normalizedReason);
+    this.lifecycleHooks?.onJobCancelled?.(job, {
+      preservingSession: false, replacing: job.replacingForSteer,
+    });
     this.emitJobStateChange(job);
     job.abort();
     if (child && !hadLiveHandle) {
@@ -1718,6 +1812,7 @@ export class JobManager {
     }
     for (const candidate of seen.values()) {
       const wt = candidate.worktree;
+      if (this.lifecycleHooks?.isWorktreePinned?.(wt)) continue;
       if (this.isWorktreeReferencedByAnyJob(wt)) continue;
       if (isWorktreeDirty(wt, candidate.workdir)) continue;
       removeTempWorktree(wt);
@@ -1726,7 +1821,7 @@ export class JobManager {
 
   deleteJobs(jobIds: readonly string[]): string[] {
     const removedIds: string[] = [];
-    const candidateSessionIds = new Set<string>();
+    const candidateSessionIds: { sessionId: string; scope: string }[] = [];
     const candidateWorktrees: Array<{
       worktree: string;
       workdir: string | null;
@@ -1740,19 +1835,14 @@ export class JobManager {
       if (!isTerminalStatus(job.status) || this.activeRuns.has(jobId)) continue;
       this.jobs.delete(jobId);
       removedIds.push(jobId);
-      if (job.session_id) candidateSessionIds.add(job.session_id);
+      if (job.session_id) candidateSessionIds.push({ sessionId: job.session_id, scope: sessionScope(job) });
       if (job.worktree) candidateWorktrees.push({ worktree: job.worktree, workdir: job.workdir });
     }
     this.cleanupUnreferencedCandidateWorktrees(candidateWorktrees);
-    for (const sessionId of candidateSessionIds) {
-      let stillReferenced = false;
-      for (const job of this.jobs.values()) {
-        if (job.session_id === sessionId) {
-          stillReferenced = true;
-          break;
-        }
-      }
-      if (!stillReferenced) this.sessions.delete(sessionId);
+    for (const { sessionId, scope } of candidateSessionIds) {
+      const stillReferenced = [...this.jobs.values()].some(job => job.session_id &&
+        sessionScope(job) === scope && normalizeSessionKey(job.session_id) === normalizeSessionKey(sessionId));
+      if (!stillReferenced) this.sessions.delete(sessionId, scope);
     }
     this.persistHistorySoon(removedIds);
     this.flushHistory();
@@ -1825,6 +1915,9 @@ export class JobManager {
     job.finished_at_ms = this.now();
     job.error = job.error ?? reason;
     job.addEvent("status", "Shutdown", reason);
+    this.lifecycleHooks?.onJobCancelled?.(job, {
+      preservingSession: false, replacing: job.replacingForSteer,
+    });
     this.emitJobStateChange(job);
     job.resolveDone();
     if (job.child) terminateChild(job.child);
@@ -1841,6 +1934,7 @@ export class JobManager {
       this.cancelForShutdown(job, reason);
     }
     void this.sessionPool.closeAll();
+    retryTempCleanup();
   }
 
   async shutdownAndWait(timeoutMs = 2500): Promise<void> {
@@ -1887,6 +1981,15 @@ export class JobManager {
       timer.unref?.();
       void Promise.all(tasks).then(finish, finish);
     });
+    retryTempCleanup();
+  }
+
+  private settleJob(job: Job): void {
+    this.lifecycleHooks?.onJobSettled?.(job, {
+      hasPendingFollowup: job.pendingFollowups.length > 0,
+      replacing: job.replacingForSteer,
+    });
+    this.notifyJobTerminal(job);
   }
 
   private notifyJobTerminal(job: Job): void {

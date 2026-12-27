@@ -9,6 +9,8 @@ const pluginSrc = path.join(repoRoot, 'plugin');
 const serverBundle = path.join(repoRoot, 'mcp-server', 'dist', 'server.mjs');
 const waitBundle = path.join(repoRoot, 'mcp-server', 'dist', 'wait.mjs');
 const hookBundle = path.join(repoRoot, 'mcp-server', 'dist', 'hook.mjs');
+const collabMcpBundle = path.join(repoRoot, 'mcp-server', 'dist', 'collab-mcp.mjs');
+const collabPiExtBundle = path.join(repoRoot, 'mcp-server', 'dist', 'collab-pi-ext.mjs');
 const uiBundle = path.join(repoRoot, 'web', 'dist', 'monitor.html');
 const cardBundle = path.join(repoRoot, 'web', 'dist', 'worker-card.html');
 const licenseSrc = path.join(repoRoot, 'LICENSE');
@@ -22,7 +24,7 @@ if (!fs.statSync(skills, { throwIfNoEntry: false })?.isDirectory()) {
   throw new Error(`Missing required plugin directory: ${skills}`);
 }
 
-for (const required of [serverBundle, waitBundle, hookBundle, uiBundle, cardBundle]) {
+for (const required of [serverBundle, waitBundle, hookBundle, collabMcpBundle, collabPiExtBundle, uiBundle, cardBundle]) {
   if (!fs.existsSync(required)) {
     throw new Error(`Missing build artifact: ${required}. Run "npm run build" first.`);
   }
@@ -37,6 +39,8 @@ fs.mkdirSync(path.join(pluginSrc, 'ui'), { recursive: true });
 fs.copyFileSync(serverBundle, path.join(pluginSrc, 'bin', 'server.mjs'));
 fs.copyFileSync(waitBundle, path.join(pluginSrc, 'bin', 'wait.mjs'));
 fs.copyFileSync(hookBundle, path.join(pluginSrc, 'bin', 'hook.mjs'));
+fs.copyFileSync(collabMcpBundle, path.join(pluginSrc, 'bin', 'collab-mcp.mjs'));
+fs.copyFileSync(collabPiExtBundle, path.join(pluginSrc, 'bin', 'collab-pi-ext.mjs'));
 fs.copyFileSync(uiBundle, path.join(pluginSrc, 'ui', 'monitor.html'));
 fs.copyFileSync(cardBundle, path.join(pluginSrc, 'ui', 'worker-card.html'));
 if (fs.existsSync(licenseSrc)) {
@@ -63,6 +67,8 @@ const filesToCopy = [
   ['bin/server.mjs', 'bin/server.mjs'],
   ['bin/wait.mjs', 'bin/wait.mjs'],
   ['bin/hook.mjs', 'bin/hook.mjs'],
+  ['bin/collab-mcp.mjs', 'bin/collab-mcp.mjs'],
+  ['bin/collab-pi-ext.mjs', 'bin/collab-pi-ext.mjs'],
   ['ui/monitor.html', 'ui/monitor.html'],
   ['ui/worker-card.html', 'ui/worker-card.html'],
 ];

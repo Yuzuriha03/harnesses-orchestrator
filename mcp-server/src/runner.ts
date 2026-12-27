@@ -5,7 +5,8 @@ import { StringDecoder } from "node:string_decoder";
 import type { ChildProcess } from "node:child_process";
 import type { Readable } from "node:stream";
 import type { Job } from "./jobs.ts";
-import type { PreparedRun, RunOutcome, TokenUsage } from "./types.ts";
+import type { CollabAttemptBinding, CollabAttemptTransport, PreparedRun, RunOutcome, TokenUsage } from "./types.ts";
+import { qualifyCollabHarness, resolveCollabNodeExecutable, resolveCollabScriptPath } from "./exec.ts";
 import { PiStreamParser } from "./backends/pi.ts";
 import { CodexStreamParser } from "./backends/codex.ts";
 import { ClaudeStreamParser } from "./backends/claude.ts";
@@ -20,6 +21,7 @@ import { DroidStreamParser } from "./backends/droid.ts";
 import { AmpStreamParser } from "./backends/amp.ts";
 import { GooseStreamParser } from "./backends/goose.ts";
 import {
+  acpSetupTimeoutMs,
   AcpSessionDriver,
   type AcpDriverResult,
 } from "./backends/acp.ts";
@@ -76,14 +78,29 @@ function registerTempDir(dir: string | null): void {
   }
 }
 
+const pendingTempDirs = new Set<string>();
+
+export function retryTempCleanup(): void {
+  for (const dir of pendingTempDirs) cleanupTempDir(dir);
+}
+
 function cleanupTempDir(dir: string | null): void {
   if (!dir) return;
-  activeTempDirs.delete(dir);
   try {
     fs.rmSync(dir, { recursive: true, force: true });
-  } catch {
-    // ignore cleanup failures
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      if (!pendingTempDirs.has(dir)) {
+        pendingTempDirs.add(dir);
+        setTimeout(() => {
+          if (pendingTempDirs.delete(dir)) cleanupTempDir(dir);
+        }, 500).unref();
+      }
+      return;
+    }
   }
+  pendingTempDirs.delete(dir);
+  activeTempDirs.delete(dir);
 }
 
 interface LineReader {
@@ -262,6 +279,7 @@ function runAcpJob(
   job: Job,
   prep: PreparedRun,
   spawnEnv: NodeJS.ProcessEnv,
+  binding?: CollabAttemptBinding | null,
 ): Promise<RunOutcome> {
   const label = labelFor(prep);
   if (job.status === "cancelled" || job.cancelled || job.cancelSignal.aborted) {
@@ -299,6 +317,7 @@ function runAcpJob(
     let observedExitCode: number | null | undefined;
 
     const cleanup = (): void => {
+      driver?.clearSetupTimer();
       if (graceTimer) {
         clearTimeout(graceTimer);
         graceTimer = null;
@@ -590,6 +609,9 @@ function runAcpJob(
     });
 
     driver = new AcpSessionDriver({
+      setupTimeoutMs: acpSetupTimeoutMs(spawnEnv.HARNESSES_ACP_SETUP_TIMEOUT_MS),
+      mcpServers: binding?.acpMcpServers,
+      allowedCollabTools: binding?.allowedCollabTools,
       sink: job,
       prompt: prep.prompt,
       cwd: prep.cwd,
@@ -716,6 +738,33 @@ function runAcpJob(
   });
 }
 
+function acquireCollabForAttempt(
+  job: Job, prep: PreparedRun, transport: CollabAttemptTransport, env: NodeJS.ProcessEnv,
+) {
+  if (!prep.collab) return null;
+  return prep.collab.acquireAttemptBinding(qualifyCollabHarness(prep.backend, undefined, { transport }), job.job_id, { transport, env, workdir: prep.cwd });
+}
+
+function checkCollabReadiness(outcome: RunOutcome, binding: CollabAttemptBinding | null): RunOutcome {
+  if (!outcome.isError && binding?.transport === "acp" && binding.isMcpAuthenticated?.() === false) {
+    return { ...outcome, isError: true, noRetryOrFallback: true, finalOutput: null, exitCode: 1,
+      error: "Collaboration MCP server did not authenticate during this ACP session; this ACP agent may have ignored session/new mcpServers." };
+  }
+  if (binding?.harness !== "pi" || binding.isReadyVerified?.() !== false) return outcome;
+  if (outcome.isError && outcome.error && !binding.wasReadyFailed?.()) return outcome;
+  return {
+    ...outcome, isError: true, noRetryOrFallback: !outcome.isError || outcome.noRetryOrFallback,
+    error: "Pi collaboration extension did not verify tools before exit.",
+  };
+}
+
+function attemptEnv(env: NodeJS.ProcessEnv, binding: CollabAttemptBinding) {
+  const base = { ...env };
+  if (binding.harness === "pi") base.HARNESS_COLLAB_BOOTSTRAP = binding.bootstrapPath;
+  else delete base.HARNESS_COLLAB_BOOTSTRAP;
+  return binding.envOverrides ? { ...base, ...binding.envOverrides } : base;
+}
+
 export async function runPreparedJob(
   job: Job,
   prep: PreparedRun,
@@ -723,6 +772,7 @@ export async function runPreparedJob(
   options?: {
     sessionPool?: LiveSessionPoolLike | null;
     preserveSessionOnAbort?: () => boolean;
+    authorizeAttempt?: (prep: PreparedRun) => string | null;
   },
 ): Promise<RunOutcome> {
   const spawnEnv = prep.envOverrides
@@ -732,20 +782,49 @@ export async function runPreparedJob(
   if (prep.bidirectional) {
     const spec = prep.bidirectional;
     job.transport = spec.protocol;
-    const biResult = await runBidirectionalTurn({
-      job,
-      prep,
-      spec,
-      env: spawnEnv,
-      sessionPool: options?.sessionPool,
-      preserveSessionOnAbort: options?.preserveSessionOnAbort,
-    });
+    const biBinding = prep.collab ? await acquireCollabForAttempt(job, prep, spec.protocol, spawnEnv) : null;
+    const priorSessionId = job.session_id;
+    let biResult;
+    try {
+      const postBindAuthError = options?.authorizeAttempt?.(prep);
+      if (postBindAuthError) {
+        job.addEvent("error", "Attempt blocked", postBindAuthError);
+        return {
+          finalOutput: job.final_output,
+          error: postBindAuthError,
+          isError: true,
+          exitCode: null,
+          noRetryOrFallback: true,
+          transport: spec.protocol,
+        };
+      }
+      biResult = await runBidirectionalTurn({
+        job,
+        prep,
+        spec,
+        env: biBinding ? attemptEnv(spawnEnv, biBinding) : spawnEnv,
+        collabBinding: biBinding,
+        sessionPool: options?.sessionPool,
+        preserveSessionOnAbort: options?.preserveSessionOnAbort,
+        authorizeAttempt: options?.authorizeAttempt,
+      });
+      if (biBinding && biResult.kind === "completed") {
+        biResult.outcome = checkCollabReadiness(biResult.outcome, biBinding);
+      }
+    } finally {
+      try {
+        if (spec.protocol === "codex-app-server") prep.collab?.registerLiveSteer?.(null);
+      } finally {
+        biBinding?.cleanup();
+      }
+    }
     if (biResult.kind === "completed") {
       return {
         ...biResult.outcome,
         transport: biResult.outcome.transport ?? spec.protocol,
       };
     }
+    if (spec.protocol === "acp") job.session_id = priorSessionId;
     // Pre-turn handshake failure: guard one-shot fallback, then fall through.
     try {
       spec.validateOneShotFallback?.();
@@ -762,13 +841,26 @@ export async function runPreparedJob(
         protocolFallbackUsed: true,
       };
     }
+    const fbAuthError = options?.authorizeAttempt?.(prep);
+    if (fbAuthError) {
+      job.addEvent("error", "Protocol fallback blocked", fbAuthError);
+      return {
+        finalOutput: job.final_output,
+        error: fbAuthError,
+        isError: true,
+        exitCode: null,
+        noRetryOrFallback: true,
+        transport: "one-shot",
+        protocolFallbackUsed: true,
+      };
+    }
     job.addEvent(
       "status",
       "Protocol fallback",
       `Native ${spec.protocol} handshake unavailable (${biResult.reason}); falling back to one-shot CLI mode.`,
     );
     job.transport = "one-shot";
-    const outcome = await runOneShotPreparedJob(job, prep, env);
+    const outcome = await runOneShotPreparedJob(job, prep, spawnEnv, options?.authorizeAttempt);
     return {
       ...outcome,
       transport: "one-shot",
@@ -777,22 +869,52 @@ export async function runPreparedJob(
   }
 
   job.transport = prep.backend === "acp" ? "acp" : "one-shot";
-  return runOneShotPreparedJob(job, prep, env);
+  return runOneShotPreparedJob(job, prep, spawnEnv, options?.authorizeAttempt);
 }
 
 function runOneShotPreparedJob(
   job: Job,
   prep: PreparedRun,
   env: NodeJS.ProcessEnv = process.env,
+  authorizeAttempt?: (prep: PreparedRun) => string | null,
+): Promise<RunOutcome> {
+  if (!prep.collab) return spawnOneShot(job, prep, env);
+  return (async () => {
+    const transport = prep.backend === "acp" ? "acp" : "one-shot";
+    const oneShotBinding = await acquireCollabForAttempt(job, prep, transport, env);
+    try {
+      const postBindAuthError = authorizeAttempt?.(prep);
+      if (postBindAuthError) {
+        job.addEvent("error", "Attempt blocked", postBindAuthError);
+        return {
+          finalOutput: job.final_output,
+          error: postBindAuthError,
+          isError: true,
+          exitCode: null,
+          noRetryOrFallback: true,
+          transport,
+        };
+      }
+      const outcome = await spawnOneShot(job, prep, env, oneShotBinding);
+      return checkCollabReadiness(outcome, oneShotBinding);
+    } finally {
+      oneShotBinding?.cleanup();
+    }
+  })();
+}
+
+function spawnOneShot(
+  job: Job,
+  prep: PreparedRun,
+  env: NodeJS.ProcessEnv,
+  binding?: CollabAttemptBinding | null,
 ): Promise<RunOutcome> {
   let outDir: string | null = null;
   let outFile: string | null = null;
-  const spawnEnv = prep.envOverrides
-    ? { ...env, ...prep.envOverrides }
-    : env;
+  const spawnEnv = binding ? attemptEnv(env, binding) : env;
 
   if (prep.backend === "acp") {
-    return runAcpJob(job, prep, spawnEnv);
+    return runAcpJob(job, prep, spawnEnv, binding);
   }
 
   if (prep.backend === "codex") {
@@ -814,6 +936,10 @@ function runOneShotPreparedJob(
       registerTempDir(outDir);
       outFile = path.join(outDir, "cordis.patch.yml");
       const overlay = buildDshOverlayYaml({
+        collabMcp: binding ? {
+          command: resolveCollabNodeExecutable(spawnEnv),
+          args: [resolveCollabScriptPath("mcp"), binding.bootstrapPath],
+        } : undefined,
         model: prep.model,
         effort: prep.reasoning_effort,
         env: spawnEnv,
@@ -844,7 +970,7 @@ function runOneShotPreparedJob(
 
   let command: string[];
   try {
-    command = prep.createCommand(outFile);
+    command = binding ? prep.createCommand(outFile, binding) : prep.createCommand(outFile);
   } catch (error) {
     cleanupTempDir(outDir);
     return Promise.resolve({

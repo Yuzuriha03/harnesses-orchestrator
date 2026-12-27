@@ -9,6 +9,8 @@ const pluginSrc = path.join(repoRoot, 'plugin');
 const serverBundle = path.join(repoRoot, 'mcp-server', 'dist', 'server.mjs');
 const waitBundle = path.join(repoRoot, 'mcp-server', 'dist', 'wait.mjs');
 const hookBundle = path.join(repoRoot, 'mcp-server', 'dist', 'hook.mjs');
+const collabMcpBundle = path.join(repoRoot, 'mcp-server', 'dist', 'collab-mcp.mjs');
+const collabPiExtBundle = path.join(repoRoot, 'mcp-server', 'dist', 'collab-pi-ext.mjs');
 const uiBundle = path.join(repoRoot, 'web', 'dist', 'monitor.html');
 const cardBundle = path.join(repoRoot, 'web', 'dist', 'worker-card.html');
 
@@ -26,7 +28,7 @@ if (!fs.statSync(skills, { throwIfNoEntry: false })?.isDirectory()) {
   throw new Error(`Missing required plugin directory: ${skills}`);
 }
 
-for (const required of [serverBundle, waitBundle, hookBundle, uiBundle, cardBundle]) {
+for (const required of [serverBundle, waitBundle, hookBundle, collabMcpBundle, collabPiExtBundle, uiBundle, cardBundle]) {
   if (!fs.existsSync(required)) {
     throw new Error(`Missing build artifact: ${required}. Run "npm run build" first.`);
   }
@@ -65,6 +67,8 @@ fs.copyFileSync(
 fs.copyFileSync(serverBundle, path.join(targetRoot, 'bin', 'server.mjs'));
 fs.copyFileSync(waitBundle, path.join(targetRoot, 'bin', 'wait.mjs'));
 fs.copyFileSync(hookBundle, path.join(targetRoot, 'bin', 'hook.mjs'));
+fs.copyFileSync(collabMcpBundle, path.join(targetRoot, 'bin', 'collab-mcp.mjs'));
+fs.copyFileSync(collabPiExtBundle, path.join(targetRoot, 'bin', 'collab-pi-ext.mjs'));
 fs.copyFileSync(uiBundle, path.join(targetRoot, 'ui', 'monitor.html'));
 fs.copyFileSync(cardBundle, path.join(targetRoot, 'ui', 'worker-card.html'));
 

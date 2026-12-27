@@ -4,8 +4,9 @@ interface PropertySchema {
   type?: string;
   enum?: readonly unknown[];
   minimum?: number;
+  maximum?: number;
   maxItems?: number;
-  items?: { type?: string };
+  items?: { type?: string; enum?: readonly unknown[] };
 }
 
 function asPropertySchema(value: unknown): PropertySchema {
@@ -73,6 +74,10 @@ export function validateToolArguments(
       if (minimum !== undefined && value < minimum) {
         throw new Error(`'${key}' must be >= ${minimum}.`);
       }
+      const maximum = typeof prop.maximum === "number" ? prop.maximum : undefined;
+      if (maximum !== undefined && key === "max_wake_rounds" && value > maximum) {
+        throw new Error(`'${key}' must be <= ${maximum}.`);
+      }
     } else if (prop.type === "object") {
       if (!value || typeof value !== "object" || Array.isArray(value)) {
         throw new Error(`'${key}' must be an object.`);
@@ -103,6 +108,11 @@ export function validateToolArguments(
           ) {
             throw new Error(`'${key}' must be an array of non-empty strings.`);
           }
+          if (Array.isArray(prop.items.enum) && !prop.items.enum.includes(item)) {
+            throw new Error(
+              `Invalid ${key} item '${item}'. Expected one of: ${prop.items.enum.join(", ")}.`,
+            );
+          }
         }
       }
     }
@@ -114,5 +124,12 @@ export function validateToolArguments(
     }
   }
 
+  if ((name === "CollabBus" && record.action === "post") || name === "app_collab_post") {
+    for (const key of ["to", "body"]) {
+      if (typeof record[key] !== "string" || !record[key].trim()) {
+        throw new Error(`'${key}' is required for post.`);
+      }
+    }
+  }
   return record;
 }

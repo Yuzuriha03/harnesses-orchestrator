@@ -1,7 +1,10 @@
 import { SERVER_INFO } from "../config.ts";
-import type { PreparedRun, SandboxMode, TokenUsage } from "../types.ts";
+import type { PreparedRun, AcpMcpServerStdio, SandboxMode, TokenUsage } from "../types.ts";
 import type { BidirectionalJobTarget } from "./contracts.ts";
-import { chooseAcpPermissionOption } from "../backends/acp.ts";
+import {
+  acpSetupTimeoutMs, isMismatchedAcpSession, AcpToolCallMetadata, chooseAcpPermissionOption,
+  rejectAcpPermissionRequest, type AcpPermissionDecision,
+} from "../backends/acp.ts";
 import { contentToText, extractErrorDetail, formatToolArgs } from "../util.ts";
 import { mergeUsage, normalizeUsage } from "../usage.ts";
 import {
@@ -106,6 +109,9 @@ interface ActiveTurn {
 }
 
 export interface AcpPersistentSessionOptions {
+  setupTimeoutMs?: number;
+  mcpServers?: AcpMcpServerStdio[];
+  allowedCollabTools?: ReadonlySet<string>;
   command: string[];
   cwd: string;
   env: NodeJS.ProcessEnv;
@@ -129,7 +135,17 @@ export class AcpPersistentSession implements LiveBidirectionalSession {
   private readonly pending = new Map<string, PendingRequest>();
   private activeTurn: ActiveTurn | null = null;
 
+  private readonly mcpServers: AcpMcpServerStdio[];
+  private readonly allowedCollabTools?: ReadonlySet<string>;
+  private readonly toolCallMetadata?: AcpToolCallMetadata;
+
+  private readonly setupTimeoutMs: number;
+
   constructor(options: AcpPersistentSessionOptions) {
+    this.setupTimeoutMs = acpSetupTimeoutMs(options.setupTimeoutMs ?? options.env.HARNESSES_ACP_SETUP_TIMEOUT_MS);
+    this.mcpServers = options.mcpServers ?? [];
+    this.allowedCollabTools = options.allowedCollabTools;
+    if (this.allowedCollabTools) this.toolCallMetadata = new AcpToolCallMetadata();
     this.cwd = options.cwd;
     this.stdio = new StdioChild(options.command, {
       cwd: options.cwd,
@@ -153,6 +169,7 @@ export class AcpPersistentSession implements LiveBidirectionalSession {
   }
 
   canReuseFor(prep: PreparedRun): boolean {
+    if (this.mcpServers.length > 0 || prep.collab) return false;
     if (!this.isAlive()) return false;
     if (!this.setupDone || !this.sessionIdValue) return false;
     if (prep.cwd !== this.cwd) return false;
@@ -270,9 +287,15 @@ export class AcpPersistentSession implements LiveBidirectionalSession {
         ? (turn!.prep.sandbox ?? this.sandbox ?? "read-only")
         : "read-only";
       const cwd = turnActive ? (turn!.prep.cwd ?? this.cwd) : this.cwd;
-      const decision = turnActive
-        ? chooseAcpPermissionOption(params, sandbox, cwd)
-        : { outcome: "cancelled" };
+      let decision: AcpPermissionDecision = { outcome: "cancelled" };
+      if (isMismatchedAcpSession(params.sessionId, this.sessionIdValue)) {
+        decision = rejectAcpPermissionRequest(params);
+      } else if (turnActive) {
+        decision = chooseAcpPermissionOption(
+          this.toolCallMetadata?.resolveForCollab(params, this.allowedCollabTools, this.sessionIdValue) ?? params,
+          sandbox, cwd, this.allowedCollabTools,
+        );
+      }
       this.stdio.writeJson({
         jsonrpc: "2.0",
         id: msg.id,
@@ -351,6 +374,7 @@ export class AcpPersistentSession implements LiveBidirectionalSession {
     const update = isPlainObject(params.update) ? params.update : params;
     const kindRaw = update.sessionUpdate ?? update.type ?? "";
     const kind = typeof kindRaw === "string" ? kindRaw : "";
+    if (!isMismatchedAcpSession(params.sessionId, this.sessionIdValue)) this.toolCallMetadata?.remember(update, this.sessionIdValue);
 
     if (isPlainObject(update.usage)) {
       this.ingestTurnUsage(turn, update.usage);
@@ -497,6 +521,7 @@ export class AcpPersistentSession implements LiveBidirectionalSession {
   private finishTurn(turn: ActiveTurn, result: LiveTurnResult): void {
     if (turn.settled) return;
     turn.settled = true;
+    this.toolCallMetadata?.clear();
     if (this.activeTurn === turn) this.activeTurn = null;
     turn.resolve(result);
     for (const waiter of [...turn.settleWaiters]) {
@@ -623,10 +648,7 @@ export class AcpPersistentSession implements LiveBidirectionalSession {
     job: BidirectionalJobTarget,
     prep: PreparedRun,
   ): Promise<void> {
-    if (this.setupDone && this.sessionIdValue) {
-      job.setSessionId(this.sessionIdValue);
-      return;
-    }
+    if (this.setupDone && this.sessionIdValue) return;
     if (!this.isAlive()) throw new Error(this.deadMessage());
     const initResult = await this.request("initialize", {
       protocolVersion: 1,
@@ -654,7 +676,7 @@ export class AcpPersistentSession implements LiveBidirectionalSession {
         sessionResult = await this.request("session/load", {
           sessionId: prep.resumeSessionId,
           cwd: prep.cwd,
-          mcpServers: [],
+          mcpServers: this.mcpServers,
         });
       } finally {
         this.replayingHistory = false;
@@ -662,7 +684,7 @@ export class AcpPersistentSession implements LiveBidirectionalSession {
     } else {
       sessionResult = await this.request("session/new", {
         cwd: prep.cwd,
-        mcpServers: [],
+        mcpServers: this.mcpServers,
       });
     }
     const sessionRec = isPlainObject(sessionResult) ? sessionResult : {};
@@ -675,11 +697,8 @@ export class AcpPersistentSession implements LiveBidirectionalSession {
     }
     this.sessionIdValue = candidate;
     this.cwd = prep.cwd;
-    job.setSessionId(candidate);
-    job.updateActivity(`Session ${candidate}`);
-    this.setupDone = true;
-
     await this.applyModel(prep.model, job, true);
+    this.setupDone = true;
   }
 
   async runTurn(
@@ -705,11 +724,15 @@ export class AcpPersistentSession implements LiveBidirectionalSession {
     this.sandbox = prep.sandbox;
     this.cwd = prep.cwd;
 
+    this.toolCallMetadata?.clear();
+    const timer = setTimeout(() => {
+      for (const request of this.pending.values()) request.reject(new Error("ACP setup timed out."));
+      void this.close(250);
+    }, this.setupTimeoutMs);
+    timer.unref();
     try {
       await this.ensureSession(job, prep);
-      if (this.setupDone) {
-        await this.applyModel(prep.model, job, false);
-      }
+      await this.applyModel(prep.model, job, false);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       if (job.cancelled || job.cancelSignal?.aborted) {
@@ -726,6 +749,8 @@ export class AcpPersistentSession implements LiveBidirectionalSession {
         preTurnFailure: true,
         handshakeFailed: true,
       });
+    } finally {
+      clearTimeout(timer);
     }
 
     if (!this.sessionIdValue) {
@@ -777,6 +802,8 @@ export class AcpPersistentSession implements LiveBidirectionalSession {
     turn.promptSent = true;
 
     try {
+      job.setSessionId(this.sessionIdValue);
+      job.updateActivity(`Session ${this.sessionIdValue}`);
       const result = await this.requestWithId(promptId, "session/prompt", {
         sessionId: this.sessionIdValue,
         prompt: [{ type: "text", text: prep.prompt }],
@@ -845,6 +872,7 @@ export class AcpPersistentSession implements LiveBidirectionalSession {
   async close(timeoutMs = 2500): Promise<void> {
     if (!this.closed) {
       this.closed = true;
+      this.toolCallMetadata?.clear();
       const detail = "ACP session closed.";
       for (const [id, entry] of [...this.pending.entries()]) {
         this.pending.delete(id);
