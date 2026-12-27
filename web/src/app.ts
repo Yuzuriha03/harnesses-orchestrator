@@ -424,7 +424,7 @@ const ACTIVE_POLL_MS = 850;
 const IDLE_POLL_MS = 3000;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
-const app = new App({ name: 'Workers Monitor', version: '1.0.2' }, {});
+const app = new App({ name: 'Workers Monitor', version: '1.1.0' }, {});
 
 let activeTab: MainTab = 'workers';
 let railViewMode: RailViewMode = 'tree';

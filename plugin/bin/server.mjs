@@ -17,7 +17,7 @@ var SUPPORTED_PROTOCOL_VERSIONS = [
 var PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
 var SERVER_INFO = {
   name: "harnesses-orchestrator",
-  version: "1.0.2"
+  version: "1.1.0"
 };
 var MONITOR_URI = "ui://harnesses-orchestrator/monitor.html";
 var MONITOR_MIME = "text/html;profile=mcp-app";
