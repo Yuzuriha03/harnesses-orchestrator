@@ -32,6 +32,7 @@ interface HookInput {
   cwd?: string;
   workspacePaths?: string[];
   artifactDirectoryPath?: string;
+  transcriptPath?: string;
   toolCall?: { name: string; args: Fields };
   terminationReason?: string;
   fullyIdle?: boolean;
@@ -50,6 +51,226 @@ function readObject(file: string): Fields {
     // Missing, stale or partially written signals are harmless.
   }
   return {};
+}
+
+interface SwarmContext {
+  role: "coordinator" | "worker";
+  swarmId: string;
+  title: string;
+  memberName: string;
+  activeWorkers: number;
+}
+
+function isRecord(value: unknown): value is Fields {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function samePath(a: string, b: string) {
+  return normalizeContainmentPath(a) === normalizeContainmentPath(b);
+}
+
+function checkedDirectory(root: string, dir: string) {
+  if (!fs.lstatSync(dir).isDirectory()) return false;
+  const real = fs.realpathSync(dir);
+  return samePath(real, dir) && isStrictlyInsidePath(root, real);
+}
+
+// Only transcripts can be read partially. All other inputs must fit in full.
+function readSwarmFile(root: string, file: string, limit: number, options: { prefix?: boolean; budget?: { remaining: number } } = {}) {
+  const before = fs.lstatSync(file, { bigint: true });
+  if (!before.isFile()) throw new Error("Expected a regular swarm file");
+  const real = fs.realpathSync(file);
+  if (!samePath(real, file) || !isStrictlyInsidePath(root, real)) throw new Error("Redirected swarm file");
+  const fd = fs.openSync(real, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true });
+    const current = fs.lstatSync(file, { bigint: true });
+    if (!opened.isFile() || !current.isFile() || !samePath(fs.realpathSync(file), real) ||
+        [before, current].some(stat => stat.dev !== opened.dev || stat.ino !== opened.ino)) {
+      throw new Error("Swarm file changed while opening");
+    }
+    if (!options.prefix && opened.size > limit) throw new Error("Oversized swarm file");
+    if (options.budget) {
+      if (opened.size > options.budget.remaining) throw new Error("Swarm read budget exceeded");
+      options.budget.remaining -= Number(opened.size);
+    }
+    const buffer = Buffer.alloc(Number(opened.size > limit ? limit : opened.size));
+    let bytes = 0;
+    while (bytes < buffer.length) {
+      const count = fs.readSync(fd, buffer, bytes, buffer.length - bytes, null);
+      if (!count) throw new Error("Short swarm read");
+      bytes += count;
+    }
+    if (!options.prefix && fs.fstatSync(fd, { bigint: true }).size !== opened.size) throw new Error("Swarm file changed");
+    return { buffer, oversized: opened.size > bytes };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+interface Assignment {
+  swarmId: string;
+  sender: string;
+  assignedName: string;
+}
+
+const assignmentHeader = /^You have just started\. Your assignment \(recorded on the board as #\d+ for @([^)]+)\):/;
+const systemPreamble = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n";
+
+// Scan string boundaries only. JSON.parse validates nesting, keys and escapes and
+// decodes the content. Only a string in the outer object may be cut short.
+function parseOversizedStep(prefix: string): Fields {
+  let inString = false;
+  for (let i = 0; i < prefix.length; i++) {
+    if (prefix[i] === '"') {
+      inString = !inString;
+    } else if (inString && prefix[i] === "\\") {
+      const escape = prefix.slice(i, i + 6);
+      if (escape === "\\" || /^\\u[\da-fA-F]{0,3}$/.test(escape)) {
+        prefix = prefix.slice(0, i);
+        break;
+      }
+      i++;
+    }
+  }
+  return JSON.parse(inString ? prefix + '"}' : prefix);
+}
+
+function transcriptAssignment(input: HookInput, artifactDir: string): Assignment | null {
+  try {
+    const file = clean(input.transcriptPath) || path.join(artifactDir, ".system_generated", "logs", "transcript.jsonl");
+    const { buffer, oversized } = readSwarmFile(artifactDir, file, 4096, { prefix: true });
+    const newline = buffer.indexOf(10);
+    const partial = oversized && newline < 0;
+    const line = new TextDecoder("utf-8", { fatal: true }).decode(
+      newline < 0 ? buffer : buffer.subarray(0, newline), { stream: partial },
+    );
+    const step = partial ? parseOversizedStep(line) : JSON.parse(line);
+    if (step.step_index !== 0 || step.source !== "SYSTEM" || step.type !== "SYSTEM_MESSAGE" ||
+        typeof step.content !== "string") return null;
+    const content = step.content.startsWith(systemPreamble) ? step.content.slice(systemPreamble.length) : step.content;
+    const message = /^\[Message\] timestamp=\S+ sender=(\S+) priority=\S+ content=/.exec(content);
+    if (!message) return null;
+    const sender = message[1]!;
+    const assignedName = assignmentHeader.exec(content.slice(message[0].length))?.[1];
+    return assignedName && isValidConversationId(sender) && sender !== clean(input.conversationId)
+      ? { swarmId: sender, sender, assignedName } : null;
+  } catch {
+    return null;
+  }
+}
+
+function messageAssignment(msg: Fields, id: string): Assignment | null {
+  const meta = msg.sourceMetadata;
+  if (clean(msg.recipient) !== id || !isRecord(meta) || !isRecord(meta.tool) ||
+      !isRecord(meta.tool.toolCall) || clean(meta.tool.toolCall.name) !== "swarm") return null;
+  const assignedName = assignmentHeader.exec(clean(msg.content))?.[1];
+  const sender = clean(msg.sender);
+  const root = clean(meta.rootConversationId);
+  const swarmId = isValidConversationId(root) ? root : sender;
+  if (!assignedName || !isValidConversationId(sender) || sender === id || swarmId === id) return null;
+  return { swarmId, sender, assignedName };
+}
+
+function findMessageAssignment(artifactDir: string, id: string): Assignment | null {
+  const messages = path.join(artifactDir, ".system_generated", "messages");
+  const budget = { remaining: 256 * 1024 };
+  let candidates = 0;
+  let found: Assignment | null = null;
+  for (const dir of [path.join(messages, "undelivered"), messages]) {
+    if (!fs.existsSync(dir) || !checkedDirectory(artifactDir, dir)) continue;
+    const entries = fs.opendirSync(dir, { bufferSize: 1 });
+    try {
+      for (let i = 0; i < 32 && candidates < 8 && budget.remaining > 0; i++) {
+        const entry = entries.readSync();
+        if (!entry) break;
+        if (!entry.isFile() || entry.name === "read.json" || !entry.name.endsWith(".json")) continue;
+        candidates++;
+        try {
+          const { buffer } = readSwarmFile(artifactDir, path.join(dir, entry.name), 64 * 1024, { budget });
+          const msg = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer));
+          const assignment = isRecord(msg) && messageAssignment(msg, id);
+          if (!assignment) continue;
+          if (found && (found.swarmId !== assignment.swarmId || found.assignedName !== assignment.assignedName ||
+              found.sender !== assignment.sender)) return null;
+          found = assignment;
+        } catch {
+          // Ignore stale, malformed or oversized messages within the candidate budget.
+        }
+      }
+    } finally {
+      entries.closeSync();
+    }
+  }
+  return found;
+}
+
+function isSwarmObserver(name: string) {
+  return /^(?:monitor|narrator)(?:-\d+)?$/.test(name);
+}
+
+function isActiveWorkAgent(name: string, member: unknown) {
+  return isRecord(member) && clean(member.role) === "worker" && member.killed === false && !isSwarmObserver(name);
+}
+
+function swarmText(value: string, env: NodeJS.ProcessEnv, config: UserConfig) {
+  // Redact before clipping so a secret crossing the length limit cannot leak a prefix.
+  return redact(value, env, config).replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, 80);
+}
+
+function detectSwarmContext(input: HookInput): SwarmContext | null {
+  const id = clean(input.conversationId);
+  const dir = clean(input.artifactDirectoryPath);
+  if (!isValidConversationId(id) || !dir) return null;
+  try {
+    const artifactDir = fs.realpathSync(dir);
+    const brainRoot = path.dirname(artifactDir);
+    if (!fs.statSync(artifactDir).isDirectory() || !samePath(artifactDir, path.join(brainRoot, id))) return null;
+    const roster = path.join(".system_generated", "swarm", "members.json");
+    const coordinator = fs.existsSync(path.join(artifactDir, roster));
+    let assignment: Assignment | null = null;
+    if (!coordinator) {
+      assignment = transcriptAssignment(input, artifactDir);
+      // A helper's transcript identifies its parent worker. Only swarm messages
+      // can link that sender to the root coordinator.
+      if (!assignment || !fs.existsSync(path.join(brainRoot, assignment.sender, roster))) {
+        const message = findMessageAssignment(artifactDir, id);
+        if (!message || (assignment && (assignment.sender !== message.sender ||
+            assignment.assignedName !== message.assignedName))) return null;
+        assignment = message;
+      }
+    }
+    const swarmId = assignment?.swarmId ?? id;
+    const coordDir = assignment ? path.join(brainRoot, swarmId) : artifactDir;
+    if (!checkedDirectory(brainRoot, coordDir)) return null;
+    const { buffer } = readSwarmFile(coordDir, path.join(coordDir, roster), 256 * 1024);
+    const { title, members } = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer));
+    if (!isRecord(members)) return null;
+    const entries = Object.entries(members);
+    const coordinators = entries.filter(([, m]) => isRecord(m) && clean(m.role) === "coordinator");
+    const leader = coordinators[0]?.[1];
+    if (coordinators.length !== 1 || !isRecord(leader) || leader.killed !== false ||
+        clean(leader.conversation_id) !== swarmId) return null;
+    const byId = (target: string) => entries.filter(([, m]) => isRecord(m) && clean(m.conversation_id) === target);
+    if (assignment && byId(swarmId).length !== 1) return null;
+    const matches = byId(id);
+    if (matches.length !== 1) return null;
+    const [name, member] = matches[0]!;
+    if (assignment) {
+      if (name !== assignment.assignedName || !isActiveWorkAgent(name, member)) return null;
+      if (assignment.sender !== swarmId) {
+        const senders = byId(assignment.sender);
+        if (senders.length !== 1 || !isActiveWorkAgent(...senders[0]!)) return null;
+      }
+    }
+    const activeWorkers = entries.filter(([key, m]) => isActiveWorkAgent(key, m)).length;
+    return {
+      role: assignment ? "worker" : "coordinator", swarmId, activeWorkers,
+      title: clean(title), memberName: name,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function hookConfig(env: NodeJS.ProcessEnv) {
@@ -91,6 +312,15 @@ export function handleSessionStart(input: HookInput, env = process.env) {
   };
   const light = /orchestrator|hydrogen|helium/i.test(input.modelName ?? "");
   const root = clean(env.PLUGIN_ROOT) || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const swarm = detectSwarmContext(input);
+  const title = swarm ? swarmText(swarm.title, env, config) : "";
+  let briefing = "";
+  if (swarm?.role === "worker") {
+    const memberName = swarmText(swarm.memberName, env, config);
+    briefing = `Swarm worker (@${memberName}${title ? ` in "${title}"` : ""}): direct workspace edits are allowed for your assigned slice; use harnesses-orchestrator_run only when your brief requests an external CLI or cross-model audit.`;
+  } else if (swarm && swarm.activeWorkers > 0) {
+    briefing = `Active swarm (${title ? `"${title}", ` : ""}${swarm.activeWorkers} active worker(s)): coordinate via swarm tools; external CLIs remain available for cross-model execution or Advisor review.`;
+  }
   return inject([
     `harnesses-orchestrator_run (${light ? "AGY Orchestrator / light executor" : "AGY"}): enabled=${enabled.join(", ") || "none"}`,
     `defaultExecutionProfile=${describeProfile("execution")} defaultAdvisorProfile=${describeProfile("advisor")} defaultSandbox=${sandbox}`,
@@ -99,6 +329,7 @@ export function handleSessionStart(input: HookInput, env = process.env) {
     `Exemptions: skipFrontend=${policy.skipFrontend} skipPureText=${policy.skipPureText} skipTrivial=${policy.skipTrivial}`,
     `wait_script=${path.join(root, "bin", "wait.mjs")} live_dir=${path.join(dataDir(env), "live")}`,
     clean(policy.customNotes),
+    briefing,
   ].filter(Boolean).join("\n"), env, config);
 }
 
@@ -133,9 +364,6 @@ function grantArtifactPlans(input: HookInput, original: Fields, tool: PlanGrantT
   const conversationId = clean(input.conversationId);
   const artifactDir = clean(input.artifactDirectoryPath);
   if (!isValidConversationId(conversationId) || !artifactDir) return;
-  const supplied = original.conversation_id;
-  if (supplied != null && typeof supplied !== "string") return;
-  if (clean(supplied) && clean(supplied) !== conversationId) return;
   let root: string;
   try {
     root = fs.realpathSync(artifactDir);
@@ -184,7 +412,9 @@ export function handlePreToolUse(input: HookInput, env = process.env) {
   if (dispatchTools.has(tool)) {
     const original = lazy ? args.Arguments ?? {} : args;
     if (typeof original !== "object" || Array.isArray(original)) return {};
-    if (tool === "StartTask" || tool === "RunTask" || tool === "StartBatch") {
+    const { conversation_title: title, conversation_id: owner } = original as Fields;
+    const owned = owner === undefined || (typeof owner === "string" && (!owner.trim() || owner.trim() === clean(input.conversationId)));
+    if (owned && (tool === "StartTask" || tool === "RunTask" || tool === "StartBatch")) {
       grantArtifactPlans(input, original as Fields, tool, cwd, env);
     }
     const patches: Fields = {};
@@ -193,6 +423,15 @@ export function handlePreToolUse(input: HookInput, env = process.env) {
       const current = (original as Fields)[key];
       if (value && (current == null || (typeof current === "string" && !current.trim()))) {
         patches[key] = value;
+      }
+    }
+    if (tool !== "ResumeTask" && owned && (title == null || (typeof title === "string" && !title.trim()))) {
+      const swarm = detectSwarmContext(input);
+      if (swarm?.role === "worker") {
+        const config = hookConfig(env);
+        const label = swarmText(swarm.title, env, config) || "Swarm";
+        const memberName = swarmText(swarm.memberName, env, config);
+        patches.conversation_title = redact(`${label} · @${memberName}`, env, config).slice(0, 120);
       }
     }
     if (!Object.keys(patches).length) return {};
@@ -210,6 +449,7 @@ export function handlePreToolUse(input: HookInput, env = process.env) {
   const config = hookConfig(env);
   const { policy } = config;
   if (policy.agyOrchestratorMode !== "external-executor" || !Object.values(config.harnesses).some((h) => h.enabled)) return {};
+  if (detectSwarmContext(input)?.role === "worker") return {};
   const file = path.basename(absolute);
   if (policy.skipPureText && (/\.(md|markdown|mdx|txt|rst|adoc)$/i.test(file) ||
       /^(README|LICENSE|CHANGELOG)$/i.test(file))) return {};

@@ -286,6 +286,412 @@ test("external executor guard honors exemptions and fails open without enabled w
   assert.deepEqual(check("write_file", edit), {});
 });
 
+function swarmFixture(t: TestContext) {
+  const { dir, env, config, save, workdir } = fixture(t);
+  config.policy.agyOrchestratorMode = "external-executor";
+  const secret = "private_swarm_value";
+  config.harnesses.codex!.env = { API_KEY: secret };
+  save();
+  const conversation = (conversationId: string) => ({
+    conversationId, artifactDirectoryPath: path.join(env.AGY_BRAIN_DIR, conversationId),
+  });
+  const coordinator = conversation("coord-id");
+  const worker = conversation("worker-id");
+  const roster = path.join(coordinator.artifactDirectoryPath, ".system_generated", "swarm", "members.json");
+  const transcript = path.join(worker.artifactDirectoryPath, ".system_generated", "logs", "transcript.jsonl");
+  for (const file of [roster, transcript]) fs.mkdirSync(path.dirname(file), { recursive: true });
+  const members = {
+    coordinator: { conversation_id: coordinator.conversationId, role: "coordinator", killed: false },
+    "ui-engineer": { conversation_id: worker.conversationId, role: "worker", killed: false },
+    monitor: { conversation_id: "monitor-id", role: "worker", killed: false },
+    "narrator-2": { conversation_id: "narrator-id", role: "worker", killed: false },
+  };
+  const saveRoster = (title = "UI gate") => fs.writeFileSync(roster, JSON.stringify({ title, members }));
+  saveRoster();
+  const assignment = "You have just started. Your assignment (recorded on the board as #1 for @ui-engineer):";
+  const raw = "[Message] timestamp=2026-12-27T02:47:51Z sender=coord-id priority=MESSAGE_PRIORITY_HIGH content=" + assignment;
+  const wrapped = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n" + raw;
+  const step = {
+    step_index: 0, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", created_at: "2026-12-27T02:47:51Z",
+    content: wrapped + "\n\n" + "x".repeat(8192), truncated_fields: ["content"],
+  };
+  const messages = path.join(worker.artifactDirectoryPath, ".system_generated", "messages");
+  const message = {
+    recipient: worker.conversationId, sender: coordinator.conversationId, content: assignment,
+    sourceMetadata: { rootConversationId: coordinator.conversationId, tool: { toolCall: { name: "swarm" } } },
+  };
+  const putMessage = (file: string, data: unknown = message) => {
+    const target = path.join(messages, file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, JSON.stringify(data));
+  };
+  fs.writeFileSync(transcript, JSON.stringify(step) + "\n");
+  const edit = (input: Parameters<typeof handlePreToolUse>[0]) => handlePreToolUse({
+    ...input, cwd: workdir, workspacePaths: [workdir],
+    toolCall: { name: "edit_file", args: { Path: "backend/service.ts", Replacement: "x".repeat(301) } },
+  }, env);
+  return { dir, env, workdir, secret, coordinator, worker, roster, members, saveRoster, transcript, step, edit,
+    raw, wrapped, message, messages, putMessage };
+}
+
+test("external executor allows only roster-verified live swarm workers with a bounded step-zero read", (t) => {
+  const { worker, coordinator, members, saveRoster, edit, roster, transcript } = swarmFixture(t);
+  const read = t.mock.method(fs, "readSync");
+  assert.deepEqual(edit(worker), {});
+  const reads = read.mock.calls.filter(({ arguments: args }) => args[1].byteLength === 4096);
+  read.mock.restore();
+  assert.equal(reads.length, 1);
+  assert.equal(reads[0]!.result, 4096);
+  assert.equal(edit(coordinator).decision, "deny");
+  members["ui-engineer"].conversation_id = "someone-else";
+  saveRoster();
+  assert.equal(edit(worker).decision, "deny");
+  members["ui-engineer"].conversation_id = worker.conversationId;
+  members["ui-engineer"].killed = true;
+  saveRoster();
+  assert.equal(edit(worker).decision, "deny");
+  assert.equal(edit(coordinator).decision, "deny");
+  fs.writeFileSync(roster, "{");
+  assert.equal(edit(worker).decision, "deny");
+  fs.unlinkSync(roster);
+  assert.equal(edit(worker).decision, "deny");
+  assert.ok(fs.statSync(transcript).size > 4096);
+});
+
+test("swarm verification requires the initial system assignment and a regular transcript", (t) => {
+  const { worker, edit, transcript, step, dir, wrapped: content } = swarmFixture(t);
+  const supplied = path.join(worker.artifactDirectoryPath, "custom.jsonl");
+  const input = { ...worker, transcriptPath: supplied };
+  assert.equal(edit({ ...worker, transcriptPath: dir }).decision, "deny");
+  const external = path.join(dir, "external.jsonl");
+  fs.copyFileSync(transcript, external);
+  assert.equal(edit({ ...worker, transcriptPath: external }).decision, "deny");
+  const sibling = path.join(path.dirname(worker.artifactDirectoryPath), "other-id");
+  fs.mkdirSync(sibling);
+  const siblingTranscript = path.join(sibling, "step.jsonl");
+  fs.copyFileSync(transcript, siblingTranscript);
+  assert.equal(edit({ ...worker, artifactDirectoryPath: sibling, transcriptPath: siblingTranscript }).decision, "deny");
+  for (const change of [
+    { step_index: 1 }, { source: "USER" }, { type: "OTHER" },
+    { content: "quoted " + content }, { content: content.replace("coord-id", "../coord-id") },
+    { content: content.replace("ui-engineer", "someone-else") }, { content: content.replace("following", "next") },
+  ]) {
+    fs.writeFileSync(supplied, JSON.stringify({ ...step, content, ...change }) + "\n" + JSON.stringify(step));
+    assert.equal(edit(input).decision, "deny");
+  }
+  fs.unlinkSync(transcript);
+  fs.writeFileSync(supplied, JSON.stringify({ ...step, content }));
+  assert.deepEqual(edit(input), {});
+  assert.equal(edit(worker).decision, "deny");
+});
+
+test("swarm rosters behind escaping directory links cannot authorize edits or label coordinators", (t) => {
+  const { dir, worker, coordinator, roster, edit, env } = swarmFixture(t);
+  const outside = path.join(dir, "outside");
+  fs.renameSync(path.dirname(roster), outside);
+  fs.symlinkSync(outside, path.dirname(roster), "junction");
+  assert.equal(edit(worker).decision, "deny");
+  assert.deepEqual(handleSessionStart(coordinator, env), handleSessionStart({}, env));
+});
+
+test("a linked members.json cannot verify a swarm worker", (t) => {
+  const { dir, worker, roster, edit } = swarmFixture(t);
+  const outside = path.join(dir, "outside.json");
+  fs.renameSync(roster, outside);
+  try {
+    fs.symlinkSync(outside, roster, "file");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    return t.skip("File symlinks require additional privileges on this host");
+  }
+  assert.equal(edit(worker).decision, "deny");
+});
+
+test("step zero distinguishes exact EOF from oversized JSON and decodes wrapped and raw assignments", (t) => {
+  const { worker, edit, transcript, step, raw, wrapped } = swarmFixture(t);
+  const check = (line: string, allowed = true) => {
+    fs.writeFileSync(transcript, line);
+    assert.equal(edit(worker).decision, allowed ? undefined : "deny", line.slice(-50));
+  };
+  for (const content of [raw, wrapped]) check(JSON.stringify({ ...step, content }) + "\nignored");
+  const short = JSON.stringify({ ...step, content: wrapped });
+  const exact = short.slice(0, -1).padEnd(4095) + "}";
+  check(exact);
+  check(exact.slice(0, -1) + " ", false);
+  const long = JSON.stringify({ nested: [{ content: "ignored", text: '"\\\r\t' }], ...step });
+  const start = long.slice(0, long.indexOf("x".repeat(100)));
+  check(start.padEnd(4096, "x"), false);
+  check(start.padEnd(4095, "x") + "\n" + long, false);
+  check(long.replaceAll("<", "\\u003c").replace("[Message]", "\\u005bMessage]"));
+  for (const tail of ["表", "\\n", "\\u0041", '\\"', "\\\\"]) {
+    check(start.padEnd(4095, "x") + tail + 'end"}');
+  }
+  check(start.padEnd(4093, "x") + '\\u0041end"}');
+  check(start + "\\q" + long, false);
+  check(long.replace('"source":"SYSTEM"', '"nestedSource":{"source":"SYSTEM"}'), false);
+  check(long.replace('"step_index":0', '"step_index":1'), false);
+  check(long.replace("for @", "for @" + "x".repeat(4096)), false);
+});
+
+test("worker transcript links and a descriptor swap cannot authorize writes", (t) => {
+  const { worker, transcript, edit, roster } = swarmFixture(t);
+  const replacement = roster + ".replacement";
+  fs.copyFileSync(roster, replacement);
+  const open = fs.openSync;
+  const mock = t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+    if (path.basename(String(args[0])) === "members.json") fs.renameSync(replacement, roster);
+    return open(...args);
+  });
+  try {
+    assert.equal(edit(worker).decision, "deny");
+  } finally {
+    mock.mock.restore();
+  }
+  const link = path.join(worker.artifactDirectoryPath, "link.jsonl");
+  try {
+    fs.symlinkSync(transcript, link, "file");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    return t.skip("File symlinks require additional privileges on this host");
+  }
+  assert.equal(edit({ ...worker, transcriptPath: link }).decision, "deny");
+});
+
+for (const target of ["coordinator", "swarm"]) {
+  test("rejects sibling conversation junctions at " + target, (t) => {
+    const { worker, coordinator, edit, roster, env } = swarmFixture(t);
+    const link = target === "coordinator" ? coordinator.artifactDirectoryPath : path.dirname(roster);
+    const sibling = path.join(env.AGY_BRAIN_DIR, "other");
+    fs.renameSync(link, sibling);
+    fs.symlinkSync(sibling, link, "junction");
+    assert.equal(edit(worker).decision, "deny");
+    assert.deepEqual(handleSessionStart(coordinator, env), handleSessionStart({}, env));
+  });
+}
+
+test("rosters require one live coordinator and a unique live worker with strict boolean state", (t) => {
+  const { worker, coordinator, members, roster, edit, env } = swarmFixture(t);
+  const agent = members["ui-engineer"];
+  const leader = members.coordinator;
+  const reject = (changes: Record<string, unknown>) => {
+    fs.writeFileSync(roster, JSON.stringify({ members: { ...members, ...changes } }));
+    assert.equal(edit(worker).decision, "deny");
+    assert.deepEqual(handleSessionStart(worker, env), handleSessionStart({}, env));
+  };
+  for (const killed of [true, "true", "false", null, undefined, 0]) {
+    reject({ coordinator: { ...leader, killed } });
+    assert.deepEqual(handleSessionStart(coordinator, env), handleSessionStart({}, env));
+    reject({ "ui-engineer": { ...agent, killed } });
+  }
+  for (const coordinator of [null, undefined, [], { ...leader, conversation_id: "wrong" }]) reject({ coordinator });
+  reject({ duplicate: leader });
+  reject({ duplicate: { ...leader, conversation_id: "other" } });
+  reject({ duplicate: { ...agent, killed: true } });
+  reject({ duplicate: agent });
+  reject({ "ui-engineer": { ...agent, role: "other" } });
+  fs.writeFileSync(roster, JSON.stringify({ members }).padEnd(256 * 1024 + 1));
+  assert.equal(edit(worker).decision, "deny");
+});
+
+test("observer names never receive worker privileges, titles or briefings and do not count as active", (t) => {
+  const { worker, coordinator, edit, env, members, roster, step, transcript } = swarmFixture(t);
+  const normal = handleSessionStart({}, env);
+  for (const name of ["monitor", "monitor-3", "narrator", "narrator-2"]) {
+    fs.writeFileSync(roster, JSON.stringify({ members: { coordinator: members.coordinator, [name]: members["ui-engineer"] } }));
+    fs.writeFileSync(transcript, JSON.stringify({ ...step, content: step.content.replace("ui-engineer", name) }));
+    assert.equal(edit(worker).decision, "deny");
+    assert.deepEqual(handleSessionStart(worker, env), normal);
+    assert.deepEqual(handleSessionStart(coordinator, env), normal);
+    assert.deepEqual(handlePreToolUse({ ...worker, toolCall: { name: "StartTask", args: {} } }, env).overwrite,
+      { conversation_id: "worker-id" });
+  }
+});
+
+test("messages recover metadata after long content and missing or forked transcripts without trusting unrelated messages", (t) => {
+  const { worker, edit, transcript, step, message, putMessage, messages } = swarmFixture(t);
+  const { content, ...metadata } = step;
+  fs.writeFileSync(transcript, JSON.stringify({ content, ...metadata }));
+  putMessage("read.json");
+  putMessage("ignored.txt");
+  putMessage("foreign.json", { ...message, recipient: "other" });
+  putMessage("wrong-tool.json", { ...message, sourceMetadata: { tool: { toolCall: { name: "other" } } } });
+  putMessage("quoted.json", { ...message, content: "quoted " + message.content });
+  putMessage("large.json", { ...message, padding: "x".repeat(64 * 1024) });
+  assert.equal(edit(worker).decision, "deny");
+  putMessage("undelivered/start.json");
+  assert.deepEqual(edit(worker), {});
+  fs.unlinkSync(transcript);
+  assert.deepEqual(edit(worker), {});
+  fs.unlinkSync(path.join(messages, "undelivered", "start.json"));
+  putMessage("start.json", { ...message, sourceMetadata: { tool: message.sourceMetadata.tool } });
+  fs.writeFileSync(transcript, JSON.stringify({ ...step, content: "forked" }));
+  assert.deepEqual(edit(worker), {});
+  putMessage("undelivered/conflict.json", { ...message, content: message.content.replace("ui-engineer", "other") });
+  assert.equal(edit(worker).decision, "deny");
+  putMessage("undelivered/conflict.json", { ...message, sourceMetadata: { ...message.sourceMetadata, rootConversationId: "different" } });
+  assert.equal(edit(worker).decision, "deny");
+});
+
+test("worker-spawned helpers require a unique live non-observer sender in the root swarm", (t) => {
+  const { worker, edit, transcript, step, message, putMessage, members, roster } = swarmFixture(t);
+  fs.writeFileSync(transcript, JSON.stringify({ ...step, content: step.content.replace("coord-id", "parent-id") }));
+  putMessage("start.json", { ...message, sender: "parent-id" });
+  const parent = { role: "worker", conversation_id: "parent-id", killed: false };
+  const check = (extra: Record<string, unknown>) => {
+    fs.writeFileSync(roster, JSON.stringify({ members: { ...members, ...extra } }));
+    return edit(worker);
+  };
+  assert.deepEqual(check({ parent }), {});
+  for (const extra of [{}, { monitor: parent }, { parent: { ...parent, killed: true } }, { parent, duplicate: parent }]) {
+    assert.equal(check(extra).decision, "deny");
+  }
+});
+
+test("message fallback bounds directory enumeration, candidate count and aggregate bytes", (t) => {
+  const { worker, edit, transcript, message, putMessage, messages } = swarmFixture(t);
+  fs.unlinkSync(transcript);
+  putMessage("start.json");
+  for (const [count, size] of [[8, 100], [4, 65536]] as const) {
+    for (let i = 0; i < count; i++) putMessage("undelivered/" + i + ".json", "x".repeat(size - 2));
+    assert.equal(edit(worker).decision, "deny");
+    for (let i = 0; i < count; i++) fs.unlinkSync(path.join(messages, "undelivered", i + ".json"));
+  }
+  fs.unlinkSync(path.join(messages, "start.json"));
+  for (let i = 0; i < 40; i++) putMessage(i + ".txt", message);
+  const read = t.mock.method(fs.Dir.prototype, "readSync");
+  assert.equal(edit(worker).decision, "deny");
+  assert.equal(read.mock.callCount(), 33); // One empty undelivered read plus 32 entries.
+  read.mock.restore();
+  const sibling = path.join(worker.artifactDirectoryPath, "redirected");
+  putMessage("start.json");
+  fs.renameSync(messages, sibling);
+  fs.symlinkSync(sibling, messages, "junction");
+  assert.equal(edit(worker).decision, "deny");
+});
+
+test("only owned initial worker dispatches get labels across direct, prefixed and lazy calls", (t) => {
+  const { worker, coordinator, env, members, saveRoster, workdir } = swarmFixture(t);
+  const expected = { conversation_id: "worker-id", conversation_title: "UI gate · @ui-engineer" };
+  for (const tool of ["StartTask", "RunTask", "StartBatch"]) {
+    for (const name of [tool, "mcp_harnesses-orchestrator_run_" + tool]) {
+      const dispatch = (input: typeof worker, args = {}) => handlePreToolUse({ ...input, toolCall: { name, args } }, env);
+      assert.deepEqual(dispatch(worker).overwrite, expected);
+      assert.deepEqual(dispatch(worker, { conversation_id: "worker-id" }).overwrite, { conversation_title: expected.conversation_title });
+      assert.deepEqual(dispatch(worker, { conversation_title: "Mine" }).overwrite, { conversation_id: "worker-id" });
+      assert.deepEqual(dispatch(coordinator).overwrite, { conversation_id: "coord-id" });
+    }
+    for (const name of ["call_mcp_tool", "CallMcpTool"]) {
+      const args = { ServerName: "harnesses-orchestrator_run", ToolName: tool, Arguments: { conversation_title: " " } };
+      assert.deepEqual(handlePreToolUse({ ...worker, toolCall: { name, args } }, env).overwrite, { Arguments: expected });
+    }
+  }
+  const resume = { ...worker, cwd: workdir, toolCall: { name: "ResumeTask", args: { job_id: "job" } } };
+  assert.deepEqual(handlePreToolUse(resume, env).overwrite, { conversation_id: "worker-id" });
+  const args = { ServerName: "harnesses-orchestrator_run", ToolName: "ResumeTask", Arguments: resume.toolCall.args };
+  assert.deepEqual(handlePreToolUse({ ...resume, toolCall: { name: "CallMcpTool", args } }, env).overwrite,
+    { Arguments: { job_id: "job", conversation_id: "worker-id" } });
+  saveRoster(" ");
+  const toolCall = { name: "StartTask", args: {} };
+  assert.deepEqual(handlePreToolUse({ ...worker, toolCall }, env).overwrite,
+    { conversation_id: "worker-id", conversation_title: "Swarm · @ui-engineer" });
+  members["ui-engineer"].killed = true;
+  saveRoster();
+  assert.deepEqual(handlePreToolUse({ ...coordinator, toolCall }, env).overwrite, { conversation_id: "coord-id" });
+});
+
+test("roster secrets and controls are sanitized in direct and lazy titles and in briefings", (t) => {
+  const { worker, env, secret, members, roster, step, transcript } = swarmFixture(t);
+  const name = "dev\n\t" + secret + "\x7fteam";
+  const title = "Review\r\n\x00" + secret + "\tgate";
+  fs.writeFileSync(roster, JSON.stringify({ title, members: { coordinator: members.coordinator, [name]: members["ui-engineer"] } }));
+  fs.writeFileSync(transcript, JSON.stringify({ ...step, content: step.content.replace("ui-engineer", name) }));
+  const dispatch = (name: string, args = {}) => handlePreToolUse({ ...worker, toolCall: { name, args } }, env).overwrite;
+  const direct = dispatch("StartTask") as Record<string, string>;
+  const generated = direct.conversation_title!;
+  assert.ok(generated.length <= 120);
+  assert.deepEqual(dispatch("CallMcpTool", { ServerName: "harnesses-orchestrator_run", ToolName: "StartTask", Arguments: {} }),
+    { Arguments: direct });
+  const briefing = handleSessionStart(worker, env).injectSteps[0]!.systemMessage.systemMessage;
+  for (const line of [generated, briefing.split("\n").at(-1)!]) {
+    assert.match(line, /Review .+ gate/);
+    assert.match(line, /@dev .+ team/);
+    assert.doesNotMatch(line, /[\x00-\x1f\x7f]/);
+    assert.ok(!line.includes(secret));
+  }
+  assert.ok(!briefing.includes(secret));
+});
+
+test("worker plan grants stay scoped to their owner and preserve shared batch defaults and multiplicity", (t) => {
+  const { worker, coordinator, env, workdir } = swarmFixture(t);
+  const plan_file = path.join(worker.artifactDirectoryPath, "plan.md");
+  fs.writeFileSync(plan_file, "implement");
+  const grant = { target: fs.realpathSync(plan_file), conversationId: worker.conversationId, env };
+  const start = (args: Record<string, unknown>) => handlePreToolUse({ ...worker, toolCall: { name: "StartTask", args } }, env);
+  for (const conversation_id of [coordinator.conversationId, false, 123, null]) {
+    const patch = start({ conversation_id, plan_file });
+    assert.ok(!patch.overwrite || !("conversation_title" in patch.overwrite));
+    assert.equal(consumePlanGrant({ ...grant, tool: "StartTask" }), false);
+  }
+  start({ plan_file });
+  assert.equal(consumePlanGrant({ ...grant, conversationId: coordinator.conversationId, tool: "StartTask" }), false);
+  assert.equal(consumePlanGrant({ ...grant, tool: "StartTask" }), true);
+  const original = { plan_file, workdir, sandbox: "read-only", tasks: [{ prompt: "check API" }, { prompt: "check UI" }] };
+  const args = { ServerName: "harnesses-orchestrator_run", ToolName: "StartBatch", Arguments: original };
+  const patch = handlePreToolUse({ ...worker, toolCall: { name: "call_mcp_tool", args } }, env);
+  assert.deepEqual(patch.overwrite, { Arguments: {
+    ...original, conversation_id: "worker-id", conversation_title: "UI gate · @ui-engineer",
+  } });
+  for (const expected of [true, true, false]) assert.equal(consumePlanGrant({ ...grant, tool: "StartBatch" }), expected);
+});
+
+test("worker jobs never wake or hold open their swarm coordinator", (t) => {
+  const { worker, coordinator, env, dir } = swarmFixture(t);
+  const live = path.join(dir, "live");
+  fs.mkdirSync(live);
+  const signal = (status: string) => fs.writeFileSync(path.join(live, "worker.json"), JSON.stringify({
+    conversation_id: worker.conversationId, job_id: "worker-job", server_pid: process.pid, status,
+  }));
+  signal("running");
+  const idle = { terminationReason: "NO_TOOL_CALL", fullyIdle: true };
+  assert.equal(handleStop({ ...worker, ...idle }, env).decision, "continue");
+  assert.deepEqual(handleStop({ ...coordinator, ...idle }, env), {});
+  signal("done");
+  assert.match(JSON.stringify(handlePreInvocation(worker, env)), /worker-job: done/);
+  assert.deepEqual(handlePreInvocation(coordinator, env), {});
+});
+
+test("hook-cli.ts accepts native wrapped worker payloads via stdin and emits JSON only", (t) => {
+  const { worker, env, transcript, workdir } = swarmFixture(t);
+  const script = path.resolve(import.meta.dirname, "../src/hook-cli.ts");
+  const run = (hook: string, extra = {}) => JSON.parse(execFileSync(process.execPath, ["--experimental-strip-types", script, hook], {
+    env: { ...process.env, ...env, PLUGIN_DATA: env.HARNESSES_DATA_DIR, HARNESSES_CONFIG_PATH: path.join(env.HARNESSES_DATA_DIR, "config.json") },
+    input: JSON.stringify({ ...worker, transcriptPath: transcript, cwd: workdir, workspacePaths: [workdir], ...extra }),
+    encoding: "utf8",
+  }));
+  assert.deepEqual(run("pre-tool-use", { toolCall: { name: "write_file", args: { Path: "backend/service.ts" } } }), {});
+  assert.deepEqual(run("pre-tool-use", { toolCall: { name: "StartTask", args: {} } }).overwrite,
+    { conversation_id: "worker-id", workdir, conversation_title: "UI gate · @ui-engineer" });
+  assert.match(run("session-start").injectSteps[0].systemMessage.systemMessage, /Swarm worker \(@ui-engineer in "UI gate"\)/);
+});
+
+test("SessionStart appends one redacted line for live swarm roles only", (t) => {
+  const { worker, coordinator, env, secret, members, saveRoster } = swarmFixture(t);
+  const message = (input: typeof worker | {}) => handleSessionStart(input, env).injectSteps[0]!.systemMessage.systemMessage;
+  const normal = message({});
+  assert.equal(message({ ...worker, conversationId: "unrelated" }), normal);
+  assert.equal(message(worker), normal + '\nSwarm worker (@ui-engineer in "UI gate"): direct workspace edits are allowed for your assigned slice; use harnesses-orchestrator_run only when your brief requests an external CLI or cross-model audit.');
+  assert.equal(message(coordinator), normal + '\nActive swarm ("UI gate", 1 active worker(s)): coordinate via swarm tools; external CLIs remain available for cross-model execution or Advisor review.');
+  saveRoster("Review " + secret);
+  for (const input of [worker, coordinator]) {
+    assert.ok(message(input).includes("Review "));
+    assert.ok(!message(input).includes(secret));
+  }
+  members["ui-engineer"].killed = true;
+  saveRoster();
+  assert.equal(message(coordinator), normal);
+  assert.equal(message(worker), normal);
+});
+
 test("live signals support scoped, debounced notifications and idle-only stop continuation", (t) => {
   const { dir, env, server } = serverFixture(t);
   const live = new LiveSignalStore({ dir: path.join(dir, "live") });

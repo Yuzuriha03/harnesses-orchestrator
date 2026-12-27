@@ -9,6 +9,7 @@ Coordinate external CLI workers via `harnesses-orchestrator_run` (`StartTask`, `
      - `"hybrid"` (default): keep quick exploration, exempt frontend/docs/trivial edits, and local test verification in Antigravity's built-in Executor; delegate substantive/multi-file backend coding, parallel worktrees, and cross-model Advisor audits to external CLIs.
      - `"external-executor"`: Antigravity plans and verifies; delegate all non-exempt code edits to external CLIs (`PreToolUse` enforces this boundary).
      - `"off"`: apply standard `delegationMode` without Orchestrator-specific overrides.
+   - **Antigravity `/swarm` coexistence**: Inside `/swarm`, respect the swarm's task split and board protocol — active Swarm work agents (excluding read-only observers such as `monitor`/`narrator`) are exempt from `"external-executor"` write denials so they can edit their assigned files directly while staying within their brief's scope; Coordinators keep standard routing, and any authorized external CLI dispatch still follows configured policy and model effort rules.
 
 2. **Dispatch Without Context Loss**:
    - Use `StartTask` for a single task, `StartBatch` for 2+ independent parallel tasks (auto-enables `worktree: true` on overlapping repos and returns one combined `wait_command`), and `ResumeTask` for warm-session rework on existing worker sessions.

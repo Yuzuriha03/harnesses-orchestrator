@@ -1310,6 +1310,189 @@ function readObject(file) {
   }
   return {};
 }
+function isRecord(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+function samePath(a, b) {
+  return normalizeContainmentPath(a) === normalizeContainmentPath(b);
+}
+function checkedDirectory(root, dir) {
+  if (!fs3.lstatSync(dir).isDirectory()) return false;
+  const real = fs3.realpathSync(dir);
+  return samePath(real, dir) && isStrictlyInsidePath(root, real);
+}
+function readSwarmFile(root, file, limit, options = {}) {
+  const before = fs3.lstatSync(file, { bigint: true });
+  if (!before.isFile()) throw new Error("Expected a regular swarm file");
+  const real = fs3.realpathSync(file);
+  if (!samePath(real, file) || !isStrictlyInsidePath(root, real)) throw new Error("Redirected swarm file");
+  const fd = fs3.openSync(real, fs3.constants.O_RDONLY | fs3.constants.O_NONBLOCK);
+  try {
+    const opened = fs3.fstatSync(fd, { bigint: true });
+    const current = fs3.lstatSync(file, { bigint: true });
+    if (!opened.isFile() || !current.isFile() || !samePath(fs3.realpathSync(file), real) || [before, current].some((stat) => stat.dev !== opened.dev || stat.ino !== opened.ino)) {
+      throw new Error("Swarm file changed while opening");
+    }
+    if (!options.prefix && opened.size > limit) throw new Error("Oversized swarm file");
+    if (options.budget) {
+      if (opened.size > options.budget.remaining) throw new Error("Swarm read budget exceeded");
+      options.budget.remaining -= Number(opened.size);
+    }
+    const buffer = Buffer.alloc(Number(opened.size > limit ? limit : opened.size));
+    let bytes = 0;
+    while (bytes < buffer.length) {
+      const count = fs3.readSync(fd, buffer, bytes, buffer.length - bytes, null);
+      if (!count) throw new Error("Short swarm read");
+      bytes += count;
+    }
+    if (!options.prefix && fs3.fstatSync(fd, { bigint: true }).size !== opened.size) throw new Error("Swarm file changed");
+    return { buffer, oversized: opened.size > bytes };
+  } finally {
+    fs3.closeSync(fd);
+  }
+}
+var assignmentHeader = /^You have just started\. Your assignment \(recorded on the board as #\d+ for @([^)]+)\):/;
+var systemPreamble = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n";
+function parseOversizedStep(prefix) {
+  let inString = false;
+  for (let i = 0; i < prefix.length; i++) {
+    if (prefix[i] === '"') {
+      inString = !inString;
+    } else if (inString && prefix[i] === "\\") {
+      const escape = prefix.slice(i, i + 6);
+      if (escape === "\\" || /^\\u[\da-fA-F]{0,3}$/.test(escape)) {
+        prefix = prefix.slice(0, i);
+        break;
+      }
+      i++;
+    }
+  }
+  return JSON.parse(inString ? prefix + '"}' : prefix);
+}
+function transcriptAssignment(input, artifactDir) {
+  try {
+    const file = clean(input.transcriptPath) || path3.join(artifactDir, ".system_generated", "logs", "transcript.jsonl");
+    const { buffer, oversized } = readSwarmFile(artifactDir, file, 4096, { prefix: true });
+    const newline = buffer.indexOf(10);
+    const partial = oversized && newline < 0;
+    const line = new TextDecoder("utf-8", { fatal: true }).decode(
+      newline < 0 ? buffer : buffer.subarray(0, newline),
+      { stream: partial }
+    );
+    const step = partial ? parseOversizedStep(line) : JSON.parse(line);
+    if (step.step_index !== 0 || step.source !== "SYSTEM" || step.type !== "SYSTEM_MESSAGE" || typeof step.content !== "string") return null;
+    const content = step.content.startsWith(systemPreamble) ? step.content.slice(systemPreamble.length) : step.content;
+    const message = /^\[Message\] timestamp=\S+ sender=(\S+) priority=\S+ content=/.exec(content);
+    if (!message) return null;
+    const sender = message[1];
+    const assignedName = assignmentHeader.exec(content.slice(message[0].length))?.[1];
+    return assignedName && isValidConversationId(sender) && sender !== clean(input.conversationId) ? { swarmId: sender, sender, assignedName } : null;
+  } catch {
+    return null;
+  }
+}
+function messageAssignment(msg, id) {
+  const meta = msg.sourceMetadata;
+  if (clean(msg.recipient) !== id || !isRecord(meta) || !isRecord(meta.tool) || !isRecord(meta.tool.toolCall) || clean(meta.tool.toolCall.name) !== "swarm") return null;
+  const assignedName = assignmentHeader.exec(clean(msg.content))?.[1];
+  const sender = clean(msg.sender);
+  const root = clean(meta.rootConversationId);
+  const swarmId = isValidConversationId(root) ? root : sender;
+  if (!assignedName || !isValidConversationId(sender) || sender === id || swarmId === id) return null;
+  return { swarmId, sender, assignedName };
+}
+function findMessageAssignment(artifactDir, id) {
+  const messages = path3.join(artifactDir, ".system_generated", "messages");
+  const budget = { remaining: 256 * 1024 };
+  let candidates = 0;
+  let found = null;
+  for (const dir of [path3.join(messages, "undelivered"), messages]) {
+    if (!fs3.existsSync(dir) || !checkedDirectory(artifactDir, dir)) continue;
+    const entries = fs3.opendirSync(dir, { bufferSize: 1 });
+    try {
+      for (let i = 0; i < 32 && candidates < 8 && budget.remaining > 0; i++) {
+        const entry = entries.readSync();
+        if (!entry) break;
+        if (!entry.isFile() || entry.name === "read.json" || !entry.name.endsWith(".json")) continue;
+        candidates++;
+        try {
+          const { buffer } = readSwarmFile(artifactDir, path3.join(dir, entry.name), 64 * 1024, { budget });
+          const msg = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer));
+          const assignment = isRecord(msg) && messageAssignment(msg, id);
+          if (!assignment) continue;
+          if (found && (found.swarmId !== assignment.swarmId || found.assignedName !== assignment.assignedName || found.sender !== assignment.sender)) return null;
+          found = assignment;
+        } catch {
+        }
+      }
+    } finally {
+      entries.closeSync();
+    }
+  }
+  return found;
+}
+function isSwarmObserver(name) {
+  return /^(?:monitor|narrator)(?:-\d+)?$/.test(name);
+}
+function isActiveWorkAgent(name, member) {
+  return isRecord(member) && clean(member.role) === "worker" && member.killed === false && !isSwarmObserver(name);
+}
+function swarmText(value, env, config) {
+  return redact(value, env, config).replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, 80);
+}
+function detectSwarmContext(input) {
+  const id = clean(input.conversationId);
+  const dir = clean(input.artifactDirectoryPath);
+  if (!isValidConversationId(id) || !dir) return null;
+  try {
+    const artifactDir = fs3.realpathSync(dir);
+    const brainRoot = path3.dirname(artifactDir);
+    if (!fs3.statSync(artifactDir).isDirectory() || !samePath(artifactDir, path3.join(brainRoot, id))) return null;
+    const roster = path3.join(".system_generated", "swarm", "members.json");
+    const coordinator = fs3.existsSync(path3.join(artifactDir, roster));
+    let assignment = null;
+    if (!coordinator) {
+      assignment = transcriptAssignment(input, artifactDir);
+      if (!assignment || !fs3.existsSync(path3.join(brainRoot, assignment.sender, roster))) {
+        const message = findMessageAssignment(artifactDir, id);
+        if (!message || assignment && (assignment.sender !== message.sender || assignment.assignedName !== message.assignedName)) return null;
+        assignment = message;
+      }
+    }
+    const swarmId = assignment?.swarmId ?? id;
+    const coordDir = assignment ? path3.join(brainRoot, swarmId) : artifactDir;
+    if (!checkedDirectory(brainRoot, coordDir)) return null;
+    const { buffer } = readSwarmFile(coordDir, path3.join(coordDir, roster), 256 * 1024);
+    const { title, members } = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer));
+    if (!isRecord(members)) return null;
+    const entries = Object.entries(members);
+    const coordinators = entries.filter(([, m]) => isRecord(m) && clean(m.role) === "coordinator");
+    const leader = coordinators[0]?.[1];
+    if (coordinators.length !== 1 || !isRecord(leader) || leader.killed !== false || clean(leader.conversation_id) !== swarmId) return null;
+    const byId = (target) => entries.filter(([, m]) => isRecord(m) && clean(m.conversation_id) === target);
+    if (assignment && byId(swarmId).length !== 1) return null;
+    const matches = byId(id);
+    if (matches.length !== 1) return null;
+    const [name, member] = matches[0];
+    if (assignment) {
+      if (name !== assignment.assignedName || !isActiveWorkAgent(name, member)) return null;
+      if (assignment.sender !== swarmId) {
+        const senders = byId(assignment.sender);
+        if (senders.length !== 1 || !isActiveWorkAgent(...senders[0])) return null;
+      }
+    }
+    const activeWorkers = entries.filter(([key, m]) => isActiveWorkAgent(key, m)).length;
+    return {
+      role: assignment ? "worker" : "coordinator",
+      swarmId,
+      activeWorkers,
+      title: clean(title),
+      memberName: name
+    };
+  } catch {
+    return null;
+  }
+}
 function hookConfig(env) {
   const configPath = resolveConfigPath({ ...env, HARNESSES_DATA_DIR: planDataDir(env) });
   return loadUserConfig(env, configPath);
@@ -1346,6 +1529,15 @@ function handleSessionStart(input, env = process.env) {
   };
   const light = /orchestrator|hydrogen|helium/i.test(input.modelName ?? "");
   const root = clean(env.PLUGIN_ROOT) || path3.resolve(path3.dirname(fileURLToPath(import.meta.url)), "..");
+  const swarm = detectSwarmContext(input);
+  const title = swarm ? swarmText(swarm.title, env, config) : "";
+  let briefing = "";
+  if (swarm?.role === "worker") {
+    const memberName = swarmText(swarm.memberName, env, config);
+    briefing = `Swarm worker (@${memberName}${title ? ` in "${title}"` : ""}): direct workspace edits are allowed for your assigned slice; use harnesses-orchestrator_run only when your brief requests an external CLI or cross-model audit.`;
+  } else if (swarm && swarm.activeWorkers > 0) {
+    briefing = `Active swarm (${title ? `"${title}", ` : ""}${swarm.activeWorkers} active worker(s)): coordinate via swarm tools; external CLIs remain available for cross-model execution or Advisor review.`;
+  }
   return inject([
     `harnesses-orchestrator_run (${light ? "AGY Orchestrator / light executor" : "AGY"}): enabled=${enabled.join(", ") || "none"}`,
     `defaultExecutionProfile=${describeProfile("execution")} defaultAdvisorProfile=${describeProfile("advisor")} defaultSandbox=${sandbox}`,
@@ -1353,7 +1545,8 @@ function handleSessionStart(input, env = process.env) {
     `advisorReviewMode=${policy.advisorReviewMode} enableParallel=${policy.enableParallel} autoFallback=${policy.autoFallback}`,
     `Exemptions: skipFrontend=${policy.skipFrontend} skipPureText=${policy.skipPureText} skipTrivial=${policy.skipTrivial}`,
     `wait_script=${path3.join(root, "bin", "wait.mjs")} live_dir=${path3.join(planDataDir(env), "live")}`,
-    clean(policy.customNotes)
+    clean(policy.customNotes),
+    briefing
   ].filter(Boolean).join("\n"), env, config);
 }
 var dispatchTools = /* @__PURE__ */ new Set(["StartTask", "ResumeTask", "RunTask", "StartBatch"]);
@@ -1380,9 +1573,6 @@ function grantArtifactPlans(input, original, tool, cwd, env) {
   const conversationId = clean(input.conversationId);
   const artifactDir = clean(input.artifactDirectoryPath);
   if (!isValidConversationId(conversationId) || !artifactDir) return;
-  const supplied = original.conversation_id;
-  if (supplied != null && typeof supplied !== "string") return;
-  if (clean(supplied) && clean(supplied) !== conversationId) return;
   let root;
   try {
     root = fs3.realpathSync(artifactDir);
@@ -1424,7 +1614,9 @@ function handlePreToolUse(input, env = process.env) {
   if (dispatchTools.has(tool)) {
     const original = lazy ? args.Arguments ?? {} : args;
     if (typeof original !== "object" || Array.isArray(original)) return {};
-    if (tool === "StartTask" || tool === "RunTask" || tool === "StartBatch") {
+    const { conversation_title: title, conversation_id: owner } = original;
+    const owned = owner === void 0 || typeof owner === "string" && (!owner.trim() || owner.trim() === clean(input.conversationId));
+    if (owned && (tool === "StartTask" || tool === "RunTask" || tool === "StartBatch")) {
       grantArtifactPlans(input, original, tool, cwd, env);
     }
     const patches = {};
@@ -1433,6 +1625,15 @@ function handlePreToolUse(input, env = process.env) {
       const current = original[key];
       if (value && (current == null || typeof current === "string" && !current.trim())) {
         patches[key] = value;
+      }
+    }
+    if (tool !== "ResumeTask" && owned && (title == null || typeof title === "string" && !title.trim())) {
+      const swarm = detectSwarmContext(input);
+      if (swarm?.role === "worker") {
+        const config2 = hookConfig(env);
+        const label = swarmText(swarm.title, env, config2) || "Swarm";
+        const memberName = swarmText(swarm.memberName, env, config2);
+        patches.conversation_title = redact(`${label} \xB7 @${memberName}`, env, config2).slice(0, 120);
       }
     }
     if (!Object.keys(patches).length) return {};
@@ -1448,6 +1649,7 @@ function handlePreToolUse(input, env = process.env) {
   const config = hookConfig(env);
   const { policy } = config;
   if (policy.agyOrchestratorMode !== "external-executor" || !Object.values(config.harnesses).some((h) => h.enabled)) return {};
+  if (detectSwarmContext(input)?.role === "worker") return {};
   const file = path3.basename(absolute);
   if (policy.skipPureText && (/\.(md|markdown|mdx|txt|rst|adoc)$/i.test(file) || /^(README|LICENSE|CHANGELOG)$/i.test(file))) return {};
   if (policy.skipFrontend && (/\.(html?|css|scss|sass|less|svg|vue|svelte|jsx|tsx)$/i.test(file) || /(?:^|[\\/])(web|frontend|ui|styles|public|i18n)[\\/]/i.test(relative))) return {};
