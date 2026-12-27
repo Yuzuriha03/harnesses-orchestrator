@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import { summarizeCommandStep } from './command-summary.ts';
-import { applyStaticI18n, setLocale, t } from './i18n/index.ts';
+import { applyStaticI18n, setLocale, t, type I18nKey } from './i18n/index.ts';
 
 type JobStatus = 'queued' | 'running' | 'done' | 'error' | 'cancelled';
 
@@ -102,6 +102,47 @@ let lastStatusIconState = '';
 let lastReportedHeight = 0;
 let inlineExpanded = false;
 let latestLivePhrase = '';
+
+const EFFORT_LABEL_KEYS: Record<string, I18nKey> = {
+  low: 'settings.effort_low',
+  medium: 'settings.effort_medium',
+  high: 'settings.effort_high',
+  xhigh: 'settings.effort_xhigh',
+  max: 'settings.effort_max',
+  ultra: 'settings.effort_ultra',
+  persistent: 'settings.effort_persistent',
+};
+
+function formatEffortLabel(effort?: string | null): string {
+  const raw = (effort || '').trim();
+  if (!raw) return '';
+  const key = EFFORT_LABEL_KEYS[raw.toLowerCase()];
+  return key ? t(key) : raw;
+}
+
+function formatSandboxLabel(sandbox?: string | null): string {
+  const raw = (sandbox || '').trim();
+  if (raw === 'danger-full-access') return t('detail.full_access');
+  if (raw === 'workspace-write') return t('detail.sandbox_workspace_write');
+  if (raw === 'read-only') return t('detail.sandbox_read_only');
+  return raw;
+}
+
+const STEER_MODE_KEYS: Record<string, I18nKey> = {
+  followup: 'card.steer_followup',
+  steer: 'card.steer_live',
+  interrupt: 'card.steer_interrupt',
+  clear_queue: 'card.steer_clear_queue',
+  edit_followup: 'card.steer_edit_followup',
+  remove_followup: 'card.steer_remove_followup',
+};
+
+function formatSteerModeLabel(mode?: string | null): string {
+  const raw = (mode || '').trim();
+  if (!raw) return '';
+  const key = STEER_MODE_KEYS[raw];
+  return key ? t(key) : raw;
+}
 
 function isActive(status?: JobStatus): boolean {
   return status === 'queued' || status === 'running';
@@ -438,7 +479,7 @@ function renderDrawer(): void {
   const metaParts = [
     currentJob.backend || currentJob.harness_id || '',
     currentJob.model || '',
-    currentJob.reasoning_effort || '',
+    formatEffortLabel(currentJob.reasoning_effort),
     formatElapsedForJob(currentJob),
   ].filter(Boolean);
   drawerMetaEl.textContent = metaParts.join(' · ');
@@ -676,8 +717,7 @@ function renderCard(): void {
   titleEl.title = title;
 
   const baseModel = shortModelLabel(job?.model || inputHint.model, job?.backend || job?.harness_id);
-  const sbRaw = job?.sandbox || '';
-  const sbLabel = sbRaw === 'danger-full-access' ? t('detail.full_access') : sbRaw;
+  const sbLabel = formatSandboxLabel(job?.sandbox);
   const modelText = [baseModel, sbLabel].filter(Boolean).join(' · ');
   modelEl.textContent = modelText;
   modelEl.hidden = !modelText;
@@ -966,7 +1006,7 @@ app.ontoolinput = ({ arguments: args }) => {
       isError: false,
       names: [],
       jobIds: ids,
-      meta: isSteerInput && typeof rec.mode === 'string' ? rec.mode : '',
+      meta: isSteerInput && typeof rec.mode === 'string' ? formatSteerModeLabel(rec.mode) : '',
     };
     renderActionRow();
     if (ids.length > 0) {
@@ -1069,7 +1109,7 @@ app.ontoolresult = (result) => {
         meta = formatDuration(targetJobs[0].elapsed_seconds);
       }
     } else if (sc.action === 'steer' && typeof sc.mode === 'string') {
-      meta = sc.mode;
+      meta = formatSteerModeLabel(sc.mode);
     } else if (sc.action === 'cancel' && typeof sc.cancelled_count === 'number') {
       meta = sc.cancelled_count > 0 ? t('card.cancelled') : t('card.already_finished');
     }
@@ -1095,7 +1135,7 @@ app.ontoolresult = (result) => {
     const errBlock = Array.isArray(result?.content)
       ? result.content.find((c) => c && typeof c === 'object' && 'text' in c)
       : null;
-    const errText = errBlock && typeof errBlock.text === 'string' ? errBlock.text.trim() : 'Tool call failed.';
+    const errText = errBlock && typeof errBlock.text === 'string' ? errBlock.text.trim() : t('card.tool_failed');
     if (viewMode === 'action' && actionState) {
       actionState = {
         ...actionState,
@@ -1109,7 +1149,7 @@ app.ontoolresult = (result) => {
     viewMode = 'card';
     currentJob = {
       job_id: currentJobId || 'error',
-      label: inputHint.label || 'Worker error',
+      label: inputHint.label || t('card.worker_error'),
       agent_name: inputHint.agent_name || null,
       backend: 'worker',
       model: inputHint.model || '',

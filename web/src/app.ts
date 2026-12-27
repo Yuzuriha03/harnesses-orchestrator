@@ -11,6 +11,7 @@ import {
   setLocale,
   SUPPORTED_LOCALES,
   t,
+  type I18nKey,
   type SupportedLocale,
 } from './i18n/index.ts';
 
@@ -683,9 +684,9 @@ function computeDisplayTotalTokens(usage?: JobUsage | null, backend?: string | n
 function formatTokens(usage?: JobUsage | null, cacheHitPct?: number | null, backend?: string | null): string {
   const total = computeDisplayTotalTokens(usage, backend);
   if (!total) return '';
-  const base = `${formatCompactNumber(total)} tok`;
+  const base = t('usage.tok_short', { n: formatCompactNumber(total) });
   if (typeof cacheHitPct === 'number' && Number.isFinite(cacheHitPct) && cacheHitPct > 0) {
-    return `${base} (${cacheHitPct.toFixed(0)}% cache)`;
+    return `${base} (${t('usage.cache_pct', { pct: cacheHitPct.toFixed(0) })})`;
   }
   return base;
 }
@@ -1856,12 +1857,31 @@ function createTrashIconSvg(size = 13): SVGSVGElement {
   return svg;
 }
 
+function localizePastVerb(verb: string): string {
+  switch (verb) {
+    case 'Edited':
+      return t('step.edited');
+    case 'Analyzed':
+      return t('step.analyzed');
+    case 'Searched':
+      return t('step.searched');
+    case 'Listed':
+      return t('step.listed');
+    case 'Ran':
+      return t('step.ran');
+    case 'Completed':
+      return t('step.completed');
+    default:
+      return verb;
+  }
+}
+
 function buildStepRowElement(step: AgyStep, isNew = false, workdir?: string | null): HTMLElement {
   const isFileRow = step.category === 'read' || step.category === 'edit';
   const expandable =
     (Boolean(step.commandText) || !isFileRow) &&
     Boolean(step.commandText || step.inputText || step.outputText);
-  const displayVerb = step.pending ? presentVerb(step.category, step.verb) : step.verb;
+  const displayVerb = step.pending ? presentVerb(step.category, step.verb) : localizePastVerb(step.verb);
 
   const row = document.createElement('div');
   row.className = 'agy-step';
@@ -1895,7 +1915,7 @@ function buildStepRowElement(step: AgyStep, isNew = false, workdir?: string | nu
       titleInner.append(rangeSpan);
     }
   } else if (isFileRow) {
-    titleInner.textContent = `${displayVerb} file`;
+    titleInner.textContent = t('step.file_action', { verb: displayVerb });
   } else {
     let summary = step.summaryText;
     if (summary && step.pending && step.category === 'command') {
@@ -1951,7 +1971,7 @@ function buildStepRowElement(step: AgyStep, isNew = false, workdir?: string | nu
   const secondPart = step.outputText !== undefined
     ? step.outputText
     : step.pending
-      ? 'Running…'
+      ? t('step.working')
       : '';
 
   let outScroll: HTMLDivElement | null = null;
@@ -1971,8 +1991,8 @@ function buildStepRowElement(step: AgyStep, isNew = false, workdir?: string | nu
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
     copyBtn.className = 'step-terminal-copy-btn';
-    copyBtn.title = 'Copy command';
-    copyBtn.setAttribute('aria-label', 'Copy command');
+    copyBtn.title = t('action.copy_command');
+    copyBtn.setAttribute('aria-label', t('action.copy_command'));
     copyBtn.append(createCopyIconSvg(false));
     copyBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -2274,8 +2294,8 @@ function renderChangesBar(job: JobDetail, blocks: ThreadBlock[]): void {
   el.wtRemoveBtn.hidden = !hasWorktree;
   el.wtApplyBtn.disabled = isActive;
   el.wtApplyBtn.title = isActive
-    ? 'Wait for the worker to finish before applying changes'
-    : 'Check for conflicts and apply worktree changes to main workspace';
+    ? t('worktree.apply_wait_title')
+    : t('worktree.apply_title');
 }
 
 function updateLiveTimers(job: JobDetail): void {
@@ -3830,14 +3850,11 @@ function renderDetailLineage(job: JobSummary): void {
     const sbPill = document.createElement('span');
     sbPill.className = 'sandbox-pill';
     sbPill.dataset.sandbox = job.sandbox;
-    sbPill.textContent =
-      job.sandbox === 'danger-full-access'
-        ? t('detail.full_access')
-        : job.sandbox;
+    sbPill.textContent = formatSandboxLabel(job.sandbox);
     sbPill.title =
       job.sandbox === 'danger-full-access'
         ? t('detail.sandbox_full_title')
-        : t('detail.sandbox_title', { sandbox: job.sandbox });
+        : t('detail.sandbox_title', { sandbox: formatSandboxLabel(job.sandbox) });
     el.detailLineage.append(sbPill);
   }
 
@@ -4082,7 +4099,7 @@ function renderDetailChrome(job: JobDetail): void {
   const transportTag = formatTransportBadge(job.transport);
   const modelPillParts = [
     `${backendLabel(job.backend)} · ${job.model}`,
-    job.reasoning_effort || null,
+    job.reasoning_effort ? formatEffortLabel(job.reasoning_effort) : null,
     transportTag,
   ].filter(Boolean);
   el.composerModelPill.textContent = modelPillParts.join(' · ');
@@ -4741,11 +4758,55 @@ function renameModelPickingKeys(prevId: string, nextId: string): void {
   }
 }
 
+function normalizeModelRole(role: ModelRole | string): ModelRole {
+  return role === 'review' ? 'advisor' : (role as ModelRole);
+}
+
+function formatModelRoleLabel(role: ModelRole | string, short = false): string {
+  const norm = normalizeModelRole(role);
+  if (norm === 'execution') return t('settings.role_execution');
+  if (norm === 'advisor') return t('settings.role_advisor');
+  return t(short ? 'settings.role_both_short' : 'settings.role_both');
+}
+
+const EFFORT_LABEL_KEYS: Record<string, I18nKey> = {
+  low: 'settings.effort_low',
+  medium: 'settings.effort_medium',
+  high: 'settings.effort_high',
+  xhigh: 'settings.effort_xhigh',
+  max: 'settings.effort_max',
+  ultra: 'settings.effort_ultra',
+  persistent: 'settings.effort_persistent',
+};
+
+function formatEffortLabel(effort: string): string {
+  const key = EFFORT_LABEL_KEYS[effort.toLowerCase()];
+  return key ? t(key) : effort;
+}
+
+function formatSandboxLabel(sandbox: string): string {
+  if (sandbox === 'danger-full-access') return t('detail.full_access');
+  if (sandbox === 'workspace-write') return t('detail.sandbox_workspace_write');
+  if (sandbox === 'read-only') return t('detail.sandbox_read_only');
+  return sandbox;
+}
+
 function hasRoleEfforts(m: ModelProfile): boolean {
   return Boolean(
     m.roleEfforts &&
       (m.roleEfforts.execution !== undefined || m.roleEfforts.advisor !== undefined),
   );
+}
+
+function getSingleRoleEffortSource(m: ModelProfile): {
+  source: RoleEffortConfig;
+  effectiveRole?: EffortRole;
+} {
+  const role = normalizeModelRole(m.role);
+  if (role !== 'both' && m.roleEfforts?.[role] !== undefined) {
+    return { source: m.roleEfforts[role]!, effectiveRole: role };
+  }
+  return { source: m, effectiveRole: undefined };
 }
 
 function cloneEffortFields(src: RoleEffortConfig): RoleEffortConfig {
@@ -4789,12 +4850,18 @@ function getModelDefaultEffort(m: ModelProfile, role?: EffortRole): string | und
 }
 
 function formatSingleEffortBadge(eff: string[], def: string): string {
-  if (eff.length === 0) return def ? `${def}*` : '';
-  if (eff.length === 1) return eff[0];
+  if (eff.length === 0) return def ? `${formatEffortLabel(def)}*` : '';
+  if (eff.length === 1) return formatEffortLabel(eff[0]);
   if (eff.length <= 3) {
-    return eff.map((e) => (e === def ? `${e}*` : e)).join(' · ');
+    return eff
+      .map((e) => {
+        const lbl = formatEffortLabel(e);
+        return e === def ? `${lbl}*` : lbl;
+      })
+      .join(' · ');
   }
-  const lead = def && eff.includes(def) ? `${def}*` : eff[0];
+  const leadEff = def && eff.includes(def) ? def : eff[0];
+  const lead = def && eff.includes(def) ? `${formatEffortLabel(leadEff)}*` : formatEffortLabel(leadEff);
   return `${lead} · +${eff.length - 1}`;
 }
 
@@ -4804,13 +4871,17 @@ function formatEffortSummaryBadge(m: ModelProfile, role?: EffortRole): string {
     const def = getModelDefaultEffort(m, role) || '';
     return formatSingleEffortBadge(eff, def);
   }
-  if (hasRoleEfforts(m)) {
+  const modelRole = normalizeModelRole(m.role);
+  if (modelRole === 'both' && hasRoleEfforts(m)) {
     const execPart = formatEffortSummaryBadge(m, 'execution');
     const advPart = formatEffortSummaryBadge(m, 'advisor');
     const parts: string[] = [];
     if (execPart) parts.push(`${t('settings.effort_role_exec_short')}: ${execPart}`);
     if (advPart) parts.push(`${t('settings.effort_role_advisor_short')}: ${advPart}`);
     return parts.join(' | ');
+  }
+  if (modelRole !== 'both') {
+    return formatEffortSummaryBadge(m, modelRole);
   }
   const eff = getEffectiveModelEfforts(m);
   const def = getModelDefaultEffort(m) || '';
@@ -4851,8 +4922,8 @@ function renderProfileSelects(cfg: UserConfig): void {
       const effortTag = formatEffortSummaryBadge(m, role);
       const withEffort = effortTag ? `${baseLabel} [${effortTag}]` : baseLabel;
       const tags: string[] = [];
-      if (!cfg.harnesses[m.harness]?.enabled) tags.push('disabled');
-      if (isModelMissingFromLocalCatalog(m)) tags.push('not in local catalog');
+      if (!cfg.harnesses[m.harness]?.enabled) tags.push(t('settings.tag_disabled'));
+      if (isModelMissingFromLocalCatalog(m)) tags.push(t('settings.not_in_catalog'));
       opt.textContent = tags.length > 0 ? `${withEffort} (${tags.join(', ')})` : withEffort;
       select.append(opt);
     }
@@ -4868,9 +4939,14 @@ interface HarnessPreset {
   key: string;
   tier: 'native' | 'acp' | 'custom';
   label: string;
+  labelKey?: I18nKey;
   idBase: string;
   harness: Omit<HarnessConfig, 'id'>;
   model?: Omit<ModelProfile, 'harness'>;
+}
+
+function presetDisplayLabel(preset: HarnessPreset): string {
+  return preset.labelKey ? t(preset.labelKey) : preset.label;
 }
 
 const NATIVE_HARNESS_PRESETS: readonly HarnessPreset[] = [
@@ -4985,6 +5061,7 @@ const FALLBACK_HARNESS_PRESETS: readonly HarnessPreset[] = [
     key: 'acp:custom',
     tier: 'acp',
     label: 'ACP Agent (Custom)',
+    labelKey: 'settings.preset_acp_custom',
     idBase: 'acp',
     harness: { type: 'acp', displayName: 'ACP Agent', enabled: true, command: '', extraArgs: [] },
     model: { id: 'acp-default', label: 'ACP · Default', model: 'default', role: 'both' },
@@ -5057,6 +5134,7 @@ const FALLBACK_HARNESS_PRESETS: readonly HarnessPreset[] = [
     key: 'custom:blank',
     tier: 'custom',
     label: 'Custom CLI (Blank)',
+    labelKey: 'settings.preset_custom_blank',
     idBase: 'custom',
     harness: { type: 'custom', displayName: 'Custom CLI', enabled: true, command: 'my-cli', argsTemplate: ['--model', '{{model}}'], promptMode: 'stdin', outputMode: 'jsonl' },
   },
@@ -5090,15 +5168,15 @@ function renderHarnessPresetSelect(cfg: UserConfig): void {
     for (const item of items) {
       const opt = document.createElement('option');
       opt.value = item.key;
-      opt.textContent = item.label;
+      opt.textContent = presetDisplayLabel(item);
       og.append(opt);
     }
     sel.append(og);
   };
 
-  addGroup('Tier 1 · Native CLIs', missingNative);
-  addGroup('Tier 2 · ACP Protocol (Fallback)', acpPresets);
-  addGroup('Tier 3 · Custom Templates', customPresets);
+  addGroup(t('settings.tier_native'), missingNative);
+  addGroup(t('settings.tier_acp'), acpPresets);
+  addGroup(t('settings.tier_custom'), customPresets);
 
   if (prev && [...sel.options].some((o) => o.value === prev)) {
     sel.value = prev;
@@ -5113,9 +5191,9 @@ function uniqueHarnessId(cfg: UserConfig, base: string): string {
 }
 
 function harnessTierLabel(type: HarnessType): string {
-  if (type === 'acp') return 'acp';
-  if (type === 'custom') return 'custom';
-  return 'native';
+  if (type === 'acp') return t('settings.harness_tier_acp');
+  if (type === 'custom') return t('settings.harness_tier_custom');
+  return t('settings.harness_tier_native');
 }
 
 function renderHarnessesEditor(cfg: UserConfig): void {
@@ -5152,8 +5230,8 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       h.type === 'custom' || h.type === 'acp'
         ? `${h.id} · ${tier}`
         : h.id === h.type
-          ? `${h.id} · native`
-          : `${h.id} · ${h.type} · native`;
+          ? `${h.id} · ${tier}`
+          : `${h.id} · ${h.type} · ${tier}`;
     titleStack.append(titleSpan, subSpan);
     left.append(titleStack);
 
@@ -5166,8 +5244,8 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       badge.className = 'status-badge';
       badge.dataset.status = probe.installed ? 'installed' : 'missing';
       badge.textContent = probe.installed
-        ? (probe.version ? probe.version.slice(0, 18) : 'Installed')
-        : 'Not found';
+        ? (probe.version ? probe.version.slice(0, 18) : t('settings.probe_installed'))
+        : t('settings.probe_not_found');
       right.append(badge);
     }
 
@@ -5175,7 +5253,7 @@ function renderHarnessesEditor(cfg: UserConfig): void {
     cb.type = 'checkbox';
     cb.className = 'toggle-switch';
     cb.checked = h.enabled;
-    cb.setAttribute('aria-label', `Enable ${h.displayName}`);
+    cb.setAttribute('aria-label', t('settings.enable_harness_aria', { name: h.displayName }));
     cb.addEventListener('click', (e) => {
       e.stopPropagation();
     });
@@ -5202,7 +5280,9 @@ function renderHarnessesEditor(cfg: UserConfig): void {
     if (probe?.resolvedPath || probe?.error) {
       const info = document.createElement('div');
       info.className = 'probe-info mono';
-      info.textContent = probe.installed ? `Path: ${probe.resolvedPath}` : `Probe: ${probe.error || 'Binary not found'}`;
+      info.textContent = probe.installed
+        ? t('settings.probe_path', { path: probe.resolvedPath || '' })
+        : t('settings.probe_error', { error: probe.error || t('settings.probe_binary_not_found') });
       body.append(info);
     }
 
@@ -5239,7 +5319,7 @@ function renderHarnessesEditor(cfg: UserConfig): void {
     const cmdPlaceholder =
       h.type === 'acp' ? t('settings.cmd_acp_placeholder') : t('settings.cmd_auto_detect');
     const argsPlaceholder =
-      h.type === 'acp' ? 'e.g. --acp or acp' : '--flag value';
+      h.type === 'acp' ? t('settings.args_acp_placeholder') : '--flag value';
 
     grid.append(
       makeTextField(`h-cmd-${h.id}`, t('settings.cmd_override'), h.command || '', cmdPlaceholder, (v) => {
@@ -5298,10 +5378,14 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       ml.textContent = t('settings.prompt_delivery');
       const sel = document.createElement('select');
       sel.id = `h-pmode-${h.id}`;
-      for (const optVal of ['stdin', 'arg'] as const) {
+      const promptModeOptions: Array<{ value: 'stdin' | 'arg'; label: string }> = [
+        { value: 'stdin', label: t('settings.prompt_mode_stdin') },
+        { value: 'arg', label: t('settings.prompt_mode_arg') },
+      ];
+      for (const opt of promptModeOptions) {
         const o = document.createElement('option');
-        o.value = optVal;
-        o.textContent = optVal;
+        o.value = opt.value;
+        o.textContent = opt.label;
         sel.append(o);
       }
       sel.value = h.promptMode || 'stdin';
@@ -5318,10 +5402,14 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       ol.textContent = t('settings.output_mode');
       const oSel = document.createElement('select');
       oSel.id = `h-omode-${h.id}`;
-      for (const optVal of ['jsonl', 'text'] as const) {
+      const outputModeOptions: Array<{ value: 'jsonl' | 'text'; label: string }> = [
+        { value: 'jsonl', label: t('settings.output_mode_jsonl') },
+        { value: 'text', label: t('settings.output_mode_text') },
+      ];
+      for (const opt of outputModeOptions) {
         const o = document.createElement('option');
-        o.value = optVal;
-        o.textContent = optVal;
+        o.value = opt.value;
+        o.textContent = opt.label;
         oSel.append(o);
       }
       oSel.value = h.outputMode || 'text';
@@ -5484,7 +5572,7 @@ function renderHarnessesEditor(cfg: UserConfig): void {
         } else {
           const dependentModels = cfg.models.filter((m) => m.harness === h.id);
           if (dependentModels.length > 0 && cfg.models.length - dependentModels.length <= 0) {
-            showBanner('Cannot remove this harness because it owns the only remaining model profile.', 'error');
+            showBanner(t('settings.cannot_remove_harness'), 'error');
             return;
           }
           if (dependentModels.length > 0) {
@@ -5509,7 +5597,7 @@ function renderHarnessesEditor(cfg: UserConfig): void {
   if (hiddenCount > 0) {
     const note = document.createElement('p');
     note.className = 'hidden-summary-note';
-    note.textContent = 'Use + Add to add manually';
+    note.textContent = t('settings.use_add_manually');
     el.harnessesEditor.append(note);
   }
 }
@@ -5551,10 +5639,10 @@ function renderModelsEditor(cfg: UserConfig): void {
     const warnBadge = document.createElement('span');
     warnBadge.className = 'status-badge';
     warnBadge.dataset.status = 'warning';
-    warnBadge.textContent = 'Not in local catalog';
+    warnBadge.textContent = t('settings.not_in_catalog');
 
     const effortBadge = document.createElement('span');
-    effortBadge.className = 'effort-summary-badge mono';
+    effortBadge.className = 'effort-summary-badge';
     const syncEffortSummaryBadge = () => {
       const txt = formatEffortSummaryBadge(m);
       effortBadge.textContent = txt;
@@ -5565,7 +5653,7 @@ function renderModelsEditor(cfg: UserConfig): void {
 
     const roleBadge = document.createElement('span');
     roleBadge.className = 'status-badge';
-    roleBadge.textContent = (m.role as string) === 'review' ? 'advisor' : m.role;
+    roleBadge.textContent = formatModelRoleLabel(m.role, true);
 
     const chevron = document.createElement('span');
     chevron.className = 'accordion-chevron';
@@ -5591,7 +5679,7 @@ function renderModelsEditor(cfg: UserConfig): void {
       warnNote.hidden = !missing;
       if (missing) {
         const harnessLabel = cfg.harnesses[m.harness]?.displayName || m.harness;
-        const msg = t('settings.not_in_catalog_note', { model: m.model || '(empty)', harness: harnessLabel });
+        const msg = t('settings.not_in_catalog_note', { model: m.model || t('settings.empty_value'), harness: harnessLabel });
         warnBadge.title = msg;
         warnNote.textContent = msg;
       }
@@ -5659,20 +5747,24 @@ function renderModelsEditor(cfg: UserConfig): void {
     for (const r of ['execution', 'advisor', 'both'] as const) {
       const o = document.createElement('option');
       o.value = r;
-      o.textContent = r;
+      o.textContent = formatModelRoleLabel(r);
       rSel.append(o);
     }
-    rSel.value = (m.role as string) === 'review' ? 'advisor' : m.role;
+    rSel.value = normalizeModelRole(m.role);
+    let onRoleChangedForEffort: ((nextRole: ModelRole) => void) | null = null;
     rSel.addEventListener('change', () => {
-      m.role = rSel.value as ModelRole;
-      roleBadge.textContent = m.role;
+      const nextRole = rSel.value as ModelRole;
+      m.role = nextRole;
+      roleBadge.textContent = formatModelRoleLabel(m.role, true);
+      onRoleChangedForEffort?.(nextRole);
+      renderProfileSelects(cfg);
       syncRawJson();
     });
     roleField.append(rl, rSel);
 
     let committedId = m.id;
 
-    // Interactive per-model thinking effort selector (unified or split by Execution / Advisor role)
+    // Interactive per-model thinking effort selector (unified or split by Execution / Advisor role when role === 'both')
     const effortBlock = document.createElement('div');
     effortBlock.className = 'field field-wide effort-editor-block';
 
@@ -5687,7 +5779,9 @@ function renderModelsEditor(cfg: UserConfig): void {
     const splitCheckbox = document.createElement('input');
     splitCheckbox.type = 'checkbox';
     splitCheckbox.id = `m-effort-split-${idx}`;
-    splitCheckbox.checked = hasRoleEfforts(m);
+    const initialCanSplit = normalizeModelRole(m.role) === 'both';
+    splitLabel.hidden = !initialCanSplit;
+    splitCheckbox.checked = initialCanSplit && hasRoleEfforts(m);
     const splitText = document.createElement('span');
     splitText.textContent = t('settings.effort_split_by_role');
     splitLabel.append(splitCheckbox, splitText);
@@ -5774,8 +5868,32 @@ function renderModelsEditor(cfg: UserConfig): void {
       }
     };
 
+    const stablePickingId = () => m.id || committedId;
+
+    const collapseRoleEffortsToBase = (preferredRole?: EffortRole): void => {
+      if (!hasRoleEfforts(m)) return;
+      const normRole = normalizeModelRole(m.role);
+      const targetRole: EffortRole =
+        preferredRole ?? (normRole === 'advisor' ? 'advisor' : 'execution');
+      const roleOverride = m.roleEfforts?.[targetRole];
+      if (roleOverride !== undefined) {
+        const copied = cloneEffortFields(roleOverride);
+        m.allowedEfforts = copied.allowedEfforts;
+        m.defaultEffort = copied.defaultEffort;
+        m.userGatedEfforts = copied.userGatedEfforts;
+      }
+      m.roleEfforts = undefined;
+      clearedEffortPickingModels.delete(effortPickingKey(stablePickingId(), 'execution'));
+      clearedEffortPickingModels.delete(effortPickingKey(stablePickingId(), 'advisor'));
+    };
+
     const ensureScopeTarget = (scope: EffortEditorScope): RoleEffortConfig => {
-      if (scope === 'base') return m;
+      if (scope === 'base') {
+        if (normalizeModelRole(m.role) !== 'both' && hasRoleEfforts(m)) {
+          collapseRoleEffortsToBase();
+        }
+        return m;
+      }
       if (!m.roleEfforts) m.roleEfforts = {};
       if (!m.roleEfforts[scope]) {
         m.roleEfforts[scope] = cloneEffortFields(m);
@@ -5783,16 +5901,16 @@ function renderModelsEditor(cfg: UserConfig): void {
       return m.roleEfforts[scope]!;
     };
 
-    const stablePickingId = () => m.id || committedId;
-
     const buildEffortScopePanel = (scope: EffortEditorScope): HTMLElement => {
       const choices = availableChoices();
       const getPickingKey = () => effortPickingKey(stablePickingId(), scope);
       const isPickingEmpty = clearedEffortPickingModels.has(getPickingKey());
       const role = scope === 'base' ? undefined : scope;
       const inherited = Boolean(role && !m.roleEfforts?.[role]);
-      const sourceObj: RoleEffortConfig = role ? (m.roleEfforts?.[role] ?? m) : m;
-      const effective = isPickingEmpty ? [] : getEffectiveModelEfforts(m, role);
+      const singlePolicy = role ? null : getSingleRoleEffortSource(m);
+      const effectiveRole = role ?? singlePolicy?.effectiveRole;
+      const sourceObj: RoleEffortConfig = role ? (m.roleEfforts?.[role] ?? m) : singlePolicy!.source;
+      const effective = isPickingEmpty ? [] : getEffectiveModelEfforts(m, effectiveRole);
       const activeSet = new Set(
         isPickingEmpty
           ? []
@@ -5886,7 +6004,11 @@ function renderModelsEditor(cfg: UserConfig): void {
         pill.dataset.effortFocus = `pill:${scope}:${eff}`;
         const isOn = activeSet.has(eff);
         pill.setAttribute('aria-pressed', String(isOn));
-        pill.textContent = eff;
+        const effLabel = formatEffortLabel(eff);
+        pill.textContent = effLabel;
+        if (effLabel.toLowerCase() !== eff.toLowerCase()) {
+          pill.title = `${effLabel} (${eff})`;
+        }
         pill.addEventListener('click', () => {
           const currentKey = getPickingKey();
           const wasPickingEmpty = clearedEffortPickingModels.delete(currentKey);
@@ -5953,7 +6075,7 @@ function renderModelsEditor(cfg: UserConfig): void {
         for (const eff of defOptions) {
           const opt = document.createElement('option');
           opt.value = eff;
-          opt.textContent = eff;
+          opt.textContent = formatEffortLabel(eff);
           defEffSelect.append(opt);
         }
         defEffSelect.value =
@@ -6006,7 +6128,11 @@ function renderModelsEditor(cfg: UserConfig): void {
           const isGated = gatedSet.has(eff);
           pill.setAttribute('aria-pressed', String(isGated));
           pill.disabled = eff === curDefault;
-          pill.textContent = eff;
+          const gatedLabelText = formatEffortLabel(eff);
+          pill.textContent = gatedLabelText;
+          if (gatedLabelText.toLowerCase() !== eff.toLowerCase()) {
+            pill.title = `${gatedLabelText} (${eff})`;
+          }
           pill.addEventListener('click', () => {
             const target = ensureScopeTarget(scope);
             const next = new Set(target.userGatedEfforts ?? []);
@@ -6016,7 +6142,9 @@ function renderModelsEditor(cfg: UserConfig): void {
               (item) => next.has(item) && item !== (target.defaultEffort || ''),
             );
             target.userGatedEfforts = ordered.length > 0 ? ordered : undefined;
+            syncEffortSummaryBadge();
             renderEffortControls();
+            renderProfileSelects(cfg);
             syncRawJson();
           });
           gatedPillsRow.append(pill);
@@ -6040,7 +6168,9 @@ function renderModelsEditor(cfg: UserConfig): void {
           ? (document.activeElement as HTMLElement)
           : null;
       const focusKey = activeEl?.dataset?.effortFocus ?? null;
-      const splitActive = hasRoleEfforts(m);
+      const canSplitByRole = normalizeModelRole(m.role) === 'both';
+      splitLabel.hidden = !canSplitByRole;
+      const splitActive = canSplitByRole && hasRoleEfforts(m);
       splitCheckbox.checked = splitActive;
       effortContent.replaceChildren();
       if (splitActive) {
@@ -6082,6 +6212,10 @@ function renderModelsEditor(cfg: UserConfig): void {
     };
 
     splitCheckbox.addEventListener('change', () => {
+      if (normalizeModelRole(m.role) !== 'both') {
+        splitCheckbox.checked = false;
+        return;
+      }
       if (splitCheckbox.checked) {
         m.roleEfforts = {
           execution: cloneEffortFields(m),
@@ -6113,6 +6247,16 @@ function renderModelsEditor(cfg: UserConfig): void {
       syncRawJson();
     });
 
+    onRoleChangedForEffort = (nextRole: ModelRole) => {
+      if (nextRole !== 'both' && hasRoleEfforts(m)) {
+        collapseRoleEffortsToBase(nextRole);
+        clearedEffortPickingModels.delete(effortPickingKey(stablePickingId(), 'base'));
+      }
+      reconcileEfforts();
+      syncEffortSummaryBadge();
+      renderEffortControls();
+    };
+
     onHarnessChangedForEffort = () => {
       renderEffortControls();
       syncEffortSummaryBadge();
@@ -6137,7 +6281,10 @@ function renderModelsEditor(cfg: UserConfig): void {
       );
       if (invalid.length > 0) {
         showBanner(
-          `Unknown effort value(s): ${invalid.join(', ')}. Expected: ${ALL_REASONING_EFFORTS.join(', ')}.`,
+          t('settings.unknown_effort_values', {
+            invalid: invalid.join(', '),
+            expected: ALL_REASONING_EFFORTS.join(', '),
+          }),
           'error',
         );
         supEffInput.value = (m.supportedEfforts || []).join(', ');
@@ -6153,17 +6300,25 @@ function renderModelsEditor(cfg: UserConfig): void {
             }
           }
         };
-        checkLocked('base', m);
-        checkLocked('execution', m.roleEfforts?.execution);
-        checkLocked('advisor', m.roleEfforts?.advisor);
+        if (normalizeModelRole(m.role) === 'both') {
+          checkLocked(t('settings.effort_scope_base'), m);
+          checkLocked(t('settings.effort_role_exec'), m.roleEfforts?.execution);
+          checkLocked(t('settings.effort_role_advisor'), m.roleEfforts?.advisor);
+        } else {
+          const { source } = getSingleRoleEffortSource(m);
+          checkLocked(t('settings.effort_scope_base'), source);
+        }
         if (conflicts.length > 0) {
           showBanner(
-            `Cannot remove all allowed efforts for ${conflicts.join(', ')}. Update those allowed efforts first.`,
+            t('settings.cannot_remove_allowed_efforts', { scopes: conflicts.join(', ') }),
             'error',
           );
           supEffInput.value = (m.supportedEfforts || []).join(', ');
           return;
         }
+      }
+      if (normalizeModelRole(m.role) !== 'both' && hasRoleEfforts(m)) {
+        collapseRoleEffortsToBase();
       }
       m.supportedEfforts = deduped.length > 0 ? deduped : undefined;
       supEffInput.value = deduped.join(', ');
@@ -6391,7 +6546,7 @@ async function loadSettings(options: { force?: boolean } = {}): Promise<void> {
     disarmRefreshConfirm();
     if (cfg.config_error) {
       showBanner(
-        `Warning: config.json failed to parse (${cfg.config_error}). Showing defaults — saving will back up your old file to config.json.bak.`,
+        t('settings.config_parse_warning', { error: cfg.config_error }),
         'error',
       );
     }
@@ -6529,7 +6684,7 @@ function renderDiscoverPanel(): void {
     });
     return b;
   };
-  el.discoverHarnessFilters.append(makePill('all', `All (${allVisibleDiscovered.length})`));
+  el.discoverHarnessFilters.append(makePill('all', t('settings.discover_filter_all', { count: allVisibleDiscovered.length })));
   for (const h of withModels) {
     el.discoverHarnessFilters.append(makePill(h.harness, `${h.displayName} (${h.count})`));
   }
@@ -6577,7 +6732,7 @@ function renderDiscoverPanel(): void {
       stateBadge = document.createElement('span');
       stateBadge.className = 'status-badge';
       stateBadge.dataset.status = pendingRemove ? 'missing' : 'installed';
-      stateBadge.textContent = pendingRemove ? 'Will remove' : 'Added';
+      stateBadge.textContent = pendingRemove ? t('settings.discover_will_remove') : t('settings.discover_added');
       top.append(stateBadge);
     }
 
@@ -6589,7 +6744,7 @@ function renderDiscoverPanel(): void {
         row.dataset.pendingRemove = String(willRemove);
         if (stateBadge) {
           stateBadge.dataset.status = willRemove ? 'missing' : 'installed';
-          stateBadge.textContent = willRemove ? 'Will remove' : 'Added';
+          stateBadge.textContent = willRemove ? t('settings.discover_will_remove') : t('settings.discover_added');
         }
       } else {
         if (cb.checked) selectedDiscoveredKeys.add(key);
@@ -6606,8 +6761,13 @@ function renderDiscoverPanel(): void {
     meta.className = 'discover-row-meta';
     if (m.supportedEfforts.length > 0) {
       const eff = document.createElement('span');
-      const defSuffix = m.defaultEffort ? ` (default: ${m.defaultEffort})` : '';
-      eff.textContent = `Efforts: ${m.supportedEfforts.join(', ')}${defSuffix}`;
+      const effortsText = m.supportedEfforts.map((e) => formatEffortLabel(e)).join(', ');
+      eff.textContent = m.defaultEffort
+        ? t('settings.discover_efforts_default', {
+            efforts: effortsText,
+            default: formatEffortLabel(m.defaultEffort),
+          })
+        : t('settings.discover_efforts', { efforts: effortsText });
       meta.append(eff);
     }
     const src = document.createElement('span');
@@ -6683,11 +6843,16 @@ async function runModelDiscovery(): Promise<void> {
               isModelMissingFromLocalCatalog(m),
           ).length
         : 0;
-      const missingNote =
+      showBanner(
         missingCount > 0
-          ? ` · ${missingCount} configured profile${missingCount === 1 ? '' : 's'} not in local catalog.`
-          : '';
-      showBanner(`Discovered ${visibleDisc.length} models (${newCount} new).${missingNote}`, 'info');
+          ? t('settings.discovered_banner_missing', {
+              total: visibleDisc.length,
+              newCount,
+              missing: missingCount,
+            })
+          : t('settings.discovered_banner', { total: visibleDisc.length, newCount }),
+        'info',
+      );
     }
   } finally {
     el.discoverModelsBtn.disabled = false;
@@ -6772,15 +6937,21 @@ function importSelectedDiscoveredModels(): void {
   if (imported > 0 || removed > 0) {
     renderSettings(currentConfig);
     renderDiscoverPanel();
-    const parts: string[] = [];
-    if (imported > 0) parts.push(`Imported ${imported}`);
-    if (removed > 0) parts.push(`Removed ${removed}`);
-    const total = imported + removed;
-    const hint =
-      disabledHarnesses.size > 0
-        ? ` Enable ${[...disabledHarnesses].join(', ')} and click Save.`
-        : ' Click Save to apply.';
-    showBanner(`${parts.join(', ')} profile${total === 1 ? '' : 's'}.${hint}`, 'success');
+    const hasDisabled = disabledHarnesses.size > 0;
+    const harnessesText = [...disabledHarnesses].join(', ');
+    let msg: string;
+    if (imported > 0 && removed > 0) {
+      msg = hasDisabled
+        ? t('settings.discover_applied_enable', { imported, removed, harnesses: harnessesText })
+        : t('settings.discover_applied_save', { imported, removed });
+    } else if (imported > 0) {
+      msg = hasDisabled
+        ? t('settings.discover_imported_enable', { count: imported, harnesses: harnessesText })
+        : t('settings.discover_imported_save', { count: imported });
+    } else {
+      msg = t('settings.discover_removed_save', { count: removed });
+    }
+    showBanner(msg, 'success');
   }
 }
 
@@ -6841,7 +7012,7 @@ function makeUsageRunRow(run: UsageWorkerRun, bordered: boolean): HTMLButtonElem
   if (run.role === 'advisor') {
     const rolePill = document.createElement('span');
     rolePill.className = 'usage-pill usage-pill-advisor';
-    rolePill.textContent = 'Advisor';
+    rolePill.textContent = t('rail.role_advisor');
     left.append(rolePill);
   }
 
@@ -6860,14 +7031,14 @@ function makeUsageRunRow(run: UsageWorkerRun, bordered: boolean): HTMLButtonElem
   if (totalTok > 0) {
     const tokEl = document.createElement('span');
     tokEl.className = 'usage-metric-strong';
-    tokEl.textContent = `${formatCompactNumber(totalTok)} tok`;
+    tokEl.textContent = t('usage.tok_short', { n: formatCompactNumber(totalTok) });
     right.append(tokEl);
   }
 
   if (typeof run.cache_hit_pct === 'number' && Number.isFinite(run.cache_hit_pct)) {
     const cacheEl = document.createElement('span');
     cacheEl.className = 'usage-pill usage-pill-cache';
-    cacheEl.textContent = `${run.cache_hit_pct.toFixed(0)}% cache`;
+    cacheEl.textContent = t('usage.cache_pct', { pct: run.cache_hit_pct.toFixed(0) });
     right.append(cacheEl);
   }
 
@@ -7009,7 +7180,7 @@ function renderUsageAnalytics(data: UsageAnalyticsResponse): void {
       t('usage.new_in', { n: formatCompactNumber(modelUncached) }),
       m.cache_read_tokens > 0 ? t('usage.cache_tok', { n: formatCompactNumber(m.cache_read_tokens) }) : null,
       t('usage.out_tok', { n: formatCompactNumber(m.output_tokens) }),
-      m.reasoning_tokens > 0 ? `reasoning ${formatCompactNumber(m.reasoning_tokens)}` : null,
+      m.reasoning_tokens > 0 ? t('usage.reasoning_tok', { n: formatCompactNumber(m.reasoning_tokens) }) : null,
       formatShortDuration(m.total_elapsed_seconds),
     ].filter(Boolean);
     sub.textContent = subParts.join(' · ');
@@ -7229,7 +7400,7 @@ if (userBubbleEl) {
 }
 
 el.copyPromptBtn.addEventListener('click', () => {
-  if (currentCleanPrompt) void copyText(currentCleanPrompt, el.copyPromptBtn, 'Prompt');
+  if (currentCleanPrompt) void copyText(currentCleanPrompt, el.copyPromptBtn, t('copy.prompt'));
 });
 
 el.jobListScroll.addEventListener('scroll', () => {
@@ -8108,13 +8279,13 @@ async function copyText(text: string, btn: HTMLButtonElement, label: string): Pr
 
 el.copySessionBtn.addEventListener('click', () => {
   const sid = el.copySessionBtn.dataset.sessionId;
-  if (sid) void copyText(sid, el.copySessionBtn, 'Session ID');
+  if (sid) void copyText(sid, el.copySessionBtn, t('copy.session_id'));
   el.moreActionsMenu.open = false;
 });
 
 el.copyOutputBtn.addEventListener('click', () => {
   const text = selectedDetail?.final_output || selectedDetail?.error || '';
-  if (text) void copyText(text, el.copyOutputBtn, 'Output');
+  if (text) void copyText(text, el.copyOutputBtn, t('copy.output'));
 });
 
 function exportCurrentMarkdown(triggerBtn: HTMLButtonElement): void {
@@ -8132,7 +8303,7 @@ function exportCurrentMarkdown(triggerBtn: HTMLButtonElement): void {
     '## Output',
     selectedDetail.final_output || selectedDetail.error || '(none)',
   ].filter(Boolean);
-  void copyText(lines.join('\n'), triggerBtn, 'Markdown transcript');
+  void copyText(lines.join('\n'), triggerBtn, t('copy.markdown'));
 }
 
 el.exportMdBtn.addEventListener('click', () => {
@@ -8359,7 +8530,7 @@ async function mutateQueueItem(
     if (selectedJobId !== targetJobId) return false;
     if (raw?.isError) {
       const errBlock = raw.content?.find((b) => b.type === 'text');
-      const msg = errBlock && 'text' in errBlock ? String(errBlock.text) : 'Queue update failed.';
+      const msg = errBlock && 'text' in errBlock ? String(errBlock.text) : t('composer.queue_update_failed');
       showSteerFeedback(msg, 'error');
       return false;
     }
@@ -8377,7 +8548,7 @@ async function mutateQueueItem(
     return true;
   } catch (err) {
     if (selectedJobId === targetJobId) {
-      showSteerFeedback(err instanceof Error ? err.message : 'Queue update failed.', 'error');
+      showSteerFeedback(err instanceof Error ? err.message : t('composer.queue_update_failed'), 'error');
     }
     return false;
   } finally {
@@ -8446,7 +8617,7 @@ function renderSteerQueue(job: JobDetail): void {
       const lbl = document.createElement('label');
       lbl.className = 'visually-hidden';
       lbl.htmlFor = inputId;
-      lbl.textContent = `Edit queued follow-up ${posLabel}`;
+      lbl.textContent = t('composer.edit_queued', { pos: posLabel });
 
       const inp = document.createElement('input');
       inp.type = 'text';
@@ -8494,14 +8665,14 @@ function renderSteerQueue(job: JobDetail): void {
       const saveBtn = document.createElement('button');
       saveBtn.type = 'submit';
       saveBtn.className = 'queue-action-btn';
-      saveBtn.textContent = 'Save';
-      saveBtn.setAttribute('aria-label', `Save queued follow-up ${posLabel}`);
+      saveBtn.textContent = t('btn.save');
+      saveBtn.setAttribute('aria-label', t('composer.save_queued_aria', { pos: posLabel }));
 
       const cancelBtn = document.createElement('button');
       cancelBtn.type = 'button';
       cancelBtn.className = 'queue-action-btn';
-      cancelBtn.textContent = 'Cancel';
-      cancelBtn.setAttribute('aria-label', `Cancel editing queued follow-up ${posLabel}`);
+      cancelBtn.textContent = t('btn.cancel');
+      cancelBtn.setAttribute('aria-label', t('composer.cancel_queued_aria', { pos: posLabel }));
       cancelBtn.addEventListener('click', () => {
         const fid = item.followup_id;
         editingFollowupId = null;
@@ -8519,7 +8690,7 @@ function renderSteerQueue(job: JobDetail): void {
         ev.preventDefault();
         const nextPrompt = inp.value.trim();
         if (!nextPrompt) {
-          showSteerFeedback('Queued follow-up prompt cannot be empty.', 'error');
+          showSteerFeedback(t('composer.queued_empty_err'), 'error');
           inp.focus();
           return;
         }
@@ -8529,7 +8700,7 @@ function renderSteerQueue(job: JobDetail): void {
         const ok = await mutateQueueItem(
           job.job_id,
           { mode: 'edit_followup', followup_id: fid, prompt: nextPrompt },
-          `Updated queued follow-up ${posLabel}.`,
+          t('composer.queue_updated', { pos: posLabel }),
           fid,
         );
         if (ok) {
@@ -8570,8 +8741,8 @@ function renderSteerQueue(job: JobDetail): void {
 
     if (item.reasoning_effort) {
       const effSpan = document.createElement('span');
-      effSpan.className = 'steer-queue-meta mono';
-      effSpan.textContent = item.reasoning_effort;
+      effSpan.className = 'steer-queue-meta';
+      effSpan.textContent = formatEffortLabel(item.reasoning_effort);
       main.append(effSpan);
     }
 
@@ -8584,13 +8755,13 @@ function renderSteerQueue(job: JobDetail): void {
       upBtn.className = 'queue-action-btn';
       upBtn.textContent = '↑';
       upBtn.disabled = idx === 0;
-      upBtn.setAttribute('aria-label', `Move queued follow-up ${posLabel} earlier`);
-      upBtn.title = 'Move up';
+      upBtn.setAttribute('aria-label', t('composer.move_up_aria', { pos: posLabel }));
+      upBtn.title = t('composer.move_up');
       upBtn.addEventListener('click', () => {
         void mutateQueueItem(
           job.job_id,
           { mode: 'edit_followup', followup_id: item.followup_id, new_index: idx - 1 },
-          `Moved follow-up to #${idx}.`,
+          t('composer.queue_moved', { pos: `#${idx}` }),
         );
       });
 
@@ -8599,13 +8770,13 @@ function renderSteerQueue(job: JobDetail): void {
       downBtn.className = 'queue-action-btn';
       downBtn.textContent = '↓';
       downBtn.disabled = idx === items.length - 1;
-      downBtn.setAttribute('aria-label', `Move queued follow-up ${posLabel} later`);
-      downBtn.title = 'Move down';
+      downBtn.setAttribute('aria-label', t('composer.move_down_aria', { pos: posLabel }));
+      downBtn.title = t('composer.move_down');
       downBtn.addEventListener('click', () => {
         void mutateQueueItem(
           job.job_id,
           { mode: 'edit_followup', followup_id: item.followup_id, new_index: idx + 1 },
-          `Moved follow-up to #${idx + 2}.`,
+          t('composer.queue_moved', { pos: `#${idx + 2}` }),
         );
       });
       actions.append(upBtn, downBtn);
@@ -8615,8 +8786,8 @@ function renderSteerQueue(job: JobDetail): void {
     editBtn.type = 'button';
     editBtn.className = 'queue-action-btn';
     editBtn.dataset.editFollowupId = item.followup_id;
-    editBtn.textContent = 'Edit';
-    editBtn.setAttribute('aria-label', `Edit queued follow-up ${posLabel}`);
+    editBtn.textContent = t('btn.edit');
+    editBtn.setAttribute('aria-label', t('composer.edit_queued', { pos: posLabel }));
     editBtn.addEventListener('click', () => {
       editingFollowupId = item.followup_id;
       editingFollowupDraft = item.prompt;
@@ -8628,13 +8799,13 @@ function renderSteerQueue(job: JobDetail): void {
     removeBtn.type = 'button';
     removeBtn.className = 'queue-action-btn queue-action-danger';
     removeBtn.textContent = '×';
-    removeBtn.setAttribute('aria-label', `Remove queued follow-up ${posLabel}`);
-    removeBtn.title = 'Remove from queue';
+    removeBtn.setAttribute('aria-label', t('composer.remove_queued_aria', { pos: posLabel }));
+    removeBtn.title = t('composer.remove_from_queue');
     removeBtn.addEventListener('click', () => {
       if (
         !confirmInlineAction(removeBtn, {
-          confirmLabel: 'Remove?',
-          hint: `Removes queued follow-up ${posLabel} — click again within 4s to confirm.`,
+          confirmLabel: t('confirm.remove'),
+          hint: t('confirm.remove_queue_hint', { pos: posLabel }),
           feedback: true,
         })
       ) {
@@ -8643,7 +8814,7 @@ function renderSteerQueue(job: JobDetail): void {
       void mutateQueueItem(
         job.job_id,
         { mode: 'remove_followup', followup_id: item.followup_id },
-        `Removed queued follow-up ${posLabel}.`,
+        t('composer.queue_removed', { pos: posLabel }),
       );
     });
 
@@ -8955,7 +9126,7 @@ el.steerToBtn.addEventListener('click', () => {
 });
 
 el.copyConfigPathBtn.addEventListener('click', () => {
-  if (currentConfigPath) void copyText(currentConfigPath, el.copyConfigPathBtn, 'Config path');
+  if (currentConfigPath) void copyText(currentConfigPath, el.copyConfigPathBtn, t('copy.config_path'));
 });
 
 el.probeAllBtn.addEventListener('click', () => {
@@ -9095,7 +9266,7 @@ el.addHarnessBtn.addEventListener('click', () => {
   }
   openHarnessIds.add(id);
   renderSettings(currentConfig);
-  showBanner(`Added ${preset.label} (${id}). Click Save to persist.`, 'info');
+  showBanner(t('settings.added_harness', { label: presetDisplayLabel(preset), id }), 'info');
 });
 
 el.addModelBtn.addEventListener('click', () => {
@@ -9104,7 +9275,7 @@ el.addModelBtn.addEventListener('click', () => {
     Object.values(currentConfig.harnesses).find((h) => isHarnessVisible(h) && h.enabled) ||
     Object.values(currentConfig.harnesses).find((h) => isHarnessVisible(h));
   if (!firstVisible) {
-    showBanner('Add or enable a CLI harness before adding a model profile.', 'error');
+    showBanner(t('settings.enable_harness_first'), 'error');
     return;
   }
   const firstHarness = firstVisible.id;
@@ -9112,7 +9283,7 @@ el.addModelBtn.addEventListener('click', () => {
   const id = uniqueProfileId(currentConfig, `model-${idx}`);
   currentConfig.models.push({
     id,
-    label: `Custom Model ${idx}`,
+    label: t('settings.custom_model_label', { n: idx }),
     harness: firstHarness,
     model: 'model-slug',
     role: 'both',
@@ -9165,7 +9336,7 @@ el.settingsForm.addEventListener('submit', (e) => {
       const parsed = JSON.parse(el.rawJsonTextarea.value) as UserConfig;
       void saveConfig(parsed);
     } catch (err) {
-      showBanner(`Invalid Raw JSON: ${err}`, 'error');
+      showBanner(t('settings.invalid_json', { err: String(err) }), 'error');
     }
     return;
   }
@@ -9178,7 +9349,7 @@ el.applyRawJsonBtn.addEventListener('click', () => {
     const parsed = JSON.parse(el.rawJsonTextarea.value) as UserConfig;
     void saveConfig(parsed);
   } catch (err) {
-    showBanner(`Invalid JSON: ${err}`, 'error');
+    showBanner(t('settings.invalid_json', { err: String(err) }), 'error');
   }
 });
 
@@ -9286,7 +9457,7 @@ async function bootstrapLightConfig(): Promise<void> {
     }
     if (data.config_error) {
       showBanner(
-        `Warning: config.json failed to parse (${data.config_error}). Showing defaults — saving will back up your old file to config.json.bak.`,
+        t('settings.config_parse_warning', { error: data.config_error }),
         'error',
       );
     }
