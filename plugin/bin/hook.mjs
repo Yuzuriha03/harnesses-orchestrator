@@ -67,6 +67,7 @@ var DEFAULT_DISPATCH_POLICY = {
   advisorReviewMode: "selective",
   collabMode: "on-demand",
   auditOnly: false,
+  requireAudit: false,
   executionMaxRetries: 1,
   advisorMaxRetries: 1,
   autoFallback: false,
@@ -82,6 +83,7 @@ function defaultDispatchPolicy() {
     advisorReviewMode: DEFAULT_DISPATCH_POLICY.advisorReviewMode,
     collabMode: DEFAULT_DISPATCH_POLICY.collabMode,
     auditOnly: DEFAULT_DISPATCH_POLICY.auditOnly,
+    requireAudit: DEFAULT_DISPATCH_POLICY.requireAudit,
     executionMaxRetries: DEFAULT_DISPATCH_POLICY.executionMaxRetries,
     advisorMaxRetries: DEFAULT_DISPATCH_POLICY.advisorMaxRetries,
     autoFallback: DEFAULT_DISPATCH_POLICY.autoFallback,
@@ -539,6 +541,7 @@ function validateDispatchPolicy(raw, pathLabel) {
       "advisorReviewMode",
       "collabMode",
       "auditOnly",
+      "requireAudit",
       // Legacy Advisor effort settings are accepted and discarded.
       "advisorDefaultEffort",
       "advisorMaxProactiveEffort",
@@ -612,6 +615,7 @@ function validateDispatchPolicy(raw, pathLabel) {
     policy[key] = value;
   };
   booleanField("auditOnly");
+  booleanField("requireAudit");
   booleanField("autoFallback");
   booleanField("skipFrontend");
   booleanField("skipPureText");
@@ -1668,7 +1672,9 @@ function handleSessionStart(input, env = process.env) {
     off: "Use the normal delegation policy without AGY-specific routing."
   };
   const auditOnly = policy.auditOnly === true;
+  const requireAudit = policy.requireAudit === true;
   const modeGuidance = auditOnly ? "Audit-only mode is ON: perform all coding, edits, and tests directly in Antigravity; only invoke harnesses-orchestrator_run for read-only Advisor audits (role='advisor', sandbox='read-only'). Execution and write-enabled worker dispatches are blocked." : guidance[policy.agyOrchestratorMode];
+  const requireAuditGuidance = requireAudit ? "Mandatory audit mode is ON (policy.requireAudit=true): before ending any turn that modified non-exempt workspace code, run a read-only Advisor audit (role='advisor', sandbox='read-only') via harnesses-orchestrator_run. The Stop hook enforces this." : "";
   const light = /orchestrator|hydrogen|helium/i.test(input.modelName ?? "");
   const root = clean(env.PLUGIN_ROOT) || path4.resolve(path4.dirname(fileURLToPath(import.meta.url)), "..");
   const swarm = detectSwarmContext(input);
@@ -1684,9 +1690,10 @@ function handleSessionStart(input, env = process.env) {
     `harnesses-orchestrator_run (${light ? "AGY Orchestrator / light executor" : "AGY"}): enabled=${enabled.join(", ") || "none"}`,
     `defaultExecutionProfile=${describeProfile("execution")} defaultAdvisorProfile=${describeProfile("advisor")} defaultSandbox=${sandbox}`,
     `delegationMode=${policy.delegationMode} agyOrchestratorMode=${policy.agyOrchestratorMode}. ${modeGuidance}`,
-    `advisorReviewMode=${policy.advisorReviewMode} collabMode=${policy.collabMode ?? "on-demand"} auditOnly=${auditOnly} enableParallel=${policy.enableParallel} autoFallback=${policy.autoFallback}`,
+    `advisorReviewMode=${policy.advisorReviewMode} collabMode=${policy.collabMode ?? "on-demand"} auditOnly=${auditOnly} requireAudit=${requireAudit} enableParallel=${policy.enableParallel} autoFallback=${policy.autoFallback}`,
     `Exemptions: skipFrontend=${policy.skipFrontend} skipPureText=${policy.skipPureText} skipTrivial=${policy.skipTrivial}`,
     `wait_script=${path4.join(root, "bin", "wait.mjs")} live_dir=${path4.join(planDataDir(env), "live")}`,
+    requireAuditGuidance,
     clean(policy.customNotes),
     briefing
   ].filter(Boolean).join("\n"), env, config);
@@ -1746,6 +1753,66 @@ function grantArtifactPlans(input, original, tool, cwd, env) {
     }
   }
 }
+function isExemptWrite(name, args, absolute, relative, policy) {
+  const file = path4.basename(absolute);
+  if (policy.skipPureText && (/\.(md|markdown|mdx|txt|rst|adoc)$/i.test(file) || /^(README|LICENSE|CHANGELOG)$/i.test(file))) return true;
+  if (policy.skipFrontend && (/\.(html?|css|scss|sass|less|svg|vue|svelte|jsx|tsx)$/i.test(file) || /(?:^|[\\/])(web|frontend|ui|styles|public|i18n)[\\/]/i.test(relative))) return true;
+  if (policy.skipTrivial && name === "edit_file") {
+    const edits = Array.isArray(args.Edits) ? args.Edits : [args];
+    if (edits.length === 1 && tiny(edits[0]?.Target) && tiny(edits[0]?.Replacement)) return true;
+  }
+  return false;
+}
+function hookStatePath(input, env) {
+  const id = clean(input.conversationId);
+  if (!id) return null;
+  const dir = path4.join(planDataDir(env), "live");
+  const hash = createHash3("sha256").update(id).digest("hex");
+  const stateDir = input.artifactDirectoryPath ? path4.join(input.artifactDirectoryPath, "scratch") : dir;
+  return path4.join(stateDir, `.hook-state-${hash}.json`);
+}
+function readHookState(input, env) {
+  const id = clean(input.conversationId);
+  const statePath = hookStatePath(input, env);
+  if (!statePath) return { path: null, id, state: {} };
+  const raw = readObject(statePath);
+  return { path: statePath, id, state: raw.conversationId === id ? raw : {} };
+}
+function writeHookState(statePath, id, state) {
+  atomicWriteFileSync(statePath, JSON.stringify({ ...state, conversationId: id }));
+}
+function markAuditPending(input, env) {
+  const { path: statePath, id, state } = readHookState(input, env);
+  if (!statePath) return;
+  try {
+    writeHookState(statePath, id, {
+      ...state,
+      auditLastEditAtMs: Date.now(),
+      auditBlocks: 0
+    });
+  } catch {
+  }
+}
+function isReadOnlyAdvisorTask(task, defaults = {}) {
+  const role = clean(task.role) || clean(defaults.role);
+  if (role !== "advisor") return false;
+  const sandbox = clean(task.sandbox) || clean(defaults.sandbox) || "read-only";
+  return sandbox === "read-only";
+}
+function dispatchMayEditWorkspace(tool, original) {
+  if (!dispatchTools.has(tool)) return false;
+  if (tool === "StartBatch" && Array.isArray(original.tasks)) {
+    return original.tasks.some((task) => isRecord(task) && !isReadOnlyAdvisorTask(task, original));
+  }
+  return !isReadOnlyAdvisorTask(original);
+}
+function isCompletedReadOnlyAdvisorJob(job) {
+  if (job.status !== "done") return false;
+  return job.role === "advisor" && job.sandbox === "read-only";
+}
+function isActiveReadOnlyAdvisorJob(job) {
+  return (job.status === "running" || job.status === "queued") && isPidAlive(job.server_pid) && job.role === "advisor" && job.sandbox === "read-only";
+}
 function handlePreToolUse(input, env = process.env) {
   const { name, args } = input.toolCall ?? {};
   if (!name || !args || typeof args !== "object" || Array.isArray(args)) return {};
@@ -1804,6 +1871,9 @@ function handlePreToolUse(input, env = process.env) {
     } else if (Object.hasOwn(original, COLLAB_GRANT_NONCE_KEY)) {
       patches[COLLAB_GRANT_NONCE_KEY] = null;
     }
+    if (dispatchMayEditWorkspace(tool, original) && hookConfig(env).policy.requireAudit === true) {
+      markAuditPending(input, env);
+    }
     if (!Object.keys(patches).length) return {};
     return { decision: "allow", overwrite: lazy ? { Arguments: postPatchArgs } : patches };
   }
@@ -1816,19 +1886,18 @@ function handlePreToolUse(input, env = process.env) {
   if (!relative) return {};
   const config = hookConfig(env);
   const { policy } = config;
-  if (policy.auditOnly === true || policy.agyOrchestratorMode !== "external-executor" || !Object.values(config.harnesses).some((h) => h.enabled)) return {};
-  if (detectSwarmContext(input)?.role === "worker") return {};
-  const file = path4.basename(absolute);
-  if (policy.skipPureText && (/\.(md|markdown|mdx|txt|rst|adoc)$/i.test(file) || /^(README|LICENSE|CHANGELOG)$/i.test(file))) return {};
-  if (policy.skipFrontend && (/\.(html?|css|scss|sass|less|svg|vue|svelte|jsx|tsx)$/i.test(file) || /(?:^|[\\/])(web|frontend|ui|styles|public|i18n)[\\/]/i.test(relative))) return {};
-  if (policy.skipTrivial && name === "edit_file") {
-    const edits = Array.isArray(args.Edits) ? args.Edits : [args];
-    if (edits.length === 1 && tiny(edits[0]?.Target) && tiny(edits[0]?.Replacement)) return {};
+  const exempt = isExemptWrite(name, args, absolute, relative, policy);
+  const externalGuardApplies = policy.auditOnly !== true && policy.agyOrchestratorMode === "external-executor" && Object.values(config.harnesses).some((h) => h.enabled) && detectSwarmContext(input)?.role !== "worker";
+  if (externalGuardApplies && !exempt) {
+    return {
+      decision: "deny",
+      reason: redact(`AGY Orchestrator is in External Executor mode: delegate edits to ${relative} via harnesses-orchestrator_run (StartTask / StartBatch / ResumeTask) instead of editing directly. Switch AGY Orchestrator mode to Hybrid or Off in Workers Monitor -> Settings to allow direct edits.`, env, config)
+    };
   }
-  return {
-    decision: "deny",
-    reason: redact(`AGY Orchestrator is in External Executor mode: delegate edits to ${relative} via harnesses-orchestrator_run (StartTask / StartBatch / ResumeTask) instead of editing directly. Switch AGY Orchestrator mode to Hybrid or Off in Workers Monitor -> Settings to allow direct edits.`, env, config)
-  };
+  if (policy.requireAudit === true && !exempt) {
+    markAuditPending(input, env);
+  }
+  return {};
 }
 function liveJobs(dir, id) {
   const jobs = [];
@@ -1843,14 +1912,10 @@ function liveJobs(dir, id) {
   return jobs;
 }
 function handlePreInvocation(input, env = process.env) {
-  const id = clean(input.conversationId);
-  if (!id) return {};
+  const { path: statePath, id, state: previous } = readHookState(input, env);
+  if (!statePath) return {};
   const dir = path4.join(planDataDir(env), "live");
-  const hash = createHash3("sha256").update(id).digest("hex");
-  const stateDir = input.artifactDirectoryPath ? path4.join(input.artifactDirectoryPath, "scratch") : dir;
-  const statePath = path4.join(stateDir, `.hook-state-${hash}.json`);
-  const previous = readObject(statePath);
-  const seen = new Set(previous.conversationId === id && Array.isArray(previous.seen) ? previous.seen : []);
+  const seen = new Set(Array.isArray(previous.seen) ? previous.seen : []);
   const current = [];
   const notices = [];
   for (const job of liveJobs(dir, id)) {
@@ -1862,18 +1927,54 @@ function handlePreInvocation(input, env = process.env) {
   }
   if (!notices.length && current.length === seen.size) return {};
   const result = notices.length ? inject(`harnesses-orchestrator workers: ${notices.join(", ")}. Use CheckTasks for results.`, env) : {};
-  atomicWriteFileSync(statePath, JSON.stringify({ conversationId: id, seen: current }));
+  writeHookState(statePath, id, { ...previous, seen: current });
   return result;
 }
+var MAX_FORCED_AUDIT_BLOCKS = 2;
 function handleStop(input, env = process.env) {
   if (input.terminationReason !== "NO_TOOL_CALL" || input.fullyIdle !== true || input.continuationActive === true) return {};
   const id = clean(input.conversationId);
   if (!id) return {};
-  const active = liveJobs(path4.join(planDataDir(env), "live"), id).filter((job) => (job.status === "running" || job.status === "queued") && isPidAlive(job.server_pid)).map((job) => job.job_id);
-  if (!active.length) return {};
+  const jobs = liveJobs(path4.join(planDataDir(env), "live"), id);
+  const active = jobs.filter((job) => (job.status === "running" || job.status === "queued") && isPidAlive(job.server_pid)).map((job) => job.job_id);
+  if (active.length) {
+    return {
+      decision: "continue",
+      reason: redact(`Active harnesses-orchestrator worker(s) [${active.join(", ")}] are still running for this conversation with no background waiter attached. Run the wait.mjs background command (WaitMsBeforeAsync: 500) or WaitTasks before ending the turn.`, env)
+    };
+  }
+  const config = hookConfig(env);
+  if (config.policy.requireAudit !== true || !Object.values(config.harnesses).some((h) => h.enabled)) return {};
+  const { path: statePath, state } = readHookState(input, env);
+  if (!statePath) return {};
+  const lastEditAtMs = typeof state.auditLastEditAtMs === "number" && Number.isFinite(state.auditLastEditAtMs) ? state.auditLastEditAtMs : 0;
+  if (lastEditAtMs <= 0) return {};
+  const completedAudit = jobs.some((job) => {
+    if (!isCompletedReadOnlyAdvisorJob(job)) return false;
+    const finishedAt = Number(job.finished_at_ms ?? job.updated_at_ms ?? 0);
+    return Number.isFinite(finishedAt) && finishedAt >= lastEditAtMs;
+  });
+  if (completedAudit) {
+    const nextState = { ...state };
+    delete nextState.auditLastEditAtMs;
+    delete nextState.auditBlocks;
+    try {
+      writeHookState(statePath, id, nextState);
+    } catch {
+    }
+    return {};
+  }
+  if (jobs.some(isActiveReadOnlyAdvisorJob)) return {};
+  const blocks = typeof state.auditBlocks === "number" && Number.isFinite(state.auditBlocks) ? state.auditBlocks : 0;
+  if (blocks >= MAX_FORCED_AUDIT_BLOCKS) return {};
+  try {
+    writeHookState(statePath, id, { ...state, auditBlocks: blocks + 1 });
+  } catch {
+    return {};
+  }
   return {
     decision: "continue",
-    reason: redact(`Active harnesses-orchestrator worker(s) [${active.join(", ")}] are still running for this conversation with no background waiter attached. Run the wait.mjs background command (WaitMsBeforeAsync: 500) or WaitTasks before ending the turn.`, env)
+    reason: redact("Mandatory audit mode is ON (policy.requireAudit=true): non-exempt workspace code was modified since the last completed read-only Advisor audit. Run a read-only Advisor audit (StartTask with role='advisor', sandbox='read-only') via harnesses-orchestrator_run and address any real findings before ending the turn. Disable Require audit in Workers Monitor -> Settings to bypass.", env, config)
   };
 }
 if (process.argv[1] && path4.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

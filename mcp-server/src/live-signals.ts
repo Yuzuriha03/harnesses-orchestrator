@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { JobStatus } from "./types.ts";
+import type { JobStatus, SandboxMode } from "./types.ts";
 import { atomicWriteFileSync } from "./user-config.ts";
 import { clipText } from "./util.ts";
 import { redactTextSecrets } from "./history.ts";
@@ -56,6 +56,8 @@ export interface LiveJobSignal {
   label: string | null;
   backend: string;
   model: string;
+  role?: "execution" | "advisor" | null;
+  sandbox?: SandboxMode | null;
   session_id: string | null;
   worktree: string | null;
   elapsed_seconds: number;
@@ -75,6 +77,9 @@ export interface LiveSignalJobLike {
   label: string | null;
   backend: string;
   model: string;
+  role?: "execution" | "advisor" | null;
+  originSandbox?: SandboxMode;
+  effectiveSandbox?: SandboxMode;
   session_id: string | null;
   worktree: string | null;
   started_at_ms: number;
@@ -136,6 +141,8 @@ export class LiveSignalStore {
         label: job.label ?? null,
         backend: job.backend,
         model: job.model,
+        role: job.role ?? null,
+        sandbox: job.effectiveSandbox ?? job.originSandbox ?? null,
         session_id: job.session_id ?? null,
         worktree: job.worktree ?? null,
         elapsed_seconds: job.summary().elapsed_seconds,

@@ -217,9 +217,17 @@ export interface CollabMessage {
   body: string;
   recipients: Record<string, RecipientState>;
 }
+function sanitizeCollabGroupTitle(raw?: string | null): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+  return cleaned.slice(0, 120);
+}
+
 export interface CollabGroup {
   groupId: string;
   conversationId: string;
+  title: string | null;
   status: "active" | "closed";
   createdAtMs: number;
   updatedAtMs: number;
@@ -534,17 +542,31 @@ export class CollabBroker {
     return redactTextSecrets(text, [...this.issuedSecrets, ...(this.options.getExternalSecrets?.() ?? [])]);
   }
 
-  createGroup(conversationId: string): CollabGroup {
+  createGroup(conversationId: string, options?: { title?: string | null }): CollabGroup {
     if (this.closed || !isValidConversationId(conversationId)) throw new Error("Cannot create group");
     const now = this.now();
+    const title = sanitizeCollabGroupTitle(options?.title);
     const group: CollabGroup = {
-      groupId: "cg_" + randomBytes(8).toString("hex"), conversationId, status: "active",
+      groupId: "cg_" + randomBytes(8).toString("hex"), conversationId, title, status: "active",
       createdAtMs: now, updatedAtMs: now, closedAtMs: null, seq: 0, stateRevision: 0,
       peers: new Map(), messages: [], clientMsgIds: new Map(),
       persistEnabled: this.options.isPersistHistoryEnabled?.() ?? true,
     };
     this.groups.set(group.groupId, group);
     return group;
+  }
+
+  setGroupTitle(groupId: string, rawTitle?: string | null): string | null {
+    const group = this.groups.get(groupId);
+    if (!group) throw new Error("Unknown group");
+    const nextTitle = sanitizeCollabGroupTitle(rawTitle);
+    if (group.title !== nextTitle) {
+      group.title = nextTitle;
+      group.updatedAtMs = this.now();
+      group.stateRevision += 1;
+      this.notifyGroupChanged(group);
+    }
+    return group.title;
   }
 
   getGroup(groupId: string) {
@@ -563,7 +585,7 @@ export class CollabBroker {
     const settled = group.status === "closed" || peers.every(peer =>
       !peer.wakePending && !["queued", "running", "transitioning"].includes(peer.logicalStatus));
     return {
-      group_id: groupId, conversation_id: group.conversationId, status: group.status,
+      group_id: groupId, conversation_id: group.conversationId, title: group.title, status: group.status,
       created_at_ms: group.createdAtMs, updated_at_ms: group.updatedAtMs,
       closed_at_ms: group.closedAtMs, latest_seq: group.seq, message_count: group.messages.length,
       state_revision: group.stateRevision,

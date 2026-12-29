@@ -721,7 +721,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       openWorldHint: false,
     },
     description:
-      "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supportedEfforts, allowedEfforts, defaultEffort, userGatedEfforts, optional roleEfforts overrides for execution and advisor), active default/fallback profiles, maxWorkers, and dispatch policy (delegationMode 'on-demand' | 'prefer-workers' | 'strict-workers', collabMode 'off' | 'on-demand' | 'auto-batch', auditOnly (when true only read-only Advisor audits are allowed and execution/write worker dispatches are blocked), runtime-enforced enableParallel, autoFallback (default false; when false failed primary workers return fallback_candidate metadata to the Orchestrator instead of silently switching models), plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
+      "List enabled CLI harnesses, model profiles for enabled harnesses (roles, aliases, supportedEfforts, allowedEfforts, defaultEffort, userGatedEfforts, optional roleEfforts overrides for execution and advisor), active default/fallback profiles, maxWorkers, and dispatch policy (delegationMode 'on-demand' | 'prefer-workers' | 'strict-workers', collabMode 'off' | 'on-demand' | 'auto-batch', auditOnly (when true only read-only Advisor audits are allowed and execution/write worker dispatches are blocked), requireAudit (when true the Stop hook enforces a completed read-only Advisor audit after non-exempt workspace edits), runtime-enforced enableParallel, autoFallback (default false; when false failed primary workers return fallback_candidate metadata to the Orchestrator instead of silently switching models), plus Orchestrator advisory rules skipFrontend/skipPureText/skipTrivial/advisorReviewMode/customNotes). Never returns harness environment secrets.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -1257,6 +1257,58 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         },
       },
       required: ["group_id"],
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: "app_collab_join_session",
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    description:
+      "App-only tool: resume one or more existing idle CLI sessions into an active collaboration group (or create a new named group) from Workers Monitor.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Optional single worker job_id whose session will join the collaboration group.",
+        },
+        job_ids: {
+          type: "array",
+          maxItems: 20,
+          items: { type: "string" },
+          description: "Optional list of worker job_ids whose sessions will join the collaboration group together.",
+        },
+        session_id: {
+          type: "string",
+          description: "Optional explicit CLI session_id to resume into the collaboration group.",
+        },
+        harness: {
+          type: "string",
+          description: "Optional harness id scope when resolving session_id.",
+        },
+        group_id: {
+          type: "string",
+          description: "Optional active collaboration group id (cg_<16hex>) to join. Omit to create a new group.",
+        },
+        group_name: {
+          type: "string",
+          description: "Optional custom display name when creating a new collaboration group.",
+        },
+        prompt: {
+          type: "string",
+          description: "Instruction delivered to the resumed session(s) upon joining the group.",
+        },
+        peer_handle: COLLAB_PROPERTIES.peer_handle,
+        owned_paths: COLLAB_PROPERTIES.owned_paths,
+        wake_on: COLLAB_PROPERTIES.wake_on,
+        max_wake_rounds: COLLAB_PROPERTIES.max_wake_rounds,
+      },
+      required: ["prompt"],
     },
     _meta: APP_ONLY_META,
   },

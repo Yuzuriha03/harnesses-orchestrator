@@ -662,6 +662,7 @@ test("DispatchPolicy defaults, strict validation, and save/reload via app_save_c
     agyOrchestratorMode: "hybrid",
     collabMode: "on-demand",
     auditOnly: false,
+    requireAudit: false,
     executionMaxRetries: 1,
     advisorMaxRetries: 1,
     autoFallback: false,

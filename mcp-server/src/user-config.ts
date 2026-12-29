@@ -36,6 +36,7 @@ export interface DispatchPolicy {
   advisorReviewMode: AdvisorReviewMode;
   collabMode: CollabMode;
   auditOnly: boolean;
+  requireAudit: boolean;
   executionMaxRetries: number;
   advisorMaxRetries: number;
   autoFallback: boolean;
@@ -52,6 +53,7 @@ export const DEFAULT_DISPATCH_POLICY: Readonly<DispatchPolicy> = {
   advisorReviewMode: "selective",
   collabMode: "on-demand",
   auditOnly: false,
+  requireAudit: false,
   executionMaxRetries: 1,
   advisorMaxRetries: 1,
   autoFallback: false,
@@ -68,6 +70,7 @@ export function defaultDispatchPolicy(): DispatchPolicy {
     advisorReviewMode: DEFAULT_DISPATCH_POLICY.advisorReviewMode,
     collabMode: DEFAULT_DISPATCH_POLICY.collabMode,
     auditOnly: DEFAULT_DISPATCH_POLICY.auditOnly,
+    requireAudit: DEFAULT_DISPATCH_POLICY.requireAudit,
     executionMaxRetries: DEFAULT_DISPATCH_POLICY.executionMaxRetries,
     advisorMaxRetries: DEFAULT_DISPATCH_POLICY.advisorMaxRetries,
     autoFallback: DEFAULT_DISPATCH_POLICY.autoFallback,
@@ -474,6 +477,7 @@ function cloneDispatchPolicy(policy: DispatchPolicy): DispatchPolicy {
     advisorReviewMode: policy.advisorReviewMode,
     collabMode: policy.collabMode ?? "on-demand",
     auditOnly: policy.auditOnly ?? false,
+    requireAudit: policy.requireAudit ?? false,
     executionMaxRetries: policy.executionMaxRetries,
     advisorMaxRetries: policy.advisorMaxRetries,
     autoFallback: policy.autoFallback,
@@ -716,6 +720,7 @@ function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy
       "advisorReviewMode",
       "collabMode",
       "auditOnly",
+      "requireAudit",
       // Legacy Advisor effort settings are accepted and discarded.
       "advisorDefaultEffort",
       "advisorMaxProactiveEffort",
@@ -795,6 +800,7 @@ function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy
   const booleanField = (
     key:
       | "auditOnly"
+      | "requireAudit"
       | "skipFrontend"
       | "skipPureText"
       | "skipTrivial"
@@ -809,6 +815,7 @@ function validateDispatchPolicy(raw: unknown, pathLabel: string): DispatchPolicy
     policy[key] = value;
   };
   booleanField("auditOnly");
+  booleanField("requireAudit");
   booleanField("autoFallback");
   booleanField("skipFrontend");
   booleanField("skipPureText");

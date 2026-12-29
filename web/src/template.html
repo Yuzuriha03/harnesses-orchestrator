@@ -46,6 +46,7 @@
             <div class="menu-popover" role="menu">
               <button type="button" id="copy-session-btn" class="menu-item mono" role="menuitem" hidden data-i18n="menu.copy_session_id">Copy Session ID</button>
               <button type="button" id="fork-session-btn" class="menu-item" role="menuitem" hidden data-i18n="menu.fork_conversation">Fork Conversation</button>
+              <button type="button" id="join-collab-btn" class="menu-item" role="menuitem" hidden data-i18n="menu.join_collab_group">Join Collab Group…</button>
               <button type="button" id="rewind-session-btn" class="menu-item" role="menuitem" hidden data-i18n="menu.undo_last_turn">Undo last turn</button>
               <button type="button" id="export-md-btn" class="menu-item" role="menuitem" data-i18n="menu.export_markdown">Export Markdown</button>
               <button type="button" id="send-chat-btn" class="menu-item" role="menuitem" hidden data-i18n="menu.send_to_chat">Send to Chat</button>
@@ -325,7 +326,10 @@
               <div class="sidebar-controls">
                 <div class="rail-heading collab-rail-top">
                   <span data-i18n="collab.groups_heading">Groups</span>
-                  <span id="collab-groups-count" class="rail-count">0</span>
+                  <span class="collab-rail-actions">
+                    <span id="collab-groups-count" class="rail-count">0</span>
+                    <button type="button" id="collab-join-session-btn" class="ghost-btn compact-btn" data-i18n="collab.join_session_btn">+ Join session</button>
+                  </span>
                 </div>
               </div>
               <div id="collab-group-scroll" class="job-list-scroll">
@@ -352,6 +356,7 @@
                     <span id="collab-group-relay-pill" class="inline-pill info" hidden></span>
                   </div>
                   <div class="collab-header-right">
+                    <button type="button" id="collab-add-peer-btn" class="ghost-btn compact-btn" hidden data-i18n="collab.add_session_btn">+ Add session</button>
                     <button type="button" id="collab-close-group-btn" class="danger-btn compact-btn" hidden data-i18n="collab.close_group">Close group</button>
                   </div>
                 </div>
@@ -586,6 +591,16 @@
 
                   <div class="pref-row">
                     <div class="pref-info">
+                      <label for="pol-require-audit" class="pref-label" data-i18n="settings.require_audit">Require audit</label>
+                      <span class="pref-desc" data-i18n="settings.require_audit_desc">Enforce a read-only Advisor audit before ending turns that modify non-exempt workspace code</span>
+                    </div>
+                    <div class="pref-control pref-control-switch">
+                      <input id="pol-require-audit" name="requireAudit" type="checkbox" role="switch" class="toggle-switch" />
+                    </div>
+                  </div>
+
+                  <div class="pref-row">
+                    <div class="pref-info">
                       <label for="pol-review-mode" class="pref-label" data-i18n="settings.advisor_reviews">Advisor reviews</label>
                       <span class="pref-desc" data-i18n="settings.advisor_reviews_desc">When the orchestrator requests an independent audit</span>
                     </div>
@@ -656,7 +671,14 @@
                         <span class="switch-title" data-i18n="settings.persist_history">Save finished job history</span>
                         <span class="switch-desc" data-i18n="settings.persist_history_desc">Keep completed workers in history.json across reloads — turn Off for memory-only</span>
                       </span>
-                      <input id="cfg-persist-history" name="persistHistory" type="checkbox" class="toggle-switch" />
+                      <input id="cfg-persist-history" name="persistHistory" type="checkbox" role="switch" class="toggle-switch" />
+                    </label>
+                    <label class="inline-switch-row">
+                      <span class="switch-text">
+                        <span class="switch-title" data-i18n="settings.persist_thinking">Save thinking traces in history</span>
+                        <span class="switch-desc" data-i18n="settings.persist_thinking_desc">Persist worker reasoning events to history.json across reloads (increases file size)</span>
+                      </span>
+                      <input id="cfg-persist-thinking" name="persistThinking" type="checkbox" role="switch" class="toggle-switch" />
                     </label>
                   </div>
                 </details>
@@ -681,40 +703,40 @@
                           <span class="switch-title" data-i18n="settings.auto_fallback">Auto-fallback inside worker (skip Orchestrator decision)</span>
                           <span class="switch-desc" data-i18n="settings.auto_fallback_desc">Off by default — on primary failure, the Orchestrator inspects the error and decides whether to retry or fallback while reporting to you</span>
                         </span>
-                        <input id="pol-auto-fallback" name="autoFallback" type="checkbox" class="toggle-switch" />
+                        <input id="pol-auto-fallback" name="autoFallback" type="checkbox" role="switch" class="toggle-switch" />
                       </label>
                       <label class="inline-switch-row">
                         <span class="switch-text">
                           <span class="switch-title" data-i18n="settings.enable_parallel">Run independent tasks in parallel</span>
                           <span class="switch-desc" data-i18n="settings.enable_parallel_desc">Allow multiple workers at once — turn Off to run strictly 1 worker at a time</span>
                         </span>
-                        <input id="pol-parallel" name="enableParallel" type="checkbox" class="toggle-switch" />
+                        <input id="pol-parallel" name="enableParallel" type="checkbox" role="switch" class="toggle-switch" />
                       </label>
                       <label class="inline-switch-row">
                         <span class="switch-text">
                           <span class="switch-title" data-i18n="settings.skip_frontend">Keep frontend / UI tasks in main chat</span>
                           <span class="switch-desc" data-i18n="settings.skip_frontend_desc">Main agent edits HTML/CSS/UI locally — turn Off to delegate frontend tasks to workers</span>
                         </span>
-                        <input id="pol-skip-frontend" name="skipFrontend" type="checkbox" class="toggle-switch" />
+                        <input id="pol-skip-frontend" name="skipFrontend" type="checkbox" role="switch" class="toggle-switch" />
                       </label>
                       <label class="inline-switch-row">
                         <span class="switch-text">
                           <span class="switch-title" data-i18n="settings.skip_text">Keep docs &amp; pure text in main chat</span>
                           <span class="switch-desc" data-i18n="settings.skip_text_desc">Main agent writes READMEs, prose, and translations locally — turn Off to delegate to workers</span>
                         </span>
-                        <input id="pol-skip-text" name="skipPureText" type="checkbox" class="toggle-switch" />
+                        <input id="pol-skip-text" name="skipPureText" type="checkbox" role="switch" class="toggle-switch" />
                       </label>
                       <label class="inline-switch-row">
                         <span class="switch-text">
                           <span class="switch-title" data-i18n="settings.skip_trivial">Keep Q&amp;A &amp; 1-line tweaks in main chat</span>
                           <span class="switch-desc" data-i18n="settings.skip_trivial_desc">Main agent handles questions and tiny edits locally — turn Off to delegate everything</span>
                         </span>
-                        <input id="pol-skip-trivial" name="skipTrivial" type="checkbox" class="toggle-switch" />
+                        <input id="pol-skip-trivial" name="skipTrivial" type="checkbox" role="switch" class="toggle-switch" />
                       </label>
                     </div>
                     <div class="field field-spaced">
                       <label for="pol-custom-notes" data-i18n="settings.custom_notes">Custom dispatch notes</label>
-                      <textarea id="pol-custom-notes" name="customNotes" rows="3" placeholder="Optional extra instructions for the orchestrator…" data-i18n-placeholder="settings.custom_notes_placeholder"></textarea>
+                      <textarea id="pol-custom-notes" name="customNotes" rows="3" maxlength="2000" placeholder="Optional extra instructions for the orchestrator…" data-i18n-placeholder="settings.custom_notes_placeholder"></textarea>
                     </div>
                   </div>
                 </details>
@@ -815,7 +837,7 @@
               <h1 id="bulk-cleanup-title" class="cleanup-dialog-title" data-i18n="cleanup.title">Clean up finished sessions</h1>
               <p class="cleanup-dialog-sub" data-i18n="cleanup.subtitle">Choose which finished worker sessions to remove. Running or queued workers are never affected.</p>
             </div>
-            <button type="submit" value="cancel" formnovalidate class="icon-btn cleanup-close-btn" aria-label="Close" title="Close" data-i18n-aria-label="btn.close" data-i18n-title="btn.close">×</button>
+            <button type="submit" value="cancel" formnovalidate class="icon-btn cleanup-close-btn" aria-label="Close" title="Close" data-i18n-aria-label="btn.close" data-i18n-title="btn.close"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
           </header>
 
           <div class="cleanup-dialog-body">
@@ -874,6 +896,59 @@
           <footer class="cleanup-dialog-foot">
             <button type="submit" value="cancel" formnovalidate id="cleanup-cancel-btn" class="ghost-btn" autofocus data-i18n="btn.cancel">Cancel</button>
             <button type="button" id="cleanup-confirm-btn" class="danger-btn" data-i18n="cleanup.confirm_btn_empty">Clean up</button>
+          </footer>
+        </form>
+      </dialog>
+
+      <dialog id="collab-join-dialog" class="cleanup-dialog collab-join-dialog" closedby="any" aria-labelledby="collab-join-title">
+        <form id="collab-join-form" method="dialog" class="cleanup-dialog-form">
+          <header class="cleanup-dialog-head">
+            <div class="cleanup-dialog-head-copy">
+              <h1 id="collab-join-title" class="cleanup-dialog-title" data-i18n="collab.join_title">Add sessions to collaboration group</h1>
+              <p class="cleanup-dialog-sub" data-i18n="collab.join_subtitle">Select one or more idle sessions to resume together with collaboration enabled.</p>
+            </div>
+            <button type="submit" value="cancel" formnovalidate class="icon-btn cleanup-close-btn" aria-label="Close" title="Close" data-i18n-aria-label="btn.close" data-i18n-title="btn.close"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
+          </header>
+
+          <div class="cleanup-dialog-body collab-join-body">
+            <div id="collab-join-disabled-note" class="collab-join-warning" role="status" hidden data-i18n="collab.join_disabled_note">Inter-worker collaboration is turned off in Settings. Switch Collaboration mode to On demand or Auto-batch first.</div>
+            <div id="collab-join-audit-note" class="collab-join-info" role="status" hidden data-i18n="collab.join_audit_only_note">Audit-only mode is on. Only idle read-only Advisor sessions can join.</div>
+
+            <div class="field">
+              <label for="collab-join-group-select" data-i18n="collab.join_group_label">Target group</label>
+              <select id="collab-join-group-select"></select>
+            </div>
+
+            <div id="collab-join-name-field" class="field">
+              <label for="collab-join-group-name" data-i18n="collab.join_group_name_label">Group name (optional)</label>
+              <input id="collab-join-group-name" type="text" maxlength="80" autocomplete="off" data-i18n-placeholder="collab.join_group_name_placeholder" placeholder="e.g. API &amp; UI sync, Release review" />
+            </div>
+
+            <div class="field collab-join-sessions-field">
+              <div class="collab-join-sessions-head">
+                <span class="collab-join-field-label" data-i18n="collab.join_sessions_label">Select sessions</span>
+                <div class="collab-join-sessions-tools">
+                  <span id="collab-join-selected-count" class="collab-join-count"></span>
+                  <button type="button" id="collab-join-select-all-btn" class="subtle-link" data-i18n="collab.join_select_all">Select all</button>
+                  <button type="button" id="collab-join-clear-btn" class="subtle-link" data-i18n="btn.clear">Clear</button>
+                </div>
+              </div>
+              <input id="collab-join-session-search" type="search" class="collab-join-search" autocomplete="off" hidden data-i18n-placeholder="collab.join_search_placeholder" placeholder="Filter sessions…" />
+              <div id="collab-join-session-list" class="collab-session-list" role="group" aria-label="Select sessions" data-i18n-aria-label="collab.join_sessions_label"></div>
+              <p id="collab-join-empty-sessions" class="field-hint" hidden data-i18n="collab.join_no_sessions">No eligible idle CLI sessions are available to join right now.</p>
+            </div>
+
+            <div class="field">
+              <label for="collab-join-prompt" data-i18n="collab.join_prompt_label">Join instruction</label>
+              <textarea id="collab-join-prompt" rows="3" required data-i18n-placeholder="collab.join_prompt_placeholder" placeholder="Tell these sessions what to coordinate on after joining…"></textarea>
+            </div>
+
+            <div id="collab-join-error" class="collab-join-error" role="status" aria-live="polite" hidden></div>
+          </div>
+
+          <footer class="cleanup-dialog-foot">
+            <button type="submit" value="cancel" formnovalidate id="collab-join-cancel-btn" class="ghost-btn dialog-cancel-btn" data-i18n="btn.cancel">Cancel</button>
+            <button type="button" id="collab-join-submit-btn" class="primary-btn" data-i18n="collab.join_submit">Add &amp; resume</button>
           </footer>
         </form>
       </dialog>

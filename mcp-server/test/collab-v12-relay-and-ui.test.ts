@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { connectCollab } from "../src/collab-mcp.ts";
-import { handlePreToolUse, handleSessionStart } from "../src/hook-cli.ts";
+import { handlePreInvocation, handlePreToolUse, handleSessionStart, handleStop } from "../src/hook-cli.ts";
 import { OrchestratorServer } from "../src/server.ts";
 import { assertAuditOnlyAllows } from "../src/exec.ts";
 import { CollabBroker } from "../src/collab.ts";
@@ -1345,3 +1345,308 @@ test("Round 3 audit fixes: async auth guards, interleaved wake pagination, quick
     assert.doesNotMatch(notice, /alice\.ts/);
   }
 });
+
+test("app_collab_join_session: creates/joins active groups, validates policy & isolation, and Settings config round-trips persistThinking/displayName/env/defaultSandbox", async t => {
+  const fx = fixture(t);
+  const { call, request, finish, broker, manager, workdir, server } = fx;
+
+  // 1. Settings UI fields round-trip (persistThinking, displayName, masked env, model defaultSandbox)
+  const initial = await call("app_get_config", {});
+  const edited = structuredClone(initial.config);
+  edited.persistThinking = true;
+  edited.harnesses.codex.displayName = "Codex Custom Name";
+  edited.harnesses.codex.env = { FOO_API_KEY: "super-secret-value-1234", PLAIN_FLAG: "1" };
+  const targetModel = edited.models.find((m: any) => m.id === "codex-default");
+  assert.ok(targetModel);
+  targetModel.defaultSandbox = "read-only";
+
+  const saved = await call("app_save_config", { config: edited, expected_revision: initial.revision });
+  assert.equal(saved.ok, true);
+  assert.equal(saved.config.persistThinking, true);
+  assert.equal(saved.config.harnesses.codex.displayName, "Codex Custom Name");
+  assert.equal(saved.config.harnesses.codex.env.FOO_API_KEY, "••••••••");
+  assert.equal(saved.config.harnesses.codex.env.PLAIN_FLAG, "••••••••");
+  assert.equal(saved.config.models.find((m: any) => m.id === "codex-default").defaultSandbox, "read-only");
+
+  // Saving masked values back preserves the real secret on disk.
+  const reSaved = await call("app_save_config", { config: saved.config, expected_revision: saved.revision });
+  assert.equal(reSaved.ok, true);
+  const rawOnDisk = (server as any).configStore.getConfig();
+  assert.equal(rawOnDisk.harnesses.codex.env.FOO_API_KEY, "super-secret-value-1234");
+  assert.equal(rawOnDisk.harnesses.codex.env.PLAIN_FLAG, "1");
+
+  // 2. Start a standalone idle worker with a resumable session, plus a session-less worker
+  const soloStart = await call("StartTask", {
+    prompt: "Initial standalone task",
+    harness: "codex",
+    model: "codex-default",
+    workdir,
+    sandbox: "workspace-write",
+  }, "conv-alpha");
+  const soloJobId = soloStart.job_id as string;
+  finish(soloJobId, "sess-solo-join-1");
+
+  const noSessStart = await call("StartTask", {
+    prompt: "Sessionless task",
+    harness: "codex",
+    model: "codex-default",
+    workdir,
+    sandbox: "workspace-write",
+  }, "conv-alpha");
+  const noSessJobId = noSessStart.job_id as string;
+  finish(noSessJobId);
+
+  // Reject missing session_id
+  const noSessRes = await request("app_collab_join_session", {
+    job_id: noSessJobId,
+    prompt: "join",
+  });
+  assert.equal(noSessRes.isError, true);
+  assert.match(noSessRes.content?.[0]?.text ?? "", /session_id/i);
+
+  // Join without group_id -> creates a new group with handle, owned_paths, wake_on, max_wake_rounds
+  const createdJoin = await call("app_collab_join_session", {
+    job_id: soloJobId,
+    prompt: "Join and wait",
+    peer_handle: "solo-peer",
+    owned_paths: ["src/"],
+    wake_on: ["handoff", "question"],
+    max_wake_rounds: 2,
+  });
+  assert.equal(createdJoin.ok, true);
+  const createdGroupId = createdJoin.group_id as string;
+  assert.match(createdGroupId, /^cg_[0-9a-f]{16}$/);
+  assert.equal(createdJoin.peer_handle, "solo-peer");
+  const createdPeer = broker.getGroup(createdGroupId)!.peers.get("solo-peer")!;
+  assert.deepEqual(createdPeer.ownedPaths, ["src/"]);
+  assert.deepEqual(createdPeer.wakeOn, ["handoff", "question"]);
+  assert.equal(createdPeer.maxWakeRounds, 2);
+  finish(createdJoin.job_id as string, "sess-solo-join-1");
+
+  // Join another idle session from the same conversation into the existing active group
+  const secondStart = await call("StartTask", {
+    prompt: "Second worker task",
+    harness: "codex",
+    model: "codex-default",
+    workdir,
+    sandbox: "workspace-write",
+  }, "conv-alpha");
+  finish(secondStart.job_id as string, "sess-second-join-2");
+
+  const joinedExisting = await call("app_collab_join_session", {
+    job_id: secondStart.job_id,
+    group_id: createdGroupId,
+    prompt: "Coordinate with solo-peer",
+    peer_handle: "helper",
+  });
+  assert.equal(joinedExisting.ok, true);
+  assert.equal(joinedExisting.group_id, createdGroupId);
+  assert.equal(joinedExisting.peer_handle, "helper");
+  assert.equal(broker.getGroup(createdGroupId)!.peers.size, 2);
+  finish(joinedExisting.job_id as string, "sess-second-join-2");
+
+  // Reject cross-conversation join
+  const otherConvStart = await call("StartTask", {
+    prompt: "Other conversation worker",
+    harness: "codex",
+    model: "codex-default",
+    workdir,
+    sandbox: "workspace-write",
+  }, "conv-beta");
+  finish(otherConvStart.job_id as string, "sess-other-conv-3");
+  const crossConvRes = await request("app_collab_join_session", {
+    job_id: otherConvStart.job_id,
+    group_id: createdGroupId,
+    prompt: "Try cross conv",
+  });
+  assert.equal(crossConvRes.isError, true);
+  assert.match(crossConvRes.content?.[0]?.text ?? "", /different main conversation/i);
+
+  // Reject invalid & closed group_id
+  const invalidGroupRes = await request("app_collab_join_session", {
+    job_id: otherConvStart.job_id,
+    group_id: "not-a-group",
+    prompt: "Try invalid",
+  });
+  assert.equal(invalidGroupRes.isError, true);
+
+  await call("app_close_collab_group", { group_id: createdGroupId });
+  const closedGroupRes = await request("app_collab_join_session", {
+    job_id: otherConvStart.job_id,
+    group_id: createdGroupId,
+    prompt: "Try closed",
+  });
+  assert.equal(closedGroupRes.isError, true);
+  assert.match(closedGroupRes.content?.[0]?.text ?? "", /closed/i);
+
+  // Multi-session create with custom group_name (same conversation)
+  const multiA = await call("StartTask", {
+    prompt: "Multi A",
+    harness: "codex",
+    model: "codex-default",
+    workdir,
+    sandbox: "workspace-write",
+  }, "conv-gamma");
+  finish(multiA.job_id as string, "sess-multi-a");
+  const multiB = await call("StartTask", {
+    prompt: "Multi B",
+    harness: "codex",
+    model: "codex-default",
+    workdir,
+    sandbox: "workspace-write",
+  }, "conv-gamma");
+  finish(multiB.job_id as string, "sess-multi-b");
+
+  // Reject cross-conversation multi-session create
+  const crossMultiRes = await request("app_collab_join_session", {
+    job_ids: [multiA.job_id, otherConvStart.job_id],
+    group_name: "Should Fail",
+    prompt: "Try cross-conv multi",
+  });
+  assert.equal(crossMultiRes.isError, true);
+  assert.match(crossMultiRes.content?.[0]?.text ?? "", /different Antigravity conversations/i);
+
+  const multiJoined = await call("app_collab_join_session", {
+    job_ids: [multiA.job_id, multiB.job_id],
+    group_name: "API & UI sync",
+    prompt: "Coordinate API and UI changes",
+  });
+  assert.equal(multiJoined.ok, true);
+  assert.equal(multiJoined.joined_count, 2);
+  assert.equal(multiJoined.group_name, "API & UI sync");
+  const multiGroupId = multiJoined.group_id as string;
+  assert.equal(broker.getGroup(multiGroupId)!.peers.size, 2);
+  assert.equal(broker.getGroup(multiGroupId)!.conversationId, "conv-gamma");
+  const listed = await call("app_list_collab_groups", {});
+  const listedMulti = (listed.groups as Array<{ group_id: string; title?: string | null }>).find(
+    (g) => g.group_id === multiGroupId,
+  );
+  assert.equal(listedMulti?.title, "API & UI sync");
+  const detailMulti = await call("app_get_collab_group", { group_id: multiGroupId });
+  assert.equal((detailMulti.group as { title?: string | null }).title, "API & UI sync");
+  for (const item of multiJoined.joined as Array<{ job_id: string; session_id: string }>) {
+    finish(item.job_id, item.session_id);
+  }
+  await call("app_close_collab_group", { group_id: multiGroupId });
+
+  // Reject non-advisor session under auditOnly === true
+  const auditCfg = structuredClone(reSaved.config);
+  auditCfg.policy.auditOnly = true;
+  const auditSaved = await call("app_save_config", { config: auditCfg, expected_revision: reSaved.revision });
+  const auditBlocked = await request("app_collab_join_session", {
+    job_ids: [otherConvStart.job_id],
+    prompt: "Try write session in auditOnly",
+  });
+  assert.equal(auditBlocked.isError, true);
+  assert.match(auditBlocked.content?.[0]?.text ?? "", /Audit-only mode/i);
+
+  // Reject when collabMode === 'off'
+  const offCfg = structuredClone(auditSaved.config);
+  offCfg.policy.auditOnly = false;
+  offCfg.policy.collabMode = "off";
+  await call("app_save_config", { config: offCfg, expected_revision: auditSaved.revision });
+  const offRes = await request("app_collab_join_session", {
+    job_id: otherConvStart.job_id,
+    prompt: "Try when off",
+  });
+  assert.equal(offRes.isError, true);
+  assert.match(offRes.content?.[0]?.text ?? "", /collabMode='off'/i);
+  assert.ok(manager.get(otherConvStart.job_id as string));
+});
+
+test("requireAudit switch: config default/validation, SessionStart guidance, Stop enforcement, and anti-loop cap", async (t) => {
+  const def = defaultUserConfig({});
+  assert.equal(def.policy.requireAudit, false);
+  const legacy: Record<string, any> = structuredClone(def);
+  delete legacy.policy.requireAudit;
+  assert.equal(validateUserConfig(legacy).policy.requireAudit, false);
+  const bad: Record<string, any> = structuredClone(def);
+  bad.policy.requireAudit = "yes";
+  assert.throws(() => validateUserConfig(bad), /requireAudit/);
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ho-req-audit-"));
+  const workspace = path.join(root, "repo");
+  const artifactDir = path.join(root, "artifact");
+  const dataDir = path.join(root, "data");
+  const liveDir = path.join(dataDir, "live");
+  fs.mkdirSync(workspace, { recursive: true });
+  fs.mkdirSync(path.join(artifactDir, "scratch"), { recursive: true });
+  fs.mkdirSync(liveDir, { recursive: true });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const cfg = defaultUserConfig({});
+  cfg.policy.requireAudit = true;
+  cfg.harnesses.codex.enabled = true;
+  fs.writeFileSync(path.join(dataDir, "config.json"), JSON.stringify(cfg, null, 2));
+
+  const env = { ...process.env, HARNESSES_DATA_DIR: dataDir };
+  const conversationId = "11111111-2222-4333-8444-555555555555";
+  const baseInput = { conversationId, cwd: workspace, workspacePaths: [workspace], artifactDirectoryPath: artifactDir };
+
+  // SessionStart emits requireAudit=true and mandatory guidance
+  const startMsg = handleSessionStart(baseInput, env).injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+  assert.match(startMsg, /requireAudit=true/);
+  assert.match(startMsg, /Mandatory audit mode is ON/);
+
+  // Exempt pure-text edit does not trigger Stop enforcement
+  handlePreToolUse({ ...baseInput, toolCall: { name: "write_file", args: { Path: path.join(workspace, "README.md") } } }, env);
+  const stopInput = { ...baseInput, terminationReason: "NO_TOOL_CALL", fullyIdle: true, continuationActive: false };
+  assert.deepEqual(handleStop(stopInput, env), {});
+
+  // Non-exempt workspace edit marks audit pending
+  handlePreToolUse({ ...baseInput, toolCall: { name: "write_file", args: { Path: path.join(workspace, "src", "app.ts") } } }, env);
+
+  // PreInvocation rewrite preserves audit pending state
+  fs.writeFileSync(path.join(liveDir, "job-notice-0.json"), JSON.stringify({
+    job_id: "job-notice-0",
+    conversation_id: conversationId,
+    status: "done",
+    role: "execution",
+    sandbox: "workspace-write",
+    finished_at_ms: Date.now() - 10_000,
+    updated_at_ms: Date.now() - 10_000,
+  }));
+  const noticeRes = handlePreInvocation(baseInput, env);
+  assert.match(noticeRes.injectSteps?.[0]?.systemMessage?.systemMessage ?? "", /job-notice-0: done/);
+
+  // First two Stop checks return decision: "continue"
+  const block1 = handleStop(stopInput, env) as { decision?: string; reason?: string };
+  assert.equal(block1.decision, "continue");
+  assert.match(block1.reason ?? "", /requireAudit=true/);
+  const block2 = handleStop(stopInput, env) as { decision?: string };
+  assert.equal(block2.decision, "continue");
+
+  // Third Stop check yields to anti-loop cap
+  assert.deepEqual(handleStop(stopInput, env), {});
+
+  // New non-exempt edit resets counter and enforces again
+  const editStart = Date.now() - 10;
+  handlePreToolUse({ ...baseInput, toolCall: { name: "edit_file", args: { Path: path.join(workspace, "src", "app.ts"), Target: "a\nb\nc\nd\ne\nf", Replacement: "x" } } }, env);
+  const block3 = handleStop(stopInput, env) as { decision?: string };
+  assert.equal(block3.decision, "continue");
+
+  // Completed execution job does NOT clear requireAudit
+  fs.writeFileSync(path.join(liveDir, "job-exec-1.json"), JSON.stringify({
+    job_id: "job-exec-1",
+    conversation_id: conversationId,
+    status: "done",
+    role: "execution",
+    sandbox: "workspace-write",
+    finished_at_ms: editStart + 5000,
+    updated_at_ms: editStart + 5000,
+  }));
+  assert.equal((handleStop(stopInput, env) as { decision?: string }).decision, "continue");
+
+  // Completed read-only Advisor job clears requireAudit
+  fs.writeFileSync(path.join(liveDir, "job-adv-1.json"), JSON.stringify({
+    job_id: "job-adv-1",
+    conversation_id: conversationId,
+    status: "done",
+    role: "advisor",
+    sandbox: "read-only",
+    finished_at_ms: Date.now() + 5000,
+    updated_at_ms: Date.now() + 5000,
+  }));
+  assert.deepEqual(handleStop(stopInput, env), {});
+});
+

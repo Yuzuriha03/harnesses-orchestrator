@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5053,6 +5054,306 @@ export class OrchestratorServer {
     return textResult(formatJsonText(structured), structured);
   }
 
+  private async appCollabJoinSession(
+    args: Record<string, unknown>,
+    inflight?: InflightRequest,
+  ): Promise<ToolResult> {
+    const config = this.currentConfig();
+    if ((config.policy?.collabMode ?? "on-demand") === "off") {
+      return errorResult(
+        "Inter-worker collaboration is disabled by policy (collabMode='off'). Enable it in Workers Monitor -> Settings.",
+      );
+    }
+    const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
+    if (!prompt) {
+      return errorResult("'prompt' is required.");
+    }
+    const requestedGroupId =
+      typeof args.group_id === "string" && args.group_id.trim()
+        ? args.group_id.trim()
+        : undefined;
+    const requestedGroupName =
+      typeof args.group_name === "string" && args.group_name.trim()
+        ? args.group_name.trim()
+        : undefined;
+    const peerHandle =
+      typeof args.peer_handle === "string" && args.peer_handle.trim()
+        ? args.peer_handle.trim()
+        : undefined;
+    const explicitHarness =
+      typeof args.harness === "string" && args.harness.trim()
+        ? args.harness.trim()
+        : undefined;
+
+    interface JoinTarget {
+      sourceJobId?: string;
+      sessionId: string;
+      harnessId?: string;
+      prior?: Job;
+      sessionConvId: string | null;
+    }
+
+    const rawJobIds: string[] = [];
+    if (Array.isArray(args.job_ids)) {
+      for (const item of args.job_ids) {
+        if (typeof item === "string" && item.trim()) rawJobIds.push(item.trim());
+      }
+    }
+    const singleJobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
+    if (singleJobId && !rawJobIds.includes(singleJobId)) {
+      rawJobIds.push(singleJobId);
+    }
+    const explicitSessionId =
+      typeof args.session_id === "string" ? args.session_id.trim() : "";
+
+    const targets: JoinTarget[] = [];
+    const seenTargets = new Set<string>();
+    const addResolvedTarget = (
+      rawSessionId: string,
+      sourceJob?: Job,
+      scopeOverride?: string,
+    ): string | null => {
+      if (!rawSessionId) {
+        return "Selected worker has no resumable CLI session_id.";
+      }
+      const scope = scopeOverride || sourceJob?.harness_id || undefined;
+      const sessionId = this.canonicalizeExplicitSessionId(rawSessionId, {
+        harnessId: scope,
+      });
+      const prior = sourceJob ?? this.findLatestJobForSession(sessionId, scope, true);
+      const sessionRecord =
+        this.manager.sessions.get(sessionId, scope) ??
+        this.sessionSources(sessionId, scope).records.at(-1);
+      const harnessId = scope || prior?.harness_id || sessionRecord?.harness_id;
+      const dedupeKey = `${harnessId ?? ""}\0${sessionId}`;
+      if (seenTargets.has(dedupeKey)) return null;
+      seenTargets.add(dedupeKey);
+      const existingOwner = this.collabOwner(undefined, sessionId, harnessId);
+      const sessionConvId =
+        existingOwner || prior?.conversation_id || sessionRecord?.conversation_id || null;
+      targets.push({
+        sourceJobId: sourceJob?.job_id,
+        sessionId,
+        harnessId,
+        prior,
+        sessionConvId,
+      });
+      return null;
+    };
+
+    if (rawJobIds.length > 0) {
+      for (const jobId of rawJobIds) {
+        const sourceJob = this.manager.get(jobId);
+        if (!sourceJob) {
+          return errorResult(`Job not found: ${jobId}`);
+        }
+        const err = addResolvedTarget(
+          sourceJob.session_id || sourceJob.intendedResumeSessionId || "",
+          sourceJob,
+          explicitHarness,
+        );
+        if (err) return errorResult(err);
+      }
+    } else if (explicitSessionId) {
+      const err = addResolvedTarget(explicitSessionId, undefined, explicitHarness);
+      if (err) return errorResult(err);
+    } else {
+      return errorResult("Select at least one idle session to join the collaboration group.");
+    }
+
+    if (targets.length === 0) {
+      return errorResult("Select at least one idle session to join the collaboration group.");
+    }
+
+    let ownerConversationId: string;
+    if (requestedGroupId) {
+      if (!isValidGroupId(requestedGroupId)) {
+        return errorResult("Invalid collaboration group_id.");
+      }
+      const group = this.collabBroker.getGroup(requestedGroupId);
+      if (!group || group.status !== "active") {
+        return errorResult("Unknown or closed collaboration group.");
+      }
+      for (const target of targets) {
+        if (target.sessionConvId && target.sessionConvId !== group.conversationId) {
+          return errorResult(
+            "Session belongs to a different main conversation and cannot join this collaboration group.",
+          );
+        }
+      }
+      ownerConversationId = group.conversationId;
+    } else {
+      const validConvIds = new Set(
+        targets
+          .map((t) => t.sessionConvId)
+          .filter((id): id is string => Boolean(id && isValidConversationId(id))),
+      );
+      if (validConvIds.size > 1) {
+        return errorResult(
+          "Sessions from different Antigravity conversations cannot join the same collaboration group.",
+        );
+      }
+      if (validConvIds.size === 1) {
+        ownerConversationId = [...validConvIds][0]!;
+      } else {
+        ownerConversationId = `monitor-collab-${randomBytes(6).toString("hex")}`;
+      }
+    }
+
+    if (config.policy.auditOnly === true) {
+      for (const target of targets) {
+        const record =
+          this.manager.sessions.get(target.sessionId, target.harnessId) ??
+          this.sessionSources(target.sessionId, target.harnessId).records.at(-1);
+        const sourceJob =
+          target.prior ??
+          (target.sourceJobId ? this.manager.get(target.sourceJobId) : undefined);
+        const resolvedRole = record?.role ?? sourceJob?.role ?? "execution";
+        const resolvedSandbox =
+          record?.sandbox ??
+          sourceJob?.effectiveSandbox ??
+          sourceJob?.originSandbox ??
+          (resolvedRole === "advisor" ? "read-only" : "workspace-write");
+        if (resolvedRole !== "advisor" || resolvedSandbox !== "read-only") {
+          return errorResult(
+            `Audit-only mode is enabled (policy.auditOnly=true): session ${target.sessionId.slice(0, 8)} (${resolvedRole}/${resolvedSandbox}) cannot join; only read-only Advisor sessions are allowed.`,
+          );
+        }
+      }
+    }
+
+    const lockKeySet = new Set<string>();
+    for (const target of targets) {
+      const targetHandle = targets.length === 1 ? peerHandle : undefined;
+      for (const key of this.resolvePeerLockKeys(
+        target.sessionId,
+        requestedGroupId,
+        targetHandle,
+        target.harnessId,
+      )) {
+        lockKeySet.add(key);
+      }
+    }
+
+    return this.withOperationLocks([...lockKeySet], async () => {
+      assertRequestNotCancelled(inflight);
+      if (requestedGroupId) {
+        const currentGroup = this.collabBroker.getGroup(requestedGroupId);
+        if (!currentGroup || currentGroup.status !== "active") {
+          return errorResult("Unknown or closed collaboration group.");
+        }
+      }
+
+      let activeGroupId = requestedGroupId;
+      let namedGroupApplied = false;
+      const joined: Array<{
+        job_id: string;
+        session_id: string;
+        peer_handle: string | null;
+      }> = [];
+      const failed: Array<{
+        job_id?: string;
+        session_id: string;
+        error: string;
+      }> = [];
+
+      for (const target of targets) {
+        assertRequestNotCancelled(inflight);
+        const resumeArgs: Record<string, unknown> = {
+          session_id: target.sessionId,
+          ...(target.harnessId ? { harness: target.harnessId } : {}),
+          prompt,
+          collab: true,
+          async: true,
+          conversation_id: ownerConversationId,
+          ...(activeGroupId ? { group_id: activeGroupId } : {}),
+          ...(targets.length === 1 && peerHandle ? { peer_handle: peerHandle } : {}),
+          ...(args.owned_paths !== undefined ? { owned_paths: args.owned_paths } : {}),
+          ...(args.wake_on !== undefined ? { wake_on: args.wake_on } : {}),
+          ...(args.max_wake_rounds !== undefined
+            ? { max_wake_rounds: args.max_wake_rounds }
+            : {}),
+        };
+        try {
+          const resumed = this.startResumeAsync(resumeArgs, inflight);
+          const joinedJobId =
+            typeof resumed.structuredContent?.job_id === "string"
+              ? resumed.structuredContent.job_id
+              : "";
+          const joinedJob = joinedJobId ? this.manager.get(joinedJobId) : undefined;
+          const joinedGroupId =
+            joinedJob?.collab_group_id ??
+            (typeof resumed.structuredContent?.group_id === "string"
+              ? resumed.structuredContent.group_id
+              : null);
+          const joinedHandle =
+            joinedJob?.collab_peer_handle ??
+            (typeof resumed.structuredContent?.peer_handle === "string"
+              ? resumed.structuredContent.peer_handle
+              : null);
+          if (joinedGroupId && !activeGroupId) {
+            activeGroupId = joinedGroupId;
+          }
+          if (activeGroupId && !requestedGroupId && !namedGroupApplied) {
+            namedGroupApplied = true;
+            if (requestedGroupName) {
+              this.collabBroker.setGroupTitle(activeGroupId, requestedGroupName);
+            }
+          }
+          joined.push({
+            job_id: joinedJobId,
+            session_id: target.sessionId,
+            peer_handle: joinedHandle,
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (targets.length === 1) {
+            return errorResult(message);
+          }
+          failed.push({
+            ...(target.sourceJobId ? { job_id: target.sourceJobId } : {}),
+            session_id: target.sessionId,
+            error: message,
+          });
+        }
+      }
+
+      if (joined.length === 0) {
+        return errorResult(
+          failed.map((f) => `${f.session_id.slice(0, 8)}: ${f.error}`).join("; ") ||
+            "Failed to add sessions to collaboration group.",
+        );
+      }
+
+      const first = joined[0]!;
+      const firstJob = first.job_id ? this.manager.get(first.job_id) : undefined;
+      const groupStatus = activeGroupId ? this.collabBroker.getGroupStatus(activeGroupId) : null;
+      const structured: Record<string, unknown> = {
+        ok: true,
+        group_id: activeGroupId ?? null,
+        group_name: groupStatus?.title ?? null,
+        joined_count: joined.length,
+        joined,
+        failed,
+        peer_handle: first.peer_handle,
+        job_id: first.job_id,
+        session_id: first.session_id,
+        group: groupStatus
+          ? {
+              ...groupStatus,
+              archived: false,
+              conversation_title:
+                firstJob?.conversation_title ?? targets[0]?.prior?.conversation_title ?? null,
+            }
+          : null,
+      };
+      return textResult(
+        `Added ${joined.length} session(s) to collaboration group ${activeGroupId ?? "(unknown)"}.\n${formatJsonText(structured)}`,
+        structured,
+      );
+    });
+  }
+
   private appSelectJob(args: Record<string, unknown>): ToolResult {
     const jobId = typeof args.job_id === "string" ? args.job_id.trim() : "";
     if (!jobId) {
@@ -6230,6 +6531,9 @@ export class OrchestratorServer {
           break;
         case "app_close_collab_group":
           result = this.appCloseCollabGroup(args);
+          break;
+        case "app_collab_join_session":
+          result = await this.appCollabJoinSession(args, inflight);
           break;
         default:
           throw new RpcError(-32602, `Unknown tool: ${name}`);

@@ -44,6 +44,7 @@ interface DispatchPolicy {
   advisorReviewMode: AdvisorReviewMode;
   collabMode?: CollabMode;
   auditOnly?: boolean;
+  requireAudit?: boolean;
   executionMaxRetries: number;
   advisorMaxRetries: number;
   autoFallback?: boolean;
@@ -292,6 +293,7 @@ interface CollabPeerView {
 interface CollabGroupView {
   group_id: string;
   conversation_id: string;
+  title?: string | null;
   conversation_title?: string | null;
   status: 'active' | 'closed';
   archived?: boolean;
@@ -424,7 +426,7 @@ const ACTIVE_POLL_MS = 850;
 const IDLE_POLL_MS = 3000;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
-const app = new App({ name: 'Workers Monitor', version: '1.1.0' }, {});
+const app = new App({ name: 'Workers Monitor', version: '1.1.1' }, {});
 
 let activeTab: MainTab = 'workers';
 let railViewMode: RailViewMode = 'tree';
@@ -519,6 +521,7 @@ const el = {
   panelUsage: document.getElementById('panel-usage') as HTMLDivElement,
   panelSettings: document.getElementById('panel-settings') as HTMLDivElement,
   collabGroupsCount: document.getElementById('collab-groups-count') as HTMLSpanElement,
+  collabJoinSessionBtn: document.getElementById('collab-join-session-btn') as HTMLButtonElement,
   collabGroupList: document.getElementById('collab-group-list') as HTMLUListElement,
   collabEmptyList: document.getElementById('collab-empty-list') as HTMLDivElement,
   collabDetailEmpty: document.getElementById('collab-detail-empty') as HTMLDivElement,
@@ -527,6 +530,7 @@ const el = {
   collabGroupIdBtn: document.getElementById('collab-group-id-btn') as HTMLButtonElement,
   collabGroupStatus: document.getElementById('collab-group-status') as HTMLSpanElement,
   collabGroupRelayPill: document.getElementById('collab-group-relay-pill') as HTMLSpanElement,
+  collabAddPeerBtn: document.getElementById('collab-add-peer-btn') as HTMLButtonElement,
   collabCloseGroupBtn: document.getElementById('collab-close-group-btn') as HTMLButtonElement,
   collabPeersMeta: document.getElementById('collab-peers-meta') as HTMLSpanElement,
   collabPeersGrid: document.getElementById('collab-peers-grid') as HTMLDivElement,
@@ -584,6 +588,7 @@ const el = {
   copySessionBtn: document.getElementById('copy-session-btn') as HTMLButtonElement,
   rewindSessionBtn: document.getElementById('rewind-session-btn') as HTMLButtonElement,
   forkSessionBtn: document.getElementById('fork-session-btn') as HTMLButtonElement,
+  joinCollabBtn: document.getElementById('join-collab-btn') as HTMLButtonElement,
   deleteSessionBtn: document.getElementById('delete-session-btn') as HTMLButtonElement,
   exportMdBtn: document.getElementById('export-md-btn') as HTMLButtonElement,
   sendChatBtn: document.getElementById('send-chat-btn') as HTMLButtonElement,
@@ -677,9 +682,11 @@ const el = {
   cfgFallbackExec: document.getElementById('cfg-fallback-exec') as HTMLSelectElement,
   cfgFallbackAdvisor: document.getElementById('cfg-fallback-advisor') as HTMLSelectElement,
   cfgPersistHistory: document.getElementById('cfg-persist-history') as HTMLInputElement,
+  cfgPersistThinking: document.getElementById('cfg-persist-thinking') as HTMLInputElement,
   polDelegationMode: document.getElementById('pol-delegation-mode') as HTMLSelectElement,
   polAgyMode: document.getElementById('pol-agy-mode') as HTMLSelectElement,
   polAuditOnly: document.getElementById('pol-audit-only') as HTMLInputElement,
+  polRequireAudit: document.getElementById('pol-require-audit') as HTMLInputElement,
   polReviewMode: document.getElementById('pol-review-mode') as HTMLSelectElement,
   polCollabMode: document.getElementById('pol-collab-mode') as HTMLSelectElement,
   polExecRetries: document.getElementById('pol-exec-retries') as HTMLInputElement,
@@ -697,6 +704,23 @@ const el = {
   addModelBtn: document.getElementById('add-model-btn') as HTMLButtonElement,
   rawJsonTextarea: document.getElementById('raw-json-textarea') as HTMLTextAreaElement,
   applyRawJsonBtn: document.getElementById('apply-raw-json-btn') as HTMLButtonElement,
+  collabJoinDialog: document.getElementById('collab-join-dialog') as HTMLDialogElement,
+  collabJoinForm: document.getElementById('collab-join-form') as HTMLFormElement,
+  collabJoinDisabledNote: document.getElementById('collab-join-disabled-note') as HTMLDivElement,
+  collabJoinAuditNote: document.getElementById('collab-join-audit-note') as HTMLDivElement,
+  collabJoinGroupSelect: document.getElementById('collab-join-group-select') as HTMLSelectElement,
+  collabJoinNameField: document.getElementById('collab-join-name-field') as HTMLDivElement,
+  collabJoinGroupName: document.getElementById('collab-join-group-name') as HTMLInputElement,
+  collabJoinSelectedCount: document.getElementById('collab-join-selected-count') as HTMLSpanElement,
+  collabJoinSelectAllBtn: document.getElementById('collab-join-select-all-btn') as HTMLButtonElement,
+  collabJoinClearBtn: document.getElementById('collab-join-clear-btn') as HTMLButtonElement,
+  collabJoinSessionSearch: document.getElementById('collab-join-session-search') as HTMLInputElement,
+  collabJoinSessionList: document.getElementById('collab-join-session-list') as HTMLDivElement,
+  collabJoinEmptySessions: document.getElementById('collab-join-empty-sessions') as HTMLParagraphElement,
+  collabJoinPrompt: document.getElementById('collab-join-prompt') as HTMLTextAreaElement,
+  collabJoinError: document.getElementById('collab-join-error') as HTMLDivElement,
+  collabJoinCancelBtn: document.getElementById('collab-join-cancel-btn') as HTMLButtonElement,
+  collabJoinSubmitBtn: document.getElementById('collab-join-submit-btn') as HTMLButtonElement,
   announcer: document.getElementById('announcer') as HTMLDivElement,
 };
 
@@ -3363,15 +3387,34 @@ function scrollToBottom(smooth = false): void {
   updateFadeMasks(el.timelinePane);
 }
 
+const MASKED_ENV_VALUE = '••••••••';
+
 const LONG_RPC_TOOLS = new Set([
   'app_probe_harnesses',
   'app_discover_models',
   'app_worktree_action',
+  'app_collab_join_session',
 ]);
 
-async function callAppTool<T>(name: string, args: Record<string, unknown> = {}): Promise<T | null> {
+async function callAppTool<T>(
+  name: string,
+  args: Record<string, unknown> = {},
+  options?: { onError?: (msg: string) => void },
+): Promise<T | null> {
   const timeoutMs = LONG_RPC_TOOLS.has(name) ? 35000 : 10000;
   let timer: number | null = null;
+  const reportError = (msg: string): void => {
+    if (options?.onError) {
+      options.onError(msg);
+      return;
+    }
+    if (activeTab === 'settings') showBanner(msg, 'error');
+    else if (activeTab === 'workers' && name !== 'app_list_jobs' && name !== 'app_get_job') {
+      showSteerFeedback(msg, 'error');
+    } else {
+      announce(msg);
+    }
+  };
   try {
     const result = await Promise.race([
       app.callServerTool({ name, arguments: args }),
@@ -3384,12 +3427,7 @@ async function callAppTool<T>(name: string, args: Record<string, unknown> = {}):
     if (result?.isError) {
       const errText = result.content?.find((b) => b.type === 'text');
       const msg = errText && 'text' in errText ? String(errText.text) : `${name} failed`;
-      if (activeTab === 'settings') showBanner(msg, 'error');
-      else if (activeTab === 'workers' && name !== 'app_list_jobs' && name !== 'app_get_job') {
-        showSteerFeedback(msg, 'error');
-      } else {
-        announce(msg);
-      }
+      reportError(msg);
       return null;
     }
     if (result?.structuredContent && typeof result.structuredContent === 'object') {
@@ -3402,12 +3440,7 @@ async function callAppTool<T>(name: string, args: Record<string, unknown> = {}):
     return null;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (activeTab === 'settings') showBanner(msg, 'error');
-    else if (activeTab === 'workers' && name !== 'app_list_jobs' && name !== 'app_get_job') {
-      showSteerFeedback(msg, 'error');
-    } else {
-      announce(msg);
-    }
+    reportError(msg);
     return null;
   } finally {
     if (timer !== null) window.clearTimeout(timer);
@@ -3522,6 +3555,14 @@ function updateCollabBadge(): void {
   el.collabTabBadge.hidden = collabActiveCount === 0;
 }
 
+function collabGroupDisplayName(group: CollabGroupView, fallback: 'id' | 'default' = 'id'): string {
+  const custom = group.title?.trim();
+  if (custom) return custom;
+  const conv = group.conversation_title?.trim();
+  if (conv) return conv;
+  return fallback === 'default' ? t('collab.group_default_title') : group.group_id;
+}
+
 function renderCollabGroupList(): void {
   el.collabGroupsCount.textContent = String(collabGroups.length);
   el.collabEmptyList.hidden = collabGroups.length > 0;
@@ -3530,6 +3571,7 @@ function renderCollabGroupList(): void {
     selectedCollabGroupId,
     collabGroups.map((g) => [
       g.group_id,
+      g.title ?? '',
       g.conversation_title ?? '',
       g.status,
       Boolean(g.archived),
@@ -3555,7 +3597,7 @@ function renderCollabGroupList(): void {
     top.className = 'collab-group-item-top';
     const title = document.createElement('span');
     title.className = 'collab-group-item-title';
-    title.textContent = group.conversation_title?.trim() || group.group_id;
+    title.textContent = collabGroupDisplayName(group, 'id');
     const status = document.createElement('span');
     status.className = 'collab-status-pill';
     status.dataset.status = group.status;
@@ -3606,6 +3648,8 @@ function renderCollabDetail(): void {
   const detailSig = JSON.stringify([
     effectiveLocaleSource(),
     group.group_id,
+    group.title ?? '',
+    group.conversation_title ?? '',
     group.status,
     Boolean(group.archived),
     Boolean(group.settled),
@@ -3626,7 +3670,7 @@ function renderCollabDetail(): void {
   if (detailSig === collabLastDetailSig) return;
   collabLastDetailSig = detailSig;
 
-  el.collabGroupTitle.textContent = group.conversation_title?.trim() || t('collab.group_default_title');
+  el.collabGroupTitle.textContent = collabGroupDisplayName(group, 'default');
   el.collabGroupIdBtn.textContent = group.group_id;
   el.collabGroupStatus.dataset.status = group.status;
   el.collabGroupStatus.textContent = group.archived ? t('collab.status_archived') : collabStatusLabel(group.status);
@@ -3639,8 +3683,10 @@ function renderCollabDetail(): void {
   }
 
   const closeArmed = armedInlineConfirms.has(el.collabCloseGroupBtn);
+  const isActiveLive = group.status === 'active' && !group.archived;
+  el.collabAddPeerBtn.hidden = !isActiveLive || currentConfig?.policy?.collabMode === 'off';
   if (!closeArmed) {
-    el.collabCloseGroupBtn.hidden = group.status !== 'active' || Boolean(group.archived);
+    el.collabCloseGroupBtn.hidden = !isActiveLive;
   }
 
   el.collabPeersMeta.textContent = t('collab.group_peers_count', { count: group.peers.length });
@@ -4658,6 +4704,8 @@ function renderDetailChrome(job: JobDetail): void {
       : t('menu.undo_last_turn');
   }
   el.forkSessionBtn.hidden = !canFork;
+  el.joinCollabBtn.hidden =
+    !isCollabEligibleJob(job) || currentConfig?.policy?.collabMode === 'off';
   el.deleteSessionBtn.hidden = !canDelete;
   if (!armedInlineConfirms.has(el.deleteSessionBtn)) {
     el.deleteSessionBtn.textContent = deletesCliToo
@@ -5966,6 +6014,32 @@ function renderHarnessesEditor(cfg: UserConfig): void {
       return f;
     };
 
+    const displayField = document.createElement('div');
+    displayField.className = 'field field-wide';
+    const displayLabel = document.createElement('label');
+    displayLabel.htmlFor = `h-display-${h.id}`;
+    displayLabel.textContent = t('settings.display_name');
+    const displayInput = document.createElement('input');
+    displayInput.type = 'text';
+    displayInput.id = `h-display-${h.id}`;
+    displayInput.value = h.displayName;
+    displayInput.autocapitalize = 'none';
+    displayInput.spellcheck = false;
+    displayInput.addEventListener('input', () => {
+      h.displayName = displayInput.value.trim() || h.id;
+      titleSpan.textContent = h.displayName;
+      cb.setAttribute('aria-label', t('settings.enable_harness_aria', { name: h.displayName }));
+      syncRawJson();
+    });
+    displayInput.addEventListener('change', () => {
+      renderModelsEditor(cfg);
+    });
+    displayInput.addEventListener('blur', () => {
+      if (!displayInput.value.trim()) displayInput.value = h.displayName;
+    });
+    displayField.append(displayLabel, displayInput);
+    grid.append(displayField);
+
     const cmdPlaceholder =
       h.type === 'acp' ? t('settings.cmd_acp_placeholder') : t('settings.cmd_auto_detect');
     const argsPlaceholder =
@@ -6073,6 +6147,146 @@ function renderHarnessesEditor(cfg: UserConfig): void {
     }
 
     body.append(grid);
+
+    const envBlock = document.createElement('div');
+    envBlock.className = 'env-editor-block';
+    const envHead = document.createElement('div');
+    envHead.className = 'env-editor-head';
+    const envTitleWrap = document.createElement('div');
+    envTitleWrap.className = 'env-editor-title-wrap';
+    const envTitle = document.createElement('span');
+    envTitle.className = 'effort-editor-label';
+    envTitle.textContent = t('settings.env_vars');
+    const envDesc = document.createElement('span');
+    envDesc.className = 'effort-editor-hint';
+    envDesc.textContent = t('settings.env_vars_desc');
+    envTitleWrap.append(envTitle, envDesc);
+    const addEnvBtn = document.createElement('button');
+    addEnvBtn.type = 'button';
+    addEnvBtn.className = 'ghost-btn compact-btn';
+    addEnvBtn.textContent = t('settings.env_add');
+    envHead.append(envTitleWrap, addEnvBtn);
+
+    const envList = document.createElement('div');
+    envList.className = 'env-editor-list';
+    const envEmpty = document.createElement('p');
+    envEmpty.className = 'env-empty-note';
+    envEmpty.textContent = t('settings.env_empty');
+
+    const envDraft: Array<{ key: string; value: string; masked: boolean }> = Object.entries(
+      h.env || {},
+    ).map(([k, v]) => ({
+      key: k,
+      value: v,
+      masked: v === MASKED_ENV_VALUE,
+    }));
+
+    const commitEnvDraft = (): void => {
+      const nextEnv: Record<string, string> = {};
+      for (const entry of envDraft) {
+        const trimmedKey = entry.key.trim();
+        if (!trimmedKey) continue;
+        nextEnv[trimmedKey] = entry.value;
+      }
+      h.env = Object.keys(nextEnv).length > 0 ? nextEnv : undefined;
+      syncRawJson();
+    };
+
+    const renderEnvRows = (): void => {
+      envList.replaceChildren();
+      envEmpty.hidden = envDraft.length > 0;
+      envDraft.forEach((entry, rowIdx) => {
+        const envRow = document.createElement('div');
+        envRow.className = 'env-row';
+
+        const keyInp = document.createElement('input');
+        keyInp.type = 'text';
+        keyInp.className = 'mono';
+        keyInp.value = entry.key;
+        keyInp.placeholder = t('settings.env_key_placeholder');
+        keyInp.setAttribute('aria-label', t('settings.env_key_placeholder'));
+        keyInp.autocapitalize = 'none';
+        keyInp.spellcheck = false;
+
+        const valInp = document.createElement('input');
+        valInp.type = 'text';
+        valInp.className = 'mono';
+        valInp.value = entry.value;
+        valInp.placeholder = t('settings.env_value_placeholder');
+        valInp.setAttribute('aria-label', t('settings.env_value_placeholder'));
+        valInp.autocapitalize = 'none';
+        valInp.spellcheck = false;
+        if (entry.masked) {
+          valInp.dataset.masked = 'true';
+          valInp.title = t('settings.env_masked_hint');
+        }
+
+        keyInp.addEventListener('input', () => {
+          const prevKey = entry.key;
+          entry.key = keyInp.value;
+          // Renaming a masked key invalidates its server-side placeholder mapping,
+          // so clear the masked value to avoid failing save with an unresolved secret.
+          if (entry.masked && entry.key.trim() !== prevKey.trim()) {
+            entry.masked = false;
+            entry.value = '';
+            valInp.value = '';
+            delete valInp.dataset.masked;
+            valInp.removeAttribute('title');
+          }
+          commitEnvDraft();
+        });
+
+        valInp.addEventListener('input', () => {
+          entry.value = valInp.value;
+          if (entry.masked) {
+            entry.masked = false;
+            delete valInp.dataset.masked;
+            valInp.removeAttribute('title');
+          }
+          commitEnvDraft();
+        });
+
+        const rmBtn = document.createElement('button');
+        rmBtn.type = 'button';
+        rmBtn.className = 'icon-btn env-remove-btn';
+        const svgNS = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(svgNS, 'svg');
+        svg.setAttribute('width', '13');
+        svg.setAttribute('height', '13');
+        svg.setAttribute('viewBox', '0 0 16 16');
+        svg.setAttribute('fill', 'none');
+        svg.setAttribute('aria-hidden', 'true');
+        const path = document.createElementNS(svgNS, 'path');
+        path.setAttribute('d', 'M4 4l8 8M12 4l-8 8');
+        path.setAttribute('stroke', 'currentColor');
+        path.setAttribute('stroke-width', '1.6');
+        path.setAttribute('stroke-linecap', 'round');
+        svg.append(path);
+        rmBtn.append(svg);
+        rmBtn.setAttribute('aria-label', t('settings.env_remove'));
+        rmBtn.title = t('settings.env_remove');
+        rmBtn.addEventListener('click', () => {
+          envDraft.splice(rowIdx, 1);
+          commitEnvDraft();
+          renderEnvRows();
+        });
+
+        envRow.append(keyInp, valInp, rmBtn);
+        envList.append(envRow);
+      });
+    };
+
+    addEnvBtn.addEventListener('click', () => {
+      envDraft.push({ key: '', value: '', masked: false });
+      renderEnvRows();
+      const inputs = envList.querySelectorAll<HTMLInputElement>('.env-row input[type="text"]');
+      const target = inputs[inputs.length - 2];
+      target?.focus();
+    });
+
+    renderEnvRows();
+    envBlock.append(envHead, envEmpty, envList);
+    body.append(envBlock);
 
     if (h.type === 'dsh') {
       const dshOpts = document.createElement('div');
@@ -6981,6 +7195,35 @@ function renderModelsEditor(cfg: UserConfig): void {
     });
     supportedEffortsField.append(supEffLabel, supEffInput);
 
+    const sandboxField = document.createElement('div');
+    sandboxField.className = 'field';
+    const sbLabel = document.createElement('label');
+    sbLabel.htmlFor = `m-sandbox-${idx}`;
+    sbLabel.textContent = t('settings.model_default_sandbox');
+    const sbSelect = document.createElement('select');
+    sbSelect.id = `m-sandbox-${idx}`;
+    const sandboxOptions: Array<{
+      value: '' | 'workspace-write' | 'read-only' | 'danger-full-access';
+      label: string;
+    }> = [
+      { value: '', label: t('settings.sb_inherit_global') },
+      { value: 'workspace-write', label: t('settings.sb_workspace_write') },
+      { value: 'read-only', label: t('settings.sb_read_only') },
+      { value: 'danger-full-access', label: t('settings.sb_full_access') },
+    ];
+    for (const opt of sandboxOptions) {
+      const o = document.createElement('option');
+      o.value = opt.value;
+      o.textContent = opt.label;
+      sbSelect.append(o);
+    }
+    sbSelect.value = m.defaultSandbox || '';
+    sbSelect.addEventListener('change', () => {
+      m.defaultSandbox = (sbSelect.value as 'read-only' | 'workspace-write' | 'danger-full-access') || undefined;
+      syncRawJson();
+    });
+    sandboxField.append(sbLabel, sbSelect);
+
     grid.append(
       addInput('id', t('settings.profile_id'), m.id, (v) => {
         const prev = m.id;
@@ -7008,6 +7251,7 @@ function renderModelsEditor(cfg: UserConfig): void {
         if (!el.discoverPanel.hidden) renderDiscoverPanel();
       }),
       roleField,
+      sandboxField,
       addInput('aliases', t('settings.aliases_csv'), (m.aliases || []).join(', '), (v) => {
         const list = parseCsv(v);
         m.aliases = list.length ? list : undefined;
@@ -7073,12 +7317,14 @@ function syncFormScalarsToConfig(): void {
   currentConfig.fallbackExecutionProfile = el.cfgFallbackExec.value || undefined;
   currentConfig.fallbackAdvisorProfile = el.cfgFallbackAdvisor.value || undefined;
   currentConfig.persistHistory = el.cfgPersistHistory.checked;
+  currentConfig.persistThinking = el.cfgPersistThinking.checked;
   currentConfig.policy = {
     delegationMode: (el.polDelegationMode.value as DelegationMode) || 'on-demand',
     agyOrchestratorMode: (el.polAgyMode.value as AgyOrchestratorMode) || 'hybrid',
     advisorReviewMode: (el.polReviewMode.value as AdvisorReviewMode) || 'selective',
     collabMode: (el.polCollabMode.value as CollabMode) || 'on-demand',
     auditOnly: el.polAuditOnly.checked,
+    requireAudit: el.polRequireAudit.checked,
     executionMaxRetries: Math.max(0, Math.min(3, Number(el.polExecRetries.value) || 0)),
     advisorMaxRetries: Math.max(0, Math.min(3, Number(el.polAdvisorRetries.value) || 0)),
     autoFallback: el.polAutoFallback.checked,
@@ -7115,12 +7361,14 @@ function renderSettings(cfg: UserConfig): void {
   el.cfgMaxWorkers.value = String(cfg.maxWorkers);
   el.cfgDefaultSandbox.value = cfg.defaultSandbox || 'workspace-write';
   el.cfgPersistHistory.checked = Boolean(cfg.persistHistory);
+  el.cfgPersistThinking.checked = Boolean(cfg.persistThinking);
   const pol = cfg.policy || {
     delegationMode: 'on-demand',
     agyOrchestratorMode: 'hybrid',
     advisorReviewMode: 'selective',
     collabMode: 'on-demand',
     auditOnly: false,
+    requireAudit: false,
     executionMaxRetries: 1,
     advisorMaxRetries: 1,
     autoFallback: false,
@@ -7134,6 +7382,7 @@ function renderSettings(cfg: UserConfig): void {
   el.polDelegationMode.value = pol.delegationMode || 'on-demand';
   el.polAgyMode.value = pol.agyOrchestratorMode || 'hybrid';
   el.polAuditOnly.checked = Boolean(pol.auditOnly);
+  el.polRequireAudit.checked = Boolean(pol.requireAudit);
   el.polReviewMode.value = pol.advisorReviewMode;
   el.polCollabMode.value = pol.collabMode || 'on-demand';
   el.polExecRetries.value = String(pol.executionMaxRetries ?? 1);
@@ -8729,6 +8978,458 @@ if (!('closedBy' in HTMLDialogElement.prototype)) {
   });
 }
 
+let collabJoinBusy = false;
+const collabJoinSelectedJobIds = new Set<string>();
+let collabJoinEligibleJobs: JobSummary[] = [];
+
+function isCustomHarnessForJob(job: JobSummary): boolean {
+  if (job.backend === 'custom') return true;
+  const h = job.harness_id ? currentConfig?.harnesses?.[job.harness_id] : undefined;
+  return h?.type === 'custom';
+}
+
+function activeGroupIdForSession(job: JobSummary): string | null {
+  const sid = job.session_id;
+  if (!sid) return null;
+  for (const g of collabGroups) {
+    if (g.status !== 'active' || g.archived) continue;
+    if (g.peers.some((p) => p.session_id === sid && (!p.harness_id || !job.harness_id || p.harness_id === job.harness_id))) {
+      return g.group_id;
+    }
+  }
+  if (job.collab_group_id) {
+    const known = collabGroups.find((g) => g.group_id === job.collab_group_id);
+    if (known?.status === 'active' && !known.archived) return known.group_id;
+  }
+  return null;
+}
+
+function hasActiveJobForSameSession(job: JobSummary): boolean {
+  const sid = job.session_id;
+  if (!sid) return false;
+  const scope = job.harness_id || job.backend;
+  return jobs.some(
+    (other) =>
+      (other.status === 'running' || other.status === 'queued') &&
+      other.session_id === sid &&
+      (other.harness_id || other.backend) === scope,
+  );
+}
+
+function isCollabEligibleJob(job: JobSummary): boolean {
+  if (!job.session_id) return false;
+  if (job.status === 'running' || job.status === 'queued') return false;
+  if (hasActiveJobForSameSession(job)) return false;
+  if (isCustomHarnessForJob(job)) return false;
+  if (currentConfig?.policy?.auditOnly === true) {
+    if (job.role !== 'advisor') return false;
+    if (job.sandbox && job.sandbox !== 'read-only') return false;
+  }
+  return true;
+}
+
+function listJoinableSessions(targetGroupId?: string | null): JobSummary[] {
+  const latestBySession = new Map<string, JobSummary>();
+  for (const job of jobs) {
+    if (!job.session_id) continue;
+    const key = `${job.harness_id || job.backend}\0${job.session_id}`;
+    const prev = latestBySession.get(key);
+    const ts = job.finished_at_ms ?? job.started_at_ms;
+    const prevTs = prev ? (prev.finished_at_ms ?? prev.started_at_ms) : -1;
+    if (!prev || ts >= prevTs) latestBySession.set(key, job);
+  }
+  const targetGroup = targetGroupId
+    ? collabGroups.find((g) => g.group_id === targetGroupId && g.status === 'active' && !g.archived) ?? null
+    : null;
+  return [...latestBySession.values()]
+    .filter((job) => {
+      if (!isCollabEligibleJob(job)) return false;
+      const existingGroup = activeGroupIdForSession(job);
+      if (targetGroup) {
+        if (existingGroup && existingGroup !== targetGroup.group_id) return false;
+        if (job.conversation_id && job.conversation_id !== targetGroup.conversation_id) {
+          return false;
+        }
+      } else if (existingGroup) {
+        // Creating a brand-new group excludes sessions already attached to an active group.
+        return false;
+      }
+      return true;
+    })
+    .sort((a, b) => (b.finished_at_ms ?? b.started_at_ms) - (a.finished_at_ms ?? a.started_at_ms));
+}
+
+function lockedCollabJoinConversationId(): string | null {
+  const targetGroupId = el.collabJoinGroupSelect.value || null;
+  if (targetGroupId) {
+    const group = collabGroups.find((g) => g.group_id === targetGroupId && g.status === 'active' && !g.archived);
+    if (group?.conversation_id) return group.conversation_id;
+  }
+  for (const job of collabJoinEligibleJobs) {
+    if (collabJoinSelectedJobIds.has(job.job_id) && job.conversation_id) {
+      return job.conversation_id;
+    }
+  }
+  return null;
+}
+
+function compatibleJoinJobsForSelection(): JobSummary[] {
+  const lockedConv = lockedCollabJoinConversationId();
+  if (!lockedConv) {
+    const distinctConvs = new Set(
+      collabJoinEligibleJobs.map((j) => j.conversation_id).filter((id): id is string => Boolean(id)),
+    );
+    return distinctConvs.size <= 1 ? collabJoinEligibleJobs : [];
+  }
+  return collabJoinEligibleJobs.filter((j) => !j.conversation_id || j.conversation_id === lockedConv);
+}
+
+function setCollabJoinError(msg: string | null): void {
+  if (!msg) {
+    el.collabJoinError.textContent = '';
+    el.collabJoinError.hidden = true;
+    return;
+  }
+  el.collabJoinError.textContent = msg;
+  el.collabJoinError.hidden = false;
+}
+
+function updateCollabJoinActionState(): void {
+  const isNewGroup = !el.collabJoinGroupSelect.value;
+  el.collabJoinNameField.hidden = !isNewGroup;
+
+  const selectedCount = collabJoinSelectedJobIds.size;
+  const selectableJobs = compatibleJoinJobsForSelection();
+  el.collabJoinSelectedCount.textContent =
+    selectedCount > 0 ? t('collab.join_selected_count', { count: selectedCount }) : '';
+  el.collabJoinSelectedCount.hidden = selectedCount === 0;
+  el.collabJoinSelectAllBtn.hidden =
+    selectableJobs.length < 2 || selectableJobs.every((j) => collabJoinSelectedJobIds.has(j.job_id));
+  el.collabJoinClearBtn.hidden = selectedCount === 0;
+  el.collabJoinSelectAllBtn.disabled = collabJoinBusy;
+  el.collabJoinClearBtn.disabled = collabJoinBusy;
+
+  const collabDisabled = currentConfig?.policy?.collabMode === 'off';
+  const auditOnly = currentConfig?.policy?.auditOnly === true;
+  el.collabJoinDisabledNote.hidden = !collabDisabled;
+  el.collabJoinAuditNote.hidden = collabDisabled || !auditOnly;
+  if (collabJoinBusy) {
+    el.collabJoinSubmitBtn.textContent = t('collab.join_submitting');
+  } else if (isNewGroup) {
+    el.collabJoinSubmitBtn.textContent =
+      selectedCount > 0
+        ? t('collab.join_submit_new_count', { count: selectedCount })
+        : t('collab.join_submit_new');
+  } else {
+    el.collabJoinSubmitBtn.textContent =
+      selectedCount > 0
+        ? t('collab.join_submit_existing_count', { count: selectedCount })
+        : t('collab.join_submit_existing');
+  }
+  el.collabJoinSubmitBtn.disabled = selectedCount === 0 || collabDisabled || collabJoinBusy;
+}
+
+function renderCollabJoinSessionList(): void {
+  const query = el.collabJoinSessionSearch.value.trim().toLowerCase();
+  const hasAny = collabJoinEligibleJobs.length > 0;
+  el.collabJoinEmptySessions.hidden = hasAny;
+  el.collabJoinSessionSearch.hidden = collabJoinEligibleJobs.length <= 5;
+  el.collabJoinSessionList.replaceChildren();
+
+  if (!hasAny) {
+    updateCollabJoinActionState();
+    return;
+  }
+
+  const lockedConv = lockedCollabJoinConversationId();
+  const distinctConvCount = new Set(
+    collabJoinEligibleJobs.map((j) => j.conversation_id).filter((id): id is string => Boolean(id)),
+  ).size;
+
+  const filtered = query
+    ? collabJoinEligibleJobs.filter((job) => {
+        const hay = [
+          job.agent_name,
+          job.label,
+          job.model,
+          job.backend,
+          job.session_id,
+          job.conversation_title,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(query);
+      })
+    : collabJoinEligibleJobs;
+
+  if (filtered.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'collab-session-empty-filter';
+    empty.textContent = t('collab.join_no_matches');
+    el.collabJoinSessionList.append(empty);
+    updateCollabJoinActionState();
+    return;
+  }
+
+  for (const job of filtered) {
+    const isChecked = collabJoinSelectedJobIds.has(job.job_id);
+    const otherConversation = Boolean(
+      lockedConv && job.conversation_id && job.conversation_id !== lockedConv && !isChecked,
+    );
+
+    const label = document.createElement('label');
+    label.className = otherConversation ? 'collab-session-item is-disabled' : 'collab-session-item';
+    if (otherConversation) {
+      label.title = t('collab.join_other_conversation_hint');
+    }
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.value = job.job_id;
+    cb.checked = isChecked;
+    cb.disabled = collabJoinBusy || otherConversation;
+    cb.addEventListener('change', () => {
+      if (cb.checked) collabJoinSelectedJobIds.add(job.job_id);
+      else collabJoinSelectedJobIds.delete(job.job_id);
+      setCollabJoinError(null);
+      if (distinctConvCount > 1) {
+        renderCollabJoinSessionList();
+      } else {
+        updateCollabJoinActionState();
+      }
+    });
+
+    const copy = document.createElement('span');
+    copy.className = 'collab-session-copy';
+
+    const title = document.createElement('span');
+    title.className = 'collab-session-title';
+    title.textContent = job.agent_name || job.label || job.job_id;
+
+    const meta = document.createElement('span');
+    meta.className = 'collab-session-meta mono';
+    const shortId = (job.session_id || '').slice(0, 8);
+    const metaParts = [backendLabel(job.backend)];
+    if (job.model) metaParts.push(job.model);
+    if (shortId) metaParts.push(shortId);
+    if (distinctConvCount > 1 && job.conversation_title?.trim()) {
+      metaParts.push(job.conversation_title.trim());
+    }
+    meta.textContent = metaParts.join(' · ');
+
+    copy.append(title, meta);
+    label.append(cb, copy);
+    el.collabJoinSessionList.append(label);
+  }
+  updateCollabJoinActionState();
+}
+
+function populateCollabJoinGroups(preferredGroupId?: string | null, lockedExistingGroupId?: string | null): void {
+  const activeGroups = collabGroups.filter((g) => g.status === 'active' && !g.archived);
+  const prevValue = preferredGroupId !== undefined ? (preferredGroupId ?? '') : el.collabJoinGroupSelect.value;
+
+  el.collabJoinGroupSelect.replaceChildren();
+  if (!lockedExistingGroupId) {
+    const createOpt = document.createElement('option');
+    createOpt.value = '';
+    createOpt.textContent = t('collab.join_new_group');
+    el.collabJoinGroupSelect.append(createOpt);
+  }
+  for (const g of activeGroups) {
+    if (lockedExistingGroupId && g.group_id !== lockedExistingGroupId) continue;
+    const opt = document.createElement('option');
+    opt.value = g.group_id;
+    const label = collabGroupDisplayName(g, 'default');
+    const peersLabel = t('collab.group_peers_count', { count: g.peers.length });
+    opt.textContent = `${label} · ${peersLabel}`;
+    el.collabJoinGroupSelect.append(opt);
+  }
+  const hasPrev = Array.from(el.collabJoinGroupSelect.options).some((o) => o.value === prevValue);
+  if (hasPrev) {
+    el.collabJoinGroupSelect.value = prevValue;
+  } else if (lockedExistingGroupId) {
+    el.collabJoinGroupSelect.value = lockedExistingGroupId;
+  } else {
+    el.collabJoinGroupSelect.value = '';
+  }
+}
+
+function refreshCollabJoinSessionsForTarget(preselectJobId?: string | null): void {
+  const targetGroupId = el.collabJoinGroupSelect.value || null;
+  const eligible = listJoinableSessions(targetGroupId);
+  if (preselectJobId) {
+    const explicitJob = jobs.find((j) => j.job_id === preselectJobId);
+    if (explicitJob && isCollabEligibleJob(explicitJob) && !eligible.some((j) => j.job_id === explicitJob.job_id)) {
+      eligible.unshift(explicitJob);
+    }
+  }
+  collabJoinEligibleJobs = eligible;
+  const eligibleSet = new Set(eligible.map((j) => j.job_id));
+  for (const id of [...collabJoinSelectedJobIds]) {
+    if (!eligibleSet.has(id)) collabJoinSelectedJobIds.delete(id);
+  }
+  if (preselectJobId && eligibleSet.has(preselectJobId)) {
+    collabJoinSelectedJobIds.add(preselectJobId);
+  }
+  renderCollabJoinSessionList();
+}
+
+function populateCollabJoinDialogOptions(options: { jobId?: string | null; groupId?: string | null; preserveSelection?: boolean } = {}): void {
+  const explicitJob = options.jobId ? jobs.find((j) => j.job_id === options.jobId) ?? null : null;
+  const lockedExistingGroupId = explicitJob ? activeGroupIdForSession(explicitJob) : null;
+  const preferredGroup = lockedExistingGroupId ?? options.groupId;
+  populateCollabJoinGroups(preferredGroup, lockedExistingGroupId);
+  if (!options.preserveSelection) {
+    collabJoinSelectedJobIds.clear();
+  }
+  refreshCollabJoinSessionsForTarget(options.jobId ?? null);
+}
+
+async function openCollabJoinDialog(options: { jobId?: string | null; groupId?: string | null } = {}): Promise<void> {
+  if (el.collabJoinDialog.open) return;
+  if (collabGroups.length === 0) {
+    await loadCollabGroups(false);
+  }
+  el.collabJoinGroupName.value = '';
+  el.collabJoinSessionSearch.value = '';
+  el.collabJoinPrompt.value = t('collab.join_prompt_default');
+  setCollabJoinError(null);
+  populateCollabJoinDialogOptions(options);
+  el.collabJoinDialog.showModal();
+  if (!el.collabJoinNameField.hidden) {
+    el.collabJoinGroupName.focus();
+  }
+}
+
+async function submitCollabJoin(): Promise<void> {
+  if (collabJoinBusy) return;
+  const selectedIds = collabJoinEligibleJobs
+    .map((j) => j.job_id)
+    .filter((id) => collabJoinSelectedJobIds.has(id));
+  if (selectedIds.length === 0) {
+    setCollabJoinError(t('collab.join_select_at_least_one'));
+    return;
+  }
+  const prompt = el.collabJoinPrompt.value.trim();
+  if (!prompt) {
+    setCollabJoinError(t('composer.enter_message'));
+    el.collabJoinPrompt.focus();
+    return;
+  }
+  const groupId = el.collabJoinGroupSelect.value.trim() || undefined;
+  const groupName = !groupId ? el.collabJoinGroupName.value.trim() || undefined : undefined;
+
+  const payload: Record<string, unknown> = {
+    job_ids: selectedIds,
+    prompt,
+    ...(groupId ? { group_id: groupId } : {}),
+    ...(groupName ? { group_name: groupName } : {}),
+  };
+
+  setCollabJoinError(null);
+  collabJoinBusy = true;
+  el.collabJoinCancelBtn.disabled = true;
+  el.collabJoinGroupSelect.disabled = true;
+  el.collabJoinGroupName.disabled = true;
+  el.collabJoinSessionSearch.disabled = true;
+  el.collabJoinPrompt.disabled = true;
+  renderCollabJoinSessionList();
+
+  try {
+    const res = await callAppTool<{
+      ok?: boolean;
+      group_id?: string | null;
+      peer_handle?: string | null;
+      joined_count?: number;
+      failed?: Array<{ session_id?: string; error?: string }>;
+    }>('app_collab_join_session', payload, {
+      onError: (msg) => setCollabJoinError(msg),
+    });
+    if (!res?.ok) return;
+    el.collabJoinDialog.close('confirmed');
+    const joinedCount = res.joined_count ?? selectedIds.length;
+    const toast =
+      joinedCount > 1
+        ? t('collab.joined_multi_toast', { count: joinedCount })
+        : t('collab.joined_toast', { handle: res.peer_handle || 'peer' });
+    announce(toast);
+    await Promise.all([loadCollabGroups(true), refreshAll()]);
+    switchTab('collab');
+    if (res.group_id) {
+      await selectCollabGroup(res.group_id);
+      showCollabFeedback(toast, 'success');
+    }
+  } finally {
+    collabJoinBusy = false;
+    el.collabJoinCancelBtn.disabled = false;
+    el.collabJoinGroupSelect.disabled = false;
+    el.collabJoinGroupName.disabled = false;
+    el.collabJoinSessionSearch.disabled = false;
+    el.collabJoinPrompt.disabled = false;
+    renderCollabJoinSessionList();
+  }
+}
+
+el.collabJoinSessionBtn.addEventListener('click', () => {
+  void openCollabJoinDialog();
+});
+el.collabAddPeerBtn.addEventListener('click', () => {
+  void openCollabJoinDialog({ groupId: selectedCollabGroupId });
+});
+el.joinCollabBtn.addEventListener('click', () => {
+  el.moreActionsMenu.open = false;
+  if (selectedJobId) {
+    void openCollabJoinDialog({ jobId: selectedJobId });
+  }
+});
+el.collabJoinGroupSelect.addEventListener('change', () => {
+  setCollabJoinError(null);
+  refreshCollabJoinSessionsForTarget();
+});
+el.collabJoinSessionSearch.addEventListener('input', () => {
+  renderCollabJoinSessionList();
+});
+el.collabJoinSelectAllBtn.addEventListener('click', () => {
+  if (collabJoinBusy) return;
+  for (const job of compatibleJoinJobsForSelection()) {
+    collabJoinSelectedJobIds.add(job.job_id);
+  }
+  setCollabJoinError(null);
+  renderCollabJoinSessionList();
+});
+el.collabJoinClearBtn.addEventListener('click', () => {
+  if (collabJoinBusy) return;
+  collabJoinSelectedJobIds.clear();
+  setCollabJoinError(null);
+  renderCollabJoinSessionList();
+});
+el.collabJoinSubmitBtn.addEventListener('click', () => {
+  void submitCollabJoin();
+});
+el.collabJoinDialog.addEventListener('cancel', (e) => {
+  if (collabJoinBusy) e.preventDefault();
+});
+el.collabJoinDialog.addEventListener('close', () => {
+  el.collabJoinDialog.returnValue = '';
+});
+if (!('closedBy' in HTMLDialogElement.prototype)) {
+  const isOutsideJoinDialog = (e: PointerEvent, dialog: HTMLDialogElement): boolean => {
+    const r = dialog.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  let joinPressedOutside = false;
+  el.collabJoinDialog.addEventListener('pointerdown', (e) => {
+    joinPressedOutside = isOutsideJoinDialog(e, el.collabJoinDialog);
+  });
+  el.collabJoinDialog.addEventListener('pointerup', (e) => {
+    if (!collabJoinBusy && joinPressedOutside && isOutsideJoinDialog(e, el.collabJoinDialog)) {
+      el.collabJoinDialog.close();
+    }
+    joinPressedOutside = false;
+  });
+}
+
 interface ArmedConfirmEntry {
   timer: number;
   originalNodes: Node[];
@@ -10159,9 +10860,11 @@ for (const scalarEl of [
   el.cfgFallbackExec,
   el.cfgFallbackAdvisor,
   el.cfgPersistHistory,
+  el.cfgPersistThinking,
   el.polDelegationMode,
   el.polAgyMode,
   el.polAuditOnly,
+  el.polRequireAudit,
   el.polReviewMode,
   el.polCollabMode,
   el.polExecRetries,
@@ -10283,6 +10986,12 @@ function applyEffectiveLocale(force = false): void {
     renderBulkCleanupPreview();
   } else {
     syncCleanupDayPresetPills();
+  }
+  if (el.collabJoinDialog.open) {
+    populateCollabJoinDialogOptions({
+      groupId: el.collabJoinGroupSelect.value || null,
+      preserveSelection: true,
+    });
   }
   if (selectedDetail) {
     renderDetailChrome(selectedDetail);
